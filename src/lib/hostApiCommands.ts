@@ -87,6 +87,7 @@ export const HOST_API_COMMANDS: ReadonlySet<string> = new Set([
 	"list_repo_worktrees",
 	"worktree_add",
 	"worktree_remove",
+	"worktree_removals_list",
 	"worktree_dirty",
 	"worktree_watch_set",
 	// Environment variables

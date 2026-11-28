@@ -16,6 +16,8 @@ interface WorktreeProgressDialogProps {
 	onClose?: () => void;
 	/** Error state, create only — reopen the form with the entered values. */
 	onEdit?: () => void;
+	/** Error state, remove only — start the removal again. */
+	onRetry?: () => void;
 }
 
 const VERB_ACTION: Record<WorktreeVerb, string> = {
@@ -37,7 +39,10 @@ export function WorktreeProgressDialog({
 	error,
 	onClose,
 	onEdit,
+	onRetry,
 }: WorktreeProgressDialogProps) {
+	const onPrimary = onEdit ?? onRetry;
+	const primaryLabel = onEdit ? "Edit & retry" : "Try again";
 	const isError = status === "error";
 	const primaryRef = useRef<HTMLButtonElement>(null);
 
@@ -132,11 +137,11 @@ export function WorktreeProgressDialog({
 									padding: "20px 24px",
 								}}
 							>
-								{onEdit && (
+								{onPrimary && (
 									<button
 										ref={primaryRef}
 										type="button"
-										onClick={onEdit}
+										onClick={onPrimary}
 										className="w-full py-2.5 rounded-lg transition-all cursor-pointer font-medium"
 										style={{
 											fontSize: 13,
@@ -150,11 +155,11 @@ export function WorktreeProgressDialog({
 											e.currentTarget.style.opacity = "1";
 										}}
 									>
-										Edit & retry
+										{primaryLabel}
 									</button>
 								)}
 								<button
-									ref={onEdit ? undefined : primaryRef}
+									ref={onPrimary ? undefined : primaryRef}
 									type="button"
 									onClick={onClose}
 									className="w-full py-2.5 rounded-lg transition-all cursor-pointer"

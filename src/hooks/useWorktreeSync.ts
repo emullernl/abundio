@@ -4,6 +4,7 @@ import { addWindowFocusListener } from "../lib/windowFocus";
 import { distinctGroupKeys } from "../lib/worktreeGrouping";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { isRemovingWorkspace } from "../stores/worktreeRemovalStore";
 
 /** Least time between two focus-triggered Dirty-marker refreshes. Long enough
  *  that flicking between windows costs nothing, short enough that coming back to
@@ -19,9 +20,9 @@ function basename(path: string): string {
  * a CLI `git worktree add/remove`. Eager add (incl. standalone bootstrap) for
  * real on-disk worktrees; git-confirmed auto-remove (the worktree is no longer
  * tracked by git at all) — a folder that's merely missing but still tracked is
- * left as a stale entry. See ADR-0017.
+ * left as a stale entry. See ADR-0017. Exported for tests.
  */
-async function reconcileRepo(commonDir: string): Promise<void> {
+export async function reconcileRepo(commonDir: string): Promise<void> {
 	const store = useWorkspaceStore.getState();
 	const facts = useWorkspaceGitStore.getState().worktreeFacts;
 	const members = store.workspaces.filter(
@@ -63,6 +64,9 @@ async function reconcileRepo(commonDir: string): Promise<void> {
 	// a live workspace (the data-loss footgun ADR-0017 guards against).
 	const trackedPaths = new Set(onDisk.map((e) => e.path));
 	for (const m of members) {
+		// A Removing worktree is the Host's to finish: deleting it here would
+		// race its teardown (ADR-0068).
+		if (isRemovingWorkspace(m.id)) continue;
 		const canonical = facts[m.id]?.worktreeRoot ?? m.rootFolder;
 		if (!trackedPaths.has(canonical) && !trackedPaths.has(m.rootFolder)) {
 			await store.deleteWorkspace(m.id);

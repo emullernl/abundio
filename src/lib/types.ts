@@ -143,6 +143,15 @@ export interface WorkspaceWithTabs {
 // ── Worktrees ──
 
 /** One worktree of a repository (mirrors the Rust `WorktreeEntry`). */
+/** A **Removing worktree** (ADR-0068), as the Host lists it. */
+export interface WorktreeRemoval {
+	workspaceId: string;
+	profileId: string;
+	/** Its Worktree set's Primary worktree folder. */
+	primaryCwd: string;
+	worktreePath: string;
+}
+
 export interface WorktreeEntry {
 	/** Canonicalized worktree root folder. */
 	path: string;

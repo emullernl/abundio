@@ -250,6 +250,7 @@ const HOST = [
 	"worktree_add",
 	"worktree_dirty",
 	"worktree_remove",
+	"worktree_removals_list",
 	"worktree_watch_set",
 ] as const;
 

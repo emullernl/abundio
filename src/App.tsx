@@ -177,6 +177,7 @@ import { startWatchOffers } from "./stores/watchOfferStore";
 import { useWindowUiStore } from "./stores/windowUiStore";
 import { useWorkspaceGitStore } from "./stores/workspaceGitStore";
 import { useWorkspaceStore } from "./stores/workspaceStore";
+import { isRemovingWorkspace } from "./stores/worktreeRemovalStore";
 
 // Matches the native macOS title bar height. The React Titlebar component
 // renders a single-row strip of this exact height; all other layout (sidebar,
@@ -1084,7 +1085,12 @@ export function App() {
 			// Step from a switch still in flight, so a held key keeps advancing.
 			const target = cycleOpenedWorkspace(
 				order,
-				usePtyActivityStore.getState().openedWorkspaceIds,
+				// A Removing worktree is skipped (ADR-0068).
+				new Set(
+					[...usePtyActivityStore.getState().openedWorkspaceIds].filter(
+						(id) => !isRemovingWorkspace(id),
+					),
+				),
 				ws.switchingWorkspaceId ?? ws.activeWorkspaceId,
 				step,
 			);

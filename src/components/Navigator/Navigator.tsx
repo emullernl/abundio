@@ -51,6 +51,7 @@ import { isMac } from "../../lib/platform";
 import { getTerminal } from "../../lib/terminalManager";
 import type { Tab, WorkspaceWithTabs } from "../../lib/types";
 import { buildWorkspaceRows } from "../../lib/worktreeGrouping";
+import { isRemoving } from "../../lib/worktreeRemoval";
 import { useAllAgents } from "../../stores/hostAgentsStore";
 import {
 	computePtyDotStatus,
@@ -60,6 +61,7 @@ import {
 import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
+import { useWorktreeRemovalStore } from "../../stores/worktreeRemovalStore";
 import { AgentStatusIcon } from "../AgentStatusIcon";
 import { HostChip } from "../HostChip";
 import { StatusComposite } from "../StatusComposite";
@@ -140,6 +142,7 @@ function NavigatorDialog({ onClose }: { onClose: () => void }) {
 	const dialogRef = useRef<HTMLDivElement>(null);
 
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
+	const removals = useWorktreeRemovalStore((s) => s.view);
 	const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
 	const worktreeFacts = useWorkspaceGitStore((s) => s.worktreeFacts);
 	const gitById = useWorkspaceGitStore((s) => s.byWorkspaceId);
@@ -175,8 +178,14 @@ function NavigatorDialog({ onClose }: { onClose: () => void }) {
 
 	const order = useMemo(
 		() =>
-			navigatorWorkspaceOrder(buildWorkspaceRows(workspaces, worktreeFacts)),
-		[workspaces, worktreeFacts],
+			navigatorWorkspaceOrder(
+				buildWorkspaceRows(
+					// A Removing worktree is not listed (ADR-0068).
+					workspaces.filter((w) => !isRemoving(removals, w.id)),
+					worktreeFacts,
+				),
+			),
+		[workspaces, worktreeFacts, removals],
 	);
 	const agentNames = useMemo(
 		() => Object.fromEntries(agents.map((a) => [a.id, a.name])),

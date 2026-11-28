@@ -57,6 +57,7 @@ import type {
 	WorkspaceUpdate,
 	WorkspaceWithTabs,
 	WorktreeEntry,
+	WorktreeRemoval,
 } from "./types";
 
 // Demo-mode chokepoint. In normal builds these are zero-overhead pass-throughs
@@ -1224,9 +1225,17 @@ export const worktrees = {
 		invoke<WorktreeEntry>("worktree_add", { primaryCwd, branch, path }),
 
 	/** Remove the worktree whose folder is `worktreePath` (deletes the folder,
-	 *  prunes git's admin link, keeps the branch). */
-	remove: (primaryCwd: string, worktreePath: string) =>
-		invoke<void>("worktree_remove", { primaryCwd, worktreePath }),
+	 *  prunes git's admin link, keeps the branch). With `workspaceId` it is a
+	 *  **Removing worktree** (ADR-0068): the Host lists it as removing while it
+	 *  runs and, on success, deletes the Workspace and kills its PTYs itself.
+	 *  Without, it only cleans up after a failed create. */
+	remove: (primaryCwd: string, worktreePath: string, workspaceId?: string) =>
+		invoke<void>("worktree_remove", { primaryCwd, worktreePath, workspaceId }),
+
+	/** The Profile's Removing worktrees, for a Window that opens or reloads
+	 *  while one runs. */
+	removals: (profileId: string) =>
+		invoke<WorktreeRemoval[]>("worktree_removals_list", { profileId }),
 
 	/** True if the worktree at `cwd` has uncommitted/untracked changes. */
 	dirty: (cwd: string) => invoke<boolean>("worktree_dirty", { cwd }),

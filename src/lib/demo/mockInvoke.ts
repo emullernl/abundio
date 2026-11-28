@@ -329,6 +329,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return [];
 		case "worktree_dirty":
 			return false;
+		case "worktree_removals_list":
+			return [];
 		case "worktree_add":
 		case "worktree_remove":
 		case "worktree_watch_set":

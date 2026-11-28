@@ -14,6 +14,7 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
+import { useIsRemovingWorkspace } from "../../stores/worktreeRemovalStore";
 import { DOT_STATUS_COLOR } from "../AgentStatusIcon";
 import { DirtyEdge, DirtyRing } from "../DirtyMarker";
 import { StatusComposite } from "../StatusComposite";
@@ -65,6 +66,8 @@ export const CollapsedStrip = memo(function CollapsedStrip({
 	indent = 0,
 }: Props) {
 	const rollups = useWorkspaceRollups(workspace);
+	// A **Removing worktree** (ADR-0068): greyed; its handlers do nothing.
+	const removing = useIsRemovingWorkspace(workspace.id);
 	const uncommitted = useWorkspaceGitStore(
 		(s) => s.uncommittedById[workspace.id],
 	);
@@ -144,17 +147,21 @@ export const CollapsedStrip = memo(function CollapsedStrip({
 			<div
 				ref={stripRef}
 				role="button"
-				tabIndex={0}
+				tabIndex={removing ? -1 : 0}
+				aria-disabled={removing || undefined}
+				aria-busy={removing || undefined}
 				onClick={onClick}
 				onKeyDown={(e) => e.key === "Enter" && onClick()}
 				onContextMenu={onContextMenu}
-				onMouseEnter={handleOpen}
+				onMouseEnter={removing ? undefined : handleOpen}
 				onMouseLeave={scheduleClose}
 				onFocus={handleOpen}
 				onBlur={scheduleClose}
-				className="flex items-center cursor-pointer select-none"
+				className={`flex items-center select-none ${removing ? "cursor-default" : "cursor-pointer"}`}
+				title={removing ? `Removing ${workspace.name}…` : undefined}
 				style={{
 					position: "relative",
+					opacity: removing ? 0.5 : 1,
 					width: STRIP_WIDTH,
 					height: `var(--workspace-item-height, ${WORKSPACE_ITEM_HEIGHT_FALLBACK}px)`,
 					paddingLeft: 8 + indent,
