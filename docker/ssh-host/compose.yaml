@@ -1,0 +1,32 @@
+services:
+  host:
+    image: abundio-ssh-host:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: abundio-ssh-host
+    hostname: abundio-host
+    privileged: true
+    cgroup: host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "127.0.0.1:2222:22"
+    volumes:
+      - abundio-home:/home/abundio
+      - abundio-ssh-host-keys:/var/lib/ssh
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - type: bind
+        source: ${SSH_AUTHORIZED_KEYS:?Set SSH_AUTHORIZED_KEYS to a public-key file}
+        target: /mnt/authorized_keys.pub
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: tmpfs
+        target: /run
+      - type: tmpfs
+        target: /run/lock
+
+volumes:
+  abundio-home:
+  abundio-ssh-host-keys:
