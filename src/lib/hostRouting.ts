@@ -130,6 +130,10 @@ export const HOST_ROUTES: Record<string, Route> = {
 	fs_read_file: path("path"),
 	fs_write_file: path("path"),
 	fs_file_exists: path("path"),
+	// Dropped files are on this computer; remote drops open nothing.
+	fs_path_kinds: local,
+	fs_watch_file_start: path("path"),
+	fs_watch_file_stop: path("path"),
 	fs_create_file: path("path"),
 	fs_create_folder: path("path"),
 	fs_rename: path("from"),
@@ -229,6 +233,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	orchestrator_folder_get: profile(),
 	orchestrator_folder_set: profile(),
 	orchestrator_tab_add: profile(),
+	orchestrator_tab_add_dropped: profile(),
 	orchestrator_tab_remove: profile(),
 	orchestrator_tab_select: profile(),
 	orchestrator_tab_set_view: profile(),

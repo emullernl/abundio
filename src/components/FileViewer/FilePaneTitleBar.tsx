@@ -21,6 +21,9 @@ type FileType = "text" | "image" | "pdf" | "binary" | "diff";
 interface Props {
 	paneId: string;
 	fileName: string;
+	/** The full location of an **Outside file** (ADR-0067), shown after its
+	 *  name so it reads as not part of the project. */
+	location?: string;
 	fileType?: FileType;
 	isDirty?: boolean;
 	/** Absent where the file is not in a pane layout (an Orchestrator tab):
@@ -137,6 +140,7 @@ function getFileIconColor(ext: string | null): string {
 export function FilePaneTitleBar({
 	paneId,
 	fileName,
+	location,
 	fileType,
 	isDirty,
 	onSplitDown,
@@ -195,8 +199,12 @@ export function FilePaneTitleBar({
 					color: "var(--fg-secondary)",
 					lineHeight: "22px",
 				}}
+				title={location}
 			>
 				{fileName}
+				{location && (
+					<span style={{ opacity: 0.6, marginLeft: 8 }}>{location}</span>
+				)}
 			</span>
 			{isDirty && (
 				<svg

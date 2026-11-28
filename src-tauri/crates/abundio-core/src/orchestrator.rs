@@ -414,6 +414,58 @@ pub fn orchestrator_tab_add(
     store.add_orchestrator_tab(&profile_id, tab)
 }
 
+/// The label prefix of a **File window** (the desktop's
+/// `file_windows::FILE_WINDOW_PREFIX`, held equal by a test there).
+pub const FILE_WINDOW_LABEL_PREFIX: &str = "md-";
+
+/// Whether Window `client` may open a dropped file as a tab. Only a Profile
+/// window takes OS drops; a File window renders file content, so it must not
+/// be able to keep an arbitrary path in the Profile's tabs (ADR-0067).
+pub fn may_add_dropped_tab(client: &str) -> bool {
+    !client.starts_with(FILE_WINDOW_LABEL_PREFIX)
+}
+
+/// Opens a file the user dropped into the Orchestrator view (a **File open
+/// drop**) as a file tab. Unlike `orchestrator_tab_add`, the file may lie
+/// outside every Workspace folder (an **Outside file**, ADR-0067): the user
+/// chose it by hand. Only an existing file by absolute path, never a diff
+/// or a commit, so this cannot widen what an Agent's `file open` reaches.
+pub fn orchestrator_tab_add_dropped(
+    store: &WorkspaceStore,
+    profile_id: String,
+    workspace_id: String,
+    path: String,
+) -> Result<OrchestratorTab, AbundioError> {
+    let root = store
+        .root_folder_of(&workspace_id)?
+        .ok_or_else(|| AbundioError::NotFound(format!("Workspace not found: {workspace_id}")))?;
+    let path = checked_dropped_path(&path)?;
+    // Spelled as `file open` would store it when it lies in the Workspace,
+    // so the same file never gets two tabs (and two buffers).
+    let path = crate::control_protocol::resolve_workspace_file(Path::new(&root), None, &path, true)
+        .map(|(absolute, _)| absolute)
+        .unwrap_or(path);
+    store.add_orchestrator_tab(&profile_id, NewOrchestratorTab {
+        workspace_id,
+        kind: "file".to_string(),
+        path,
+        commit_oid: None,
+        view: None,
+    })
+}
+
+/// A dropped file's path: absolute and an existing file.
+pub fn checked_dropped_path(path: &str) -> Result<String, AbundioError> {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(AbundioError::InvalidOperation(format!("Not an absolute path: {path}")));
+    }
+    if !p.is_file() {
+        return Err(AbundioError::NotFound(format!("File not found: {path}")));
+    }
+    Ok(path.to_string())
+}
+
 /// A tab's path, checked to lie inside its Workspace's folder before it is
 /// stored (tabs reopen at every start): a file tab's absolute path, as
 /// `file open` resolves it; a diff or commit tab's Workspace-relative path,
@@ -483,6 +535,25 @@ mod tests {
         assert!(checked_tab_path(&root, "commit", "/etc/hosts").is_err());
         assert!(checked_tab_path(&root, "diff", "").is_err());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_file_window_may_not_add_a_dropped_tab() {
+        assert!(may_add_dropped_tab("main"));
+        assert!(may_add_dropped_tab("window-1234"));
+        assert!(!may_add_dropped_tab("md-1234"));
+    }
+
+    #[test]
+    fn a_dropped_file_may_lie_anywhere_but_must_be_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        let file = file.to_string_lossy().to_string();
+        assert_eq!(checked_dropped_path(&file).unwrap(), file);
+        assert!(checked_dropped_path("notes.txt").is_err());
+        assert!(checked_dropped_path(&dir.path().to_string_lossy()).is_err());
+        assert!(checked_dropped_path(&format!("{file}.gone")).is_err());
     }
     use rusqlite::Connection;
 

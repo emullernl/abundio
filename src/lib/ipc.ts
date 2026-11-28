@@ -645,6 +645,14 @@ export const orchestrator = {
 		),
 	addTab: (profileId: string, tab: NewOrchestratorFileTab) =>
 		invoke<OrchestratorFileTab>("orchestrator_tab_add", { profileId, tab }),
+	/** A file the user dropped into the view; it may lie outside every
+	 *  Workspace folder (ADR-0067). */
+	addDroppedTab: (profileId: string, workspaceId: string, path: string) =>
+		invoke<OrchestratorFileTab>("orchestrator_tab_add_dropped", {
+			profileId,
+			workspaceId,
+			path,
+		}),
 	removeTab: (profileId: string, id: string) =>
 		invoke<void>("orchestrator_tab_remove", { profileId, id }),
 	selectTab: (profileId: string, id: string | null) =>
@@ -1329,6 +1337,17 @@ export const fs = {
 		invoke<void>("fs_write_file", { path, content }),
 
 	fileExists: (path: string) => invoke<boolean>("fs_file_exists", { path }),
+
+	/** What each path is, in order (**File open drop**). */
+	pathKinds: (paths: string[]) =>
+		invoke<Array<"file" | "dir" | "missing">>("fs_path_kinds", { paths }),
+
+	/** Watch one **Outside file** (ADR-0067); its changes arrive as
+	 *  `fs-change` with the file's path as `root` (`onFsChange(path, …)`). */
+	watchFileStart: (path: string) =>
+		invoke<void>("fs_watch_file_start", { path }),
+
+	watchFileStop: (path: string) => invoke<void>("fs_watch_file_stop", { path }),
 
 	watchStart: (rootPath: string) =>
 		invoke<void>("fs_watch_start", { rootPath }),

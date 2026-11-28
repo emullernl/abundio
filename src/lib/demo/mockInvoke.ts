@@ -399,6 +399,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "fs_reveal_in_folder":
 		case "fs_watch_start":
 		case "fs_watch_stop":
+		case "fs_watch_file_start":
+		case "fs_watch_file_stop":
 		case "fs_search_cancel":
 			return undefined;
 

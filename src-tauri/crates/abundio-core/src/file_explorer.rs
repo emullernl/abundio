@@ -248,6 +248,21 @@ pub fn fs_write_file(path: String, content: String) -> Result<(), AbundioError> 
 	Ok(())
 }
 
+/// What each dropped path is (**File open drop**): `"file"`, `"dir"` or
+/// `"missing"`, in the order given, so folders can be skipped before
+/// anything opens. Symlinks are followed, as opening would.
+pub fn fs_path_kinds(paths: Vec<String>) -> Result<Vec<String>, AbundioError> {
+	Ok(paths
+		.iter()
+		.map(|p| match fs::metadata(p) {
+			Ok(m) if m.is_dir() => "dir",
+			Ok(_) => "file",
+			Err(_) => "missing",
+		})
+		.map(str::to_string)
+		.collect())
+}
+
 pub fn fs_file_exists(path: String) -> Result<bool, AbundioError> {
 	Ok(Path::new(&path).exists())
 }
@@ -806,4 +821,18 @@ mod dotfile_tests {
         assert!(!is_binary_ext("production"));
         assert!(!is_binary_ext("local"));
     }
+
+	#[test]
+	fn path_kinds_tell_files_folders_and_missing_apart() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("a.txt");
+		std::fs::write(&file, "x").unwrap();
+		let kinds = fs_path_kinds(vec![
+			file.to_string_lossy().to_string(),
+			dir.path().to_string_lossy().to_string(),
+			dir.path().join("gone").to_string_lossy().to_string(),
+		])
+		.unwrap();
+		assert_eq!(kinds, vec!["file", "dir", "missing"]);
+	}
 }

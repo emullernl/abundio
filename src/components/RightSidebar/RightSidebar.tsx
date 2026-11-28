@@ -90,6 +90,8 @@ export function RightSidebar({ titlebarHeight }: Props) {
 
 	return (
 		<div
+			// A file dropped here opens in the Active workspace (ADR-0067).
+			data-file-drop-open
 			className="flex flex-col flex-shrink-0 h-full relative"
 			style={{
 				width,

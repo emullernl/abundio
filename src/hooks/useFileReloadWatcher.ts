@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef } from "react";
+import type { OrchestratorFileTab } from "../lib/ipc";
 import { fs as fsApi } from "../lib/ipc";
-import { tabWorkspaceIds } from "../lib/orchestratorTabs";
+import { tabPaneId, tabWorkspaceIds } from "../lib/orchestratorTabs";
+import { isOutsideFile } from "../lib/outsideFile";
+import { parseTabLayout } from "../lib/paneTree";
+import type { PaneNode } from "../lib/types";
 import {
 	applyFsChange as applyIndexFsChange,
 	dropWorkspaceIndex,
@@ -31,6 +35,64 @@ export function computeDesiredRoots(
 		if (openedWorkspaceIds.has(w.id) && w.rootFolder) {
 			out.set(w.rootFolder, w.id);
 		}
+	}
+	return out;
+}
+
+/** The File panes of a Workspace's Orchestrator tabs, which are in no
+ *  Tab's layout. Exported for testing. */
+export function orchestratorPaneIdsFor(
+	tabs: readonly OrchestratorFileTab[],
+	workspaceId: string,
+): string[] {
+	return tabs
+		.filter((t) => t.workspaceId === workspaceId)
+		.map((t) => tabPaneId(t.id));
+}
+
+function filePathsOf(node: PaneNode, out: string[]): void {
+	if (node.type === "file") out.push(node.filePath);
+	else if (node.type === "split") {
+		filePathsOf(node.first, out);
+		filePathsOf(node.second, out);
+	}
+}
+
+/**
+ * The **Outside files** (ADR-0067) to watch one by one, since no
+ * Workspace's own watch covers them: each file's path and the Workspaces
+ * showing it, in a Tab of a watched Workspace or in an Orchestrator tab.
+ * Exported for testing.
+ */
+export function computeOutsideFiles(
+	workspaces: ReadonlyArray<{
+		id: string;
+		rootFolder: string;
+		tabs: ReadonlyArray<{ layoutJson: string }>;
+	}>,
+	watchedWorkspaceIds: ReadonlySet<string>,
+	fileTabs: readonly OrchestratorFileTab[],
+): Map<string, Set<string>> {
+	const out = new Map<string, Set<string>>();
+	const add = (path: string, workspaceId: string) => {
+		const set = out.get(path) ?? new Set<string>();
+		set.add(workspaceId);
+		out.set(path, set);
+	};
+	for (const w of workspaces) {
+		if (!watchedWorkspaceIds.has(w.id) || !w.rootFolder) continue;
+		for (const tab of w.tabs) {
+			const layout = parseTabLayout(tab.layoutJson);
+			if (!layout) continue;
+			const paths: string[] = [];
+			filePathsOf(layout, paths);
+			for (const p of paths) if (isOutsideFile(p, w.rootFolder)) add(p, w.id);
+		}
+	}
+	for (const t of fileTabs) {
+		if (t.kind !== "file") continue;
+		const w = workspaces.find((x) => x.id === t.workspaceId);
+		if (w && isOutsideFile(t.path, w.rootFolder)) add(t.path, w.id);
 	}
 	return out;
 }
@@ -158,6 +220,10 @@ export function useFileReloadWatcher() {
 							entry.workspaceId,
 							change.changedFiles,
 							change.removedFiles,
+							orchestratorPaneIdsFor(
+								useOrchestratorStore.getState().fileTabs,
+								entry.workspaceId,
+							),
 						)
 						.catch((err) => {
 							console.error(
@@ -178,6 +244,81 @@ export function useFileReloadWatcher() {
 				});
 		}
 	}, [openedWorkspaceIds, workspaces]);
+
+	// Outside files: one watch per file, on top of the Workspace watches.
+	const outside = useMemo(
+		() => computeOutsideFiles(workspaces, openedWorkspaceIds, fileTabs),
+		[workspaces, openedWorkspaceIds, fileTabs],
+	);
+	const outsideRef = useRef(outside);
+	outsideRef.current = outside;
+	const fileWatchesRef = useRef<Map<string, ActiveWatcher>>(new Map());
+	useEffect(() => {
+		const watches = fileWatchesRef.current;
+		for (const [path, entry] of watches) {
+			if (outside.has(path)) continue;
+			entry.cancelled = true;
+			entry.unlisten?.();
+			watches.delete(path);
+			fsApi.watchFileStop(path).catch(() => {});
+		}
+		for (const path of outside.keys()) {
+			if (watches.has(path)) continue;
+			const entry: ActiveWatcher = {
+				workspaceId: "",
+				unlisten: null,
+				cancelled: false,
+			};
+			watches.set(path, entry);
+			fsApi.watchFileStart(path).catch((err) => {
+				console.warn("[useFileReloadWatcher] watchFileStart failed:", err);
+				// Forget it, so the next change of the layouts tries again.
+				if (watches.get(path) === entry) {
+					entry.cancelled = true;
+					entry.unlisten?.();
+					watches.delete(path);
+				}
+			});
+			fsApi
+				.onFsChange(path, (change) => {
+					if (!routeFsChange(change).reload) return;
+					const fileTabsNow = useOrchestratorStore.getState().fileTabs;
+					for (const workspaceId of outsideRef.current.get(path) ?? []) {
+						useExplorerStore
+							.getState()
+							.handleFsChange(
+								workspaceId,
+								change.changedFiles,
+								change.removedFiles,
+								orchestratorPaneIdsFor(fileTabsNow, workspaceId),
+							)
+							.catch((err) => {
+								console.error(
+									"[useFileReloadWatcher] handleFsChange failed:",
+									err,
+								);
+							});
+					}
+				})
+				.then((unlisten) => {
+					if (entry.cancelled) unlisten();
+					else entry.unlisten = unlisten;
+				})
+				.catch(() => {});
+		}
+	}, [outside]);
+
+	useEffect(() => {
+		const watches = fileWatchesRef.current;
+		return () => {
+			for (const [path, entry] of watches) {
+				entry.cancelled = true;
+				entry.unlisten?.();
+				fsApi.watchFileStop(path).catch(() => {});
+			}
+			watches.clear();
+		};
+	}, []);
 
 	useEffect(() => {
 		const active = activeRef.current;
