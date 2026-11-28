@@ -4,6 +4,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DragPanePreview } from "./components/DragPanePreview";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { FileOpenDropOverlay } from "./components/FileOpenDropOverlay";
 import { FileSearchPalette } from "./components/FileSearchPalette";
 import { FileWindowCloseConfirmDialog } from "./components/FileWindow/FileWindowCloseConfirmDialog";
 import { FleetConsole } from "./components/FleetConsole/FleetConsole";
@@ -1451,6 +1452,8 @@ export function App() {
 								<div
 									key={workspace.id}
 									data-workspace-active={isActive ? "true" : "false"}
+									data-workspace-id={workspace.id}
+									data-workspace-orchestrator={orchestrator ? "" : undefined}
 									className="absolute flex flex-col"
 									style={{
 										top:
@@ -1579,6 +1582,7 @@ export function App() {
 			{/* Settings is now a dedicated OS-level window (label="settings"),
 			    not a modal here. See ADR-0007 + SettingsApp.tsx. */}
 			<TerminalPool />
+			<FileOpenDropOverlay />
 			{closeTerminalTabDialogProps && (
 				<ConfirmDialog {...closeTerminalTabDialogProps} />
 			)}

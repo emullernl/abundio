@@ -7,14 +7,31 @@ import {
 	isImagePath,
 	isMsysBashShell,
 } from "../lib/fileDrop";
-import { useFileDropStore } from "../lib/fileDropStore";
+import {
+	type DropRect,
+	showDropNote,
+	useFileDropStore,
+} from "../lib/fileDropStore";
+import {
+	type DropProbe,
+	type DropTarget,
+	decideDropTarget,
+	type PaneEdge,
+	type RemoteHost,
+	targetLabel,
+} from "../lib/fileOpenDrop";
+import { droppedPathKinds, openDroppedFiles } from "../lib/fileOpenDropActions";
 import { focusPaneForInput } from "../lib/fleetFocus";
 import { clipboardImage, pty, shells } from "../lib/ipc";
+import { collectPaneIds, parseTabLayout } from "../lib/paneTree";
 import { CTRL_V, notePastedImage } from "../lib/pasteTray";
 import { isWindows } from "../lib/platform";
 import { getTerminal } from "../lib/terminalManager";
+import { isOrchestrator } from "../lib/workspaceKind";
+import { useProfileStore } from "../stores/profileStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { useWorkspaceStore } from "../stores/workspaceStore";
 
 // The PTY's "System Default" shell, resolved once in Rust and memoized. Only
 // needed on Windows to tell whether the default is Git Bash (→ unix paths).
@@ -37,16 +54,192 @@ function getDefaultShell(): Promise<string> {
 	return _defaultShellInflight;
 }
 
-/** Map a webview drop position (physical px) to the terminal pane under it.
- *  `document.elementFromPoint` wants CSS px, so divide out the device ratio. */
-function paneIdAtPoint(physX: number, physY: number): string | null {
+function rectOf(el: Element): DropRect {
+	const r = el.getBoundingClientRect();
+	return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+
+/** The half of `rect` a pane opened on `edge` would take. */
+function halfRect(rect: DropRect, edge: PaneEdge): DropRect {
+	const { left, top, width, height } = rect;
+	switch (edge) {
+		case "top":
+			return { left, top, width, height: height / 2 };
+		case "bottom":
+			return { left, top: top + height / 2, width, height: height / 2 };
+		case "left":
+			return { left, top, width: width / 2, height };
+		case "right":
+			return { left: left + width / 2, top, width: width / 2, height };
+	}
+}
+
+/** The terminal pane at `el`, if it is one. */
+function terminalAt(el: Element): string | null {
+	const id = el.closest("[data-pane-id]")?.getAttribute("data-pane-id");
+	return id && getTerminal(id) ? id : null;
+}
+
+/** The Tab of `workspaceId` whose layout holds `paneId`. */
+function tabOfPane(workspaceId: string, paneId: string): string | null {
+	const ws = useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.id === workspaceId);
+	for (const tab of ws?.tabs ?? []) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (layout && collectPaneIds(layout).includes(paneId)) return tab.id;
+	}
+	return null;
+}
+
+interface ProbeResult {
+	probe: DropProbe;
+	/** The area a new Tab or Orchestrator tab would show in. */
+	regionRect: DropRect | null;
+	/** The pane under the cursor, in a Workspace view. */
+	paneRect: DropRect | null;
+	workspaceId: string | null;
+}
+
+const IGNORE: ProbeResult = {
+	probe: { region: "ignore" },
+	regionRect: null,
+	paneRect: null,
+	workspaceId: null,
+};
+
+/** Reads what is under a drop position (physical px; `elementFromPoint`
+ *  wants CSS px, so divide out the device ratio). Only the marked regions
+ *  take a drop: the Fleet Console, the Orchestrator view, a Workspace view
+ *  and the side panels (`data-file-drop-open`). */
+function probeAt(physX: number, physY: number): ProbeResult {
 	const dpr = window.devicePixelRatio || 1;
-	const el = document.elementFromPoint(physX / dpr, physY / dpr);
-	return el?.closest("[data-pane-id]")?.getAttribute("data-pane-id") ?? null;
+	const x = physX / dpr;
+	const y = physY / dpr;
+	const el = document.elementFromPoint(x, y);
+	if (!el) return IGNORE;
+
+	if (el.closest("[data-fleet-console]")) {
+		return {
+			...IGNORE,
+			probe: { region: "fleet", terminalPaneId: terminalAt(el) },
+		};
+	}
+
+	const wsState = useWorkspaceStore.getState();
+	const active = wsState.workspaces.find(
+		(w) => w.id === wsState.activeWorkspaceId,
+	);
+	const orchestratorEl = el.closest(
+		"[data-orchestrator-view], [data-workspace-orchestrator]",
+	);
+	const sidePanel = el.closest("[data-file-drop-open]");
+	if (orchestratorEl || (sidePanel && isOrchestrator(active))) {
+		const view = document.querySelector("[data-orchestrator-view]");
+		return {
+			...IGNORE,
+			probe: { region: "orchestrator", terminalPaneId: terminalAt(el) },
+			regionRect: rectOf(view ?? orchestratorEl ?? el),
+			workspaceId: active?.id ?? null,
+		};
+	}
+
+	const wsEl =
+		el.closest<HTMLElement>('[data-workspace-active="true"]') ??
+		(sidePanel
+			? document.querySelector<HTMLElement>('[data-workspace-active="true"]')
+			: null);
+	const workspaceId = wsEl?.getAttribute("data-workspace-id") ?? null;
+	if (!wsEl || !workspaceId) return IGNORE;
+	const regionRect = rectOf(wsEl);
+
+	const paneEl = sidePanel ? null : el.closest<HTMLElement>("[data-pane-id]");
+	const paneId = paneEl?.getAttribute("data-pane-id");
+	const tabId = paneId ? tabOfPane(workspaceId, paneId) : null;
+	if (!paneEl || !paneId || !tabId || el.closest("[data-tab-strip]")) {
+		return {
+			probe: { region: "workspace", workspaceId, pane: null },
+			regionRect,
+			paneRect: null,
+			workspaceId,
+		};
+	}
+	const paneRect = rectOf(paneEl);
+	if (paneRect.width === 0 || paneRect.height === 0) return IGNORE;
+	return {
+		probe: {
+			region: "workspace",
+			workspaceId,
+			pane: {
+				id: paneId,
+				tabId,
+				kind: getTerminal(paneId) ? "terminal" : "file",
+				relX: (x - paneRect.left) / paneRect.width,
+				relY: (y - paneRect.top) / paneRect.height,
+			},
+		},
+		regionRect,
+		paneRect,
+		workspaceId,
+	};
+}
+
+/** The Host a Workspace's files live on when not this computer: a remote
+ *  Profile's, or a joined Host's (ADR-0065). */
+function remoteHostOf(workspaceId: string | null): RemoteHost {
+	const remote = useProfileStore.getState().remote;
+	if (remote) return { name: remote.hostName ?? null };
+	const ws = workspaceId
+		? useWorkspaceStore.getState().workspaces.find((w) => w.id === workspaceId)
+		: null;
+	return ws?.joined ? { name: null } : null;
+}
+
+/** What a drop of `count` files at this position does, and where its
+ *  highlight goes. */
+function targetAt(
+	physX: number,
+	physY: number,
+	count: number,
+): { target: DropTarget | null; rect: DropRect | null } {
+	const { probe, regionRect, paneRect, workspaceId } = probeAt(physX, physY);
+	const target = decideDropTarget(probe, count, remoteHostOf(workspaceId));
+	if (!target) return { target, rect: null };
+	if (target.kind === "beside" && paneRect) {
+		return { target, rect: halfRect(paneRect, target.edge) };
+	}
+	if (target.kind === "tabs" && target.fromEdge && paneRect) {
+		return { target, rect: paneRect };
+	}
+	return { target, rect: regionRect };
+}
+
+/** Shows what a drag over this position would do. */
+function highlight(physX: number, physY: number, count: number): void {
+	const { target, rect } = targetAt(physX, physY, count);
+	const store = useFileDropStore.getState();
+	if (target?.kind === "insert") {
+		store.setOpen(null);
+		store.setHoverPane(target.paneId);
+		return;
+	}
+	store.setHoverPane(null);
+	store.setOpen(
+		target && rect
+			? {
+					rect,
+					label: targetLabel(target, count),
+					blocked: target.kind === "blocked",
+				}
+			: null,
+	);
 }
 
 /**
- * Drop OS files onto terminal panes. Registered once per Window in App.tsx.
+ * Drop OS files into the Window. Registered once per Window in App.tsx.
+ * Onto a terminal pane's middle (or a Fleet tile, or the Peek) it is a
+ * **File drop**; anywhere else in a Workspace view it is a **File open
+ * drop**, which opens the files (ADR-0067, `lib/fileOpenDrop.ts`).
  *
  * Base behaviour: dropping file(s) onto a terminal pane inserts their path(s)
  * (mode-aware: raw for agents, shell-quoted for plain shells), via bracketed
@@ -62,20 +255,31 @@ export function useTerminalFileDrop(): void {
 
 		let unlisten: (() => void) | undefined;
 		let disposed = false;
+		// Only `enter` carries the paths; `over` needs their count.
+		let dragCount = 0;
 
 		const webview = appWebview();
 		if (!webview) return;
 		webview
 			.onDragDropEvent((event) => {
 				const p = event.payload;
-				if (p.type === "over") {
-					useFileDropStore
-						.getState()
-						.setHoverPane(paneIdAtPoint(p.position.x, p.position.y));
+				if (p.type === "enter") {
+					dragCount = p.paths.length;
+					highlight(p.position.x, p.position.y, dragCount);
+					// Folders never open: count only the files once Rust says
+					// which are which, so the target and its words are right.
+					const paths = p.paths;
+					void droppedPathKinds(paths).then((kinds) => {
+						if (paths.length === dragCount) {
+							dragCount = kinds.filter((k) => k !== "dir").length;
+						}
+					});
+				} else if (p.type === "over") {
+					highlight(p.position.x, p.position.y, dragCount);
 				} else if (p.type === "leave") {
-					useFileDropStore.getState().setHoverPane(null);
+					useFileDropStore.getState().clear();
 				} else if (p.type === "drop") {
-					useFileDropStore.getState().setHoverPane(null);
+					useFileDropStore.getState().clear();
 					void handleDrop(p.paths, p.position.x, p.position.y);
 				}
 			})
@@ -87,7 +291,7 @@ export function useTerminalFileDrop(): void {
 
 		return () => {
 			disposed = true;
-			useFileDropStore.getState().setHoverPane(null);
+			useFileDropStore.getState().clear();
 			unlisten?.();
 		};
 	}, []);
@@ -100,9 +304,29 @@ async function handleDrop(
 ): Promise<void> {
 	if (!paths || paths.length === 0) return;
 
-	const paneId = paneIdAtPoint(physX, physY);
-	if (!paneId) return; // dropped outside a terminal pane → ignore
+	// Only files open, so a file and a folder on an edge band still open
+	// beside it. A terminal's insert still takes every path.
+	const kinds = await droppedPathKinds(paths);
+	const fileCount = Math.max(1, kinds.filter((k) => k !== "dir").length);
+	const { target } = targetAt(physX, physY, fileCount);
+	if (!target) return;
+	if (target.kind === "blocked") {
+		showDropNote(target.message);
+		return;
+	}
+	if (target.kind !== "insert") {
+		await openDroppedFiles(target, paths, kinds);
+		return;
+	}
+	await insertDroppedPaths(target.paneId, paths);
+}
 
+/** **File drop**: the path(s) typed into a terminal pane, or one image
+ *  handed to an Agent (**Smart image drop**). */
+async function insertDroppedPaths(
+	paneId: string,
+	paths: string[],
+): Promise<void> {
 	const managed = getTerminal(paneId);
 	const ptyId = managed?.ptyId;
 	if (!managed || !ptyId) return;

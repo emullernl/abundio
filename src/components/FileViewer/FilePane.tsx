@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useActiveLayout } from "../../hooks/useActiveLayout";
+import { useDesktopHome } from "../../hooks/useDesktopHome";
 import {
 	editorShortcutLabelFor,
 	shortcutLabelFor,
@@ -41,6 +42,7 @@ import {
 	fileWindowTargetForPane,
 	openFileWindow,
 } from "../../lib/openFileWindow";
+import { displayLocation, isOutsideFile } from "../../lib/outsideFile";
 import { findPreviewForSource } from "../../lib/paneTree";
 import { isPdfPath, type PdfPosition } from "../../lib/pdfView";
 import { sc } from "../../lib/platform";
@@ -74,7 +76,7 @@ import { FilePaneTitleBar } from "./FilePaneTitleBar";
 import { ImageViewer } from "./ImageViewer";
 import { PdfView } from "./PdfView";
 import { RenderedMarkdownView } from "./RenderedMarkdownView";
-import { UnsupportedFile } from "./UnsupportedFile";
+import { FileNotFound, UnsupportedFile } from "./UnsupportedFile";
 
 interface FilePaneProps {
 	paneId: string;
@@ -153,6 +155,7 @@ export function FilePane({
 	// whether the buffer still has markers — an agent resolving the markers in
 	// the next pane must not remove the staging button. See ADR-0029.
 	const relativePath = relativeToWorkspace(cwd, filePath);
+	const desktopHome = useDesktopHome();
 	// null = git has not answered for this workspace yet. Distinct from "no
 	// conflicts": the teardown below must not act on an unanswered workspace.
 	const conflictedPaths = useWorkspaceGitStore(
@@ -708,8 +711,10 @@ export function FilePane({
 	const paneTarget = fileWindowTargetForPane(paneId, null, {
 		[paneId]: paneState,
 	});
-	const windowTarget =
-		paneTarget?.kind === "text" && isMarkdown
+	// A File window never shows an Outside file (ADR-0067), so it has none.
+	const windowTarget = isOutsideFile(filePath, cwd)
+		? null
+		: paneTarget?.kind === "text" && isMarkdown
 			? { ...paneTarget, view }
 			: paneTarget;
 	const windowItems: ContextMenuItem[] = windowTarget
@@ -760,6 +765,11 @@ export function FilePane({
 				<FilePaneTitleBar
 					paneId={paneId}
 					fileName={paneState.fileName}
+					location={
+						isOutsideFile(filePath, cwd)
+							? displayLocation(filePath, desktopHome)
+							: undefined
+					}
 					fileType={paneState.fileType}
 					isDirty={paneState.isDirty}
 					onSplitDown={
@@ -949,6 +959,14 @@ export function FilePane({
 				)}
 				{paneState.fileType === "binary" && (
 					<UnsupportedFile fileName={paneState.fileName} size={0} />
+				)}
+				{paneState.notFound && (
+					<div className="absolute inset-0 z-10">
+						<FileNotFound
+							fileName={paneState.fileName}
+							location={displayLocation(filePath, desktopHome)}
+						/>
+					</div>
 				)}
 			</div>
 

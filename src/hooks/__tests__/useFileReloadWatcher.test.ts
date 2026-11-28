@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
 	computeDesiredRoots,
+	computeOutsideFiles,
 	diffRoots,
+	orchestratorPaneIdsFor,
 	routeFsChange,
 } from "../useFileReloadWatcher";
 
@@ -106,5 +108,71 @@ describe("diffRoots", () => {
 		const { toStart, toStop } = diffRoots(active, desired);
 		expect(toStart).toEqual(["/b"]);
 		expect(toStop).toEqual(["/a"]);
+	});
+});
+
+describe("computeOutsideFiles", () => {
+	const layout = (...paths: string[]) =>
+		JSON.stringify(
+			paths.length === 1
+				? { type: "file", id: "f0", filePath: paths[0] }
+				: {
+						type: "split",
+						id: "s",
+						direction: "vertical",
+						ratio: 0.5,
+						first: { type: "file", id: "f1", filePath: paths[0] },
+						second: { type: "file", id: "f2", filePath: paths[1] },
+					},
+		);
+	const workspaces = [
+		{
+			id: "w1",
+			rootFolder: "/p/app",
+			tabs: [{ layoutJson: layout("/p/app/a.ts", "/dl/notes.txt") }],
+		},
+		{
+			id: "w2",
+			rootFolder: "/p/other",
+			tabs: [{ layoutJson: layout("/dl/notes.txt") }],
+		},
+	];
+
+	it("lists outside files of watched Workspaces with who shows them", () => {
+		const out = computeOutsideFiles(workspaces, new Set(["w1", "w2"]), []);
+		expect([...out.keys()]).toEqual(["/dl/notes.txt"]);
+		expect([...(out.get("/dl/notes.txt") ?? [])]).toEqual(["w1", "w2"]);
+	});
+
+	it("skips Workspaces that are not watched and diff keys", () => {
+		const out = computeOutsideFiles(
+			[
+				...workspaces,
+				{
+					id: "w3",
+					rootFolder: "/p/x",
+					tabs: [{ layoutJson: layout("diff:src/a.ts") }],
+				},
+			],
+			new Set(["w2", "w3"]),
+			[],
+		);
+		expect([...(out.get("/dl/notes.txt") ?? [])]).toEqual(["w2"]);
+		expect(out.size).toBe(1);
+	});
+
+	it("includes outside Orchestrator file tabs", () => {
+		const tab = {
+			id: "t",
+			workspaceId: "w1",
+			kind: "file" as const,
+			path: "/tmp/log.txt",
+			commitOid: null,
+			view: null,
+		};
+		const out = computeOutsideFiles(workspaces, new Set(), [tab]);
+		expect([...(out.get("/tmp/log.txt") ?? [])]).toEqual(["w1"]);
+		expect(orchestratorPaneIdsFor([tab], "w1")).toEqual(["orch-tab:t"]);
+		expect(orchestratorPaneIdsFor([tab], "w2")).toEqual([]);
 	});
 });

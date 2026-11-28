@@ -61,6 +61,10 @@ export interface FilePaneState {
 	 *  was rebased away or garbage-collected. The pane says so instead of
 	 *  staying blank. */
 	diffLoadFailed?: boolean;
+	/** The file was not there when the pane loaded (a restored Tab whose
+	 *  file was moved or deleted): the pane says so instead of showing an
+	 *  empty editor. */
+	notFound?: boolean;
 }
 
 function makeEmptyPaneState(filePath: string): FilePaneState {
@@ -186,10 +190,13 @@ interface ExplorerState {
 	setPendingGotoLine: (
 		target: { filePath: string; line: number } | null,
 	) => void;
+	/** `extraPaneIds`: File panes of this Workspace that are in no Tab's
+	 *  layout (its Orchestrator tabs). */
 	handleFsChange: (
 		workspaceId: string,
 		changedFiles: string[],
 		removedFiles: string[],
+		extraPaneIds?: Iterable<string>,
 	) => Promise<void>;
 
 	reloadPaneFromDisk: (paneId: string) => Promise<void>;
@@ -276,13 +283,21 @@ async function loadFilePaneContent(paneId: string, filePath: string) {
 			};
 		});
 	} catch {
-		// Read failed — mark not loading
+		// Read failed — mark not loading, and say so when the file is gone.
+		const notFound = await fsApi
+			.fileExists(filePath)
+			.then((exists) => !exists)
+			.catch(() => false);
 		useExplorerStore.setState((s) => {
 			if (!s.filePanes[paneId]) return s;
 			return {
 				filePanes: {
 					...s.filePanes,
-					[paneId]: { ...s.filePanes[paneId], loading: false },
+					[paneId]: {
+						...s.filePanes[paneId],
+						loading: false,
+						...(notFound ? { notFound: true } : {}),
+					},
 				},
 			};
 		});
@@ -942,7 +957,12 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 
 	setPendingGotoLine: (target) => set({ pendingGotoLine: target }),
 
-	handleFsChange: async (workspaceId, changedFiles, removedFiles) => {
+	handleFsChange: async (
+		workspaceId,
+		changedFiles,
+		removedFiles,
+		extraPaneIds,
+	) => {
 		const changedSet = new Set(changedFiles);
 		const removedSet = new Set(removedFiles);
 		if (changedSet.size === 0 && removedSet.size === 0) return;
@@ -957,6 +977,7 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 			if (!layout) continue;
 			for (const id of collectPaneIds(layout)) workspacePaneIds.add(id);
 		}
+		for (const id of extraPaneIds ?? []) workspacePaneIds.add(id);
 
 		for (const [paneId, pane] of Object.entries(filePanes)) {
 			if (!workspacePaneIds.has(paneId)) continue;
@@ -1036,6 +1057,8 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 									fileType: result.fileType,
 									externallyChanged: false,
 									deletedOnDisk: false,
+									// A file not found at load has come back.
+									notFound: false,
 								},
 							},
 						}));

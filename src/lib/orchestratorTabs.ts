@@ -67,15 +67,40 @@ export async function openOrchestratorFile(
 	{ focus }: { focus: boolean },
 ): Promise<OrchestratorFileTab> {
 	const made = await orchestratorApi.addTab(fallbackProfileId(), tab);
+	adoptTab(made, !!tab.view);
+	if (focus) selectOrchestratorTab(made.id);
+	return made;
+}
+
+/** Puts a tab Rust made or found into the store. `replace`: it was opened
+ *  again with a view, which the tab took. */
+function adoptTab(made: OrchestratorFileTab, replace: boolean): void {
 	const tabs = store().fileTabs;
 	if (!tabs.some((t) => t.id === made.id)) {
 		store().set({ fileTabs: [...tabs, made] });
-	} else if (tab.view) {
-		// Opened again with a view: the tab took it.
+	} else if (replace) {
 		store().set({
 			fileTabs: tabs.map((t) => (t.id === made.id ? made : t)),
 		});
 	}
+}
+
+/**
+ * Opens a file the user dropped into the Orchestrator view (**File open
+ * drop**), or finds its tab, and selects it. The file may lie outside
+ * every Workspace folder (ADR-0067); it belongs to `workspaceId`.
+ */
+export async function openDroppedOrchestratorFile(
+	workspaceId: string,
+	path: string,
+	{ focus }: { focus: boolean },
+): Promise<OrchestratorFileTab> {
+	const made = await orchestratorApi.addDroppedTab(
+		fallbackProfileId(),
+		workspaceId,
+		path,
+	);
+	adoptTab(made, false);
 	if (focus) selectOrchestratorTab(made.id);
 	return made;
 }
