@@ -123,6 +123,9 @@ _Avoid_: main worktree (git-side synonym, ok colloquially), root worktree.
 **Linked worktree**: A non-primary Workspace in a **Worktree set** — a working tree git links to the repository's main one (git's own term for the non-main worktrees). The only Workspace on which **Remove worktree** is offered; removing it deletes that worktree's folder from disk.
 _Avoid_: secondary worktree, child worktree.
 
+**Removing worktree**: A **Linked worktree** whose folder is being deleted in the background after the user confirmed **Remove worktree**. Shown greyed with "Removing…" and a spinner in the **Left sidebar** of every Window of its Profile, and cannot be opened, activated or reached by Agent control until the removal ends. Its terminals and Agents keep running meanwhile: they stop only once the folder is gone. On success the Workspace disappears without a message; on failure it is an ordinary Linked worktree again, and the Window that started the removal says why, with Try again.
+_Avoid_: deleting worktree, pending removal.
+
 **Folded set**: A **Worktree set** whose **Linked worktree** rows are hidden in the **Left sidebar**, leaving only its **Primary worktree** row — which then carries a **hidden rollup**. A per-**Window** view preference, kept in `windowUiStore` keyed by the set's git-derived group key, so two Windows showing the same repository can disagree. Deliberately *not* called "collapsed": that word already means the Left sidebar itself is narrow (`sidebarCollapsed` / `CollapsedStrip`), and folding is honoured in both sidebar widths. A folded set never hides the **Active workspace** — activating a hidden member unfolds the set.
 _Avoid_: collapsed set (collides with the narrow sidebar), closed set, hidden worktrees.
 
