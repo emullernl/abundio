@@ -58,6 +58,7 @@ import type {
 	Tab,
 	WorkspaceWithTabs,
 	WorktreeEntry,
+	WorktreeRemoval,
 } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
 import {
@@ -65,6 +66,11 @@ import {
 	pickActive,
 	rememberActive,
 } from "../lib/workspaceRestore";
+import {
+	isConnectionLost,
+	type RemovalEnded,
+	removalErrorText,
+} from "../lib/worktreeRemoval";
 import { useExplorerStore } from "./explorerStore";
 import { useNotesStore } from "./notesStore";
 import { useOrchestratorStore } from "./orchestratorStore";
@@ -72,6 +78,10 @@ import { fallbackProfileId, useProfileStore } from "./profileStore";
 import { usePtyActivityStore } from "./ptyActivityStore";
 import { useSettingsStore } from "./settingsStore";
 import { useWorkspaceGitStore } from "./workspaceGitStore";
+import {
+	isRemovingWorkspace,
+	useWorktreeRemovalStore,
+} from "./worktreeRemovalStore";
 
 /** The one Missing folder refresh in flight, if any. */
 let refreshInFlight: Promise<void> | null = null;
@@ -257,13 +267,18 @@ interface WorkspaceState {
 		name: string,
 		rootFolder: string,
 	) => Promise<WorkspaceWithTabs | null>;
-	/** Kill the worktree Workspace's PTYs, prune the worktree on disk (keeping
-	 *  the branch), then remove the entry; focus falls back to the primary. */
+	/** Remove a Linked worktree in the background (ADR-0068): it becomes a
+	 *  **Removing worktree** at once and this Window leaves it for the set's
+	 *  primary; the Host deletes the folder (keeping the branch), then the
+	 *  Workspace and its PTYs. Resolves when it has ended: `ok: false` with
+	 *  the reason when it failed (the Workspace and its session are as they
+	 *  were), `null` when it was already being removed or the connection to
+	 *  its remote Host dropped (the Host's next set says how it went). */
 	removeWorktreeWorkspace: (
 		workspaceId: string,
 		primaryCwd: string,
 		worktreePath: string,
-	) => Promise<void>;
+	) => Promise<{ ok: boolean; error?: string } | null>;
 	deleteWorkspace: (id: string) => Promise<void>;
 	/** Close a Workspace: kill its PTYs and close its File windows. By default
 	 *  it is also taken off its Profile's **Workspace restore** list, because
@@ -819,6 +834,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				// Malformed JSON — skip
 			}
 		}
+
+		// A Window that opens or reloads while a worktree is being removed
+		// shows it as removing too, and does not stay in it (ADR-0068).
+		Promise.resolve()
+			.then(() => worktreesApi.removals(profileId))
+			.then((list) => takeHostRemovals(list ?? []))
+			.catch(() => {});
 	},
 
 	createWorkspace: async (name, rootFolder, agent, joined) => {
@@ -1021,20 +1043,46 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	},
 
 	removeWorktreeWorkspace: async (workspaceId, primaryCwd, worktreePath) => {
-		const wasActive = get().activeWorkspaceId === workspaceId;
-		// Prune the worktree on disk FIRST, while the workspace is still intact
-		// (PTYs alive, layout untouched). If this throws — locked worktree, EBUSY,
-		// permission denied — the workspace keeps its live session instead of being
-		// left half-torn-down. Only on success do we kill PTYs and remove the entry.
-		// The brief window where a shell's cwd is unlinked before we kill it is
-		// harmless on the platforms we target. See ADR-0017.
-		await worktreesApi.remove(primaryCwd, worktreePath);
-		await get().closeWorkspace(workspaceId);
-		await get().deleteWorkspace(workspaceId);
-		if (wasActive) {
-			const primary = get().workspaces.find((w) => w.rootFolder === primaryCwd);
-			if (primary) get().beginWorkspaceSwitch(primary.id);
+		if (isRemovingWorkspace(workspaceId)) return null;
+		const removals = useWorktreeRemovalStore.getState();
+		removals.startPending(workspaceId);
+		leaveRemovingWorkspace(workspaceId, primaryCwd);
+		// Its files are on their way out. The windows are remembered, so a
+		// failed removal brings them back with the Workspace's next open.
+		fileWindows.close([workspaceId]).catch(() => {});
+		// The folder goes FIRST, while the Workspace is intact (PTYs alive,
+		// layout untouched): a failure (locked worktree, EBUSY, permission)
+		// leaves the live session as it was (ADR-0017). The Host runs it off
+		// the UI thread and, on success, deletes the Workspace and kills its
+		// PTYs itself (ADR-0068), so this only waits.
+		try {
+			await worktreesApi.remove(primaryCwd, worktreePath, workspaceId);
+		} catch (e) {
+			const error = removalErrorText(e);
+			if (isConnectionLost(error)) {
+				// It may still be running on the Host: its next set decides,
+				// and no failure is shown for what may not have failed.
+				removals.awaitHost(workspaceId);
+				worktreesApi
+					.removals(fallbackProfileId())
+					.then((list) => takeHostRemovals(list ?? []))
+					.catch(() => {});
+				return null;
+			}
+			removals.endPending(workspaceId, false);
+			return { ok: false, error };
 		}
+		removals.endPending(workspaceId, true);
+		// Drop what this Window holds of it. The record is gone already, so
+		// the delete is a no-op there; without Rust (tests, the demo) these do
+		// the whole teardown.
+		await get()
+			.closeWorkspace(workspaceId)
+			.catch((e) => console.warn("[worktree] close after removal", e));
+		await get()
+			.deleteWorkspace(workspaceId)
+			.catch((e) => console.warn("[worktree] delete after removal", e));
+		return { ok: true };
 	},
 
 	deleteWorkspace: async (id) => {
@@ -1146,6 +1194,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	},
 
 	setActiveWorkspace: (id) => {
+		if (id && isRemovingWorkspace(id)) return;
 		perfMark("abundio:switch-workspace");
 		// Order matters: marking Opened first starts the File window
 		// restore, which the raise (heard on the `activeWorkspaceId` change
@@ -1212,6 +1261,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	},
 
 	beginWorkspaceSwitch: (id) => {
+		// A Removing worktree is never entered (ADR-0068): every way in
+		// (Navigator, palette, cycles, Switch to, notifications) ends here.
+		if (id && isRemovingWorkspace(id)) return;
 		// Any new switch supersedes a slow-path switch still waiting on its
 		// frames — clearing `switchingWorkspaceId` makes that pending callback
 		// bail. Without this a Workspace cycle pressed within ~2 frames of a
@@ -2048,6 +2100,55 @@ setRoutingLookups({
 	// This Window's own Workspaces win over joined ones (pathOwner.ts).
 	workspaceOfPath: (path) =>
 		workspaceForPath(useWorkspaceStore.getState().workspaces, path),
+});
+
+/**
+ * Leave a Workspace that is becoming a **Removing worktree**: if this Window
+ * shows it, go to its Worktree set's primary at once (ADR-0068).
+ */
+function leaveRemovingWorkspace(workspaceId: string, primaryCwd: string): void {
+	const state = useWorkspaceStore.getState();
+	const shown =
+		state.activeWorkspaceId === workspaceId ||
+		state.switchingWorkspaceId === workspaceId;
+	if (!shown) return;
+	const primary = state.workspaces.find(
+		(w) => w.rootFolder === primaryCwd && !w.joined,
+	);
+	if (primary && !isRemovingWorkspace(primary.id)) {
+		state.beginWorkspaceSwitch(primary.id);
+	} else {
+		state.setActiveWorkspace(null);
+	}
+}
+
+function takeHostRemovals(list: WorktreeRemoval[], ended?: RemovalEnded): void {
+	const started = useWorktreeRemovalStore
+		.getState()
+		.setHostRemovals(list, ended);
+	for (const r of started) leaveRemovingWorkspace(r.workspaceId, r.primaryCwd);
+}
+
+// The Profile's Removing worktrees changed (ADR-0068): one started or ended,
+// in this Window or another.
+onSharedFromRust<{
+	profileId: string;
+	removals: WorktreeRemoval[];
+	ended?: RemovalEnded;
+	fromHost?: string;
+}>("worktree-removals-changed", (change) => {
+	const own = useProfileStore.getState().remote?.hostId ?? null;
+	if ((change.fromHost ?? null) !== own) return;
+	if (change.profileId !== fallbackProfileId()) return;
+	takeHostRemovals(change.removals, change.ended);
+});
+
+// A removed worktree's row stays greyed until its Workspace leaves the list.
+useWorkspaceStore.subscribe((state, prev) => {
+	if (state.workspaces === prev.workspaces) return;
+	useWorktreeRemovalStore
+		.getState()
+		.pruneGone(new Set(state.workspaces.map((w) => w.id)));
 });
 
 // Another Window of this Profile made, renamed, moved or deleted a

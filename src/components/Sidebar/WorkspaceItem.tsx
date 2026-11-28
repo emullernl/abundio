@@ -1,3 +1,4 @@
+import { Loader2 } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
 	type HiddenRollup,
@@ -13,6 +14,7 @@ import type { WorkspaceWithTabs } from "../../lib/types";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
+import { useIsRemovingWorkspace } from "../../stores/worktreeRemovalStore";
 import { DirtyEdge, DirtyRing } from "../DirtyMarker";
 import { ChevronRight, GitBranch, X } from "../Icons";
 import { IncomingChip } from "../IncomingChip";
@@ -121,6 +123,9 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 	const folderMissing = useWorkspaceStore((s) =>
 		s.missingFolderIds.has(workspace.id),
 	);
+	// A **Removing worktree** (ADR-0068): greyed, a spinner, nothing to click.
+	// The list's handlers already ignore it; this is how it looks.
+	const removing = useIsRemovingWorkspace(workspace.id);
 
 	const [renameValue, setRenameValue] = useState(workspace.name);
 	const inputRef = useRef<HTMLInputElement>(null);
@@ -191,12 +196,15 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 		<div
 			ref={rootRef}
 			role="button"
-			tabIndex={0}
+			tabIndex={removing ? -1 : 0}
+			aria-disabled={removing || undefined}
+			aria-busy={removing || undefined}
+			title={removing ? `Removing ${workspace.name}…` : undefined}
 			onMouseDown={onMouseDown}
 			onClick={onClick}
 			onKeyDown={(e) => e.key === "Enter" && onClick()}
 			onContextMenu={onContextMenu}
-			className="group flex items-start gap-2.5 pr-3 py-2.5 rounded-lg cursor-pointer transition-colors select-none"
+			className={`group flex items-start gap-2.5 pr-3 py-2.5 rounded-lg transition-colors select-none ${removing ? "cursor-default" : "cursor-pointer"}`}
 			style={{
 				position: "relative",
 				paddingLeft: 8,
@@ -204,11 +212,11 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 				borderLeft: isActive
 					? "2px solid var(--accent)"
 					: "2px solid transparent",
-				opacity: isDragging ? 0.4 : 1,
+				opacity: isDragging ? 0.4 : removing ? 0.5 : 1,
 				transitionDuration: "var(--transition-fast)",
 			}}
 			onMouseEnter={(e) => {
-				if (!isActive)
+				if (!isActive && !removing)
 					e.currentTarget.style.backgroundColor = "var(--row-hover-bg)";
 			}}
 			onMouseLeave={(e) => {
@@ -336,12 +344,27 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 					</div>
 				)}
 				<div className="flex items-center justify-between gap-2 mt-0.5 min-w-0">
-					<span
-						className="truncate"
-						style={{ color: "var(--fg-secondary)", fontSize: 11 }}
-					>
-						{shortenPath(workspace.rootFolder)}
-					</span>
+					{removing ? (
+						<span
+							role="status"
+							className="flex items-center gap-1.5 truncate"
+							style={{ color: "var(--fg-secondary)", fontSize: 11 }}
+						>
+							<Loader2
+								size={11}
+								className="animate-spin motion-reduce:animate-none flex-shrink-0"
+								aria-hidden="true"
+							/>
+							Removing…
+						</span>
+					) : (
+						<span
+							className="truncate"
+							style={{ color: "var(--fg-secondary)", fontSize: 11 }}
+						>
+							{shortenPath(workspace.rootFolder)}
+						</span>
+					)}
 					{isLoaded && gitInfo?.isGitRepo && gitInfo.changedFileCount > 0 && (
 						<span
 							className="flex items-center gap-1 flex-shrink-0"
@@ -408,7 +431,7 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 			)}
 			{/* A Joined profile's Workspace is only shown here: removing it is
 			    for its own Profile's Windows (phase 10). */}
-			{!workspace.joined && (
+			{!workspace.joined && !removing && (
 				<button
 					type="button"
 					onClick={(e) => {

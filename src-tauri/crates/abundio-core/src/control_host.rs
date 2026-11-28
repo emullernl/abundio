@@ -51,6 +51,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
     if target.id == caller.workspace_id {
         return Ok(Scope::home(caller));
     }
+    // A Removing worktree's folder is on its way out (ADR-0068).
+    if host.removals.is_removing(&target.id) {
+        return Err(error_answer(
+            409,
+            "workspace_removing",
+            &format!("the Workspace {:?} is being removed", target.name),
+        ));
+    }
     // Nothing new starts in a Missing folder (ADR-0053).
     if !std::path::Path::new(&target.folder).is_dir() {
         return Err(error_answer(
@@ -649,6 +657,14 @@ fn run_call(
         Ok(s) => Scope { client_id, ..s },
         Err(answer) => return (answer, format!("{who} op={op} target=?")),
     };
+    // Nothing new starts or types in a Removing worktree, the caller's own
+    // included: its folder is being deleted (ADR-0068). Reads still answer.
+    if crate::control_protocol::is_mutating(&request) && host.removals.is_removing(&scope.workspace_id) {
+        return (
+            error_answer(409, "workspace_removing", "this Workspace's worktree is being removed"),
+            format!("{who} op={op} target=?"),
+        );
+    }
     // A file to show: resolved and checked here, so the Window never sees a
     // path outside the Workspace (ADR-0058).
     let request = match request {

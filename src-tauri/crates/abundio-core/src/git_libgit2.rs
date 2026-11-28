@@ -1255,7 +1255,7 @@ pub fn detect_default_branch_uncached(cwd: &str) -> Result<String, AbundioError>
 //   - linked worktree: path() = <main>/.git/worktrees/<name>   → strip 2 = <main>/.git
 // This relies on git's standard on-disk worktree layout. See ADR-0017.
 
-fn canonicalize_lossy(p: &Path) -> String {
+pub(crate) fn canonicalize_lossy(p: &Path) -> String {
     std::fs::canonicalize(p)
         .map(|c| strip_verbatim_prefix(&c.to_string_lossy()))
         .unwrap_or_else(|_| p.to_string_lossy().to_string())
@@ -1506,6 +1506,13 @@ pub fn add_worktree(
 /// Remove the worktree whose folder is `worktree_path`: deletes the folder and
 /// prunes git's admin link. The branch is left intact. Errors (without forcing)
 /// if the worktree is locked.
+///
+/// The folder goes **first** and git's record last (ADR-0068). libgit2's own
+/// prune with `working_tree(true)` does it the other way round, so partway
+/// through a long delete git would no longer list the worktree (and the
+/// worktree sync would drop its Workspace), and a delete that failed halfway
+/// would leave a half-deleted folder git no longer tracks. This way a failure
+/// at any point leaves git listing it, and trying again finishes the job.
 pub fn remove_worktree(primary_cwd: &str, worktree_path: &str) -> Result<(), AbundioError> {
     let main_repo = open_main_repo(primary_cwd)?;
     let target = canonicalize_lossy(Path::new(worktree_path));
@@ -1513,16 +1520,39 @@ pub fn remove_worktree(primary_cwd: &str, worktree_path: &str) -> Result<(), Abu
     let names = main_repo
         .worktrees()
         .map_err(|e| AbundioError::Git(format!("worktrees: {e}")))?;
+    // Once the folder is gone neither path can be resolved, and git's
+    // spelling may differ from ours (`/var` vs `/private/var`): then a gone
+    // worktree whose name is the folder's (as Add worktree names them) is it,
+    // so Try again still prunes git's record.
+    let target_name = Path::new(worktree_path).file_name().and_then(|n| n.to_str());
+    let is_target = |name: &str, wt: &git2::Worktree| {
+        canonicalize_lossy(wt.path()) == target
+            || (!wt.path().exists() && !Path::new(worktree_path).exists() && Some(name) == target_name)
+    };
     for name in names.iter().flatten() {
         let Ok(wt) = main_repo.find_worktree(name) else {
             continue;
         };
-        if canonicalize_lossy(wt.path()) == target {
+        if is_target(name, &wt) {
+            // A locked worktree is refused, as `git worktree remove` does.
+            if !matches!(wt.is_locked(), Ok(git2::WorktreeLockStatus::Unlocked)) {
+                return Err(AbundioError::Git(format!(
+                    "the worktree '{name}' is locked; unlock it with `git worktree unlock` first"
+                )));
+            }
+            let folder = wt.path().to_path_buf();
+            if folder.exists() {
+                std::fs::remove_dir_all(&folder).map_err(|e| {
+                    AbundioError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("could not delete {}: {e}", folder.display()),
+                    ))
+                })?;
+            }
             let mut opts = WorktreePruneOptions::new();
-            // valid: prune even though the worktree still exists.
-            // working_tree: actually delete the folder on disk.
-            // locked stays false → a locked worktree errors instead of force-prune.
-            opts.valid(true).working_tree(true);
+            // valid: prune even if git still thinks the worktree is there.
+            // working_tree stays false: the folder is already gone.
+            opts.valid(true);
             wt.prune(Some(&mut opts))
                 .map_err(|e| AbundioError::Git(format!("prune worktree: {e}")))?;
             return Ok(());

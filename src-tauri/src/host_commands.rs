@@ -44,6 +44,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let files = app.state::<crate::file_watcher::FileWatcher>();
     let git = app.state::<crate::git_scheduler::GitScheduler>();
     let worktrees = app.state::<crate::worktree_watcher::WorktreeWatcher>();
+    let removals = app.state::<crate::worktree_removals::WorktreeRemovals>();
     let search = app.state::<crate::search::SearchManager>();
     let prompt_actions = app.state::<crate::prompt_actions::PromptActionStore>();
     let handles = app.state::<crate::agent_names::HandleReservations>();
@@ -66,6 +67,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         files: &files,
         git: &git,
         worktrees: &worktrees,
+        removals: &removals,
         search: &search,
         prompt_actions: &prompt_actions,
         handles: &handles,

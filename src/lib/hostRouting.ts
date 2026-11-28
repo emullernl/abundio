@@ -167,6 +167,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	list_repo_worktrees: path(),
 	worktree_add: path("primaryCwd"),
 	worktree_remove: path("primaryCwd"),
+	worktree_removals_list: profile(),
 	worktree_dirty: path(),
 	worktree_watch_set: { split: "commonDirs", item: field("path", "") },
 	// Environment variables
