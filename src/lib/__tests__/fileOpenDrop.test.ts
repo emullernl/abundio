@@ -46,6 +46,29 @@ describe("decideDropTarget", () => {
 		expect(decideDropTarget(ws(null), 0, null)).toBeNull();
 	});
 
+	it("types the paths of a folder-only drop into a terminal, edge band too", () => {
+		expect(
+			decideDropTarget(
+				ws({ kind: "terminal", relX: 0.05, relY: 0.5 }),
+				0,
+				null,
+			),
+		).toEqual({ kind: "insert", paneId: "p1" });
+		expect(
+			decideDropTarget({ region: "fleet", terminalPaneId: "p9" }, 0, null),
+		).toEqual({ kind: "insert", paneId: "p9" });
+		expect(
+			decideDropTarget(ws({ kind: "file", relX: 0.05, relY: 0.5 }), 0, null),
+		).toBeNull();
+		expect(
+			decideDropTarget(
+				{ region: "orchestrator", terminalPaneId: null },
+				0,
+				null,
+			),
+		).toBeNull();
+	});
+
 	it("opens a new Tab from the tab bar, empty space and side panels", () => {
 		expect(decideDropTarget(ws(null), 1, null)).toEqual({
 			kind: "tabs",

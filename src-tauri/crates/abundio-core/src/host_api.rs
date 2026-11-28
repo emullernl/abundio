@@ -666,6 +666,11 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(orch::orchestrator_tab_add(host.workspaces, a.profile_id, a.tab)?)?
         }
         "orchestrator_tab_add_dropped" => {
+            if !orch::may_add_dropped_tab(client.as_str()) {
+                return Err(AbundioError::InvalidOperation(
+                    "Only a Profile window opens dropped files".to_string(),
+                ));
+            }
             let a = a!(c, raw, { profile_id: String, workspace_id: String, path: String });
             json(orch::orchestrator_tab_add_dropped(host.workspaces, a.profile_id, a.workspace_id, a.path)?)?
         }

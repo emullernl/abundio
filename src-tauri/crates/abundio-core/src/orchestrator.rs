@@ -414,6 +414,17 @@ pub fn orchestrator_tab_add(
     store.add_orchestrator_tab(&profile_id, tab)
 }
 
+/// The label prefix of a **File window** (the desktop's
+/// `file_windows::FILE_WINDOW_PREFIX`, held equal by a test there).
+pub const FILE_WINDOW_LABEL_PREFIX: &str = "md-";
+
+/// Whether Window `client` may open a dropped file as a tab. Only a Profile
+/// window takes OS drops; a File window renders file content, so it must not
+/// be able to keep an arbitrary path in the Profile's tabs (ADR-0067).
+pub fn may_add_dropped_tab(client: &str) -> bool {
+    !client.starts_with(FILE_WINDOW_LABEL_PREFIX)
+}
+
 /// Opens a file the user dropped into the Orchestrator view (a **File open
 /// drop**) as a file tab. Unlike `orchestrator_tab_add`, the file may lie
 /// outside every Workspace folder (an **Outside file**, ADR-0067): the user
@@ -524,6 +535,13 @@ mod tests {
         assert!(checked_tab_path(&root, "commit", "/etc/hosts").is_err());
         assert!(checked_tab_path(&root, "diff", "").is_err());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_file_window_may_not_add_a_dropped_tab() {
+        assert!(may_add_dropped_tab("main"));
+        assert!(may_add_dropped_tab("window-1234"));
+        assert!(!may_add_dropped_tab("md-1234"));
     }
 
     #[test]

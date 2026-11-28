@@ -131,7 +131,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	fs_write_file: path("path"),
 	fs_file_exists: path("path"),
 	// Dropped files are on this computer; remote drops open nothing.
-	fs_path_kinds: own,
+	fs_path_kinds: local,
 	fs_watch_file_start: path("path"),
 	fs_watch_file_stop: path("path"),
 	fs_create_file: path("path"),

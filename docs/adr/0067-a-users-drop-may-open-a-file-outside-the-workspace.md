@@ -9,6 +9,7 @@ A **File open drop** lets the user drag a file from Finder, the desktop or anoth
 The difference is who chose the file. An Agent's request can come from text the Agent read, so it must not be able to put `~/.ssh` on screen; a drop is the user's own hand on a file they already see in their file manager.
 
 - **The Orchestrator view** gets its own command for a dropped file, which takes any absolute path. The checked command used for Agents is unchanged, so the drop cannot widen it.
+- **Where it is enforced.** Agents never reach these commands: `/control` has no route to them. The window code decides what is a drop, and Rust refuses the drop-only Orchestrator command from a **File window** (it renders file content and must not keep an arbitrary path in the Profile's tabs).
 - **Outside files are watched one by one**: a non-recursive watch on the file's folder, filtered to that file. Watching the whole folder recursively could mean watching a home folder.
 - **Remote Profiles and joined Hosts open nothing** from a drop: the dropped file is on this computer, the Workspace's files on another.
 

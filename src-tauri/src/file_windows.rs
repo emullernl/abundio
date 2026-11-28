@@ -1267,6 +1267,8 @@ mod tests {
     fn file_window_labels_are_recognised() {
         assert!(is_file_window_label(&new_label()));
         assert!(new_label().starts_with("md-"));
+        // Core refuses a dropped Orchestrator tab from this prefix (ADR-0067).
+        assert_eq!(FILE_WINDOW_PREFIX, crate::orchestrator::FILE_WINDOW_LABEL_PREFIX);
         assert!(!is_file_window_label("main"));
         assert!(!is_file_window_label("window-1"));
         assert!(!is_file_window_label("settings"));

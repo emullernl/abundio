@@ -17,7 +17,9 @@ import {
 	type DropTarget,
 	decideDropTarget,
 	type PaneEdge,
+	planDroppedFiles,
 	type RemoteHost,
+	skippedNote,
 	targetLabel,
 } from "../lib/fileOpenDrop";
 import { droppedPathKinds, openDroppedFiles } from "../lib/fileOpenDropActions";
@@ -82,10 +84,15 @@ function terminalAt(el: Element): string | null {
 
 /** The Tab of `workspaceId` whose layout holds `paneId`. */
 function tabOfPane(workspaceId: string, paneId: string): string | null {
-	const ws = useWorkspaceStore
-		.getState()
-		.workspaces.find((w) => w.id === workspaceId);
-	for (const tab of ws?.tabs ?? []) {
+	const state = useWorkspaceStore.getState();
+	const ws = state.workspaces.find((w) => w.id === workspaceId);
+	// Called at pointer rate during a drag: only the shown Tab's panes can be
+	// under the cursor, so try it before parsing every other layout.
+	const shown = state.activeTabByWorkspace[workspaceId];
+	const tabs = [...(ws?.tabs ?? [])].sort(
+		(a, b) => Number(b.id === shown) - Number(a.id === shown),
+	);
+	for (const tab of tabs) {
 		const layout = parseTabLayout(tab.layoutJson);
 		if (layout && collectPaneIds(layout).includes(paneId)) return tab.id;
 	}
@@ -255,8 +262,11 @@ export function useTerminalFileDrop(): void {
 
 		let unlisten: (() => void) | undefined;
 		let disposed = false;
-		// Only `enter` carries the paths; `over` needs their count.
+		// Only `enter` carries the paths; `over` needs their count. The count
+		// is the paths' until Rust says which are folders, then the files'.
 		let dragCount = 0;
+		let dragSeq = 0;
+		let lastPos: { x: number; y: number } | null = null;
 
 		const webview = appWebview();
 		if (!webview) return;
@@ -264,21 +274,27 @@ export function useTerminalFileDrop(): void {
 			.onDragDropEvent((event) => {
 				const p = event.payload;
 				if (p.type === "enter") {
+					const seq = ++dragSeq;
 					dragCount = p.paths.length;
+					lastPos = p.position;
 					highlight(p.position.x, p.position.y, dragCount);
 					// Folders never open: count only the files once Rust says
 					// which are which, so the target and its words are right.
-					const paths = p.paths;
-					void droppedPathKinds(paths).then((kinds) => {
-						if (paths.length === dragCount) {
-							dragCount = kinds.filter((k) => k !== "dir").length;
-						}
+					void droppedPathKinds(p.paths).then((kinds) => {
+						if (seq !== dragSeq || !lastPos) return;
+						dragCount = countFiles(kinds);
+						highlight(lastPos.x, lastPos.y, dragCount);
 					});
 				} else if (p.type === "over") {
+					lastPos = p.position;
 					highlight(p.position.x, p.position.y, dragCount);
 				} else if (p.type === "leave") {
+					dragSeq++;
+					lastPos = null;
 					useFileDropStore.getState().clear();
 				} else if (p.type === "drop") {
+					dragSeq++;
+					lastPos = null;
 					useFileDropStore.getState().clear();
 					void handleDrop(p.paths, p.position.x, p.position.y);
 				}
@@ -297,6 +313,11 @@ export function useTerminalFileDrop(): void {
 	}, []);
 }
 
+/** The dropped paths that would open: files, not folders or missing paths. */
+function countFiles(kinds: readonly string[]): number {
+	return kinds.filter((k) => k === "file").length;
+}
+
 async function handleDrop(
 	paths: string[],
 	physX: number,
@@ -307,9 +328,12 @@ async function handleDrop(
 	// Only files open, so a file and a folder on an edge band still open
 	// beside it. A terminal's insert still takes every path.
 	const kinds = await droppedPathKinds(paths);
-	const fileCount = Math.max(1, kinds.filter((k) => k !== "dir").length);
-	const { target } = targetAt(physX, physY, fileCount);
-	if (!target) return;
+	const { target } = targetAt(physX, physY, countFiles(kinds));
+	if (!target) {
+		const note = skippedNote(planDroppedFiles(paths, kinds));
+		if (note) showDropNote(note);
+		return;
+	}
 	if (target.kind === "blocked") {
 		showDropNote(target.message);
 		return;

@@ -90,7 +90,7 @@ export function remoteMessage(host: { name: string | null }): string {
 }
 
 /**
- * What a drop of `fileCount` files does at `probe`. `remote` is the Host the
+ * What a drop of `fileCount` files (folders not counted) does at `probe`. `remote` is the Host the
  * Workspace's files live on, when not this computer: then nothing opens,
  * though a terminal still takes the path. `null` ignores the drop.
  */
@@ -99,7 +99,18 @@ export function decideDropTarget(
 	fileCount: number,
 	remote: RemoteHost,
 ): DropTarget | null {
-	if (fileCount === 0) return null;
+	// Nothing to open (only folders): a terminal still takes the paths, even
+	// on its edge band, since `cd <dropped folder>` is a common gesture.
+	if (fileCount === 0) {
+		if (probe.region === "workspace") {
+			return probe.pane?.kind === "terminal"
+				? { kind: "insert", paneId: probe.pane.id }
+				: null;
+		}
+		return probe.region !== "ignore" && probe.terminalPaneId
+			? { kind: "insert", paneId: probe.terminalPaneId }
+			: null;
+	}
 	const open = (target: DropTarget): DropTarget =>
 		remote ? { kind: "blocked", message: remoteMessage(remote) } : target;
 
