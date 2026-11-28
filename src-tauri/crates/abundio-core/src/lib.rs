@@ -65,4 +65,5 @@ pub mod title_status;
 pub mod workspace_folders;
 pub mod workspace_store;
 pub mod worktree_commands;
+pub mod worktree_removals;
 pub mod worktree_watcher;

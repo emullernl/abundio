@@ -51,6 +51,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
     if target.id == caller.workspace_id {
         return Ok(Scope::home(caller));
     }
+    // A Removing worktree's folder is on its way out (ADR-0068).
+    if host.removals.is_removing(&target.id) {
+        return Err(error_answer(
+            409,
+            "workspace_removing",
+            &format!("the Workspace {:?} is being removed", target.name),
+        ));
+    }
     // Nothing new starts in a Missing folder (ADR-0053).
     if !std::path::Path::new(&target.folder).is_dir() {
         return Err(error_answer(

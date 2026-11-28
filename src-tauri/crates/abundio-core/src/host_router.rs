@@ -264,6 +264,7 @@ const HOST_EVENTS: &[&str] = &[
     "status-updates",
     "tabs-changed",
     "workspaces-changed",
+    "worktree-removals-changed",
     "worktrees-changed",
 ];
 const HOST_EVENT_PREFIXES: &[&str] = &["pty-status-", "pty-activity-", "git-state-", "search-progress-"];

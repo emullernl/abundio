@@ -1,4 +1,5 @@
 pub mod agent_control;
+mod worktree_quit;
 pub mod hosts;
 pub mod host_setup_commands;
 mod joined_commands;
@@ -76,6 +77,7 @@ pub use abundio_core::workspace_store;
 pub use abundio_core::workspace_folders;
 pub use abundio_core::worktree_commands;
 pub use abundio_core::worktree_watcher;
+pub use abundio_core::worktree_removals;
 pub use abundio_core::shell_env;
 pub use abundio_core::shell_integration;
 pub mod unsaved_edits;
@@ -639,6 +641,158 @@ fn windows_snapshot(
     entries
 }
 
+/// The custom Quit (`quit-app`, Cmd+Q). A worktree still being removed is
+/// asked about first (ADR-0068); then [`quit_checks`].
+pub(crate) fn request_quit(app: &AppHandle<Wry>) {
+    if worktree_quit::ask_first(app) {
+        return;
+    }
+    quit_checks(app);
+}
+
+/// Quit, asking first about unsaved edits and busy work.
+pub(crate) fn quit_checks(app: &AppHandle<Wry>) {
+    // Custom Quit handler — must run BEFORE Tauri starts
+    // destroying windows so we can snapshot windows.json with the
+    // full pre-quit set. Tauri 2 fires RunEvent::ExitRequested
+    // only after the LAST window destroys (see ADR-0007 / source
+    // of tauri-runtime-wry::lib.rs), so we can't rely on it for
+    // the menu-driven quit path.
+    //
+    // Confirm first only if something is actually **Busy** — a
+    // Working agent, an agent waiting on the user, or a running
+    // command. A quiet Abundio quits without asking: scrollback,
+    // Windows, Workspaces and layouts all restore, and a prompt the
+    // user always gets is a prompt they stop reading (ADR-0034,
+    // superseding ADR-0016's Opened-workspace count). The per-window
+    // tallies live in each window's frontend and are mirrored into
+    // BusyCountsState, so this is the only place a cross-window
+    // total exists. Shown as a NATIVE
+    // dialog because the quit decision runs here in Rust (the
+    // frontend never sees the quit-app path) and it must work even
+    // if a webview is hung. This gates ONLY the custom quit-app menu
+    // item (Cmd+Q / "Quit Abundio"); dock-icon Quit and OS shutdown
+    // go through ExitRequested AFTER windows tear down — too late to
+    // gate gracefully. See ADR-0016.
+    let totals = app
+        .try_state::<profile_store::BusyCountsState>()
+        .map(|s| s.total())
+        .unwrap_or_default();
+
+    // Unsaved edits come first, and get three answers: they can be
+    // saved, which busy work cannot. Busy work, if any, is named
+    // in the same dialog so there is only ever one. File panes
+    // and File windows (ADR-0046) both count.
+    let unsaved = unsaved_edits::unsaved_paths(app);
+    if !unsaved.is_empty() {
+        if let Some(flag) =
+            app.try_state::<profile_store::QuitConfirmInFlight>()
+        {
+            let mut in_flight = flag.0.lock().unwrap();
+            if *in_flight {
+                return;
+            }
+            *in_flight = true;
+        }
+        let busy = window_management::describe_busy(&totals);
+        let busy = (totals.blocks_quit() && !busy.is_empty()).then_some(busy);
+        let message = unsaved_edits::unsaved_quit_message(&unsaved, busy.as_deref());
+        let app_handle = app.clone();
+        app.dialog()
+            .message(message)
+            .title("Quit Abundio?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                unsaved_edits::SAVE_AND_QUIT.to_string(),
+                unsaved_edits::QUIT_WITHOUT_SAVING.to_string(),
+                "Cancel".to_string(),
+            ))
+            .show_with_result(move |result| {
+                let choice = unsaved_edits::quit_choice(&result);
+                if choice == unsaved_edits::QuitChoice::Save {
+                    // The guard stays up while the saves land, so
+                    // a second Cmd+Q cannot stack another dialog;
+                    // `save_all_then_quit` lowers it if it gives up.
+                    unsaved_edits::save_all_then_quit(&app_handle, perform_quit);
+                    return;
+                }
+                if let Some(flag) =
+                    app_handle.try_state::<profile_store::QuitConfirmInFlight>()
+                {
+                    *flag.0.lock().unwrap() = false;
+                }
+                if choice == unsaved_edits::QuitChoice::Discard {
+                    perform_quit(&app_handle);
+                }
+            });
+        return;
+    }
+
+    if totals.blocks_quit() {
+        // The native dialog is non-blocking, so a second Cmd+Q while
+        // it's open would re-enter here and stack another dialog.
+        // Skip if one is already in flight. See ADR-0016.
+        if let Some(flag) =
+            app.try_state::<profile_store::QuitConfirmInFlight>()
+        {
+            let mut in_flight = flag.0.lock().unwrap();
+            if *in_flight {
+                return;
+            }
+            *in_flight = true;
+        }
+        let window_count = app
+            .webview_windows()
+            .keys()
+            .filter(|l| window_management::is_profile_window_label(l))
+            .count();
+        // `blocks_quit()` above already established there is
+        // something to say; `None` here would mean the two had
+        // drifted apart, so fall through to quitting rather than
+        // show a dialog with a hole in it.
+        let Some(message) =
+            window_management::quit_confirm_message(&totals, window_count)
+        else {
+            // Release the in-flight guard set just above, so a
+            // cancelled quit could still re-prompt later.
+            if let Some(flag) =
+                app.try_state::<profile_store::QuitConfirmInFlight>()
+            {
+                *flag.0.lock().unwrap() = false;
+            }
+            perform_quit(app);
+            return;
+        };
+        let app_handle = app.clone();
+        // Non-blocking: the callback fires when the dialog is
+        // dismissed. Returning from the menu handler without exiting
+        // is safe — quit-app is a custom MenuItem with no default
+        // behaviour, so nothing quits unless we say so.
+        app.dialog()
+            .message(message)
+            .title("Quit Abundio?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Quit Abundio".to_string(),
+                "Cancel".to_string(),
+            ))
+            .show(move |confirmed| {
+                // Clear the in-flight guard on both paths so a later
+                // cancelled quit can re-prompt.
+                if let Some(flag) =
+                    app_handle.try_state::<profile_store::QuitConfirmInFlight>()
+                {
+                    *flag.0.lock().unwrap() = false;
+                }
+                if confirmed {
+                    perform_quit(&app_handle);
+                }
+            });
+        return;
+    }
+    perform_quit(app);
+}
+
 /// Runs the actual app quit: the shared quit-time work, then exit. Used by the
 /// confirmed and no-confirmation-needed `quit-app` paths. See ADR-0016 / ADR-0007.
 ///
@@ -1057,6 +1211,8 @@ pub fn run() {
             app.manage(git_scheduler::GitScheduler::new(change_hub));
             // Per-repo live-sync watcher for git worktree add/remove. See ADR-0017.
             app.manage(worktree_watcher::WorktreeWatcher::new());
+            app.manage(worktree_removals::WorktreeRemovals::default());
+            worktree_quit::install(app.handle());
 
             // Initialize search manager
             app.manage(search::SearchManager::new());
@@ -1450,145 +1606,7 @@ pub fn run() {
                 return;
             }
             if id == "quit-app" {
-                // Custom Quit handler — must run BEFORE Tauri starts
-                // destroying windows so we can snapshot windows.json with the
-                // full pre-quit set. Tauri 2 fires RunEvent::ExitRequested
-                // only after the LAST window destroys (see ADR-0007 / source
-                // of tauri-runtime-wry::lib.rs), so we can't rely on it for
-                // the menu-driven quit path.
-                //
-                // Confirm first only if something is actually **Busy** — a
-                // Working agent, an agent waiting on the user, or a running
-                // command. A quiet Abundio quits without asking: scrollback,
-                // Windows, Workspaces and layouts all restore, and a prompt the
-                // user always gets is a prompt they stop reading (ADR-0034,
-                // superseding ADR-0016's Opened-workspace count). The per-window
-                // tallies live in each window's frontend and are mirrored into
-                // BusyCountsState, so this is the only place a cross-window
-                // total exists. Shown as a NATIVE
-                // dialog because the quit decision runs here in Rust (the
-                // frontend never sees the quit-app path) and it must work even
-                // if a webview is hung. This gates ONLY the custom quit-app menu
-                // item (Cmd+Q / "Quit Abundio"); dock-icon Quit and OS shutdown
-                // go through ExitRequested AFTER windows tear down — too late to
-                // gate gracefully. See ADR-0016.
-                let totals = app
-                    .try_state::<profile_store::BusyCountsState>()
-                    .map(|s| s.total())
-                    .unwrap_or_default();
-
-                // Unsaved edits come first, and get three answers: they can be
-                // saved, which busy work cannot. Busy work, if any, is named
-                // in the same dialog so there is only ever one. File panes
-                // and File windows (ADR-0046) both count.
-                let unsaved = unsaved_edits::unsaved_paths(app);
-                if !unsaved.is_empty() {
-                    if let Some(flag) =
-                        app.try_state::<profile_store::QuitConfirmInFlight>()
-                    {
-                        let mut in_flight = flag.0.lock().unwrap();
-                        if *in_flight {
-                            return;
-                        }
-                        *in_flight = true;
-                    }
-                    let busy = window_management::describe_busy(&totals);
-                    let busy = (totals.blocks_quit() && !busy.is_empty()).then_some(busy);
-                    let message = unsaved_edits::unsaved_quit_message(&unsaved, busy.as_deref());
-                    let app_handle = app.clone();
-                    app.dialog()
-                        .message(message)
-                        .title("Quit Abundio?")
-                        .kind(MessageDialogKind::Warning)
-                        .buttons(MessageDialogButtons::YesNoCancelCustom(
-                            unsaved_edits::SAVE_AND_QUIT.to_string(),
-                            unsaved_edits::QUIT_WITHOUT_SAVING.to_string(),
-                            "Cancel".to_string(),
-                        ))
-                        .show_with_result(move |result| {
-                            let choice = unsaved_edits::quit_choice(&result);
-                            if choice == unsaved_edits::QuitChoice::Save {
-                                // The guard stays up while the saves land, so
-                                // a second Cmd+Q cannot stack another dialog;
-                                // `save_all_then_quit` lowers it if it gives up.
-                                unsaved_edits::save_all_then_quit(&app_handle, perform_quit);
-                                return;
-                            }
-                            if let Some(flag) =
-                                app_handle.try_state::<profile_store::QuitConfirmInFlight>()
-                            {
-                                *flag.0.lock().unwrap() = false;
-                            }
-                            if choice == unsaved_edits::QuitChoice::Discard {
-                                perform_quit(&app_handle);
-                            }
-                        });
-                    return;
-                }
-
-                if totals.blocks_quit() {
-                    // The native dialog is non-blocking, so a second Cmd+Q while
-                    // it's open would re-enter here and stack another dialog.
-                    // Skip if one is already in flight. See ADR-0016.
-                    if let Some(flag) =
-                        app.try_state::<profile_store::QuitConfirmInFlight>()
-                    {
-                        let mut in_flight = flag.0.lock().unwrap();
-                        if *in_flight {
-                            return;
-                        }
-                        *in_flight = true;
-                    }
-                    let window_count = app
-                        .webview_windows()
-                        .keys()
-                        .filter(|l| window_management::is_profile_window_label(l))
-                        .count();
-                    // `blocks_quit()` above already established there is
-                    // something to say; `None` here would mean the two had
-                    // drifted apart, so fall through to quitting rather than
-                    // show a dialog with a hole in it.
-                    let Some(message) =
-                        window_management::quit_confirm_message(&totals, window_count)
-                    else {
-                        // Release the in-flight guard set just above, so a
-                        // cancelled quit could still re-prompt later.
-                        if let Some(flag) =
-                            app.try_state::<profile_store::QuitConfirmInFlight>()
-                        {
-                            *flag.0.lock().unwrap() = false;
-                        }
-                        perform_quit(app);
-                        return;
-                    };
-                    let app_handle = app.clone();
-                    // Non-blocking: the callback fires when the dialog is
-                    // dismissed. Returning from the menu handler without exiting
-                    // is safe — quit-app is a custom MenuItem with no default
-                    // behaviour, so nothing quits unless we say so.
-                    app.dialog()
-                        .message(message)
-                        .title("Quit Abundio?")
-                        .kind(MessageDialogKind::Warning)
-                        .buttons(MessageDialogButtons::OkCancelCustom(
-                            "Quit Abundio".to_string(),
-                            "Cancel".to_string(),
-                        ))
-                        .show(move |confirmed| {
-                            // Clear the in-flight guard on both paths so a later
-                            // cancelled quit can re-prompt.
-                            if let Some(flag) =
-                                app_handle.try_state::<profile_store::QuitConfirmInFlight>()
-                            {
-                                *flag.0.lock().unwrap() = false;
-                            }
-                            if confirmed {
-                                perform_quit(&app_handle);
-                            }
-                        });
-                    return;
-                }
-                perform_quit(app);
+                request_quit(app);
                 return;
             }
             if id == "settings" {

@@ -48,6 +48,8 @@ pub struct Host<'a> {
     pub files: &'a crate::file_watcher::FileWatcher,
     pub git: &'a crate::git_scheduler::GitScheduler,
     pub worktrees: &'a crate::worktree_watcher::WorktreeWatcher,
+    /// The Removing worktrees (ADR-0068).
+    pub removals: &'a crate::worktree_removals::WorktreeRemovals,
     pub search: &'a crate::search::SearchManager,
     pub prompt_actions: &'a crate::prompt_actions::PromptActionStore,
     pub handles: &'a crate::agent_names::HandleReservations,
@@ -481,8 +483,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(wt::worktree_add(a.primary_cwd, a.branch, a.path)?)?
         }
         "worktree_remove" => {
-            let a = a!(c, raw, { primary_cwd: String, worktree_path: String });
-            json(wt::worktree_remove(a.primary_cwd, a.worktree_path)?)?
+            let a = a!(c, raw, { primary_cwd: String, worktree_path: String, workspace_id: Option<String> });
+            match a.workspace_id {
+                // Remove worktree: a Removing worktree, finished here (ADR-0068).
+                Some(id) => json(crate::worktree_removals::run(host, &id, &a.primary_cwd, &a.worktree_path)?)?,
+                // A failed create's clean-up: no Workspace yet.
+                None => json(wt::worktree_remove(a.primary_cwd, a.worktree_path)?)?,
+            }
+        }
+        "worktree_removals_list" => {
+            json(host.removals.of_profile(&a!(c, raw, { profile_id: String }).profile_id))?
         }
         "worktree_dirty" => json(wt::worktree_dirty(a!(c, raw, { cwd: String }).cwd)?)?,
         "worktree_watch_set" => {
@@ -988,6 +998,7 @@ mod tests {
         files: crate::file_watcher::FileWatcher,
         git: crate::git_scheduler::GitScheduler,
         worktrees: crate::worktree_watcher::WorktreeWatcher,
+        removals: crate::worktree_removals::WorktreeRemovals,
         search: crate::search::SearchManager,
         prompt_actions: crate::prompt_actions::PromptActionStore,
         handles: crate::agent_names::HandleReservations,
@@ -1019,6 +1030,7 @@ mod tests {
             files: crate::file_watcher::FileWatcher::new(Default::default()),
             git: crate::git_scheduler::GitScheduler::new(Default::default()),
             worktrees: crate::worktree_watcher::WorktreeWatcher::new(),
+            removals: Default::default(),
             search: crate::search::SearchManager::new(),
             prompt_actions: {
                 let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1049,6 +1061,7 @@ mod tests {
             files: &w.files,
             git: &w.git,
             worktrees: &w.worktrees,
+            removals: &w.removals,
             search: &w.search,
             prompt_actions: &w.prompt_actions,
             handles: &w.handles,
@@ -1126,6 +1139,110 @@ mod tests {
         // w1 leaving releases the rest.
         assert_eq!(call(&w, "w1", "control_owner_gone", serde_json::json!({})).unwrap(), 1);
         assert_eq!(spawned("b"), None);
+    }
+
+    fn git(cwd: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository with one Linked worktree, and a Workspace on it.
+    fn worktree_world(w: &World) -> (tempfile::TempDir, String, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@t.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        let primary = repo.to_string_lossy().to_string();
+        let wt = dir.path().join("wt");
+        crate::git_libgit2::add_worktree(&primary, "feature", &wt.to_string_lossy()).unwrap();
+        std::fs::create_dir_all(wt.join("node_modules/x")).unwrap();
+        std::fs::write(wt.join("node_modules/x/i.js"), "1").unwrap();
+        let ws = call(w, "w1", "workspace_create", serde_json::json!({ "name": "wt", "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+        w.sink.0.lock().unwrap().clear();
+        (dir, primary, wt, ws["id"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn removing_a_worktree_deletes_its_folder_then_its_workspace_and_tells_every_window() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1, "git's record pruned");
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+        assert_eq!(w.removals.count(), 0);
+        let mut heard: Vec<(String, String)> = w.sink.0.lock().unwrap().clone();
+        heard.sort();
+        let mut want: Vec<(String, String)> = ["w1", "w2"]
+            .iter()
+            .flat_map(|c| {
+                ["worktree-removals-changed", "worktree-removals-changed", "workspaces-changed"]
+                    .map(|e| (c.to_string(), e.to_string()))
+            })
+            .collect();
+        want.sort();
+        assert_eq!(heard, want, "the starting Window too");
+    }
+
+    #[test]
+    fn a_failed_removal_leaves_the_folder_and_the_workspace() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        git(std::path::Path::new(&primary), &["worktree", "lock", &wt.to_string_lossy()]);
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        let err = call(&w, "w1", "worktree_remove", args).unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert!(wt.join("node_modules/x/i.js").exists());
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 2);
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(w.removals.count(), 0, "ended, so Try again can start it again");
+    }
+
+    #[test]
+    fn a_removal_names_the_workspace_of_that_worktree() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id) = worktree_world(&w);
+        let other = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "o", "rootFolder": primary, "profileId": PID })).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": other["id"] });
+        assert!(call(&w, "w1", "worktree_remove", args).is_err());
+        assert!(wt.exists(), "nothing deleted");
+        assert_eq!(w.removals.count(), 0);
+    }
+
+    #[test]
+    fn try_again_after_the_folder_went_finishes_the_removal() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        // A first try removed the folder and git's record, then failed.
+        crate::git_libgit2::remove_worktree(&primary, &wt.to_string_lossy()).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_removal_in_flight_is_listed_for_its_profile() {
+        let w = world();
+        w.removals
+            .begin(crate::worktree_removals::Removal {
+                workspace_id: "ws".into(),
+                profile_id: PID.into(),
+                primary_cwd: "/r".into(),
+                worktree_path: "/r.wt".into(),
+            })
+            .unwrap();
+        let listed = call(&w, "w1", "worktree_removals_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed[0]["workspaceId"], "ws");
+        assert_eq!(listed[0]["primaryCwd"], "/r");
     }
 
     #[test]
@@ -1223,6 +1340,7 @@ mod tests {
             files: &w.files,
             git: &w.git,
             worktrees: &w.worktrees,
+            removals: &w.removals,
             search: &w.search,
             prompt_actions: &w.prompt_actions,
             handles: &w.handles,
@@ -1260,6 +1378,7 @@ mod tests {
             files: &w.files,
             git: &w.git,
             worktrees: &w.worktrees,
+            removals: &w.removals,
             search: &w.search,
             prompt_actions: &w.prompt_actions,
             handles: &w.handles,
