@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, unbounded, Sender};
@@ -183,7 +183,7 @@ impl FileWatcher {
         let root = root_path.to_string();
         let hub = self.hub.clone();
         std::thread::spawn(move || {
-            debounce_loop(&root, &events, &hub, &event_rx, &stop_rx);
+            debounce_loop(&root, &events, Some(&hub), &event_rx, &stop_rx);
         });
 
         vacant.insert(WatcherEntry {
@@ -191,6 +191,74 @@ impl FileWatcher {
             stop_tx,
         });
 
+        Ok(())
+    }
+
+    /// Watch one file on behalf of Window `owner`: an **Outside file**
+    /// (ADR-0067), which no Workspace's recursive watch covers. Its folder is
+    /// watched without subfolders and only this file's events are kept, so an
+    /// editor's save by rename still arrives. Events go out as `fs-change`
+    /// with `root` set to the file's own path. Stopped with `stop_watching`.
+    pub fn start_watching_file(
+        &self,
+        events: Events,
+        owner: &str,
+        file_path: &str,
+    ) -> Result<(), AbundioError> {
+        self.owners.claim(file_path, owner);
+        let result = self.start_file_watcher(events, file_path);
+        if result.is_err() {
+            self.owners.release(file_path, owner);
+        }
+        result
+    }
+
+    fn start_file_watcher(&self, events: Events, file_path: &str) -> Result<(), AbundioError> {
+        use dashmap::mapref::entry::Entry;
+        let vacant = match self.watchers.entry(file_path.to_string()) {
+            Entry::Occupied(_) => return Ok(()),
+            Entry::Vacant(v) => v,
+        };
+        let target = PathBuf::from(file_path);
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => {
+                return Err(AbundioError::Watcher(format!(
+                    "Not a file path: {file_path}"
+                )))
+            }
+        };
+        // FSEvents reports real paths (`/private/var/…` for `/var/…`), so
+        // match the file under its folder's real path too.
+        let canonical = std::fs::canonicalize(&parent)
+            .ok()
+            .and_then(|dir| target.file_name().map(|name| dir.join(name)))
+            .filter(|c| *c != target);
+
+        let (event_tx, event_rx) = unbounded::<Event>();
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+        let filter_target = target.clone();
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                if let Some(event) = only_file(event, &filter_target, canonical.as_deref()) {
+                    let _ = event_tx.send(event);
+                }
+            }
+        })
+        .map_err(|e| AbundioError::Watcher(e.to_string()))?;
+        watcher
+            .watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| AbundioError::Watcher(e.to_string()))?;
+
+        let root = file_path.to_string();
+        std::thread::spawn(move || {
+            // Not a Workspace root: the git scheduler has nothing to refresh.
+            debounce_loop(&root, &events, None, &event_rx, &stop_rx);
+        });
+        vacant.insert(WatcherEntry {
+            _watcher: watcher,
+            stop_tx,
+        });
         Ok(())
     }
 
@@ -215,10 +283,12 @@ impl FileWatcher {
 fn debounce_loop(
     root_path: &str,
     events: &Events,
-    hub: &ChangeHub,
+    hub: Option<&ChangeHub>,
     event_rx: &crossbeam_channel::Receiver<Event>,
     stop_rx: &crossbeam_channel::Receiver<()>,
 ) {
+    // No hub: a single file's watch, not a Workspace tree.
+    let whole_tree = hub.is_some();
     let mut pending: HashSet<String> = HashSet::new();
     let mut changed_files: HashSet<String> = HashSet::new();
     let mut removed_files: HashSet<String> = HashSet::new();
@@ -236,6 +306,7 @@ fn debounce_loop(
                         &mut changed_files,
                         &mut removed_files,
                         &mut git_changed,
+                        whole_tree,
                     );
                 }
             }
@@ -258,6 +329,7 @@ fn debounce_loop(
                             &mut changed_files,
                             &mut removed_files,
                             &mut git_changed,
+                            whole_tree,
                         );
                     }
                 }
@@ -275,7 +347,9 @@ fn debounce_loop(
             }
             let changed: Vec<String> = changed_files.drain().collect();
             let removed: Vec<String> = removed_files.drain().collect();
-            hub.notify(root_path);
+            if let Some(hub) = hub {
+                hub.notify(root_path);
+            }
             events.broadcast(
                 "fs-change",
                 FsChange {
@@ -291,7 +365,9 @@ fn debounce_loop(
         // The frontend debounce coalesces them, so no double-fetch occurs.
         if git_changed {
             git_changed = false;
-            hub.notify(root_path);
+            if let Some(hub) = hub {
+                hub.notify(root_path);
+            }
             events.broadcast(
                 "git-change",
                 GitChange {
@@ -330,20 +406,56 @@ enum FileChangeClass {
     Removed,
 }
 
+/// Keeps only `target`'s part of an event from its folder's watch, under the
+/// path it was asked for (`canonical` is the same file under its folder's
+/// real path). A rename *away* from the file reads as its removal, so the
+/// pane says it is gone instead of re-reading a file that is not there.
+fn only_file(event: Event, target: &Path, canonical: Option<&Path>) -> Option<Event> {
+    let is_target = |p: &PathBuf| p == target || canonical.is_some_and(|c| p == c);
+    if !event.paths.iter().any(is_target) {
+        return None;
+    }
+    let renamed_away = match event.kind {
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            event.paths.first().is_some_and(is_target)
+                && !event.paths.iter().skip(1).any(is_target)
+        }
+        // FSEvents reports each side of a rename alone, as `Any`: the file
+        // was renamed away when it is no longer there.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::From)) => {
+            !target.exists()
+        }
+        _ => false,
+    };
+    let kind = if renamed_away {
+        EventKind::Remove(notify::event::RemoveKind::File)
+    } else {
+        event.kind
+    };
+    Some(Event {
+        kind,
+        paths: vec![target.to_path_buf()],
+        attrs: event.attrs,
+    })
+}
+
 fn collect_parents(
     event: &Event,
     pending: &mut HashSet<String>,
     changed_files: &mut HashSet<String>,
     removed_files: &mut HashSet<String>,
     git_changed: &mut bool,
+    whole_tree: bool,
 ) {
     let class = classify_kind(&event.kind);
     let is_create = matches!(event.kind, EventKind::Create(_));
     for path in &event.paths {
-        if is_ignored(path) {
+        // A Workspace tree skips build output and git's own files; a file the
+        // user chose (`start_watching_file`) is never skipped.
+        if whole_tree && is_ignored(path) {
             continue;
         }
-        if is_git_internal(path) {
+        if whole_tree && is_git_internal(path) {
             if is_meaningful_git_change(path) {
                 *git_changed = true;
             } else if is_create && is_dot_git_dir(path) {
@@ -380,6 +492,76 @@ mod tests {
     use super::*;
     use notify::EventKind;
     use std::path::PathBuf;
+
+    fn ev(kind: EventKind, paths: &[&str]) -> Event {
+        let mut e = Event::new(kind);
+        e.paths = paths.iter().map(PathBuf::from).collect();
+        e
+    }
+
+    #[test]
+    fn only_file_keeps_the_target_and_drops_its_neighbours() {
+        let target = Path::new("/dl/notes.txt");
+        let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        assert!(only_file(ev(data, &["/dl/other.txt"]), target, None).is_none());
+        let kept = only_file(ev(data, &["/dl/other.txt", "/dl/notes.txt"]), target, None).unwrap();
+        assert_eq!(kept.paths, vec![PathBuf::from("/dl/notes.txt")]);
+    }
+
+    #[test]
+    fn only_file_matches_the_real_path_and_reports_the_asked_one() {
+        let target = Path::new("/var/dl/notes.txt");
+        let real = Path::new("/private/var/dl/notes.txt");
+        let created = EventKind::Create(notify::event::CreateKind::File);
+        let kept = only_file(ev(created, &["/private/var/dl/notes.txt"]), target, Some(real)).unwrap();
+        assert_eq!(kept.paths, vec![PathBuf::from("/var/dl/notes.txt")]);
+    }
+
+    #[test]
+    fn only_file_reads_a_save_by_rename_as_a_change_and_a_move_away_as_removal() {
+        let target = Path::new("/dl/notes.txt");
+        let both = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        // An editor writes a temporary file, then renames it over the file.
+        let saved = only_file(ev(both, &["/dl/.notes.txt.swp", "/dl/notes.txt"]), target, None).unwrap();
+        assert!(matches!(classify_kind(&saved.kind), Some(FileChangeClass::Changed)));
+        // The file itself moved somewhere else.
+        let moved = only_file(ev(both, &["/dl/notes.txt", "/dl/old.txt"]), target, None).unwrap();
+        assert!(matches!(classify_kind(&moved.kind), Some(FileChangeClass::Removed)));
+    }
+
+    #[test]
+    fn a_chosen_file_is_kept_even_under_build_output() {
+        let event = ev(
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            &["/other/target/report.txt"],
+        );
+        let (mut pending, mut changed, mut removed, mut git) =
+            (HashSet::new(), HashSet::new(), HashSet::new(), false);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git, true);
+        assert!(changed.is_empty());
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git, false);
+        assert!(changed.contains("/other/target/report.txt"));
+    }
+
+    #[test]
+    fn only_file_reads_a_lone_rename_of_a_gone_file_as_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("gone.txt");
+        let any = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        let e = only_file(ev(any, &[target.to_str().unwrap()]), &target, None).unwrap();
+        assert!(matches!(classify_kind(&e.kind), Some(FileChangeClass::Removed)));
+        std::fs::write(&target, "x").unwrap();
+        let e = only_file(ev(any, &[target.to_str().unwrap()]), &target, None).unwrap();
+        assert!(matches!(classify_kind(&e.kind), Some(FileChangeClass::Changed)));
+    }
+
+    #[test]
+    fn a_file_watch_needs_a_folder() {
+        let watcher = FileWatcher::new(Arc::new(ChangeHub::default()));
+        let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        assert!(watcher.start_watching_file(sink, "w", "notes.txt").is_err());
+        assert!(watcher.watchers.is_empty());
+    }
 
     #[test]
     fn drain_wait_debounces_then_caps_the_batch() {
@@ -523,7 +705,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/.git")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(git_changed);
         // The `.git` dir itself is not surfaced as a normal file/dir change.
         assert!(pending.is_empty());
@@ -540,7 +722,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/.git")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(!git_changed);
     }
 
@@ -584,7 +766,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/src/main.rs")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(pending.contains("/projects/myapp/src"));
         assert_eq!(pending.len(), 1);
         assert!(changed.contains("/projects/myapp/src/main.rs"));
@@ -603,7 +785,7 @@ mod tests {
             ],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert_eq!(pending.len(), 1);
         assert!(pending.contains("/projects/myapp/src"));
         assert_eq!(changed.len(), 2);
@@ -622,7 +804,7 @@ mod tests {
             ],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert_eq!(pending.len(), 1);
         assert!(pending.contains("/projects/myapp/src"));
         assert!(changed.contains("/projects/myapp/src/main.rs"));
@@ -638,7 +820,7 @@ mod tests {
             paths: vec![PathBuf::from("/file.txt")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(pending.contains("/"));
         assert!(changed.contains("/file.txt"));
         assert!(!git_changed);
@@ -654,7 +836,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/src/main.rs")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(changed.contains("/projects/myapp/src/main.rs"));
         assert!(removed.is_empty());
     }
@@ -667,7 +849,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/src/main.rs")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(removed.contains("/projects/myapp/src/main.rs"));
         assert!(changed.is_empty());
         // Parent dir refresh still happens.
@@ -682,7 +864,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/src/old.rs")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(removed.contains("/projects/myapp/src/old.rs"));
         assert!(changed.is_empty());
     }
@@ -695,7 +877,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/src/new.rs")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(changed.contains("/projects/myapp/src/new.rs"));
         assert!(removed.is_empty());
     }
@@ -708,7 +890,7 @@ mod tests {
             paths: vec![PathBuf::from("/projects/myapp/node_modules/lodash/index.js")],
             attrs: Default::default(),
         };
-        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed);
+        collect_parents(&event, &mut pending, &mut changed, &mut removed, &mut git_changed, true);
         assert!(pending.is_empty());
         assert!(changed.is_empty());
         assert!(removed.is_empty());

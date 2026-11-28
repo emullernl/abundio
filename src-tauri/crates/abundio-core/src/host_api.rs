@@ -358,6 +358,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(fe::fs_write_file(a.path, a.content)?)?
         }
         "fs_file_exists" => json(fe::fs_file_exists(a!(c, raw, { path: String }).path)?)?,
+        "fs_path_kinds" => json(fe::fs_path_kinds(a!(c, raw, { paths: Vec<String> }).paths)?)?,
         "fs_create_file" => json(fe::fs_create_file(a!(c, raw, { path: String }).path)?)?,
         "fs_create_folder" => json(fe::fs_create_folder(a!(c, raw, { path: String }).path)?)?,
         "fs_rename" => {
@@ -380,6 +381,18 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             if !host.clients.is_alive(client) {
                 host.files.stop_watching(client.as_str(), &root);
             }
+            Value::Null
+        }
+        "fs_watch_file_start" => {
+            let path = a!(c, raw, { path: String }).path;
+            host.files.start_watching_file(host.events.clone(), client.as_str(), &path)?;
+            if !host.clients.is_alive(client) {
+                host.files.stop_watching(client.as_str(), &path);
+            }
+            Value::Null
+        }
+        "fs_watch_file_stop" => {
+            host.files.stop_watching(client.as_str(), &a!(c, raw, { path: String }).path);
             Value::Null
         }
         "fs_watch_stop" => {
@@ -651,6 +664,10 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "orchestrator_tab_add" => {
             let a = a!(c, raw, { profile_id: String, tab: crate::workspace_store::NewOrchestratorTab });
             json(orch::orchestrator_tab_add(host.workspaces, a.profile_id, a.tab)?)?
+        }
+        "orchestrator_tab_add_dropped" => {
+            let a = a!(c, raw, { profile_id: String, workspace_id: String, path: String });
+            json(orch::orchestrator_tab_add_dropped(host.workspaces, a.profile_id, a.workspace_id, a.path)?)?
         }
         "orchestrator_tab_remove" => {
             let a = a!(c, raw, { profile_id: String, id: String });
