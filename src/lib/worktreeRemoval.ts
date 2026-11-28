@@ -15,12 +15,16 @@ export interface RemovalView {
 	host: Record<string, WorktreeRemoval>;
 	pending: ReadonlySet<string>;
 	gone: ReadonlySet<string>;
+	/** Pending removals whose reply was lost with the connection to a remote
+	 *  Host: still shown as removing until the Host's next set decides. */
+	awaitingHost: ReadonlySet<string>;
 }
 
 export const EMPTY_REMOVALS: RemovalView = {
 	host: {},
 	pending: new Set(),
 	gone: new Set(),
+	awaitingHost: new Set(),
 };
 
 export function isRemoving(view: RemovalView, workspaceId: string): boolean {
@@ -56,7 +60,13 @@ export function applyHostRemovals(
 	const gone = ended?.ok
 		? new Set([...view.gone, ended.workspaceId])
 		: view.gone;
-	return { view: { ...view, host, gone }, started };
+	// The Host now says what a lost reply would have.
+	let { pending, awaitingHost } = view;
+	if (awaitingHost.size > 0) {
+		pending = new Set([...pending].filter((id) => !awaitingHost.has(id)));
+		awaitingHost = new Set();
+	}
+	return { view: { ...view, host, gone, pending, awaitingHost }, started };
 }
 
 /** This Window starts removing `workspaceId`. */
@@ -84,7 +94,25 @@ export function endPending(
 	if (ok) gone.add(workspaceId);
 	const host = { ...view.host };
 	if (!ok) delete host[workspaceId];
-	return { host, pending, gone };
+	return { ...view, host, pending, gone };
+}
+
+/** The reply to this Window's removal was lost with the connection: keep it
+ *  removing until the Host's next set says how it went. */
+export function awaitHost(view: RemovalView, workspaceId: string): RemovalView {
+	return {
+		...view,
+		awaitingHost: new Set([...view.awaitingHost, workspaceId]),
+	};
+}
+
+/** The remote Host's connection dropped while it ran: the removal may still
+ *  be running there (`remote_error` in `host_commands.rs`). */
+export function isConnectionLost(error: string): boolean {
+	return (
+		error.includes("connection to the Host was lost") ||
+		error.startsWith("not connected to ")
+	);
 }
 
 /** Forget `gone` ids whose Workspace has left the list. */

@@ -1520,11 +1520,20 @@ pub fn remove_worktree(primary_cwd: &str, worktree_path: &str) -> Result<(), Abu
     let names = main_repo
         .worktrees()
         .map_err(|e| AbundioError::Git(format!("worktrees: {e}")))?;
+    // Once the folder is gone neither path can be resolved, and git's
+    // spelling may differ from ours (`/var` vs `/private/var`): then a gone
+    // worktree whose name is the folder's (as Add worktree names them) is it,
+    // so Try again still prunes git's record.
+    let target_name = Path::new(worktree_path).file_name().and_then(|n| n.to_str());
+    let is_target = |name: &str, wt: &git2::Worktree| {
+        canonicalize_lossy(wt.path()) == target
+            || (!wt.path().exists() && !Path::new(worktree_path).exists() && Some(name) == target_name)
+    };
     for name in names.iter().flatten() {
         let Ok(wt) = main_repo.find_worktree(name) else {
             continue;
         };
-        if canonicalize_lossy(wt.path()) == target {
+        if is_target(name, &wt) {
             // A locked worktree is refused, as `git worktree remove` does.
             if !matches!(wt.is_locked(), Ok(git2::WorktreeLockStatus::Unlocked)) {
                 return Err(AbundioError::Git(format!(

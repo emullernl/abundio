@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const remove = vi.fn();
+const removals = vi.fn((..._a: unknown[]) => Promise.resolve([] as unknown[]));
 const closeFileWindows = vi.fn((_ids: string[]) => Promise.resolve());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../../lib/ipc", () => ({
@@ -12,7 +13,7 @@ vi.mock("../../lib/ipc", () => ({
 	listen: vi.fn(() => Promise.resolve(() => {})),
 	worktrees: {
 		remove: (...a: unknown[]) => remove(...a),
-		removals: vi.fn(() => Promise.resolve([])),
+		removals: (...a: unknown[]) => removals(...a),
 	},
 }));
 
@@ -135,5 +136,31 @@ describe("removeWorktreeWorkspace (ADR-0068)", () => {
 		useWorkspaceStore.getState().setActiveWorkspace("wt");
 		expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("primary");
 		expect(useWorkspaceStore.getState().switchingWorkspaceId).toBeNull();
+	});
+});
+
+describe("removeWorktreeWorkspace over a dropped connection", () => {
+	it("shows no failure and keeps the row removing", async () => {
+		remove.mockReset();
+		remove.mockRejectedValue(
+			"the connection to the Host was lost; the action may have happened, so check before retrying",
+		);
+		useWorktreeRemovalStore.setState({ view: EMPTY_REMOVALS, failure: null });
+		// The Host still runs it.
+		removals.mockResolvedValueOnce([
+			{
+				workspaceId: "wt",
+				profileId: "p1",
+				primaryCwd: "/repo",
+				worktreePath: "/repo.wt",
+			},
+		]);
+		const r = await useWorkspaceStore
+			.getState()
+			.removeWorktreeWorkspace("wt", "/repo", "/repo.wt");
+		expect(r).toBeNull();
+		await Promise.resolve();
+		expect(isRemovingWorkspace("wt")).toBe(true);
+		expect(useWorktreeRemovalStore.getState().failure).toBeNull();
 	});
 });

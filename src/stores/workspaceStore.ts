@@ -66,7 +66,11 @@ import {
 	pickActive,
 	rememberActive,
 } from "../lib/workspaceRestore";
-import { type RemovalEnded, removalErrorText } from "../lib/worktreeRemoval";
+import {
+	isConnectionLost,
+	type RemovalEnded,
+	removalErrorText,
+} from "../lib/worktreeRemoval";
 import { useExplorerStore } from "./explorerStore";
 import { useNotesStore } from "./notesStore";
 import { useOrchestratorStore } from "./orchestratorStore";
@@ -268,7 +272,8 @@ interface WorkspaceState {
 	 *  primary; the Host deletes the folder (keeping the branch), then the
 	 *  Workspace and its PTYs. Resolves when it has ended: `ok: false` with
 	 *  the reason when it failed (the Workspace and its session are as they
-	 *  were), `null` when it was already being removed. */
+	 *  were), `null` when it was already being removed or the connection to
+	 *  its remote Host dropped (the Host's next set says how it went). */
 	removeWorktreeWorkspace: (
 		workspaceId: string,
 		primaryCwd: string,
@@ -1053,8 +1058,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		try {
 			await worktreesApi.remove(primaryCwd, worktreePath, workspaceId);
 		} catch (e) {
+			const error = removalErrorText(e);
+			if (isConnectionLost(error)) {
+				// It may still be running on the Host: its next set decides,
+				// and no failure is shown for what may not have failed.
+				removals.awaitHost(workspaceId);
+				worktreesApi
+					.removals(fallbackProfileId())
+					.then((list) => takeHostRemovals(list ?? []))
+					.catch(() => {});
+				return null;
+			}
 			removals.endPending(workspaceId, false);
-			return { ok: false, error: removalErrorText(e) };
+			return { ok: false, error };
 		}
 		removals.endPending(workspaceId, true);
 		// Drop what this Window holds of it. The record is gone already, so

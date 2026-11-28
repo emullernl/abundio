@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { WorktreeRemoval } from "../types";
 import {
 	applyHostRemovals,
+	awaitHost,
 	EMPTY_REMOVALS,
 	endPending,
 	guardRemovingRow,
+	isConnectionLost,
 	isRemoving,
 	pruneGone,
 	removalErrorText,
@@ -105,5 +107,30 @@ describe("a removal another Window started", () => {
 		let v = applyHostRemovals(EMPTY_REMOVALS, [r("b")]).view;
 		v = applyHostRemovals(v, [], { workspaceId: "b", ok: false }).view;
 		expect(isRemoving(v, "b")).toBe(false);
+	});
+});
+
+describe("a reply lost with the Host's connection", () => {
+	it("stays removing until the Host's next set decides", () => {
+		let v = startPending(EMPTY_REMOVALS, "a");
+		v = awaitHost(v, "a");
+		expect(isRemoving(v, "a")).toBe(true);
+		// The Host still runs it.
+		v = applyHostRemovals(v, [r("a")]).view;
+		expect(isRemoving(v, "a")).toBe(true);
+		expect(v.awaitingHost.size).toBe(0);
+		// Then it ends badly: an ordinary row again.
+		v = applyHostRemovals(v, [], { workspaceId: "a", ok: false }).view;
+		expect(isRemoving(v, "a")).toBe(false);
+	});
+
+	it("is recognised from the Host's error text", () => {
+		expect(
+			isConnectionLost(
+				"the connection to the Host was lost; the action may have happened, so check before retrying",
+			),
+		).toBe(true);
+		expect(isConnectionLost("not connected to build-box")).toBe(true);
+		expect(isConnectionLost("the worktree 'wt' is locked")).toBe(false);
 	});
 });

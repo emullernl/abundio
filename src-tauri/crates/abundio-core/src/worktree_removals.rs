@@ -160,6 +160,9 @@ pub fn run(
         worktree_path: worktree_path.to_string(),
     })?;
     send_changed(host, &profile_id, None);
+    // A panic below must not leave it in the set for good (the row greyed,
+    // Try again refused, Quit waiting forever).
+    let guard = EndOnDrop { host, workspace_id, profile_id: &profile_id, armed: true };
 
     let result = match crate::git_libgit2::remove_worktree(primary_cwd, worktree_path) {
         // Try again after a removal that deleted the folder and git's record
@@ -172,12 +175,37 @@ pub fn run(
         log::warn!("[worktree] removing {worktree_path} failed: {e}");
     }
 
-    host.removals.end(&RemovalEnd {
-        workspace_id: workspace_id.to_string(),
-        error: result.as_ref().err().map(|e| e.to_string()),
-    });
-    send_changed(host, &profile_id, Some(Ended { workspace_id, ok: result.is_ok() }));
+    guard.disarm();
+    end_removal(host, workspace_id, &profile_id, result.as_ref().err().map(|e| e.to_string()));
     result
+}
+
+fn end_removal(host: &Host, workspace_id: &str, profile_id: &str, error: Option<String>) {
+    let ok = error.is_none();
+    host.removals.end(&RemovalEnd { workspace_id: workspace_id.to_string(), error });
+    send_changed(host, profile_id, Some(Ended { workspace_id, ok }));
+}
+
+/// Ends a removal that unwound before it could end itself.
+struct EndOnDrop<'a, 'h> {
+    host: &'a Host<'h>,
+    workspace_id: &'a str,
+    profile_id: &'a str,
+    armed: bool,
+}
+
+impl EndOnDrop<'_, '_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EndOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            end_removal(self.host, self.workspace_id, self.profile_id, Some("the removal stopped unexpectedly".into()));
+        }
+    }
 }
 
 /// The folder is gone: delete the Workspace record, tell every Window, then

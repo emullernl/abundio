@@ -8,6 +8,7 @@ import { create } from "zustand";
 import type { WorktreeRemoval } from "../lib/types";
 import {
 	applyHostRemovals,
+	awaitHost,
 	EMPTY_REMOVALS,
 	endPending,
 	isRemoving,
@@ -28,6 +29,7 @@ interface WorktreeRemovalState {
 	) => WorktreeRemoval[];
 	startPending: (workspaceId: string) => void;
 	endPending: (workspaceId: string, ok: boolean) => void;
+	awaitHost: (workspaceId: string) => void;
 	pruneGone: (workspaceIds: ReadonlySet<string>) => void;
 	setFailure: (failure: RemovalFailure | null) => void;
 }
@@ -43,6 +45,7 @@ export const useWorktreeRemovalStore = create<WorktreeRemovalState>(
 		},
 		startPending: (id) => set({ view: startPending(get().view, id) }),
 		endPending: (id, ok) => set({ view: endPending(get().view, id, ok) }),
+		awaitHost: (id) => set({ view: awaitHost(get().view, id) }),
 		pruneGone: (ids) => {
 			const next = pruneGone(get().view, ids);
 			if (next !== get().view) set({ view: next });
