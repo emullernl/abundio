@@ -1,29 +1,34 @@
-# Een Docker-container als SSH-host voor Abundio
+# Use a Docker container as an Abundio SSH Host
 
-Deze handleiding laat de bestaande SSH-integratie van Abundio verbinden met
-een Linux-container op dezelfde computer. Abundio ziet de container als een
-gewone SSH-host; hiervoor is geen Docker-integratie in Abundio nodig.
+This guide connects Abundio's existing SSH Host feature to a Linux container.
+Abundio treats it like any other SSH machine; no Docker integration in Abundio
+is needed.
 
-De voorbeeldbestanden staan in [`docker/ssh-host`](../../docker/ssh-host).
-De container gebruikt `systemd` voor de Abundio-server en heeft een persistent
-volume voor de gebruiker `abundio`. SSH luistert alleen op `127.0.0.1:2222`.
+The example files are in [`docker/ssh-host`](../../docker/ssh-host). The
+container runs `systemd` for the Abundio server and keeps the `abundio` user's
+home in a persistent Docker volume. SSH listens on `127.0.0.1:2222` by default.
 
-> **Beveiliging:** deze voorbeeldcontainer gebruikt `privileged: true` en
-> toegang tot de cgroups om `systemd` te laten draaien. Dat geeft de container
-> ruime rechten op de Docker-host en is geen sterke beveiligingsgrens. Gebruik
-> dit alleen op een computer die je beheert, voer er geen niet-vertrouwde code
-> in uit en stel de SSH-poort niet rechtstreeks bloot aan het internet.
+> **Security:** this example uses `privileged: true` so `systemd` can run
+> inside the container. It uses a private cgroup namespace and does not mount
+> the host's cgroup tree, but privileged mode still grants broad access to the
+> Docker host. This is not a strong security boundary. Only use it on a
+> computer you control, do not run untrusted code in it, and do not expose the
+> SSH port directly to the public internet.
 
-## Benodigd
+## Requirements
 
-- Docker Engine of Docker Desktop met Linux-containers en Docker Compose v2.
-- Een SSH-client (`ssh` en `ssh-keygen`).
-- Een Abundio-versie met **Settings ▸ Hosts**.
+- Docker Engine or Docker Desktop with Linux containers and Docker Compose v2.
+- An SSH client (`ssh` and `ssh-keygen`).
+- An Abundio version with **Settings ▸ Hosts**.
 
-## 1. Maak een aparte SSH-sleutel
+The Compose file uses a private cgroup namespace. On Linux, the Docker host
+must support cgroup v2 and run Docker Compose v2.15 or later, which supports
+`cgroup: private`.
 
-Gebruik voor deze container bij voorkeur een aparte sleutel. Deel alleen het
-`.pub`-bestand met de container; de privésleutel blijft op je computer.
+## 1. Create a dedicated SSH key
+
+Use a separate key for this container. Only the `.pub` file is made available
+to the container; keep the private key on your computer.
 
 macOS / Linux:
 
@@ -37,12 +42,12 @@ PowerShell:
 ssh-keygen -t ed25519 -f "$HOME\.ssh\abundio_docker" -C abundio-docker
 ```
 
-Kies zelf of je de privésleutel met een wachtwoordzin beveiligt.
+Choose whether to protect the private key with a passphrase.
 
-## 2. Bouw en start de container
+## 2. Build and start the container
 
-Voer de opdracht uit vanuit de hoofdmap van de repository waarin deze
-handleiding en `docker/ssh-host/compose.yaml` staan.
+Run these commands from the repository root, where this guide and
+`docker/ssh-host/compose.yaml` are located.
 
 macOS / Linux:
 
@@ -56,27 +61,26 @@ PowerShell:
 Copy-Item docker/ssh-host/.env.example docker/ssh-host/.env
 ```
 
-Pas in `docker/ssh-host/.env` de waarde van `SSH_AUTHORIZED_KEYS` aan naar het
-absolute pad van `abundio_docker.pub`. Gebruik op Windows forward slashes, zoals
-`C:/Users/naam/.ssh/abundio_docker.pub`; zet paden met spaties tussen
-aanhalingstekens. Het `.env`-bestand wordt niet door Git opgenomen.
+Edit `docker/ssh-host/.env` and set `SSH_AUTHORIZED_KEYS` to the absolute path
+of `abundio_docker.pub`. On Windows, use forward slashes, for example
+`C:/Users/name/.ssh/abundio_docker.pub`; quote paths that contain spaces. Git
+ignores this `.env` file.
 
-Start daarna de container:
+Then start the container:
 
 ```sh
-docker compose --env-file docker/ssh-host/.env \
-  -f docker/ssh-host/compose.yaml up -d --build
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml up -d --build
 ```
 
-De configuratie bewaart de Home-directory (waaronder Abundio-data,
-Workspaces en Agent-instellingen) en de SSH-hostsleutel in Docker-volumes.
-`restart: unless-stopped` laat Docker de container na een Docker-daemon- of
-computerherstart weer starten. De `systemd`-user service van Abundio start dan
-de server opnieuw.
+The container keeps the user's home directory (including Abundio data,
+Workspaces, and Agent settings) and its SSH host key in Docker volumes.
+`restart: unless-stopped` tells Docker to start the container again after a
+Docker daemon or computer restart. The `systemd` user service starts the
+Abundio server again inside the container.
 
-## 3. Voeg een SSH-alias toe
+## 3. Add an SSH alias
 
-Voeg dit toe aan `~/.ssh/config` (Windows: `$HOME\.ssh\config`):
+Add this entry to `~/.ssh/config` (on Windows: `$HOME\.ssh\config`):
 
 ```sshconfig
 Host abundio-docker
@@ -87,60 +91,64 @@ Host abundio-docker
     IdentitiesOnly yes
 ```
 
-Controleer de host-fingerprint eerst in de container:
+Check the container's host-key fingerprint:
 
 ```sh
-docker compose --env-file docker/ssh-host/.env \
-  -f docker/ssh-host/compose.yaml exec host \
-  ssh-keygen -lf /var/lib/ssh/ssh_host_ed25519_key.pub
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml exec host ssh-keygen -lf /var/lib/ssh/ssh_host_ed25519_key.pub
 ```
 
-Test daarna de verbinding:
+Test the SSH connection:
 
 ```sh
 ssh abundio-docker
 ```
 
-Vergelijk bij de eerste verbinding de getoonde fingerprint met die uit de
-vorige opdracht voordat je de host key vertrouwt. Abundio gebruikt dezelfde
-SSH-alias en toont zo nodig zelf ook een bevestiging voor een nieuwe host key.
+When connecting for the first time, compare the fingerprint shown by SSH with
+the one from the previous command before trusting the host key. Abundio uses
+the same SSH alias and may also ask you to confirm a new host key.
 
-## 4. Koppel de Host in Abundio
+## 4. Connect from Abundio
 
-1. Open **Settings ▸ Hosts** en kies **Add a Host**.
-2. Selecteer **SSH machine** en vul `abundio-docker` in als bestemming.
-3. Klik **Add and check**. Doorloop daarna de checklist en gebruik **Install**
-   en **Start** om de Abundio-server op de container in te stellen.
-4. Open **File ▸ Open Remote Profile…** om een Profile op deze Host te openen
-   of aan te maken.
+1. Open **Settings ▸ Hosts** and select **Add a Host**.
+2. Select **SSH machine** and enter `abundio-docker` as the destination.
+3. Click **Add and check**. Follow the checklist and use **Install** and
+   **Start** to set up the Abundio server in the container.
+4. Open **File ▸ Open Remote Profile…** to open or create a Profile on this
+   Host.
 
-Installeer gewenste Agent-CLI's als gebruiker `abundio` en meld je daarbij aan
-via een terminal op de Host. De container bevat Node.js en Git, maar geen
-Agent-CLI's of projectmappen. Workspaces en Agent-sessies leven in het
-persistente Home-volume van de container, niet op de lokale schijf van je
-computer.
+Install any desired Agent CLIs as the `abundio` user and sign in to them from a
+terminal on the Host. The image includes Node.js and Git, but no Agent CLIs or
+project folders. The `abundio` user's npm prefix is configured as
+`~/.local`, and `~/.local/bin` is added to login-shell `PATH`, so
+`npm install -g` does not need root access. Workspaces and Agent sessions stay
+in the container's persistent home volume, not on your computer's local disk.
 
-## Beheren en gegevens bewaren
+## Manage the container and its data
 
-Start een eerder gestopte container opnieuw met:
-
-```sh
-docker compose --env-file docker/ssh-host/.env \
-  -f docker/ssh-host/compose.yaml up -d
-```
-
-Stop en verwijder alleen de container met:
+Start a previously stopped container:
 
 ```sh
-docker compose --env-file docker/ssh-host/.env \
-  -f docker/ssh-host/compose.yaml down
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml up -d
 ```
 
-De volumes blijven dan behouden. **Gebruik `down -v` niet**, tenzij je ook de
-Profiles, Workspaces, Agent-instellingen en SSH-hostsleutel wilt verwijderen.
-Als je de host key-volume verwijdert, verandert de fingerprint en vraagt SSH
-opnieuw om bevestiging.
+Stop and remove only the container:
 
-De poort is standaard alleen lokaal bereikbaar. Voor toegang vanaf een andere
-computer gebruik je een beveiligde VPN of SSH-tunnel; bind de poort niet
-zonder aanvullende toegangsbeveiliging aan een publiek netwerkadres.
+```sh
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml down
+```
+
+The volumes are kept. Do **not** use `down -v` unless you also want to delete
+Profiles, Workspaces, Agent settings, and the SSH host key.
+
+If you change or replace `abundio_docker.pub`, recreate the container so its
+entrypoint can copy the new key into SSH's authorized-keys file and refresh the
+read-only file mount:
+
+```sh
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml up -d --force-recreate
+```
+
+The port is only reachable from the Docker host by default. To connect from
+another computer, use a VPN or SSH tunnel and restrict access with a firewall;
+do not bind the port to a public network interface without additional
+protection.

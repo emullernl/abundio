@@ -7,7 +7,7 @@ services:
     container_name: abundio-ssh-host
     hostname: abundio-host
     privileged: true
-    cgroup: host
+    cgroup: private
     restart: unless-stopped
     stop_grace_period: 30s
     ports:
@@ -15,7 +15,6 @@ services:
     volumes:
       - abundio-home:/home/abundio
       - abundio-ssh-host-keys:/var/lib/ssh
-      - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - type: bind
         source: ${SSH_AUTHORIZED_KEYS:?Set SSH_AUTHORIZED_KEYS to a public-key file}
         target: /mnt/authorized_keys.pub

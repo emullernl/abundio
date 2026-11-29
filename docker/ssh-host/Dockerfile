@@ -25,6 +25,9 @@ RUN apt-get update \
 		/etc/systemd/system/ssh.service.d \
 		/var/lib/ssh \
 		/var/lib/systemd/linger \
+	&& install -d -o abundio -g abundio -m 0755 /home/abundio/.local/bin \
+	&& printf '%s\n' 'prefix=/home/abundio/.local' > /home/abundio/.npmrc \
+	&& chown abundio:abundio /home/abundio/.npmrc \
 	&& touch /var/lib/systemd/linger/abundio \
 	&& rm -f /etc/ssh/ssh_host_* \
 	&& printf '%s\n' \
@@ -49,10 +52,12 @@ RUN apt-get update \
 
 COPY ensure-host-key.sh /usr/local/sbin/ensure-host-key
 COPY container-entrypoint.sh /usr/local/sbin/container-entrypoint
+COPY abundio-profile.sh /etc/profile.d/abundio-local-bin.sh
 
 RUN chmod 0755 \
 	/usr/local/sbin/ensure-host-key \
-	/usr/local/sbin/container-entrypoint
+	/usr/local/sbin/container-entrypoint \
+	/etc/profile.d/abundio-local-bin.sh
 
 ENTRYPOINT ["/usr/local/sbin/container-entrypoint"]
 CMD ["/sbin/init"]
