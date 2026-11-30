@@ -50,6 +50,10 @@ RUN apt-get update \
 		> /etc/systemd/system/ssh.service.d/host-key.conf \
 	&& systemctl enable ssh
 
+# Install the official CLI system-wide so the SSH user's login shell can find it.
+RUN npm_config_ignore_scripts=false npm install --global @github/copilot \
+	&& copilot --version
+
 COPY ensure-host-key.sh /usr/local/sbin/ensure-host-key
 COPY container-entrypoint.sh /usr/local/sbin/container-entrypoint
 COPY abundio-profile.sh /etc/profile.d/abundio-local-bin.sh

@@ -10,6 +10,8 @@ services:
     cgroup: private
     restart: unless-stopped
     stop_grace_period: 30s
+    environment:
+      COPILOT_GITHUB_TOKEN: "${COPILOT_GITHUB_TOKEN:-}"
     ports:
       - "127.0.0.1:2222:22"
     volumes:

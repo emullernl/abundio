@@ -66,6 +66,21 @@ of `abundio_docker.pub`. On Windows, use forward slashes, for example
 `C:/Users/name/.ssh/abundio_docker.pub`; quote paths that contain spaces. Git
 ignores this `.env` file.
 
+To authenticate Copilot CLI with a token instead of `/login`, set
+`COPILOT_GITHUB_TOKEN` in the same `.env` file. Use a fine-grained personal
+access token owned by your personal GitHub account with the **Copilot
+Requests** account permission. Leave it blank to sign in interactively.
+Never commit the populated `.env` file or share the token. Docker administrators
+can inspect container configuration, so use a dedicated token and revoke it
+when no longer needed.
+
+The token is read when the container is created. After changing it, recreate
+the container for the new value to take effect:
+
+```sh
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml up -d --force-recreate
+```
+
 Then start the container:
 
 ```sh
@@ -116,12 +131,24 @@ the same SSH alias and may also ask you to confirm a new host key.
 4. Open **File ▸ Open Remote Profile…** to open or create a Profile on this
    Host.
 
-Install any desired Agent CLIs as the `abundio` user and sign in to them from a
-terminal on the Host. The image includes Node.js and Git, but no Agent CLIs or
-project folders. The `abundio` user's npm prefix is configured as
-`~/.local`, and `~/.local/bin` is added to login-shell `PATH`, so
-`npm install -g` does not need root access. Workspaces and Agent sessions stay
-in the container's persistent home volume, not on your computer's local disk.
+The image includes GitHub Copilot CLI (`copilot`), Node.js, and Git; other
+Agent CLIs and project folders are not included. If
+`COPILOT_GITHUB_TOKEN` is configured, login shells export it for Copilot CLI.
+Otherwise, open a terminal on the Host, run `copilot`, enter `/login`, and
+follow the instructions. Complete any browser sign-in on your desktop if
+prompted.
+
+After rebuilding the image, recreate the container so it uses the new image:
+
+```sh
+docker compose --env-file docker/ssh-host/.env -f docker/ssh-host/compose.yaml up -d --build --force-recreate
+```
+
+In Abundio, open **Settings ▸ Hosts** and click **Check** for this Host. It
+should detect the `copilot` command; enable GitHub Copilot CLI in the Host's
+Agent settings if it is not already enabled. Workspaces and Agent sessions
+stay in the container's persistent home volume, not on your computer's local
+disk.
 
 ## Manage the container and its data
 
