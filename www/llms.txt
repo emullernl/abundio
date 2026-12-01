@@ -30,3 +30,4 @@
 - [Abundio website](https://emullernl.github.io/abundio/)
 - [GitHub repository](https://github.com/emullernl/abundio)
 - [Download (GitHub Releases)](https://github.com/emullernl/abundio/releases)
+- [Privacy](https://emullernl.github.io/abundio/privacy/)
