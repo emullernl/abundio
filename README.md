@@ -410,7 +410,7 @@ Abundio does not collect your data. It has no analytics, no crash reporting and 
 **What goes over the network.** Abundio contacts only GitHub on its own:
 
 - **Update check.** Every 6 hours, Abundio asks GitHub whether a newer version exists. You can turn this off in **Settings ▸ Updates** ("Automatically check for updates").
-- **Release notes.** After an update, Abundio reads the notes for the new version from GitHub's API.
+- **Release notes.** After an update, and when you open the release notes in **Settings ▸ Updates**, Abundio reads them from GitHub's API.
 
 Like any web request, these show GitHub your IP address and the app's version (in the `User-Agent` header, for example `Abundio/4.2.2`). GitHub's own [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) covers what GitHub does with that.
 
