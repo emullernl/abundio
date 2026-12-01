@@ -401,6 +401,30 @@ After this, every tagged release is signed automatically, and publishing the dra
 
 > **Note:** `bundle.createUpdaterArtifacts` is enabled, so a local `pnpm tauri build` will fail to sign unless the signing variables are set in your environment — for local builds, `export TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/abundio_updater.key` (plus `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) is the easiest. Bundle signing is normally a CI-only concern.
 
+## Privacy
+
+Abundio does not collect your data. It has no analytics, no crash reporting and no tracking, and it has no account to sign in to.
+
+**What stays on your computer.** Your Workspaces, layouts, notes, terminal history, settings and the activity numbers shown in the Statistics screen are kept in a local database on your machine. Environment variable values are encrypted, and the key is kept in your system's password store (the Keychain on macOS). None of this is sent anywhere.
+
+**What goes over the network.** Abundio contacts only GitHub on its own:
+
+- **Update check.** Every 6 hours, Abundio asks GitHub whether a newer version exists. You can turn this off in **Settings ▸ Updates** ("Automatically check for updates").
+- **Release notes.** After an update, and when you open the release notes in **Settings ▸ Updates**, Abundio reads them from GitHub's API.
+
+Like any web request, these show GitHub your IP address and the app's version (in the `User-Agent` header, for example `Abundio/4.2.2`). GitHub's own [privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) covers what GitHub does with that.
+
+**What happens only when you ask for it.** The pull request panel and GitHub issues use your own `gh` command-line tool and its login. Git fetch and pull talk to the remotes of your own repositories. Abundio sends nothing extra along with these.
+
+**Remote Hosts (the app and `abundio-server`).** When you add a Remote Host, the Abundio app talks to the `abundio-server` program on that machine. All of it goes through your own `ssh` command, so it is encrypted and uses your SSH keys and `~/.ssh/config`. Abundio opens no network port of its own for this and has no relay or cloud service in between: the traffic goes straight from your computer to your machine.
+
+- **Installing the server.** The server comes inside the app. Abundio copies it to the Host over `ssh`; neither the app nor the Host downloads it from the internet.
+- **Passwords.** If `ssh` asks for a password or a key's passphrase, Abundio shows you the prompt and passes your answer to `ssh`. It does not save it.
+- **What the server keeps.** Your Workspaces, layouts, terminal history and so on for that Host live on the Host, in `~/.abundio-server/data`. Its environment variable key is a file there that only your user can read.
+- **On the Host itself.** The server listens only on a socket file that only your user can open, plus a port on `127.0.0.1` (reachable from that machine only) for agent hooks. It does not contact any outside service.
+
+**Coding agents are separate programs.** Claude Code, Codex, Gemini CLI and the other agents you run inside Abundio are made by other companies. They send your prompts and code to their own services under their own privacy policies. Abundio does not see or change what they send.
+
 ## License
 
 Abundio is dual-licensed under either of:
