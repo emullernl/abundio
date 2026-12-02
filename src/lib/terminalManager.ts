@@ -10,6 +10,7 @@ import { isNotConnectedError } from "../stores/hostLinkStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import {
 	hasActiveSubagent,
+	noteCancelCheckOutput,
 	peekPreErrorState,
 	touchLastOutput,
 	usePtyActivityStore,
@@ -29,7 +30,7 @@ import {
 	noteSessionEnd,
 } from "./agentModeEvents";
 import { agentSessionIdFrom } from "./agentSessionId";
-import { escPressesToCancelAgent, matchTitleToAgent } from "./agents";
+import { matchTitleToAgent } from "./agents";
 import {
 	NO_TITLE_TRACK,
 	TITLE_TURN_END_GRACE_MS,
@@ -74,6 +75,7 @@ import { resyncSnapshot } from "./ptyResync";
 import { ShellIntegrationParser } from "./shellIntegration";
 import { shiftEnterSequence } from "./shiftEnter";
 import { registerSnapshot, unregisterSnapshot } from "./snapshotRegistry";
+import { isCancelKey } from "./statusReducer";
 import { isRustStatusAuthority } from "./statusSync";
 import { installFileLinkProvider } from "./terminalFileLinks";
 import {
@@ -713,20 +715,6 @@ const backgroundTrackers = new Map<
 	{ unlistenOutput: () => void; unlistenStatus: () => void }
 >();
 
-/** Window in which two ESC presses count as a double-ESC cancel for agents
- *  that don't interrupt on a single press (copilot, codex, opencode, kimi, grok, custom agents).
- *  Sized to mirror the rhythm of a deliberate ESC-ESC tap — long enough not
- *  to demand a sprint, short enough that it can't be triggered by accident
- *  during a normal editing session. */
-const ESC_DOUBLE_PRESS_WINDOW_MS = 750;
-
-/** Per-PTY timestamp of the most recent ESC press while the agent was active.
- *  Stored outside Zustand because it's purely transient input-rhythm state;
- *  the dot doesn't need to re-render when this changes. Cleared on cancel,
- *  on any non-ESC input (so "ESC, x, ESC" doesn't accidentally fire), and
- *  on PTY removal. */
-const escPressTimestamps = new Map<string, number>();
-
 let ACTIVITY_BYTE_THRESHOLD = 1024;
 
 export function getActivityByteThreshold(): number {
@@ -777,6 +765,7 @@ async function startBackgroundTracking(ptyId: string) {
 				const entry = usePtyActivityStore.getState().activities[ptyId];
 				if (entry?.detectionMode !== "agent") return;
 				const now = Date.now();
+				noteCancelCheckOutput(ptyId, now);
 				if (
 					bgLastOutputChunkAt &&
 					now - bgLastOutputChunkAt > INACTIVITY_RESET_MS
@@ -1051,8 +1040,8 @@ function computeWebglBudget(): Set<string> {
 /**
  * What a deliberate keystroke into a pane does besides reaching its PTY:
  * the input clock (it gates the output heuristic), the Attention flag, and
- * the status moves a key makes (an answer to a Waiting Agent, ESC cancelling
- * a turn, any key acknowledging an Error). The terminal's own input and an
+ * the status moves a key makes (an answer to a Waiting Agent, a Cancel key
+ * starting a Cancel check, any key acknowledging an Error). The terminal's own input and an
  * Agent control prompt Rust typed (`noteControlInput`) both come here.
  */
 function noteInput(
@@ -1072,7 +1061,7 @@ function noteInput(
 	// working (ADR-0026). Acknowledge it up front and re-read, so the
 	// branches below see what the pane was actually doing and the keystroke
 	// means what it would have meant without the failure — answering a
-	// permission prompt still answers it, ESC still cancels the turn.
+	// permission prompt still answers it, a Cancel key still starts a check.
 	// Without this the pane is in `error`, every branch below is skipped, and
 	// the fallthrough drops it to Idle for the rest of the turn.
 	if (entry?.state === "error" && peekPreErrorState(ptyId) !== null) {
@@ -1085,10 +1074,10 @@ function noteInput(
 		// sequences already returned above, so anything reaching here is
 		// real input. Agent-mode panes only — terminal-mode panes keep the
 		// normal behaviour.
-		if (data === "\x1b") {
-			// Bare ESC dismisses the prompt without a choice — the agent
-			// goes back to idle, not busy.
-			actStore.clearWaiting(ptyId);
+		if (isCancelKey(data)) {
+			// A **Cancel key** may dismiss the prompt and stop the Agent, or
+			// the Agent may carry on: a Cancel check decides (ADR-0069).
+			actStore.cancelKey(ptyId);
 		} else if (data === "\r" || data === "\n" || /^[0-9]$/.test(data)) {
 			// Enter or a 0-9 choice answers the prompt — the agent resumes
 			// working, so show it as busy right away. Any other key (typing
@@ -1096,29 +1085,12 @@ function noteInput(
 			actStore.applyHookEvent(ptyId, "active");
 		}
 	} else if (entry?.state === "active" && entry.detectionMode === "agent") {
-		// ESC is the user's cancel keystroke for an in-flight agent task.
-		// Claude/Gemini/Qwen interrupt on a single press; the others
-		// (Copilot, Codex, OpenCode, custom agents) require a deliberate double-ESC
-		// within ESC_DOUBLE_PRESS_WINDOW_MS. Any other key resets the
-		// double-ESC tracker so "ESC, x, ESC" can't fire it by accident.
-		// Multi-byte ESC-prefixed sequences (arrows, focus reports) are
-		// longer than one byte and naturally bypass this branch.
-		if (data === "\x1b") {
-			const agentId = actStore.detectedAgentIds[ptyId];
-			const required = escPressesToCancelAgent(agentId);
-			const now = Date.now();
-			const lastEsc = escPressTimestamps.get(ptyId);
-			const isFollowUp =
-				lastEsc !== undefined && now - lastEsc <= ESC_DOUBLE_PRESS_WINDOW_MS;
-			if (required === 1 || isFollowUp) {
-				actStore.clearActive(ptyId);
-				escPressTimestamps.delete(ptyId);
-			} else {
-				escPressTimestamps.set(ptyId, now);
-			}
-		} else {
-			escPressTimestamps.delete(ptyId);
-		}
+		// A **Cancel key** (bare ESC or Ctrl+C) may cancel the Turn or only
+		// close a menu, so it changes nothing yet: it starts a Cancel check,
+		// which Rust runs from the PTY's input where it is the authority
+		// (ADR-0069). Multi-byte ESC-prefixed sequences (arrows, focus
+		// reports) are never a Cancel key.
+		if (isCancelKey(data)) actStore.cancelKey(ptyId);
 	} else {
 		actStore.clearError(ptyId);
 		actStore.markIdle(ptyId);
@@ -1921,6 +1893,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				// here then only feed the debug activity meter.
 				if (isAgentMode) {
 					const now = Date.now();
+					if (!statusFromRust) noteCancelCheckOutput(currentPtyId, now);
 					if (entry?.hookDriven) {
 						// Hook-driven PTYs trust hook events for state transitions.
 						// Just keep lastOutput fresh so the idle-scanner backstop
@@ -2274,7 +2247,6 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		onDataSub.dispose();
 		onTitleSub.dispose();
 		resetTitleStatus(managed);
-		escPressTimestamps.delete(currentPtyId);
 		managed.writes.flush();
 	};
 

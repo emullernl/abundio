@@ -5,6 +5,7 @@ import {
 	IDLE_THRESHOLD_MS,
 	INPUT_GATE_MS,
 	initialStatusState,
+	isCancelKey,
 	type StatusEvent,
 	type StatusMode,
 	type StatusState,
@@ -67,7 +68,8 @@ describe("statusReducer — hook transitions (applyHookEvent parity)", () => {
 	it("Idle (Kimi's Interrupt) cancels a Working agent and drops its Subagents", () => {
 		// The authoritative user-cancel: straight to Idle — never a Ready flash
 		// (the user just acted, nothing is unacknowledged) — and delegated work
-		// is dropped exactly like the ESC cancel path (ADR-0022).
+		// is dropped, as a settled Cancel check does (ADR-0022). Hooks win over
+		// a running Cancel check.
 		const s = statusReducer(
 			mk(
 				{
@@ -75,7 +77,7 @@ describe("statusReducer — hook transitions (applyHookEvent parity)", () => {
 					hookDriven: true,
 					activeSubagents: [{ id: "sub-1", startedAt: 50 }],
 					stopHeldForSubagents: true,
-					lastEscAt: 90,
+					cancelCheckSince: 90,
 				},
 				"agent",
 			),
@@ -85,7 +87,7 @@ describe("statusReducer — hook transitions (applyHookEvent parity)", () => {
 		expect(s.hookDriven).toBe(true);
 		expect(s.activeSubagents).toEqual([]);
 		expect(s.stopHeldForSubagents).toBe(false);
-		expect(s.lastEscAt).toBeNull();
+		expect(s.cancelCheckSince).toBeNull();
 	});
 
 	it("Resume lifts a Waiting agent to Working (Grok's PreToolUse)", () => {
@@ -382,7 +384,6 @@ describe("statusReducer — keystrokes answering a Waiting agent", () => {
 		const s = statusReducer(mk({ state: "waiting" }, "agent"), {
 			kind: "keystroke",
 			key: "answer",
-			escRequired: 1,
 			now: 5000,
 		});
 		expect(s.state).toBe("working");
@@ -390,82 +391,207 @@ describe("statusReducer — keystrokes answering a Waiting agent", () => {
 		expect(s.workingSince).toBe(5000);
 	});
 
-	it("bare ESC dismisses → Idle", () => {
+	it("a Cancel key leaves it Waiting and starts a Cancel check", () => {
 		const s = statusReducer(mk({ state: "waiting" }, "agent"), {
 			kind: "keystroke",
-			key: "esc",
-			escRequired: 1,
+			key: "cancel",
 			now: 5000,
 		});
-		expect(s.state).toBe("idle");
+		expect(s.state).toBe("waiting");
+		expect(s.cancelCheckSince).toBe(5000);
 	});
 
 	it("any other key leaves it Waiting", () => {
 		const s = statusReducer(mk({ state: "waiting" }, "agent"), {
 			kind: "keystroke",
 			key: "other",
-			escRequired: 1,
 			now: 5000,
 		});
 		expect(s.state).toBe("waiting");
 	});
 });
 
-describe("statusReducer — ESC cancel of a Working agent", () => {
-	it("single-press agents (escRequired 1) cancel immediately", () => {
-		const s = statusReducer(mk({ state: "working" }, "agent"), {
-			kind: "keystroke",
-			key: "esc",
-			escRequired: 1,
-			now: 1000,
-		});
-		expect(s.state).toBe("idle");
+describe("statusReducer — Cancel check (ADR-0069)", () => {
+	const cancel = (now: number): StatusEvent => ({
+		kind: "keystroke",
+		key: "cancel",
+		now,
+	});
+	const out = (now: number): StatusEvent => ({
+		kind: "output",
+		bytes: 40,
+		now,
+	});
+	const tick = (now: number): StatusEvent => ({ kind: "tick", now });
+	const working = (extra: Partial<StatusState> = {}) =>
+		mk(
+			{
+				state: "working",
+				hookDriven: true,
+				workingSince: 0,
+				lastActivityAt: 0,
+				...extra,
+			},
+			"agent",
+		);
+
+	it("a Cancel key keeps a Working agent Working and starts the check", () => {
+		const s = statusReducer(working(), cancel(1000));
+		expect(s.state).toBe("working");
+		expect(s.cancelCheckSince).toBe(1000);
 	});
 
-	it("double-press agents: first ESC arms, second within window cancels", () => {
-		const armed = statusReducer(mk({ state: "working" }, "agent"), {
-			kind: "keystroke",
-			key: "esc",
-			escRequired: 2,
-			now: 1000,
-		});
-		expect(armed.state).toBe("working");
-		expect(armed.lastEscAt).toBe(1000);
-		const cancelled = statusReducer(armed, {
-			kind: "keystroke",
-			key: "esc",
-			escRequired: 2,
+	it("3 s of quiet settles to Idle and drops the Subagents", () => {
+		const armed = statusReducer(
+			working({
+				activeSubagents: [{ id: "a", startedAt: 0 }],
+				stopHeldForSubagents: true,
+			}),
+			cancel(1000),
+		);
+		expect(statusReducer(armed, tick(3999)).state).toBe("working");
+		const settled = statusReducer(armed, tick(4000));
+		expect(settled.state).toBe("idle");
+		expect(settled.cancelCheckSince).toBeNull();
+		expect(settled.activeSubagents).toEqual([]);
+		expect(settled.stopHeldForSubagents).toBe(false);
+	});
+
+	it("output soon after the key (a closing popup) only pushes the quiet window back", () => {
+		const s = run(working(), cancel(1000), out(1200), out(2500));
+		expect(s.cancelCheckSince).toBe(1000);
+		expect(statusReducer(s, tick(5400)).state).toBe("working");
+		expect(statusReducer(s, tick(5500)).state).toBe("idle");
+	});
+
+	it("output 3 s or more after the key means the Agent carried on", () => {
+		const s = run(working(), cancel(1000), out(1500), out(4000));
+		expect(s.state).toBe("working");
+		expect(s.cancelCheckSince).toBeNull();
+		// Back on the ordinary rules: only the 30 s hook backstop ends it.
+		expect(statusReducer(s, tick(9000)).state).toBe("working");
+	});
+
+	it("Ctrl+C and ESC are the same Cancel key", () => {
+		expect(isCancelKey("\x1b")).toBe(true);
+		expect(isCancelKey("\x03")).toBe(true);
+		expect(isCancelKey("\x1b[A")).toBe(false);
+		expect(isCancelKey("\x1b[I")).toBe(false);
+		expect(isCancelKey("q")).toBe(false);
+	});
+
+	it("a second Cancel key restarts the check", () => {
+		const s = run(working(), cancel(1000), cancel(2500));
+		expect(s.cancelCheckSince).toBe(2500);
+		expect(statusReducer(s, tick(5000)).state).toBe("working");
+		expect(statusReducer(s, tick(5500)).state).toBe("idle");
+	});
+
+	it("a turn-finished hook during the check still shows Ready", () => {
+		const s = run(working(), cancel(1000), {
+			kind: "hook",
+			transition: "ready",
 			now: 1500,
 		});
-		expect(cancelled.state).toBe("idle");
+		expect(s.state).toBe("ready");
+		expect(s.cancelCheckSince).toBeNull();
 	});
 
-	it("double-press: second ESC after the window re-arms instead of cancelling", () => {
-		const armed = statusReducer(
-			mk({ state: "working", lastEscAt: 1000 }, "agent"),
-			{
-				kind: "keystroke",
-				key: "esc",
-				escRequired: 2,
-				now: 2000,
-			},
+	it("a question hook during the check shows Waiting and ends it", () => {
+		const s = run(working(), cancel(1000), {
+			kind: "hook",
+			transition: "waiting",
+			now: 1500,
+		});
+		expect(s.state).toBe("waiting");
+		expect(s.cancelCheckSince).toBeNull();
+		expect(statusReducer(s, tick(9000)).state).toBe("waiting");
+	});
+
+	it("a failure hook during the check shows Error", () => {
+		const s = run(working(), cancel(1000), {
+			kind: "hook",
+			transition: "error",
+			now: 1500,
+		});
+		expect(s.state).toBe("error");
+		expect(s.cancelCheckSince).toBeNull();
+	});
+
+	it("a cancel hook (Kimi, Grok, OpenCode) is still Idle at once", () => {
+		const s = run(working(), cancel(1000), {
+			kind: "hook",
+			transition: "idle",
+			now: 1100,
+		});
+		expect(s.state).toBe("idle");
+		expect(s.cancelCheckSince).toBeNull();
+	});
+
+	it("Waiting: quiet settles to Idle", () => {
+		const s = run(
+			mk({ state: "waiting", hookDriven: true }, "agent"),
+			cancel(1000),
+			out(1100),
 		);
-		expect(armed.state).toBe("working");
-		expect(armed.lastEscAt).toBe(2000);
+		expect(s.state).toBe("waiting");
+		expect(statusReducer(s, tick(4100)).state).toBe("idle");
 	});
 
-	it("any non-ESC key resets the double-press tracker", () => {
-		const s = statusReducer(
-			mk({ state: "working", lastEscAt: 1000 }, "agent"),
-			{
-				kind: "keystroke",
-				key: "other",
-				escRequired: 2,
-				now: 1200,
-			},
+	it("Waiting: output 3 s+ after the key lifts it to Working", () => {
+		const s = run(
+			mk({ state: "waiting", hookDriven: true }, "agent"),
+			cancel(1000),
+			out(4200),
 		);
 		expect(s.state).toBe("working");
-		expect(s.lastEscAt).toBeNull();
+		expect(s.workingSince).toBe(4200);
+		expect(s.cancelCheckSince).toBeNull();
+	});
+
+	it("Waiting without a check: output never lifts it (ADR-0015)", () => {
+		const s = run(
+			mk({ state: "waiting", hookDriven: true }, "agent"),
+			out(4200),
+			out(9000),
+		);
+		expect(s.state).toBe("waiting");
+	});
+
+	it("a busy title holds the check off", () => {
+		const s = run(working({ titleHeld: true }), cancel(1000));
+		expect(statusReducer(s, tick(60_000)).state).toBe("working");
+	});
+
+	it("an Agent with no hooks settles to Idle, not Ready", () => {
+		const s = run(
+			mk({ state: "working", workingSince: 0, lastActivityAt: 0 }, "agent"),
+			cancel(1000),
+		);
+		expect(statusReducer(s, tick(4000)).state).toBe("idle");
+	});
+
+	it("a Cancel key on an Idle or Ready Agent starts no check", () => {
+		const idle = statusReducer(mk({}, "agent"), cancel(1000));
+		expect(idle.cancelCheckSince).toBeNull();
+		const ready = statusReducer(mk({ state: "ready" }, "agent"), cancel(1000));
+		expect(ready.state).toBe("idle");
+		expect(ready.cancelCheckSince).toBeNull();
+	});
+
+	it("a shell pane never starts a check", () => {
+		const s = statusReducer(mk({ state: "working" }, "shell"), cancel(1000));
+		expect(s.cancelCheckSince).toBeNull();
+	});
+
+	it("leaving agent mode or the PTY exiting ends the check", () => {
+		const armed = statusReducer(working(), cancel(1000));
+		expect(
+			statusReducer(armed, { kind: "agentExited" }).cancelCheckSince,
+		).toBeNull();
+		expect(
+			statusReducer(armed, { kind: "ptyExited", code: 0 }).cancelCheckSince,
+		).toBeNull();
 	});
 });
 
@@ -475,7 +601,6 @@ describe("statusReducer — keystroke acknowledgement (else branch)", () => {
 			statusReducer(mk({ state: "error" }, "agent"), {
 				kind: "keystroke",
 				key: "other",
-				escRequired: 1,
 				now: 1,
 			}).state,
 		).toBe("idle");
@@ -483,7 +608,6 @@ describe("statusReducer — keystroke acknowledgement (else branch)", () => {
 			statusReducer(mk({ state: "ready" }, "agent"), {
 				kind: "keystroke",
 				key: "other",
-				escRequired: 1,
 				now: 1,
 			}).state,
 		).toBe("idle");
@@ -493,7 +617,6 @@ describe("statusReducer — keystroke acknowledgement (else branch)", () => {
 		const s = statusReducer(mk({ bytesSinceIdle: 999, lastInputAt: 0 }), {
 			kind: "keystroke",
 			key: "other",
-			escRequired: 2,
 			now: 7777,
 		});
 		expect(s.lastInputAt).toBe(7777);
@@ -611,7 +734,6 @@ describe("statusReducer — click", () => {
 		const answered = statusReducer(clicked, {
 			kind: "keystroke",
 			key: "answer",
-			escRequired: 1,
 			now: 5000,
 		});
 		expect(answered.state).toBe("working");
@@ -822,12 +944,11 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		expect(exited.activeSubagents).toHaveLength(0);
 		expect(exited.stopHeldForSubagents).toBe(false);
 
-		const escaped = statusReducer(held(), {
-			kind: "keystroke",
-			key: "esc",
-			escRequired: 1,
-			now: 2,
-		});
+		const escaped = run(
+			held(),
+			{ kind: "keystroke", key: "cancel", now: 2 },
+			{ kind: "tick", now: 3002 },
+		);
 		expect(escaped.state).toBe("idle");
 		expect(escaped.activeSubagents).toHaveLength(0);
 		expect(escaped.stopHeldForSubagents).toBe(false);
@@ -998,34 +1119,32 @@ describe("statusReducer — mid-turn failure acknowledgement (ADR-0026)", () => 
 		const answered = run(mk({ state: "waiting" }, "agent"), midTurnFail(1), {
 			kind: "keystroke",
 			key: "answer",
-			escRequired: 1,
 			now: 2,
 		});
 		expect(answered.state).toBe("working");
 
-		// ESC on a restored Waiting still dismisses it.
+		// A Cancel key on a restored Waiting starts a Cancel check.
 		const dismissed = run(mk({ state: "waiting" }, "agent"), midTurnFail(1), {
 			kind: "keystroke",
-			key: "esc",
-			escRequired: 1,
+			key: "cancel",
 			now: 2,
 		});
-		expect(dismissed.state).toBe("idle");
+		expect(dismissed.state).toBe("waiting");
+		expect(dismissed.cancelCheckSince).toBe(2);
 
-		// ESC on a restored Working still cancels the turn.
+		// A Cancel key on a restored Working starts one too.
 		const cancelled = run(mk({ state: "working" }, "agent"), midTurnFail(1), {
 			kind: "keystroke",
-			key: "esc",
-			escRequired: 1,
+			key: "cancel",
 			now: 2,
 		});
-		expect(cancelled.state).toBe("idle");
+		expect(cancelled.state).toBe("working");
+		expect(cancelled.cancelCheckSince).toBe(2);
 
 		// A Turn failure has no memory, so a keystroke still rests at Idle.
 		const turnFailed = run(mk({ state: "working" }, "agent"), turnFail(1), {
 			kind: "keystroke",
 			key: "other",
-			escRequired: 1,
 			now: 2,
 		});
 		expect(turnFailed.state).toBe("idle");

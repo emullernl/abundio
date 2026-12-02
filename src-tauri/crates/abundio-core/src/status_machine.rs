@@ -63,9 +63,15 @@ pub enum Transition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Key {
-    Esc,
+    /// A **Cancel key**: a bare ESC or a Ctrl+C (`is_cancel_key`).
+    Cancel,
     Answer,
     Other,
+}
+
+/// Whether the bytes of one input are a **Cancel key** (`isCancelKey`).
+pub fn is_cancel_key(data: &[u8]) -> bool {
+    data == b"\x1b" || data == b"\x03"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +102,8 @@ pub struct StatusState {
     pub threshold_hit_times: Vec<i64>,
     pub last_input_at: i64,
     pub last_output_chunk_at: Option<i64>,
-    pub last_esc_at: Option<i64>,
+    /// When the running **Cancel check** began (ADR-0069).
+    pub cancel_check_since: Option<i64>,
     pub active_subagents: Vec<Subagent>,
     pub stop_held_for_subagents: bool,
     pub pre_error_state: Option<PreError>,
@@ -120,7 +127,8 @@ pub const IDLE_THRESHOLD_MS: i64 = 2000;
 pub const HOOK_IDLE_BACKSTOP_MS: i64 = 30_000;
 pub const INPUT_GATE_MS: i64 = 2000;
 pub const INACTIVITY_RESET_MS: i64 = 3000;
-pub const ESC_DOUBLE_PRESS_WINDOW_MS: i64 = 750;
+/// A **Cancel check**'s quiet window (ADR-0069).
+pub const CANCEL_QUIET_MS: i64 = 3000;
 pub const SUBAGENT_STALE_MS: i64 = 2 * 60 * 60_000;
 pub const ACTIVITY_HIT_COUNT: usize = 5;
 pub const ACTIVITY_HIT_WINDOW_MS: i64 = 5_000;
@@ -150,7 +158,6 @@ pub enum StatusEvent {
     },
     Keystroke {
         key: Key,
-        esc_required: i64,
         now: i64,
     },
     SubagentStarted {
@@ -203,7 +210,7 @@ impl StatusState {
             threshold_hit_times: Vec::new(),
             last_input_at: 0,
             last_output_chunk_at: None,
-            last_esc_at: None,
+            cancel_check_since: None,
             active_subagents: Vec::new(),
             stop_held_for_subagents: false,
             pre_error_state: None,
@@ -321,7 +328,14 @@ fn clear_active(mut s: StatusState) -> StatusState {
     s
 }
 
-fn apply_hook(mut s: StatusState, transition: Transition, now: i64) -> StatusState {
+/// Hooks win: whatever the Agent says ends a running **Cancel check**.
+fn apply_hook(s: StatusState, transition: Transition, now: i64) -> StatusState {
+    let mut s = apply_hook_inner(s, transition, now);
+    s.cancel_check_since = None;
+    s
+}
+
+fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64) -> StatusState {
     match transition {
         Transition::Attach => {
             s.hook_driven = true;
@@ -379,7 +393,6 @@ fn apply_hook(mut s: StatusState, transition: Transition, now: i64) -> StatusSta
         Transition::Idle => {
             s.state = DotState::Idle;
             s.hook_driven = true;
-            s.last_esc_at = None;
             s.active_subagents = Vec::new();
             s.stop_held_for_subagents = false;
             s.pre_error_state = None;
@@ -437,9 +450,45 @@ fn subagent_stopped(mut s: StatusState, id: &str) -> StatusState {
 
 // ── Compound handlers ──
 
+/// Output during a **Cancel check** (`cancelCheckOutput`).
+fn cancel_check_output(mut s: StatusState, now: i64) -> StatusState {
+    let since = s.cancel_check_since.unwrap_or(now);
+    s.last_activity_at = Some(now);
+    if now - since < CANCEL_QUIET_MS {
+        return s;
+    }
+    s.cancel_check_since = None;
+    if s.state == DotState::Waiting {
+        s.state = DotState::Working;
+        s.working_since = Some(now);
+    }
+    s
+}
+
+/// A settled **Cancel check** (`settleCancelCheck`): `None` while waiting.
+fn settle_cancel_check(s: &StatusState, now: i64) -> Option<StatusState> {
+    let since = s.cancel_check_since?;
+    if s.title_held {
+        return None;
+    }
+    let quiet_since = since.max(s.last_activity_at.unwrap_or(0));
+    if now - quiet_since < CANCEL_QUIET_MS {
+        return None;
+    }
+    let mut s = s.clone();
+    s.state = DotState::Idle;
+    s.cancel_check_since = None;
+    s.active_subagents = Vec::new();
+    s.stop_held_for_subagents = false;
+    Some(s)
+}
+
 fn reduce_output(mut s: StatusState, bytes: i64, now: i64, config: &StatusConfig) -> StatusState {
     if s.mode != Mode::Agent {
         return s;
+    }
+    if s.cancel_check_since.is_some() {
+        s = cancel_check_output(s, now);
     }
     if s.hook_driven {
         s.last_activity_at = Some(now);
@@ -475,7 +524,7 @@ fn reduce_output(mut s: StatusState, bytes: i64, now: i64, config: &StatusConfig
     s
 }
 
-fn reduce_keystroke(s: StatusState, key: Key, esc_required: i64, now: i64) -> StatusState {
+fn reduce_keystroke(s: StatusState, key: Key, now: i64) -> StatusState {
     let acked = if s.state == DotState::Error && s.pre_error_state.is_some() {
         clear_error(s)
     } else {
@@ -485,30 +534,21 @@ fn reduce_keystroke(s: StatusState, key: Key, esc_required: i64, now: i64) -> St
     base.last_input_at = now;
     base.bytes_since_idle = 0;
 
+    let busy_agent = base.mode == Mode::Agent
+        && matches!(base.state, DotState::Working | DotState::Waiting);
+    if key == Key::Cancel && busy_agent {
+        base.cancel_check_since = Some(now);
+        return base;
+    }
+
     if base.state == DotState::Waiting && base.mode == Mode::Agent {
         return match key {
-            Key::Esc => clear_waiting(base),
             Key::Answer => apply_hook(base, Transition::Working, now),
-            Key::Other => base,
+            _ => base,
         };
     }
 
     if base.state == DotState::Working && base.mode == Mode::Agent {
-        if key == Key::Esc {
-            let follow_up = base
-                .last_esc_at
-                .is_some_and(|t| now - t <= ESC_DOUBLE_PRESS_WINDOW_MS);
-            if esc_required == 1 || follow_up {
-                base.state = DotState::Idle;
-                base.last_esc_at = None;
-                base.active_subagents = Vec::new();
-                base.stop_held_for_subagents = false;
-                return base;
-            }
-            base.last_esc_at = Some(now);
-            return base;
-        }
-        base.last_esc_at = None;
         return base;
     }
 
@@ -516,6 +556,9 @@ fn reduce_keystroke(s: StatusState, key: Key, esc_required: i64, now: i64) -> St
 }
 
 fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
+    if let Some(settled) = settle_cancel_check(&s, now) {
+        return settled;
+    }
     if s.state != DotState::Working || s.shell_command_running || s.title_held {
         return s;
     }
@@ -558,6 +601,9 @@ fn reduce_title(mut s: StatusState, status: TitleStatus, now: i64) -> StatusStat
     if s.mode != Mode::Agent {
         return s;
     }
+    if status != TitleStatus::None {
+        s.cancel_check_since = None;
+    }
     match status {
         TitleStatus::None => {
             s.title_held = false;
@@ -591,6 +637,18 @@ fn reduce_title(mut s: StatusState, status: TitleStatus, now: i64) -> StatusStat
 
 /// The status reducer: `statusReducer` in `statusReducer.ts`.
 pub fn reduce(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> StatusState {
+    let mut after = reduce_event(s, e, config);
+    // A Cancel check lives only on a busy Agent.
+    if after.cancel_check_since.is_some()
+        && (after.mode != Mode::Agent
+            || !matches!(after.state, DotState::Working | DotState::Waiting))
+    {
+        after.cancel_check_since = None;
+    }
+    after
+}
+
+fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> StatusState {
     match e {
         StatusEvent::Hook { transition, now, .. } => apply_hook(s, *transition, *now),
         StatusEvent::Title { status, now, .. } => reduce_title(s, *status, *now),
@@ -641,11 +699,7 @@ pub fn reduce(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> StatusS
             }
         }
         StatusEvent::Output { bytes, now } => reduce_output(s, *bytes, *now, config),
-        StatusEvent::Keystroke {
-            key,
-            esc_required,
-            now,
-        } => reduce_keystroke(s, *key, *esc_required, *now),
+        StatusEvent::Keystroke { key, now } => reduce_keystroke(s, *key, *now),
         StatusEvent::SubagentStarted { agent_id, now } => subagent_started(s, agent_id, *now),
         StatusEvent::SubagentStopped { agent_id, .. } => subagent_stopped(s, agent_id),
         StatusEvent::PtyExited { code } => {
@@ -750,13 +804,87 @@ mod tests {
     #[test]
     fn events_read_the_typescript_json_shape() {
         let e: StatusEvent = serde_json::from_str(
-            r#"{"kind":"keystroke","key":"esc","escRequired":2,"now":5}"#,
+            r#"{"kind":"keystroke","key":"cancel","now":5}"#,
         )
         .unwrap();
-        assert_eq!(e, StatusEvent::Keystroke { key: Key::Esc, esc_required: 2, now: 5 });
+        assert_eq!(e, StatusEvent::Keystroke { key: Key::Cancel, now: 5 });
         let e: StatusEvent =
             serde_json::from_str(r#"{"kind":"shellCommandEnded"}"#).unwrap();
         assert_eq!(e, StatusEvent::ShellCommandEnded { exit: None });
+    }
+
+    fn hook(t: Transition, now: i64) -> StatusEvent {
+        StatusEvent::Hook { transition: t, now, starts_turn: None }
+    }
+    fn cancel(now: i64) -> StatusEvent {
+        StatusEvent::Keystroke { key: Key::Cancel, now }
+    }
+    fn tick(now: i64) -> StatusEvent {
+        StatusEvent::Tick { now, rule: None }
+    }
+    fn output(now: i64) -> StatusEvent {
+        StatusEvent::Output { bytes: 40, now }
+    }
+
+    #[test]
+    fn a_cancel_key_starts_a_check_that_settles_to_idle_after_quiet() {
+        let armed = run(
+            Mode::Agent,
+            &[
+                hook(Transition::Working, 0),
+                StatusEvent::SubagentStarted { agent_id: "a".into(), now: 1 },
+                cancel(1000),
+                output(1500),
+            ],
+        );
+        assert_eq!(armed.state, DotState::Working);
+        assert_eq!(armed.cancel_check_since, Some(1000));
+        let c = StatusConfig::default();
+        assert_eq!(reduce(armed.clone(), &tick(4499), &c).state, DotState::Working);
+        let settled = reduce(armed, &tick(4500), &c);
+        assert_eq!(settled.state, DotState::Idle);
+        assert!(settled.active_subagents.is_empty());
+        assert_eq!(settled.cancel_check_since, None);
+    }
+
+    #[test]
+    fn output_three_seconds_after_the_key_means_the_agent_carried_on() {
+        let s = run(Mode::Agent, &[hook(Transition::Working, 0), cancel(1000), output(4000)]);
+        assert_eq!(s.state, DotState::Working);
+        assert_eq!(s.cancel_check_since, None);
+        let w = run(Mode::Agent, &[hook(Transition::Waiting, 0), cancel(1000), output(4200)]);
+        assert_eq!(w.state, DotState::Working);
+        assert_eq!(w.working_since, Some(4200));
+    }
+
+    #[test]
+    fn a_hook_during_the_check_wins() {
+        let s = run(Mode::Agent, &[hook(Transition::Working, 0), cancel(1000), hook(Transition::Ready, 1200)]);
+        assert_eq!(s.state, DotState::Ready);
+        assert_eq!(s.cancel_check_since, None);
+        let s = run(Mode::Agent, &[hook(Transition::Working, 0), cancel(1000), hook(Transition::Waiting, 1200), tick(9000)]);
+        assert_eq!(s.state, DotState::Waiting);
+    }
+
+    #[test]
+    fn a_busy_title_holds_the_check_off() {
+        let s = run(
+            Mode::Agent,
+            &[
+                StatusEvent::Title { status: TitleStatus::Working, now: 0, starts_turn: None },
+                cancel(1000),
+                tick(60_000),
+            ],
+        );
+        assert_eq!(s.state, DotState::Working);
+    }
+
+    #[test]
+    fn cancel_keys_are_a_bare_esc_or_ctrl_c() {
+        assert!(is_cancel_key(b"\x1b"));
+        assert!(is_cancel_key(b"\x03"));
+        assert!(!is_cancel_key(b"\x1b[A"));
+        assert!(!is_cancel_key(b"\x1b[I"));
     }
 
     /// Random event sequences recorded from the TypeScript reducer
