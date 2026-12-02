@@ -4,7 +4,7 @@
 // between the Status-indicator states (Idle / Working / Waiting / Ready / Error).
 // It is pure: no clock (time arrives on the event), no IPC, no DOM, no store — so
 // every documented behaviour (ADR-0009 agent/shell asymmetry, ADR-0015 Waiting
-// guard, ESC cancel, the idle backstop) is a table test. See
+// guard, the Cancel check, the idle backstop) is a table test. See
 // docs/plans/status-machine.md and GLOSSARY.md (Status machine / Status event).
 //
 // This module is wired to nothing in Stage 1 — it is built and tested in
@@ -28,7 +28,7 @@ export type StatusMode = "agent" | "shell";
  *  `command_end` does, as the `agentExited` event.
  *  "idle" is an authoritative user-cancel (Kimi's `Interrupt`): straight to
  *  Idle — not Ready, the user just acted so nothing is unacknowledged — and
- *  the delegated-work set is dropped, mirroring the ESC cancel path.
+ *  the delegated-work set is dropped, as a settled **Cancel check** does.
  *  "resume" proves the agent is not blocked (a tool is executing — Grok's
  *  PreToolUse): it lifts Waiting → Working and is otherwise a strict no-op,
  *  so a per-tool-call event can never reset the working window or drop a
@@ -53,8 +53,16 @@ export type StatusTransition =
 	| "attach";
 
 /** A keystroke pre-classified by the translator (after focus/mouse-report
- *  filtering). `answer` = Enter or a 0-9 choice; `esc` = a bare ESC. */
-export type KeystrokeKey = "esc" | "answer" | "other";
+ *  filtering). `answer` = Enter or a 0-9 choice; `cancel` = a **Cancel key**
+ *  (a bare ESC or Ctrl+C, `cancelKeyOf`). */
+export type KeystrokeKey = "cancel" | "answer" | "other";
+
+/** Whether the bytes of one input are a **Cancel key**: a bare ESC or a
+ *  Ctrl+C. Longer ESC-prefixed sequences (arrows, focus and mouse reports)
+ *  are never one. Mirrored by `status_machine::is_cancel_key`. */
+export function isCancelKey(data: string): boolean {
+	return data === "\x1b" || data === "\x03";
+}
 
 export interface StatusState {
 	state: StatusDotState;
@@ -78,9 +86,10 @@ export interface StatusState {
 	thresholdHitTimes: number[];
 	lastInputAt: number;
 	lastOutputChunkAt: number | null;
-	/** Timestamp of the last bare ESC while Working — drives the double-press
-	 *  cancel for agents that need two presses. Mirrors `escPressTimestamps`. */
-	lastEscAt: number | null;
+	/** When the running **Cancel check** began: the last **Cancel key** on a
+	 *  Working or Waiting Agent (ADR-0069). Non-null only while the pane is an
+	 *  agent-mode Working or Waiting pane; every hook clears it. */
+	cancelCheckSince: number | null;
 	// ── Subagent tracking (ADR-0022, docs/plans/subagent-aware-status.md) ──
 	/** Live Subagents of this pane's Agent. `startedAt` drives the stale prune
 	 *  (a lost stop event must not wedge the pane). Mirrored in the store's
@@ -120,10 +129,13 @@ export const IDLE_THRESHOLD_MS = 2000; // non-hook-driven idle scan
 export const HOOK_IDLE_BACKSTOP_MS = 30000; // hook-driven backstop (dropped Stop)
 export const INPUT_GATE_MS = 2000; // ignore output right after a keystroke
 export const INACTIVITY_RESET_MS = 3000; // reset byte counter after an output gap
-export const ESC_DOUBLE_PRESS_WINDOW_MS = 750; // double-ESC cancel window
+// A **Cancel check** settles to Idle after this long with no output, and output
+// this long after the Cancel key means the Agent carried on (ADR-0069).
+export const CANCEL_QUIET_MS = 3000;
 // Wedge-breaker for a lost SubagentStop (the relay is fire-and-forget): prune
 // on Tick, generous because Subagents legitimately run many minutes. Session
-// end / PTY exit / ESC / the next prompt clear the set instantly (ADR-0022).
+// end / PTY exit / a settled Cancel check / the next prompt clear the set
+// instantly (ADR-0022).
 export const SUBAGENT_STALE_MS = 2 * 60 * 60_000;
 
 export type StatusEvent =
@@ -151,9 +163,8 @@ export type StatusEvent =
 	| { kind: "shellCommandEnded"; exit: number | null | undefined }
 	// One agent-mode output chunk feeding the byte heuristic.
 	| { kind: "output"; bytes: number; now: number }
-	// A pre-classified keystroke. `escRequired` = presses to cancel for the
-	// detected agent (1 for claude/gemini/qwen, else 2).
-	| { kind: "keystroke"; key: KeystrokeKey; escRequired: number; now: number }
+	// A pre-classified keystroke.
+	| { kind: "keystroke"; key: KeystrokeKey; now: number }
 	// A Subagent started / stopped (subagent lifecycle hooks — these bypass
 	// `mapHookEvent` because they carry an id, not a transition). ADR-0022.
 	| { kind: "subagentStarted"; agentId: string; now: number }
@@ -174,7 +185,12 @@ export type StatusEvent =
 	// `subagent_drain` releases a turn-finished hook that WAS observed and only
 	// held for a Subagent tail (ADR-0022, ADR-0027). Optional so the many
 	// hand-built ticks in tests and non-scanner callers stay valid.
-	| { kind: "tick"; now: number; rule?: "idle_backstop" | "subagent_drain" }
+	// `cancel_check` names a settled **Cancel check** (→ Idle, ADR-0069).
+	| {
+			kind: "tick";
+			now: number;
+			rule?: "idle_backstop" | "subagent_drain" | "cancel_check";
+	  }
 	// Focus reassertion (workspace switch / projection) — acknowledge alerts.
 	| { kind: "focus" }
 	// A deliberate click/mousedown in the pane — acknowledge Error/Ready. It
@@ -202,7 +218,7 @@ export function initialStatusState(mode: StatusMode): StatusState {
 		thresholdHitTimes: [],
 		lastInputAt: 0,
 		lastOutputChunkAt: null,
-		lastEscAt: null,
+		cancelCheckSince: null,
 		activeSubagents: NO_SUBAGENTS,
 		stopHeldForSubagents: false,
 		preErrorState: null,
@@ -307,8 +323,9 @@ function clearWaiting(s: StatusState): StatusState {
 	return s.state === "waiting" ? { ...s, state: "idle" } : s;
 }
 
-/** `clearActive`: the explicit ESC-cancel of an in-flight agent task. Only a
- *  Working agent is cancellable here — focus/click must not lie about progress.
+/** `clearActive`: the explicit cancel of an in-flight agent task (no longer
+ *  sent on a keystroke: a **Cancel key** starts a Cancel check, ADR-0069). Only
+ *  a Working agent is cancellable here — focus/click must not lie about progress.
  *  The user aborted, so the Subagent set is dropped too: a stale set must not
  *  hold the next turn's Stop or resurrect state on a late SubagentStop. */
 function clearActive(s: StatusState): StatusState {
@@ -331,6 +348,18 @@ function clearActive(s: StatusState): StatusState {
  *  hold the next Stop too). An "error" clears the hold — an errored turn must
  *  not flip to Ready later when the set drains. */
 function applyHook(
+	s: StatusState,
+	transition: StatusTransition,
+	now: number,
+): StatusState {
+	// Hooks win: whatever the Agent says ends a running **Cancel check**.
+	const after = applyHookInner(s, transition, now);
+	return after.cancelCheckSince === null
+		? after
+		: { ...after, cancelCheckSince: null };
+}
+
+function applyHookInner(
 	s: StatusState,
 	transition: StatusTransition,
 	now: number,
@@ -395,8 +424,8 @@ function applyHook(
 		// on the next tick after acknowledgement (ADR-0027).
 		//
 		// **Idle** deliberately records nothing. Unlike Ready it is an observed
-		// intent — an ESC-cancel (`clearActive`), an authoritative idle hook, or an
-		// ESC-dismissed Waiting — and a late failure from the operation that was
+		// intent — a settled **Cancel check**, an authoritative idle hook, or a
+		// `clearActive` — and a late failure from the operation that was
 		// in flight must not put the spinner back, or the cancel would feel like it
 		// didn't take.
 		return {
@@ -426,12 +455,11 @@ function applyHook(
 	}
 	if (transition === "idle") {
 		// Authoritative user-cancel (Kimi's Interrupt): the abort also drops the
-		// Subagent set, exactly like the ESC clearActive path (ADR-0022).
+		// Subagent set, as a settled Cancel check does (ADR-0022).
 		return {
 			...s,
 			state: "idle",
 			hookDriven: true,
-			lastEscAt: null,
 			activeSubagents: NO_SUBAGENTS,
 			stopHeldForSubagents: false,
 			preErrorState: null,
@@ -496,6 +524,13 @@ function reduceOutput(
 ): StatusState {
 	// The translator only emits `output` for agent-mode PTYs; defensive guard.
 	if (s.mode !== "agent") return s;
+	if (s.cancelCheckSince !== null) {
+		// The echo of the user's own typing (a correction typed after the
+		// Cancel key) is neither the Agent carrying on nor the Agent at work:
+		// it must not end the check, nor push its quiet window back.
+		if (now - s.lastInputAt <= INPUT_GATE_MS) return s;
+		s = cancelCheckOutput(s, now);
+	}
 	// Hook-driven: trust the hooks, just keep activity fresh so the backstop only
 	// fires on a genuinely stuck agent (a dropped Stop). Mirrors `touchLastOutput`.
 	if (s.hookDriven) return { ...s, lastActivityAt: now };
@@ -541,10 +576,46 @@ function reduceOutput(
 	return { ...s, bytesSinceIdle, thresholdHitTimes, lastOutputChunkAt: now };
 }
 
+/** Output during a **Cancel check** (ADR-0069). Output soon after the key (a
+ *  closing popup's redraw, the Agent's own "Interrupted" line) only pushes the
+ *  quiet window back. Output `CANCEL_QUIET_MS` or more after the key means the
+ *  Agent carried on: the check ends, and a Waiting Agent shows Working. */
+function cancelCheckOutput(s: StatusState, now: number): StatusState {
+	const since = s.cancelCheckSince ?? now;
+	if (now - since < CANCEL_QUIET_MS) return { ...s, lastActivityAt: now };
+	if (s.state === "waiting") {
+		return {
+			...s,
+			state: "working",
+			cancelCheckSince: null,
+			workingSince: now,
+			lastActivityAt: now,
+		};
+	}
+	return { ...s, cancelCheckSince: null, lastActivityAt: now };
+}
+
+/** A settled **Cancel check**: the Agent went quiet after a Cancel key, so the
+ *  Turn was cancelled. → Idle, and the abort drops the Subagent set (ADR-0022,
+ *  ADR-0069). `null` while the check is still waiting. */
+function settleCancelCheck(s: StatusState, now: number): StatusState | null {
+	if (s.cancelCheckSince === null) return null;
+	// The Agent's own title says it is still busy — silence proves nothing.
+	if (s.titleHeld) return null;
+	const quietSince = Math.max(s.cancelCheckSince, s.lastActivityAt ?? 0);
+	if (now - quietSince < CANCEL_QUIET_MS) return null;
+	return {
+		...s,
+		state: "idle",
+		cancelCheckSince: null,
+		activeSubagents: NO_SUBAGENTS,
+		stopHeldForSubagents: false,
+	};
+}
+
 function reduceKeystroke(
 	s: StatusState,
 	key: KeystrokeKey,
-	escRequired: number,
 	now: number,
 ): StatusState {
 	// A **Mid-turn failure** painted this pane red while the Agent kept working
@@ -558,39 +629,33 @@ function reduceKeystroke(
 	// terminalManager onData top-level effect).
 	const base: StatusState = { ...acked, lastInputAt: now, bytesSinceIdle: 0 };
 
+	const busyAgent =
+		base.mode === "agent" &&
+		(base.state === "working" || base.state === "waiting");
+	// A **Cancel key** may cancel the Turn, or may only close a menu: it changes
+	// nothing yet, it starts (or restarts) a **Cancel check** (ADR-0069).
+	if (key === "cancel" && busyAgent) return { ...base, cancelCheckSince: now };
+
 	if (base.state === "waiting" && base.mode === "agent") {
-		// A Waiting agent is answered/dismissed only by genuine input.
-		if (key === "esc") return clearWaiting(base); // dismiss → Idle
+		// A Waiting agent is answered only by genuine input.
 		if (key === "answer") return applyHook(base, "working", now); // → Working
 		return base; // any other key leaves it Waiting
 	}
 
-	if (base.state === "working" && base.mode === "agent") {
-		// ESC is the user's cancel keystroke for an in-flight agent task.
-		if (key === "esc") {
-			const isFollowUp =
-				base.lastEscAt !== null &&
-				now - base.lastEscAt <= ESC_DOUBLE_PRESS_WINDOW_MS;
-			if (escRequired === 1 || isFollowUp) {
-				// clearActive — the abort also drops the Subagent set (ADR-0022).
-				return {
-					...base,
-					state: "idle",
-					lastEscAt: null,
-					activeSubagents: NO_SUBAGENTS,
-					stopHeldForSubagents: false,
-				};
-			}
-			return { ...base, lastEscAt: now }; // arm the double-press
-		}
-		return { ...base, lastEscAt: null }; // any other key resets the tracker
-	}
+	if (base.state === "working" && base.mode === "agent") return base;
 
 	// Otherwise a keystroke acknowledges: clear Error, dismiss Ready/idle-able.
 	return markIdle(clearError(base));
 }
 
 function reduceTick(s: StatusState, now: number): StatusState {
+	// A Cancel check settles before anything else: live Subagents do not hold
+	// it, because the cancel aborts them.
+	const settled = settleCancelCheck(s, now);
+	if (settled) return settled;
+	// While it runs, the check decides: the heuristic's 2 s backstop would
+	// otherwise beat it and show a cancelled Agent as Ready.
+	if (s.cancelCheckSince !== null) return s;
 	if (s.state !== "working") return s;
 	if (s.shellCommandRunning) return s;
 	// The Agent's own title says it is still busy — silence proves nothing.
@@ -639,6 +704,8 @@ function reduceTitle(
 ): StatusState {
 	if (s.mode !== "agent") return s;
 	if (status === "none") return s.titleHeld ? { ...s, titleHeld: false } : s;
+	// A busy title is the Agent speaking, like a hook: it ends a Cancel check.
+	s = s.cancelCheckSince === null ? s : { ...s, cancelCheckSince: null };
 	if (status === "waiting") {
 		return {
 			...s,
@@ -668,6 +735,24 @@ export function statusReducer(
 	s: StatusState,
 	e: StatusEvent,
 	config: StatusConfig = DEFAULT_STATUS_CONFIG,
+): StatusState {
+	const after = reduceEvent(s, e, config);
+	// A **Cancel check** lives only on a busy Agent: whatever moved the pane
+	// elsewhere (an exit, leaving agent mode, an acknowledgement) ended it.
+	if (
+		after.cancelCheckSince !== null &&
+		(after.mode !== "agent" ||
+			(after.state !== "working" && after.state !== "waiting"))
+	) {
+		return { ...after, cancelCheckSince: null };
+	}
+	return after;
+}
+
+function reduceEvent(
+	s: StatusState,
+	e: StatusEvent,
+	config: StatusConfig,
 ): StatusState {
 	switch (e.kind) {
 		case "hook":
@@ -709,7 +794,7 @@ export function statusReducer(
 		case "output":
 			return reduceOutput(s, e.bytes, e.now, config);
 		case "keystroke":
-			return reduceKeystroke(s, e.key, e.escRequired, e.now);
+			return reduceKeystroke(s, e.key, e.now);
 		case "subagentStarted":
 			return subagentStarted(s, e.agentId, e.now);
 		case "subagentStopped":

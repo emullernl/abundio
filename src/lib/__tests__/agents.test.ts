@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
 	agentTaskArgvFor,
 	BUILTIN_AGENTS,
-	escPressesToCancelAgent,
 	getEnabledAgentCommands,
 	isTaskCapable,
 	matchProcessToAgent,
@@ -36,33 +35,6 @@ describe("BUILTIN_AGENTS", () => {
 			expect(agent.enabled).toBe(true);
 			expect(agent.builtin).toBe(true);
 		}
-	});
-});
-
-describe("escPressesToCancelAgent", () => {
-	it("returns 1 for agents that interrupt on a single ESC", () => {
-		expect(escPressesToCancelAgent("claude")).toBe(1);
-		expect(escPressesToCancelAgent("gemini")).toBe(1);
-		expect(escPressesToCancelAgent("qwen")).toBe(1);
-		// Vibe interrupts a running Turn on one ESC; its double-ESC is idle-only.
-		expect(escPressesToCancelAgent("vibe")).toBe(1);
-	});
-
-	it("returns 2 for agents that require double-ESC", () => {
-		expect(escPressesToCancelAgent("copilot")).toBe(2);
-		expect(escPressesToCancelAgent("codex")).toBe(2);
-		expect(escPressesToCancelAgent("opencode")).toBe(2);
-		// Kimi deliberately keeps the double-ESC default: its Interrupt hook is
-		// the authoritative cancel signal (mapped to "idle" in agentHookMap).
-		expect(escPressesToCancelAgent("kimi")).toBe(2);
-		// Grok too: ESC never cancels a Grok turn (Ctrl+C does); its
-		// Stop{reason:"cancelled"} hook is the authoritative signal.
-		expect(escPressesToCancelAgent("grok")).toBe(2);
-	});
-
-	it("defaults to 2 for unknown or undefined agents", () => {
-		expect(escPressesToCancelAgent(undefined)).toBe(2);
-		expect(escPressesToCancelAgent("some-custom-agent")).toBe(2);
 	});
 });
 

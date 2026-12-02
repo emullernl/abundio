@@ -125,8 +125,8 @@ impl From<&StatusState> for StoreView {
     }
 }
 
-/// The frontend's `hydrate`: the heuristic and ESC fields never survive
-/// between store-level events (terminalManager keeps those itself).
+/// The frontend's `hydrate`: the heuristic fields never survive between
+/// store-level events (`gates` keeps them for output). A Cancel check does.
 fn hydrate(s: Option<StatusState>, touched: Option<i64>) -> StatusState {
     let mut s = s.unwrap_or_else(|| {
         let mut fresh = StatusState::initial(Mode::Shell);
@@ -137,7 +137,6 @@ fn hydrate(s: Option<StatusState>, touched: Option<i64>) -> StatusState {
     s.threshold_hit_times = Vec::new();
     s.last_input_at = 0;
     s.last_output_chunk_at = None;
-    s.last_esc_at = None;
     s
 }
 
@@ -552,13 +551,32 @@ impl StatusStore {
     /// Input reached the PTY (a keystroke, a paste, a mouse report, an
     /// Agent control prompt; not a focus report, which is no input): output
     /// right after it is its echo, not the Agent at work (the input gate).
-    pub fn input(&self, pty_id: &str, data: &[u8], now: i64) {
+    /// A **Cancel key** into an agent-mode pane also starts a **Cancel
+    /// check** (ADR-0069): Rust reads it here, from whoever typed it (the
+    /// user, Agent control's `send-keys`), and the idle scan settles it.
+    /// Only on a busy Agent, or one a Mid-turn failure turned red: a Cancel
+    /// key Agent control sends into a Ready or failed pane must not
+    /// acknowledge it for the user. An update only when the key acknowledged
+    /// a Mid-turn failure.
+    pub fn input(&self, pty_id: &str, data: &[u8], now: i64) -> Option<StatusUpdate> {
         if data == b"\x1b[I" || data == b"\x1b[O" {
-            return;
+            return None;
         }
-        let mut g = self.gates.entry(pty_id.to_string()).or_default();
-        g.last_input_at = now;
-        g.bytes_since_idle = 0;
+        {
+            let mut g = self.gates.entry(pty_id.to_string()).or_default();
+            g.last_input_at = now;
+            g.bytes_since_idle = 0;
+        }
+        let starts_check = self.view(pty_id).is_some_and(|v| {
+            v.mode == Mode::Agent
+                && (matches!(v.state, DotState::Working | DotState::Waiting)
+                    || (v.state == DotState::Error && v.pre_error_state.is_some()))
+        });
+        if !crate::status_machine::is_cancel_key(data) || !starts_check {
+            return None;
+        }
+        let event = StatusEvent::Keystroke { key: crate::status_machine::Key::Cancel, now };
+        self.by_host(self.apply_change(pty_id, event, &self.config()))
     }
 
     /// One read of the PTY's output (`bytes` long), for the output heuristic
@@ -660,7 +678,11 @@ impl StatusStore {
                 cause: StatusEvent::Tick {
                     now,
                     rule: Some(
-                        if b.active_subagents.is_empty() {
+                        // An agent's backstops end at Ready: only a settled
+                        // Cancel check takes one to Idle (ADR-0069).
+                        if after.mode == Mode::Agent && after.state == DotState::Idle {
+                            "cancel_check"
+                        } else if b.active_subagents.is_empty() {
                             "idle_backstop"
                         } else {
                             "subagent_drain"
@@ -741,8 +763,13 @@ pub fn listen_activity(
 ) {
     use crate::event_sink::EventsExt;
     let input = store.clone();
+    let input_events = events.clone();
     ptys.on_input(std::sync::Arc::new(move |pty: &str, data: &[u8]| {
-        input.input(pty, data, crate::hook_apply::now_ms());
+        if let Some(update) = input.input(pty, data, crate::hook_apply::now_ms()) {
+            for watcher in input.watchers(pty) {
+                input_events.to_client(&watcher, "status-updates", vec![update.clone()]);
+            }
+        }
     }));
     ptys.on_output(std::sync::Arc::new(move |pty: &str, data: &[u8]| {
         if let Some(update) = store.output(pty, data.len(), crate::hook_apply::now_ms()) {
@@ -895,7 +922,7 @@ mod tests {
         // Output carries its counters from one read to the next (phase
         // 6d-5); any other event starts them empty, as the frontend store's
         // `hydrate` does, so a keystroke event is no input here (`input` is).
-        store.apply("p", &StatusEvent::Keystroke { key: crate::status_machine::Key::Other, esc_required: 2, now: 10_000 }, &c);
+        store.apply("p", &StatusEvent::Keystroke { key: crate::status_machine::Key::Other, now: 10_000 }, &c);
         for i in 0..5 {
             store.apply("p", &StatusEvent::Output { bytes: 2000, now: 10_001 + i }, &c);
         }
@@ -1108,6 +1135,70 @@ mod tests {
         let w = crate::event_sink::ClientId::from("w");
         store.run_op(&w, StatusOp::Init { pty_id: "p".into(), mode: Some(Mode::Agent) }, &StatusConfig::default());
         store
+    }
+
+    fn working_agent() -> StatusStore {
+        let store = agent_pane();
+        let hook = StatusEvent::Hook { transition: Transition::Working, now: 10_000, starts_turn: None };
+        store.apply_from_host("p", hook, &StatusConfig::default());
+        store
+    }
+
+    #[test]
+    fn a_cancel_key_typed_into_a_working_agent_settles_to_idle_once_quiet() {
+        let store = working_agent();
+        // Nothing changes at the key itself: the check runs.
+        assert!(store.input("p", b"\x1b", 20_000).is_none());
+        assert!(store.output("p", 300, 20_100).is_none()); // the popup redraw
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert!(store.tick_updates(22_900, &StatusConfig::default()).is_empty());
+        let updates = store.tick_updates(23_000, &StatusConfig::default());
+        assert_eq!(updates.len(), 1);
+        let change = updates[0].1.change.clone().unwrap();
+        assert!(matches!(change.cause, StatusEvent::Tick { rule: Some(ref r), .. } if r == "cancel_check"));
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn typing_after_a_cancel_key_is_echo_not_the_agent_carrying_on() {
+        let store = working_agent();
+        store.input("p", b"\x1b", 20_000);
+        for t in [20_500, 21_500, 22_500, 23_200] {
+            store.input("p", b"x", t);
+            store.output("p", 1, t + 1);
+        }
+        store.tick_updates(30_000, &StatusConfig::default());
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_cancel_key_from_agent_control_never_acknowledges_a_ready_pane() {
+        let store = agent_pane();
+        let ready = StatusEvent::Hook { transition: Transition::Ready, now: 10_000, starts_turn: None };
+        store.apply_from_host("p", ready, &StatusConfig::default());
+        assert!(store.input("p", b"\x1b", 20_000).is_none());
+        assert!(store.input("p", b"\x03", 20_100).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn ctrl_c_into_an_agent_that_carries_on_keeps_it_working() {
+        let store = working_agent();
+        store.input("p", b"\x03", 20_000);
+        store.output("p", 50, 23_500);
+        assert!(store.tick_updates(26_000, &StatusConfig::default()).is_empty());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+    }
+
+    #[test]
+    fn a_cancel_key_into_a_shell_or_a_longer_sequence_starts_nothing() {
+        let store = working_agent();
+        store.input("p", b"\x1b[A", 20_000);
+        assert!(store.tick_updates(41_000, &StatusConfig::default()).len() == 1);
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready, "the 30 s hook backstop, not a cancel");
+        let shell = shell_pane();
+        shell.input("p", b"\x03", 20_000);
+        assert!(shell.tick_updates(40_000, &StatusConfig::default()).is_empty());
     }
 
     #[test]

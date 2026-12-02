@@ -71,6 +71,11 @@ const preErrorStates = new Map<string, "working" | "waiting">();
 // so it must not ripple through project/entriesEqual/snap.
 const titleHeldPtys = new Set<string>();
 
+// When each PTY's running **Cancel check** began (ADR-0069). Only where the
+// store is its own authority (tests, the browser demo): where Rust is, Rust
+// sees the Cancel key in the PTY's input and runs the check itself.
+const cancelChecks = new Map<string, number>();
+
 /** What the pane was doing before a **Mid-turn failure**, or null if the red
  *  icon came from a **Turn failure** (or the PTY isn't in Error at all). Lets
  *  the keystroke handler give a key the meaning it would have had without the
@@ -84,6 +89,16 @@ export function peekPreErrorState(ptyId: string): "working" | "waiting" | null {
  *  no `parentID`, so set membership is the discriminator). */
 export function hasActiveSubagent(ptyId: string, id: string): boolean {
 	return subagentState.get(ptyId)?.subagents.some((s) => s.id === id) ?? false;
+}
+
+/** Output reached an agent-mode pane while the store runs a **Cancel check**
+ *  of its own (no Rust: tests, the browser demo). The reducer decides whether
+ *  it only pushes the quiet window back or shows the Agent carried on
+ *  (ADR-0069). Where Rust is the authority there is never a check here: Rust
+ *  sees the output itself. */
+export function noteCancelCheckOutput(ptyId: string, now: number): void {
+	if (!cancelChecks.has(ptyId)) return;
+	applyStatusEvent(ptyId, { kind: "output", bytes: 0, now });
 }
 
 /** Get the last output timestamp for a PTY (for use outside the store, e.g. DebugActivityMeter). */
@@ -161,6 +176,9 @@ interface PtyActivityState_Store {
 	titleTurnEnded: (ptyId: string) => void;
 	clearWaiting: (ptyId: string) => void;
 	clearActive: (ptyId: string) => void;
+	/** A **Cancel key** reached an agent-mode pane: start a Cancel check
+	 *  (ADR-0069). Only where the store is its own authority. */
+	cancelKey: (ptyId: string) => void;
 	subagentStarted: (ptyId: string, agentId: string) => void;
 	subagentStopped: (ptyId: string, agentId: string) => void;
 	setAgentPty: (ptyId: string, agentId?: string) => void;
@@ -208,8 +226,8 @@ const CANONICAL_STATE: Record<PtyActivityState, StatusState["state"]> = {
 };
 
 /** Hydrate a reducer StatusState from the stored entry + the hot maps. The
- *  heuristic / ESC fields are unused by store-level events (terminalManager
- *  still owns the byte heuristic and ESC classification), so they default. */
+ *  heuristic fields are unused by store-level events (terminalManager still
+ *  owns the byte heuristic), so they default. */
 function hydrate(
 	entry: PtyActivityEntry | undefined,
 	ptyId: string,
@@ -226,7 +244,7 @@ function hydrate(
 		thresholdHitTimes: [],
 		lastInputAt: 0,
 		lastOutputChunkAt: null,
-		lastEscAt: null,
+		cancelCheckSince: cancelChecks.get(ptyId) ?? null,
 		activeSubagents: subagentState.get(ptyId)?.subagents ?? NO_SUBAGENTS,
 		stopHeldForSubagents: subagentState.get(ptyId)?.stopHeld ?? false,
 		preErrorState: preErrorStates.get(ptyId) ?? null,
@@ -252,6 +270,14 @@ function statusView(ptyId: string): StatusView | null {
 		preErrorState: preErrorStates.get(ptyId) ?? null,
 		titleHeld: titleHeldPtys.has(ptyId),
 	};
+}
+
+function syncCancelCheck(ptyId: string, after: StatusState): void {
+	if (after.cancelCheckSince !== null) {
+		cancelChecks.set(ptyId, after.cancelCheckSince);
+	} else {
+		cancelChecks.delete(ptyId);
+	}
 }
 
 /** Sync the out-of-band Subagent map from a reducer result (delete on the
@@ -381,6 +407,7 @@ function applyStatusEvent(
 	}
 	if (after.titleHeld) titleHeldPtys.add(ptyId);
 	else titleHeldPtys.delete(ptyId);
+	syncCancelCheck(ptyId, after);
 
 	const nextEntry = project(after, prevEntry);
 	const changed = !prevEntry || !entriesEqual(prevEntry, nextEntry);
@@ -442,8 +469,10 @@ function initPtyNow(ptyId: string, mode?: PtyDetectionMode): void {
 	}
 	// A fresh entry starts Idle, so the mid-turn-failure memory must not
 	// survive into it (the invariant is: non-null only while Error). This
-	// set() bypasses applyStatusEvent, so clear it by hand.
+	// set() bypasses applyStatusEvent, so clear it by hand. Same for a
+	// Cancel check (only on a busy Agent).
 	preErrorStates.delete(ptyId);
+	cancelChecks.delete(ptyId);
 	usePtyActivityStore.setState((s) => ({
 		activities: {
 			...s.activities,
@@ -574,6 +603,18 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		clearActive: (ptyId) => {
 			if (!get().activities[ptyId]) return;
 			applyStatusEvent(ptyId, { kind: "clearActive" });
+		},
+
+		cancelKey: (ptyId) => {
+			// Where Rust is the authority it reads the key from the PTY's input
+			// and runs the Cancel check there; the Window predicts nothing.
+			if (isRustStatusAuthority()) return;
+			if (!get().activities[ptyId]) return;
+			applyStatusEvent(ptyId, {
+				kind: "keystroke",
+				key: "cancel",
+				now: Date.now(),
+			});
 		},
 
 		subagentStarted: (ptyId, agentId) => {
@@ -731,6 +772,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			subagentState.delete(ptyId);
 			preErrorStates.delete(ptyId);
 			titleHeldPtys.delete(ptyId);
+			cancelChecks.delete(ptyId);
 			set((s) => {
 				const { [ptyId]: _, ...rest } = s.activities;
 				const { [ptyId]: _rc, ...restRunning } = s.runningCommands;
@@ -805,6 +847,7 @@ function scanForIdle(): void {
 			syncSubagentState(ptyId, after);
 		}
 		if (after.state === before.state) continue;
+		syncCancelCheck(ptyId, after);
 		const nextEntry = project(after, entry);
 		updates[ptyId] = nextEntry;
 		changes.push({
@@ -816,7 +859,14 @@ function scanForIdle(): void {
 			// Subagents took the drain path (a turn-finished hook was observed and
 			// merely held, ADR-0022); anything else is pure silence and its boundary
 			// is a **Presumed end** (ADR-0027).
-			cause: { kind: "tick", now, rule: backstopRule(before) },
+			cause: {
+				kind: "tick",
+				now,
+				rule:
+					before.cancelCheckSince !== null && after.state === "idle"
+						? "cancel_check"
+						: backstopRule(before),
+			},
 		});
 	}
 

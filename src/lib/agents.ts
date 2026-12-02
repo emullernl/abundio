@@ -133,31 +133,6 @@ export function matchProcessToAgent(
 }
 
 /**
- * Number of ESC presses required to cancel an in-flight agent task.
- * Claude, Gemini, Qwen, and Mistral Vibe treat a single ESC as the
- * cancellation key (Vibe's double-ESC is idle-only: clear input / rewind);
- * the others require a deliberate double-ESC. Unknown agents default to
- * double-ESC — the safer choice when we can't identify the CLI.
- * Kimi Code deliberately stays on the double-ESC default: its `Interrupt`
- * hook is the authoritative cancel signal (mapped to "idle" in
- * agentHookMap.ts), so the keystroke heuristic is only a fallback there.
- * Grok Build also stays on the default: ESC never cancels a Grok turn
- * (Ctrl+C does — verified against its bundled keyboard-shortcuts guide), and
- * its `Stop` hook with `reason: "cancelled"` is the authoritative signal.
- */
-export function escPressesToCancelAgent(agentId: string | undefined): number {
-	if (
-		agentId === "claude" ||
-		agentId === "gemini" ||
-		agentId === "qwen" ||
-		agentId === "vibe"
-	) {
-		return 1;
-	}
-	return 2;
-}
-
-/**
  * Returns the command strings of all enabled agents.
  */
 export function getEnabledAgentCommands(agents: CodingAgent[]): string[] {

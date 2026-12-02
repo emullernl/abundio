@@ -106,8 +106,7 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 		case "keystroke":
 			return {
 				kind: "keystroke",
-				key: pick(rand, ["esc", "answer", "other"] as const),
-				escRequired: pick(rand, [1, 2]),
+				key: pick(rand, ["cancel", "answer", "other"] as const),
 				now,
 			};
 		case "subagentStarted":
@@ -157,18 +156,28 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 }
 
 /** Half the time, an event that matters in the current state, so the narrow
- *  rules (double ESC, answering Waiting, a held Stop draining, the input gate)
- *  are reached often enough to be checked. */
+ *  rules (the Cancel check, answering Waiting, a held Stop draining, the input
+ *  gate) are reached often enough to be checked. */
 function focusedEvent(
 	rand: () => number,
 	s: StatusState,
 	now: number,
 ): StatusEvent | null {
 	if (rand() < 0.5) return null;
+	if (s.cancelCheckSince !== null) {
+		return pick(rand, [
+			{ kind: "output", bytes: 40, now },
+			{ kind: "output", bytes: 40, now },
+			{ kind: "tick", now },
+			{ kind: "tick", now },
+			{ kind: "keystroke", key: "cancel", now },
+			{ kind: "hook", transition: "ready", now },
+		] as StatusEvent[]);
+	}
 	if (s.mode === "agent" && s.state === "working") {
 		return pick(rand, [
-			{ kind: "keystroke", key: "esc", escRequired: 2, now },
-			{ kind: "keystroke", key: "esc", escRequired: 2, now },
+			{ kind: "keystroke", key: "cancel", now },
+			{ kind: "keystroke", key: "cancel", now },
 			{ kind: "hook", transition: "ready", now },
 			{ kind: "subagentStopped", agentId: "a", now },
 			{ kind: "tick", now },
@@ -176,7 +185,8 @@ function focusedEvent(
 	}
 	if (s.mode === "agent" && s.state === "waiting") {
 		return pick(rand, [
-			{ kind: "keystroke", key: "answer", escRequired: 2, now },
+			{ kind: "keystroke", key: "answer", now },
+			{ kind: "keystroke", key: "cancel", now },
 			{ kind: "hook", transition: "resume", now },
 			{ kind: "click" },
 		] as StatusEvent[]);
@@ -184,7 +194,7 @@ function focusedEvent(
 	if (s.mode === "agent" && s.state === "error") {
 		return pick(rand, [
 			{ kind: "hook", transition: "errorMidTurn", now },
-			{ kind: "keystroke", key: "other", escRequired: 1, now },
+			{ kind: "keystroke", key: "other", now },
 		] as StatusEvent[]);
 	}
 	if (s.mode === "agent" && !s.hookDriven) {

@@ -1,5 +1,5 @@
 import { sendNotification } from "@tauri-apps/plugin-notification";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaneNode, Tab, WorkspaceWithTabs } from "../../lib/types";
 import {
 	backstopRule,
@@ -13,6 +13,7 @@ import {
 	getLastOutputAt,
 	mergeRollups,
 	mostUrgentStatus,
+	noteCancelCheckOutput,
 	type PtyActivityEntry,
 	peekPreErrorState,
 	rollupDotStatus,
@@ -86,6 +87,43 @@ beforeEach(() => {
 });
 
 describe("store actions", () => {
+	describe("Cancel check without Rust (ADR-0069)", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+		const start = (state: "active" | "waiting") => {
+			vi.setSystemTime(10_000);
+			const st = usePtyActivityStore.getState();
+			st.initPty("pty-c", "agent");
+			st.applyHookEvent("pty-c", state);
+			st.cancelKey("pty-c");
+		};
+		const stateOf = () =>
+			usePtyActivityStore.getState().activities["pty-c"].state;
+
+		it("a Cancel key keeps the pane as it was", () => {
+			start("active");
+			expect(stateOf()).toBe("active");
+		});
+
+		it("output 3 s+ after the key lifts a Waiting pane to Working", () => {
+			start("waiting");
+			noteCancelCheckOutput("pty-c", 10_500);
+			expect(stateOf()).toBe("waiting");
+			noteCancelCheckOutput("pty-c", 13_500);
+			expect(stateOf()).toBe("active");
+		});
+
+		it("does nothing without a running check", () => {
+			vi.setSystemTime(10_000);
+			const st = usePtyActivityStore.getState();
+			st.initPty("pty-c", "agent");
+			st.applyHookEvent("pty-c", "waiting");
+			noteCancelCheckOutput("pty-c", 20_000);
+			expect(stateOf()).toBe("waiting");
+		});
+	});
+
 	it("initPty creates an idle entry", () => {
 		usePtyActivityStore.getState().initPty("pty-1");
 		const entry = usePtyActivityStore.getState().activities["pty-1"];

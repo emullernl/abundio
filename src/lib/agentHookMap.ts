@@ -66,7 +66,7 @@ const HOOK_EVENT_MAP: Record<string, Record<string, HookTransition>> = {
 		// permission-gated tool even on autopilot. The Waiting dot is held
 		// against the prompt's own render output by a recordOutput guard in
 		// ptyActivityStore, and cleared by the user's keystroke in
-		// terminalManager — ESC dismisses to idle (clearWaiting); Enter/0-9
+		// terminalManager — ESC starts a Cancel check (ADR-0069); Enter/0-9
 		// answers and goes straight to active (applyHookEvent), not via idle —
 		// or by agentStop. See ADR-0015.
 		notification: "waiting",
@@ -120,9 +120,8 @@ HOOK_EVENT_MAP.kimi = {
 	// Kimi Code uses Claude's hook vocabulary (Moonshot docs, hooks Beta) plus
 	// two events Claude lacks, both provisioned (see agent_hooks.rs):
 	// PermissionResult — the permission prompt was answered, the turn resumes —
-	// and Interrupt — the user cancelled the turn, which is also why kimi keeps
-	// the double-ESC default in escPressesToCancelAgent: the hook is the
-	// authoritative cancel signal, the keystroke heuristic only a fallback.
+	// and Interrupt — the user cancelled the turn, the authoritative cancel
+	// signal (a Cancel check is only the fallback, ADR-0069).
 	// PermissionResult likely fires on deny as well as grant (its payload isn't
 	// split by outcome in the docs): on a deny the pane may read Working for a
 	// beat before the ensuing Stop/StopFailure corrects it — accepted as
