@@ -1893,7 +1893,10 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				// here then only feed the debug activity meter.
 				if (isAgentMode) {
 					const now = Date.now();
-					if (!statusFromRust) noteCancelCheckOutput(currentPtyId, now);
+					// Not the echo of the user's own typing (the input gate).
+					if (!statusFromRust && now - managed.lastInputAt > INPUT_GATE_MS) {
+						noteCancelCheckOutput(currentPtyId, now);
+					}
 					if (entry?.hookDriven) {
 						// Hook-driven PTYs trust hook events for state transitions.
 						// Just keep lastOutput fresh so the idle-scanner backstop

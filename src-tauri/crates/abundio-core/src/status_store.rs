@@ -554,7 +554,10 @@ impl StatusStore {
     /// A **Cancel key** into an agent-mode pane also starts a **Cancel
     /// check** (ADR-0069): Rust reads it here, from whoever typed it (the
     /// user, Agent control's `send-keys`), and the idle scan settles it.
-    /// An update only when the key acknowledged a Mid-turn failure.
+    /// Only on a busy Agent, or one a Mid-turn failure turned red: a Cancel
+    /// key Agent control sends into a Ready or failed pane must not
+    /// acknowledge it for the user. An update only when the key acknowledged
+    /// a Mid-turn failure.
     pub fn input(&self, pty_id: &str, data: &[u8], now: i64) -> Option<StatusUpdate> {
         if data == b"\x1b[I" || data == b"\x1b[O" {
             return None;
@@ -564,9 +567,12 @@ impl StatusStore {
             g.last_input_at = now;
             g.bytes_since_idle = 0;
         }
-        if !crate::status_machine::is_cancel_key(data)
-            || !self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent)
-        {
+        let starts_check = self.view(pty_id).is_some_and(|v| {
+            v.mode == Mode::Agent
+                && (matches!(v.state, DotState::Working | DotState::Waiting)
+                    || (v.state == DotState::Error && v.pre_error_state.is_some()))
+        });
+        if !crate::status_machine::is_cancel_key(data) || !starts_check {
             return None;
         }
         let event = StatusEvent::Keystroke { key: crate::status_machine::Key::Cancel, now };
@@ -1145,12 +1151,34 @@ mod tests {
         assert!(store.input("p", b"\x1b", 20_000).is_none());
         assert!(store.output("p", 300, 20_100).is_none()); // the popup redraw
         assert_eq!(store.view("p").unwrap().state, DotState::Working);
-        assert!(store.tick_updates(23_000, &StatusConfig::default()).is_empty());
-        let updates = store.tick_updates(23_200, &StatusConfig::default());
+        assert!(store.tick_updates(22_900, &StatusConfig::default()).is_empty());
+        let updates = store.tick_updates(23_000, &StatusConfig::default());
         assert_eq!(updates.len(), 1);
         let change = updates[0].1.change.clone().unwrap();
         assert!(matches!(change.cause, StatusEvent::Tick { rule: Some(ref r), .. } if r == "cancel_check"));
         assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn typing_after_a_cancel_key_is_echo_not_the_agent_carrying_on() {
+        let store = working_agent();
+        store.input("p", b"\x1b", 20_000);
+        for t in [20_500, 21_500, 22_500, 23_200] {
+            store.input("p", b"x", t);
+            store.output("p", 1, t + 1);
+        }
+        store.tick_updates(30_000, &StatusConfig::default());
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_cancel_key_from_agent_control_never_acknowledges_a_ready_pane() {
+        let store = agent_pane();
+        let ready = StatusEvent::Hook { transition: Transition::Ready, now: 10_000, starts_turn: None };
+        store.apply_from_host("p", ready, &StatusConfig::default());
+        assert!(store.input("p", b"\x1b", 20_000).is_none());
+        assert!(store.input("p", b"\x03", 20_100).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
     }
 
     #[test]

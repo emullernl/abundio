@@ -525,6 +525,10 @@ function reduceOutput(
 	// The translator only emits `output` for agent-mode PTYs; defensive guard.
 	if (s.mode !== "agent") return s;
 	if (s.cancelCheckSince !== null) {
+		// The echo of the user's own typing (a correction typed after the
+		// Cancel key) is neither the Agent carrying on nor the Agent at work:
+		// it must not end the check, nor push its quiet window back.
+		if (now - s.lastInputAt <= INPUT_GATE_MS) return s;
 		s = cancelCheckOutput(s, now);
 	}
 	// Hook-driven: trust the hooks, just keep activity fresh so the backstop only
@@ -649,6 +653,9 @@ function reduceTick(s: StatusState, now: number): StatusState {
 	// it, because the cancel aborts them.
 	const settled = settleCancelCheck(s, now);
 	if (settled) return settled;
+	// While it runs, the check decides: the heuristic's 2 s backstop would
+	// otherwise beat it and show a cancelled Agent as Ready.
+	if (s.cancelCheckSince !== null) return s;
 	if (s.state !== "working") return s;
 	if (s.shellCommandRunning) return s;
 	// The Agent's own title says it is still busy — silence proves nothing.

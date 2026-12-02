@@ -66,7 +66,7 @@ const HOOK_EVENT_MAP: Record<string, Record<string, HookTransition>> = {
 		// permission-gated tool even on autopilot. The Waiting dot is held
 		// against the prompt's own render output by a recordOutput guard in
 		// ptyActivityStore, and cleared by the user's keystroke in
-		// terminalManager — ESC dismisses to idle (clearWaiting); Enter/0-9
+		// terminalManager — ESC starts a Cancel check (ADR-0069); Enter/0-9
 		// answers and goes straight to active (applyHookEvent), not via idle —
 		// or by agentStop. See ADR-0015.
 		notification: "waiting",

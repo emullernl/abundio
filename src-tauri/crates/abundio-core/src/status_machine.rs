@@ -488,6 +488,10 @@ fn reduce_output(mut s: StatusState, bytes: i64, now: i64, config: &StatusConfig
         return s;
     }
     if s.cancel_check_since.is_some() {
+        // The echo of the user's own typing ends nothing (`reduceOutput`).
+        if now - s.last_input_at <= INPUT_GATE_MS {
+            return s;
+        }
         s = cancel_check_output(s, now);
     }
     if s.hook_driven {
@@ -558,6 +562,10 @@ fn reduce_keystroke(s: StatusState, key: Key, now: i64) -> StatusState {
 fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
     if let Some(settled) = settle_cancel_check(&s, now) {
         return settled;
+    }
+    // While it runs, the check decides (`reduceTick`).
+    if s.cancel_check_since.is_some() {
+        return s;
     }
     if s.state != DotState::Working || s.shell_command_running || s.title_held {
         return s;
@@ -840,8 +848,9 @@ mod tests {
         assert_eq!(armed.state, DotState::Working);
         assert_eq!(armed.cancel_check_since, Some(1000));
         let c = StatusConfig::default();
-        assert_eq!(reduce(armed.clone(), &tick(4499), &c).state, DotState::Working);
-        let settled = reduce(armed, &tick(4500), &c);
+        // Output inside the input gate (the popup redraw) holds nothing back.
+        assert_eq!(reduce(armed.clone(), &tick(3999), &c).state, DotState::Working);
+        let settled = reduce(armed, &tick(4000), &c);
         assert_eq!(settled.state, DotState::Idle);
         assert!(settled.active_subagents.is_empty());
         assert_eq!(settled.cancel_check_since, None);
@@ -864,6 +873,18 @@ mod tests {
         assert_eq!(s.cancel_check_since, None);
         let s = run(Mode::Agent, &[hook(Transition::Working, 0), cancel(1000), hook(Transition::Waiting, 1200), tick(9000)]);
         assert_eq!(s.state, DotState::Waiting);
+    }
+
+    #[test]
+    fn an_agent_with_no_hooks_settles_to_idle_not_ready() {
+        let c = StatusConfig::default();
+        let mut s = StatusState::initial(Mode::Agent);
+        s.state = DotState::Working;
+        s.working_since = Some(0);
+        s.last_activity_at = Some(900);
+        let s = reduce(s, &cancel(1000), &c);
+        assert_eq!(reduce(s.clone(), &tick(3100), &c).state, DotState::Working);
+        assert_eq!(reduce(s, &tick(4000), &c).state, DotState::Idle);
     }
 
     #[test]

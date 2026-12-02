@@ -457,11 +457,48 @@ describe("statusReducer — Cancel check (ADR-0069)", () => {
 		expect(settled.stopHeldForSubagents).toBe(false);
 	});
 
-	it("output soon after the key (a closing popup) only pushes the quiet window back", () => {
+	it("output right after the key (a closing popup) is inside the input gate", () => {
 		const s = run(working(), cancel(1000), out(1200), out(2500));
 		expect(s.cancelCheckSince).toBe(1000);
-		expect(statusReducer(s, tick(5400)).state).toBe("working");
-		expect(statusReducer(s, tick(5500)).state).toBe("idle");
+		expect(statusReducer(s, tick(3999)).state).toBe("working");
+		expect(statusReducer(s, tick(4000)).state).toBe("idle");
+	});
+
+	it("later output within 3 s of the key pushes the quiet window back", () => {
+		const s = run(working(), cancel(1000), out(3100));
+		expect(s.cancelCheckSince).toBe(1000);
+		expect(statusReducer(s, tick(6099)).state).toBe("working");
+		expect(statusReducer(s, tick(6100)).state).toBe("idle");
+	});
+
+	it("the echo of typing after the key neither ends the check nor holds it", () => {
+		const key = (now: number): StatusEvent => ({
+			kind: "keystroke",
+			key: "other",
+			now,
+		});
+		const s = run(
+			working(),
+			cancel(1000),
+			key(1500),
+			out(1501),
+			key(2500),
+			out(2501),
+			key(3500),
+			out(3501),
+			key(4200),
+			out(4201),
+		);
+		expect(s.cancelCheckSince).toBe(1000);
+		expect(statusReducer(s, tick(9000)).state).toBe("idle");
+		// The same on a Waiting prompt: typing a reason never shows Working.
+		const w = run(
+			mk({ state: "waiting", hookDriven: true }, "agent"),
+			cancel(1000),
+			key(4000),
+			out(4001),
+		);
+		expect(w.state).toBe("waiting");
 	});
 
 	it("output 3 s or more after the key means the Agent carried on", () => {
@@ -568,6 +605,8 @@ describe("statusReducer — Cancel check (ADR-0069)", () => {
 			mk({ state: "working", workingSince: 0, lastActivityAt: 0 }, "agent"),
 			cancel(1000),
 		);
+		// The heuristic's 2 s backstop holds off while the check runs.
+		expect(statusReducer(s, tick(3100)).state).toBe("working");
 		expect(statusReducer(s, tick(4000)).state).toBe("idle");
 	});
 
