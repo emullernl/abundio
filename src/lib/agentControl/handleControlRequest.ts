@@ -712,6 +712,7 @@ async function newWorktree(
 			agent,
 			{
 				background: !request.focus,
+				primaryId: primary.id,
 				task,
 				// A worktree of a Container workspace gets a container of its
 				// own; it records which Workspace's Agent made it (ABIO-16).

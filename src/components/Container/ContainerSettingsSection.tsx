@@ -57,9 +57,14 @@ export function ContainerSettingsSection({
 	const profileId = useWorkspaceStore(
 		(s) => s.workspaces.find((w) => w.id === workspaceId)?.profileId ?? null,
 	);
+	// A Joined profile's Workspace: its Host's Docker.
+	const hostId = useWorkspaceStore(
+		(s) =>
+			s.workspaces.find((w) => w.id === workspaceId)?.joined?.hostId ?? null,
+	);
 	// Asked while the switch is off too: the note says so before it is on.
 	// Once on, the container's own state says it (below).
-	const docker = useDockerCheck(profileId, null, !!info && !enabled);
+	const docker = useDockerCheck(profileId, hostId, !!info && !enabled);
 	const noDocker = !!info && dockerProblem(info.phase);
 
 	const run = async (work: () => Promise<void>) => {

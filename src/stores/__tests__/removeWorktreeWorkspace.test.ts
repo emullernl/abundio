@@ -84,7 +84,7 @@ describe("removeWorktreeWorkspace (ADR-0068)", () => {
 		const d = deferred();
 		remove.mockReturnValue(d.promise);
 		const result = start();
-		expect(remove).toHaveBeenCalledWith("/repo", "/repo.wt", "wt");
+		expect(remove).toHaveBeenCalledWith("/repo", "/repo.wt", "wt", null);
 		expect(beginWorkspaceSwitch).toHaveBeenCalledWith("primary");
 		expect(isRemovingWorkspace("wt")).toBe(true);
 		expect(closeFileWindows).toHaveBeenCalledWith(["wt"]);

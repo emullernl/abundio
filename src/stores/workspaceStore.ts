@@ -248,7 +248,12 @@ interface WorkspaceState {
 		entry: WorktreeEntry,
 		setupCommands: string,
 		agent?: CodingAgent,
-		opts?: { background?: boolean; task?: TaskSeed } & WorktreeContainerOpts,
+		opts?: {
+			background?: boolean;
+			task?: TaskSeed;
+			/** The primary is a Joined profile's: the new one goes there too. */
+			joined?: { hostId: string; profileId: string };
+		} & WorktreeContainerOpts,
 	) => Promise<WorkspaceWithTabs>;
 	/** Create the worktree on disk (worktrees.add) then create + activate its
 	 *  Workspace — one awaitable op so the sidebar can show a single waiting
@@ -263,8 +268,14 @@ interface WorkspaceState {
 		 *  Fleet Console starts Agents without rearranging the Workspace view.
 		 *  `task`: start `agent` on a **New task** (setup commands then run
 		 *  inside the task's shell, ahead of the Agent — ADR-0042).
-		 *  `inheritFrom` defaults to the primary's Workspace. */
-		opts?: { background?: boolean; task?: TaskSeed } & WorktreeContainerOpts,
+		 *  `inheritFrom` defaults to the primary's Workspace. `primaryId`: that
+		 *  Workspace, when known; a Joined profile's primary gets its worktree
+		 *  on its own Host, in its own Profile. */
+		opts?: {
+			background?: boolean;
+			task?: TaskSeed;
+			primaryId?: string;
+		} & WorktreeContainerOpts,
 	) => Promise<WorkspaceWithTabs>;
 	/** Add a discovered worktree as an unopened Workspace (no PTY, no agent),
 	 *  deduped by folder. Used by sibling expansion and live reconcile. */
@@ -934,15 +945,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	) => {
 		// Disk-level git worktree add (slow on large repos), then the in-app
 		// Workspace.
-		const entry = await worktreesApi.add(primaryCwd, branch, absolutePath);
-		const inheritFrom =
-			opts?.inheritFrom ??
-			get().workspaces.find((w) => w.rootFolder === primaryCwd && !w.joined)
-				?.id;
+		const primary =
+			(opts?.primaryId &&
+				get().workspaces.find((w) => w.id === opts.primaryId)) ||
+			get().workspaces.find((w) => w.rootFolder === primaryCwd && !w.joined);
+		const joined = primary?.joined
+			? { hostId: primary.joined.hostId, profileId: primary.profileId }
+			: undefined;
+		const hostId = joined?.hostId ?? null;
+		const entry = await worktreesApi.add(
+			primaryCwd,
+			branch,
+			absolutePath,
+			hostId,
+		);
+		const inheritFrom = opts?.inheritFrom ?? primary?.id;
 		try {
 			return await get().addWorktreeWorkspace(entry, setupCommands, agent, {
 				...opts,
 				inheritFrom,
+				joined,
 			});
 		} catch (e) {
 			// The worktree exists on disk but registering its Workspace failed
@@ -951,7 +973,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			// make a same-path "Edit & retry" fail with "target folder already
 			// exists". If the rollback itself fails, they're no worse off than
 			// before it; surface the original error either way.
-			await worktreesApi.remove(primaryCwd, entry.path).catch(() => {});
+			await worktreesApi
+				.remove(primaryCwd, entry.path, undefined, hostId)
+				.catch(() => {});
 			throw e;
 		}
 	},
@@ -967,7 +991,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// so the checkout outruns the worktrees-changed debounce far more often.
 		// Seed the focal pane first (unless it's somehow already open, where a
 		// pending command would never be consumed), then activate.
-		const existing = get().workspaces.find((w) => w.rootFolder === entry.path);
+		const hostId = opts?.joined?.hostId ?? null;
+		const existing = get().workspaces.find(
+			(w) =>
+				w.rootFolder === entry.path && (w.joined?.hostId ?? null) === hostId,
+		);
 		if (existing) {
 			const alreadyOpen = usePtyActivityStore
 				.getState()
@@ -1002,12 +1030,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			}
 			return existing;
 		}
-		const profileId = fallbackProfileId();
-		const created = await workspacesApi.create(
+		const profileId = opts?.joined?.profileId ?? fallbackProfileId();
+		const made = await workspacesApi.create(
 			basename(entry.path),
 			entry.path,
 			profileId,
+			hostId,
 		);
+		// A Joined profile's is marked and routed to its Host first.
+		const created = hostId ? { ...made, joined: { hostId } } : made;
+		if (hostId) setJoinedWorkspace(created.id, hostId);
 		// Before its first pane spawns, which opening it starts.
 		await inheritContainer(created.id, opts);
 		usePtyActivityStore.getState().markWorkspaceOpened(created.id);
@@ -1075,8 +1107,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// leaves the live session as it was (ADR-0017). The Host runs it off
 		// the UI thread and, on success, deletes the Workspace and kills its
 		// PTYs itself (ADR-0068), so this only waits.
+		const hostId =
+			get().workspaces.find((w) => w.id === workspaceId)?.joined?.hostId ??
+			null;
 		try {
-			await worktreesApi.remove(primaryCwd, worktreePath, workspaceId);
+			await worktreesApi.remove(primaryCwd, worktreePath, workspaceId, hostId);
 		} catch (e) {
 			const error = removalErrorText(e);
 			if (isConnectionLost(error)) {

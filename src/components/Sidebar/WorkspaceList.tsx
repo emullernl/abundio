@@ -166,10 +166,24 @@ export function WorkspaceList({
 		[ownWorkspaces, worktreeFacts],
 	);
 
-	// workspaceId → worktree role, for the context menu.
+	// Joined profiles' rows, grouped per Host as their sections draw them.
+	const joinedRows = useMemo(() => {
+		const byHost = new Map<string, WorkspaceWithTabs[]>();
+		for (const w of workspaces) {
+			if (!w.joined) continue;
+			const list = byHost.get(w.joined.hostId) ?? [];
+			list.push(w);
+			byHost.set(w.joined.hostId, list);
+		}
+		return [...byHost.values()].flatMap((list) =>
+			buildWorkspaceRows(list, worktreeFacts),
+		);
+	}, [workspaces, worktreeFacts]);
+
+	// workspaceId → worktree role, for the context menu: own and joined.
 	const roleById = useMemo(() => {
 		const map = new Map<string, WorkspaceRole>();
-		for (const row of rows) {
+		for (const row of [...rows, ...joinedRows]) {
 			if (row.kind === "set") {
 				map.set(row.primary.id, {
 					isMainWorktree: true,
@@ -190,7 +204,7 @@ export function WorkspaceList({
 			}
 		}
 		return map;
-	}, [rows, worktreeFacts]);
+	}, [rows, joinedRows, worktreeFacts]);
 
 	/** Whether this set's Active workspace is one of the Linked worktrees — i.e.
 	 *  folding would hide it. The fold affordance is withheld in that state
@@ -262,12 +276,16 @@ export function WorkspaceList({
 	const [addWorktreeTarget, setAddWorktreeTarget] = useState<{
 		primaryCwd: string;
 		primaryName: string;
+		/** The primary's Workspace: a Joined profile's makes its worktree on
+		 *  its own Host. */
+		primaryId?: string;
 		initial?: { branch: string; folder: string; selectedIndex: number };
 		/** Open the new Workspace without activating it (Fleet Console). */
 		background?: boolean;
 	} | null>(null);
 	// Carried beside the payload so "Edit & retry" after a failure keeps it.
 	const lastCreateBackgroundRef = useRef(false);
+	const lastCreatePrimaryIdRef = useRef<string | undefined>(undefined);
 
 	// Remove worktree confirmation target.
 	const [removeWorktreeTarget, setRemoveWorktreeTarget] = useState<{
@@ -400,7 +418,9 @@ export function WorkspaceList({
 	const requestRemoveWorktree = useCallback(
 		async (ws: WorkspaceWithTabs, primaryCwd: string) => {
 			// Probe dirtiness before showing the (escalated) confirm.
-			const dirty = await worktrees.dirty(ws.rootFolder).catch(() => false);
+			const dirty = await worktrees
+				.dirty(ws.rootFolder, ws.joined?.hostId ?? null)
+				.catch(() => false);
 			setRemoveWorktreeTarget({
 				workspaceId: ws.id,
 				name: ws.name,
@@ -429,9 +449,7 @@ export function WorkspaceList({
 							onClick: () => beginWorkspaceSwitch(workspaceId),
 						},
 			];
-			// A Joined profile's Workspace is only shown here (phase 10).
-			if (ws?.joined) return items;
-			const setRow = rows.find(
+			const setRow = [...rows, ...joinedRows].find(
 				(r): r is SetRow => r.kind === "set" && r.primary.id === workspaceId,
 			);
 			if (setRow) {
@@ -463,6 +481,7 @@ export function WorkspaceList({
 						setAddWorktreeTarget({
 							primaryCwd: ws.rootFolder,
 							primaryName: ws.name,
+							primaryId: ws.id,
 						}),
 				});
 			}
@@ -498,6 +517,7 @@ export function WorkspaceList({
 			roleById,
 			workspaces,
 			rows,
+			joinedRows,
 			foldedKeys,
 			holdsActiveLinked,
 			toggleSetFolded,
@@ -516,7 +536,9 @@ export function WorkspaceList({
 	const handleAddWorktreeSubmit = useCallback(
 		(payload: AddWorktreePayload) => {
 			const background = addWorktreeTarget?.background ?? false;
+			const primaryId = addWorktreeTarget?.primaryId;
 			lastCreateBackgroundRef.current = background;
+			lastCreatePrimaryIdRef.current = primaryId;
 			setAddWorktreeTarget(null);
 			setLastCreatePayload(payload);
 			runWorktreeProgress({ verb: "Creating", target: payload.branch }, () =>
@@ -526,7 +548,7 @@ export function WorkspaceList({
 					payload.absolutePath,
 					payload.setupCommands,
 					payload.agent,
-					{ background },
+					{ background, primaryId },
 				),
 			);
 		},
@@ -547,6 +569,7 @@ export function WorkspaceList({
 					selectedIndex: p.selectedIndex,
 				},
 				background: lastCreateBackgroundRef.current,
+				primaryId: lastCreatePrimaryIdRef.current,
 			});
 		}
 	}, [lastCreatePayload, dismissWorktreeProgress]);
@@ -569,6 +592,7 @@ export function WorkspaceList({
 		setAddWorktreeTarget({
 			primaryCwd: ws.rootFolder,
 			primaryName: ws.name,
+			primaryId: ws.id,
 			initial:
 				agentIndex >= 0
 					? { branch: "", folder: "", selectedIndex: agentIndex + 1 }

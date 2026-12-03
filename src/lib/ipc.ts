@@ -1296,16 +1296,35 @@ export const worktrees = {
 
 	/** Create a worktree of the primary's repo, checking out `branch` (created
 	 *  from the primary's HEAD if it doesn't exist) at absolute `path`. */
-	add: (primaryCwd: string, branch: string, path: string) =>
-		invoke<WorktreeEntry>("worktree_add", { primaryCwd, branch, path }),
+	add: (
+		primaryCwd: string,
+		branch: string,
+		path: string,
+		/** In a Joined profile, on its Host. */
+		hostId: string | null = null,
+	) =>
+		onHost<WorktreeEntry>(hostId, "worktree_add", {
+			primaryCwd,
+			branch,
+			path,
+		}),
 
 	/** Remove the worktree whose folder is `worktreePath` (deletes the folder,
 	 *  prunes git's admin link, keeps the branch). With `workspaceId` it is a
 	 *  **Removing worktree** (ADR-0068): the Host lists it as removing while it
 	 *  runs and, on success, deletes the Workspace and kills its PTYs itself.
 	 *  Without, it only cleans up after a failed create. */
-	remove: (primaryCwd: string, worktreePath: string, workspaceId?: string) =>
-		invoke<void>("worktree_remove", { primaryCwd, worktreePath, workspaceId }),
+	remove: (
+		primaryCwd: string,
+		worktreePath: string,
+		workspaceId?: string,
+		hostId: string | null = null,
+	) =>
+		onHost<void>(hostId, "worktree_remove", {
+			primaryCwd,
+			worktreePath,
+			workspaceId,
+		}),
 
 	/** The Profile's Removing worktrees, for a Window that opens or reloads
 	 *  while one runs. */
@@ -1313,7 +1332,8 @@ export const worktrees = {
 		invoke<WorktreeRemoval[]>("worktree_removals_list", { profileId }),
 
 	/** True if the worktree at `cwd` has uncommitted/untracked changes. */
-	dirty: (cwd: string) => invoke<boolean>("worktree_dirty", { cwd }),
+	dirty: (cwd: string, hostId: string | null = null) =>
+		onHost<boolean>(hostId, "worktree_dirty", { cwd }),
 
 	/** Set this Window's desired set of watched repository common dirs. The
 	 *  Rust watcher emits `worktrees-changed` when a CLI add/remove touches one. */
