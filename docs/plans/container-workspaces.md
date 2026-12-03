@@ -27,6 +27,7 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 - One container per Workspace: `abundio-<first 12 of workspace id>`, labels `dev.abundio.workspace`, `dev.abundio.profile`, `dev.abundio.version`. Network `abundio-<…>` (its own subnet). Home volume `abundio-home-<…>` at `/home/abundio` (or the dev container's `remoteUser` home).
 - PID 1 is `sleep infinity`; panes are `docker exec`.
 - Mounts: the Workspace folder (same path; Windows: `/workspace/<name>`); for a linked worktree the main repository's `.git`; `/opt/abundio` read-only (shell integration, `abundio`, `abundio-env`, hook relay, `bin/abundio-server`).
+- Prompt: Starship, in Omarchy's style (its `config/starship.toml`, MIT, credited in `container_image.rs`), installed by the Agent layer and set up by the wrapper rc files only when `ABUNDIO_CONTAINER` is set and the user has no `starship.toml` of their own. In bash, Starship's prompt hook is wrapped so our `command_end` still gets the command's status.
 - User: `abundio` with the Host user's UID/GID and passwordless sudo, made by the Agent layer; a dev container's `remoteUser` wins.
 - Env for a pane: everything the PTY gets today, with `ABUNDIO_HOOK_HOST` (`host.docker.internal`), `ABUNDIO_HOOK_PORT` (the loopback port on VM engines; the bridge listener's port on native Linux), `ABUNDIO_HOOK_TOKEN` (the container's own), `ABUNDIO_INTEGRATION_DIR=/opt/abundio/shell-integration`. Values travel in the `docker` CLI's own environment (`-e NAME` only), never on its argv.
 

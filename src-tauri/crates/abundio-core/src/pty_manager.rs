@@ -411,6 +411,8 @@ impl PtyManager {
             // (ADR-0072). The shared token never enters a container.
             cmd.env("ABUNDIO_PTY_ID", &pty_id);
             cmd.env("ABUNDIO_HOOK_HOST", &target.hook_host);
+            // The wrapper rc files give a container its prompt (Starship).
+            cmd.env("ABUNDIO_CONTAINER", "1");
             cmd.env("ABUNDIO_HOOK_PORT", target.hook_port.to_string());
             cmd.env("ABUNDIO_HOOK_TOKEN", &target.hook_token);
             cmd.env("ABUNDIO_WORKSPACE_NAME", workspace_name.unwrap_or(""));
@@ -1185,6 +1187,12 @@ case ":$PATH:" in
   *":$ABUNDIO_INTEGRATION_DIR:"*) ;;
   *) [ -n "$ABUNDIO_INTEGRATION_DIR" ] && PATH="$ABUNDIO_INTEGRATION_DIR:$PATH" && export PATH ;;
 esac
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Its config is the user's own starship.toml if any.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.zsh ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  source /usr/local/share/abundio/starship.zsh
+fi
 # Hooks
 __abundio_preexec() { printf '\e]7770;command_start;%s\a' "${1//$'\a'/ }" }
 __abundio_precmd() { printf '\e]7770;command_end;%s\a' "$?"; printf '\e]7770;cwd;%s\a' "$PWD" }
@@ -1313,6 +1321,20 @@ unset -f source .
 [ -z "$__abundio_bashrc_loaded" ] && [ -f ~/.bashrc ] && builtin source ~/.bashrc
 unset __abundio_bashrc_loaded
 __ABUNDIO_ENV_BLOCK__
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Sourced before the hooks, so our DEBUG trap and
+# precmd stay in place. Starship's own prompt hook runs before ours and
+# resets $?, so it is wrapped to hand the command's status on.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.bash ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  builtin source /usr/local/share/abundio/starship.bash
+  __abundio_starship_precmd() { local __abundio_s=$?; (exit $__abundio_s); starship_precmd; return $__abundio_s; }
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=("${PROMPT_COMMAND[@]/#starship_precmd/__abundio_starship_precmd}")
+  else
+    PROMPT_COMMAND="${PROMPT_COMMAND/starship_precmd/__abundio_starship_precmd}"
+  fi
+fi
 # Hooks
 # Track whether the DEBUG trap is firing for a genuine interactive command
 # vs. a command run from PROMPT_COMMAND (e.g. a distro's `history -a`) or tab
@@ -2309,6 +2331,27 @@ fn truncate_log_file(path: &Path, keep_bytes: u64) {
     let start = (len - keep_bytes) as usize;
     if let Ok(mut file) = File::create(path) {
         let _ = file.write_all(&data[start..]);
+    }
+}
+
+#[cfg(test)]
+mod container_prompt_tests {
+    use super::ZSHRC_BODY;
+
+    #[test]
+    fn the_starship_prompt_is_for_containers_only_and_comes_before_the_hooks() {
+        let dir = std::env::temp_dir().join(format!("abundio-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::write_shell_integration_files_into(&dir);
+        let bash = std::fs::read_to_string(dir.join(".bashrc")).unwrap();
+        for (shell, body) in [("zsh", ZSHRC_BODY), ("bash", bash.as_str())] {
+            let prompt = body.find("[ -n \"$ABUNDIO_CONTAINER\" ] && [ -z \"$STARSHIP_SHELL\" ]").unwrap_or_else(|| panic!("{shell}"));
+            let hooks = body.find("# Hooks").unwrap();
+            assert!(prompt < hooks, "{shell}: Starship must be set up before our hooks");
+            assert!(!body.contains("eval "), "{shell}: no eval in the wrappers");
+        }
+        assert!(bash.contains("__abundio_starship_precmd"), "bash keeps the command's status");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

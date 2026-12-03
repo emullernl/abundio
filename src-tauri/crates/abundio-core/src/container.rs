@@ -1460,6 +1460,8 @@ fn container_integration_dir() -> Result<PathBuf, String> {
             std::fs::copy(&src, to.join(name)).map_err(|e| format!("cannot copy {name}: {e}"))?;
         }
     }
+    std::fs::write(to.join("starship.toml"), crate::container_image::STARSHIP_TOML)
+        .map_err(|e| format!("cannot write starship.toml: {e}"))?;
     Ok(to)
 }
 
@@ -1872,6 +1874,15 @@ mod tests {
             assert!(run(&format!("test -d '{folder}'")).ok, "the Workspace folder is at the same path");
             assert!(run("test -x /opt/abundio/hooks/abundio-hook.sh").ok, "the relay is mounted");
             assert!(!run("test -e /opt/abundio/shell-integration/.zsh_history").ok, "no Host history inside");
+            assert!(run("command -v starship").ok, "Starship is installed");
+            // The bash wrapper, as a container pane runs it: Starship's prompt
+            // and our hooks, which must still see a failed command's status.
+            let shell = run(
+                "printf 'false\\nexit\\n' | ABUNDIO_CONTAINER=1 ABUNDIO_INTEGRATION_DIR=/opt/abundio/shell-integration \
+                 bash --rcfile /opt/abundio/shell-integration/.bashrc -i 2>&1",
+            );
+            assert!(shell.stdout.contains("command_end;1"), "bash hands on the status: {:?}", shell.stdout);
+            assert!(shell.stdout.contains('❯') && shell.stdout.contains('✗'), "the Omarchy prompt shows: {:?}", shell.stdout);
             let reach = |port: u16| run(&format!("timeout 4 bash -c 'exec 3<>/dev/tcp/host.docker.internal/{port}'")).ok;
             assert!(reach(allowed_port), "Abundio's port is reachable");
             assert!(!reach(blocked_port), "another Host port is fenced off");

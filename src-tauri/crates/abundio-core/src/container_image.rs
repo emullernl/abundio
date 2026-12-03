@@ -297,6 +297,72 @@ fi
     )
 }
 
+/// Where the Agent layer leaves Starship's shell init scripts, generated
+/// at build time so the wrapper rc files only `source` a file (no `eval`).
+pub const PROMPT_DIR: &str = "/usr/local/share/abundio";
+
+/// The prompt in a container: Starship, in Omarchy's style. Copied from
+/// Omarchy's `config/starship.toml` (https://github.com/basecamp/omarchy,
+/// MIT License, Copyright (c) David Heinemeier Hansson). Used only when the
+/// container user has no `starship.toml` of their own.
+pub const STARSHIP_TOML: &str = r##"add_newline = true
+command_timeout = 200
+format = "[$directory$git_branch$git_status]($style)$character"
+
+[character]
+error_symbol = "[✗](bold cyan)"
+success_symbol = "[❯](bold cyan)"
+
+[directory]
+truncation_length = 2
+truncation_symbol = "…/"
+repo_root_style = "bold cyan"
+repo_root_format = "[$repo_root]($repo_root_style)[$path]($style)[$read_only]($read_only_style) "
+
+[git_branch]
+format = "[$branch]($style) "
+style = "italic cyan"
+
+[git_status]
+format     = '[$all_status]($style)'
+style      = "cyan"
+ahead      = "⇡${count} "
+diverged   = "⇕⇡${ahead_count}⇣${behind_count} "
+behind     = "⇣${count} "
+conflicted = " "
+up_to_date = " "
+untracked  = "? "
+modified   = " "
+stashed    = ""
+staged     = ""
+renamed    = ""
+deleted    = ""
+"##;
+
+/// The root script that installs Starship (unless the image has it) and
+/// writes its init scripts for zsh and bash. Never fails the build.
+fn prompt_script() -> String {
+    format!(
+        r#"if ! command -v starship >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+if command -v apt-get >/dev/null 2>&1; then (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*) >/dev/null 2>&1 || true;
+elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates >/dev/null 2>&1 || true;
+elif command -v dnf >/dev/null 2>&1; then dnf install -y curl ca-certificates >/dev/null 2>&1 || true;
+elif command -v microdnf >/dev/null 2>&1; then microdnf install -y curl ca-certificates >/dev/null 2>&1 || true;
+fi;
+fi;
+if command -v starship >/dev/null 2>&1; then :;
+elif command -v curl >/dev/null 2>&1; then (curl -fsSL https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin) >/dev/null 2>&1 || echo "abundio: Starship could not be installed, so the container keeps a plain prompt";
+else echo "abundio: no curl in this image, so the container keeps a plain prompt";
+fi;
+if command -v starship >/dev/null 2>&1; then
+mkdir -p {PROMPT_DIR};
+starship init zsh --print-full-init > {PROMPT_DIR}/starship.zsh;
+starship init bash --print-full-init > {PROMPT_DIR}/starship.bash;
+fi
+"#
+    )
+}
+
 /// A base image name that is not safe on a `FROM` line never reaches the
 /// Dockerfile: this stands in for it, and the build fails on it.
 pub const REFUSED_IMAGE: &str = "abundio-refused-unsafe-image-name";
@@ -365,6 +431,7 @@ pub fn agent_layer_dockerfile(spec: &LayerSpec) -> LayerPlan {
     if user != "root" {
         d.push_str(&run(&user_script(&user, &home, spec.uid, spec.gid, create)));
     }
+    d.push_str(&run(&prompt_script()));
     if !npm.is_empty() {
         let lines: Vec<String> = npm.iter().map(|(_, l)| format!("{l};")).collect();
         d.push_str(&run(&lines.join("\n")));
@@ -387,6 +454,16 @@ pub fn agent_layer_dockerfile(spec: &LayerSpec) -> LayerPlan {
 mod tests {
     use super::*;
     use crate::host_settings::BUILTIN_AGENT_IDS;
+
+    #[test]
+    fn every_layer_gets_the_starship_prompt_and_its_init_scripts() {
+        let plan = agent_layer_dockerfile(&spec(&[]));
+        assert!(plan.dockerfile.contains("starship.rs/install.sh"));
+        assert!(plan.dockerfile.contains("starship init bash --print-full-init > /usr/local/share/abundio/starship.bash"));
+        assert!(plan.dockerfile.contains("starship init zsh --print-full-init > /usr/local/share/abundio/starship.zsh"));
+        // Omarchy's look, credited above.
+        assert!(STARSHIP_TOML.contains(r#"success_symbol = "[❯](bold cyan)""#));
+    }
 
     fn spec(agents: &[&str]) -> LayerSpec {
         LayerSpec {
@@ -492,11 +569,12 @@ mod tests {
     }
 
     #[test]
-    fn layer_without_agents_has_no_install_steps() {
+    fn layer_without_agents_installs_only_the_prompt() {
         let d = agent_layer_dockerfile(&spec(&[])).dockerfile;
         assert!(!d.contains("npm"));
-        assert!(!d.contains("curl"));
-        assert_eq!(d.matches("RUN ").count(), 1);
+        // The user, then Starship.
+        assert_eq!(d.matches("RUN ").count(), 2);
+        assert_eq!(d.matches("curl").count(), prompt_script().matches("curl").count(), "only Starship's install uses curl");
     }
 
     #[test]
