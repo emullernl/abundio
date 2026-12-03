@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use abundio_core::event_sink::{ClientId, EventSink};
 use abundio_core::host_protocol::{self, Frame, Message};
+use abundio_core::port_forward::{self, LinkStreams, PortStreamTarget};
 use serde_json::Value;
 
 /// Runs one command for one Client: what the server can do (phase 7b fills
@@ -32,6 +33,10 @@ const CATCH_UP_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 struct Conn {
     control: crossbeam_channel::Sender<Frame>,
     pty: crossbeam_channel::Sender<Frame>,
+    /// Port forward streams' frames, in order (their open answer before
+    /// their bytes). Never dropped: each stream may have at most
+    /// `STREAM_WINDOW` bytes unacknowledged, so the queue stays bounded.
+    stream: crossbeam_channel::Sender<Frame>,
     /// The panes this connection fell behind on: their output is dropped for
     /// it until a snapshot is sent.
     behind: Mutex<HashSet<String>>,
@@ -58,6 +63,9 @@ pub struct Connections {
     clients: Mutex<HashMap<String, u64>>,
     next: AtomicU64,
     screens: std::sync::OnceLock<Screens>,
+    /// What opens a Port forward's stream into a container (the server's
+    /// container code sets it; none: every `StreamOpen` is refused).
+    port_streams: std::sync::OnceLock<Arc<dyn PortStreamTarget>>,
 }
 
 impl Connections {
@@ -65,6 +73,11 @@ impl Connections {
         if let Some(c) = self.conns.lock().unwrap().get(&conn) {
             let _ = c.control.send(frame);
         }
+    }
+
+    /// Open Port forward streams (`StreamOpen`) with `target`. Once.
+    pub fn use_port_streams(&self, target: Arc<dyn PortStreamTarget>) {
+        let _ = self.port_streams.set(target);
     }
 
     /// Whether `client` speaks on an open connection.
@@ -232,18 +245,28 @@ pub fn serve(
     let id = connections.next.fetch_add(1, Ordering::SeqCst);
     let (control_tx, control_rx) = crossbeam_channel::unbounded::<Frame>();
     let (pty_tx, pty_rx) = crossbeam_channel::bounded::<Frame>(PTY_QUEUE);
+    let (stream_tx, stream_rx) = crossbeam_channel::unbounded::<Frame>();
+    let streams = {
+        let tx = stream_tx.clone();
+        LinkStreams::new(Arc::new(move |f: Frame| tx.send(f).is_ok()))
+    };
     connections
         .conns
         .lock()
         .unwrap()
-        .insert(id, Conn { control: control_tx, pty: pty_tx, behind: Mutex::default() });
+        .insert(id, Conn { control: control_tx, pty: pty_tx, stream: stream_tx, behind: Mutex::default() });
     log::info!("a Client connection opened ({id})");
 
-    // One writer: answers and events first, then PTY output.
+    // One writer: answers and events first, then PTY output and Port forward
+    // streams, taking turns, so neither starves the other.
     let writer_thread = std::thread::spawn(move || loop {
-        let frame = crossbeam_channel::select_biased! {
-            recv(control_rx) -> f => f,
-            recv(pty_rx) -> f => f,
+        let frame = match control_rx.try_recv() {
+            Ok(f) => Ok(f),
+            Err(_) => crossbeam_channel::select! {
+                recv(control_rx) -> f => f,
+                recv(pty_rx) -> f => f,
+                recv(stream_rx) -> f => f,
+            },
         };
         let Ok(frame) = frame else { break };
         if frame.write_to(&mut writer).is_err() {
@@ -268,6 +291,12 @@ pub fn serve(
                 connections.clients.lock().unwrap().remove(&client);
                 gone(&ClientId(client));
             }
+            Ok(Some(Frame::Message(Message::StreamOpen { stream, workspace_id, port }))) => {
+                open_stream(&connections, id, &streams, stream, workspace_id, port);
+            }
+            Ok(Some(Frame::Stream { stream, bytes })) => streams.deliver(stream, bytes),
+            Ok(Some(Frame::Message(Message::StreamCredit { stream, bytes }))) => streams.credit(stream, bytes),
+            Ok(Some(Frame::Message(Message::StreamClose { stream, .. }))) => streams.closed_by_peer(stream),
             Ok(Some(other)) => log::warn!("unexpected frame from a Client: {other:?}"),
             Ok(None) => break,
             Err(e) => {
@@ -283,8 +312,65 @@ pub fn serve(
         gone(&ClientId(client));
     }
     connections.conns.lock().unwrap().remove(&id);
+    // Its Port forward streams end with it (after the removal: a stream
+    // still opening then sees the connection gone).
+    streams.close_all();
     let _ = writer_thread.join();
     log::info!("a Client connection closed ({id})");
+}
+
+/// A desktop asked for a Port forward stream: open it into the container on
+/// a thread of its own (a `docker exec` takes a moment), answer, and carry
+/// its bytes until either end closes.
+fn open_stream(
+    connections: &Arc<Connections>,
+    conn: u64,
+    streams: &Arc<LinkStreams>,
+    stream: u64,
+    workspace_id: String,
+    port: u16,
+) {
+    let send = |frame: Frame| {
+        if let Some(c) = connections.conns.lock().unwrap().get(&conn) {
+            let _ = c.stream.send(frame);
+        }
+    };
+    if streams.contains(stream) {
+        send(Frame::Message(Message::StreamClose { stream, reason: Some("that stream is already open".into()) }));
+        return;
+    }
+    let Some(target) = connections.port_streams.get().cloned() else {
+        send(Frame::Message(Message::StreamClose {
+            stream,
+            reason: Some("this Host does not run containers".into()),
+        }));
+        return;
+    };
+    let (connections, streams) = (connections.clone(), streams.clone());
+    std::thread::spawn(move || {
+        let send = |frame: Frame| {
+            if let Some(c) = connections.conns.lock().unwrap().get(&conn) {
+                let _ = c.stream.send(frame);
+            }
+        };
+        match target.open(&workspace_id, port) {
+            Ok(duplex) => {
+                let link = streams.open(stream);
+                if !connections.conns.lock().unwrap().contains_key(&conn) {
+                    // The connection ended while the stream opened.
+                    (link.abort)();
+                    (duplex.split().abort)();
+                    return;
+                }
+                send(Frame::Message(Message::StreamOpened { stream }));
+                port_forward::pump(link, duplex.split());
+            }
+            Err(reason) => {
+                log::info!("Port forward to {workspace_id}:{port} refused: {reason}");
+                send(Frame::Message(Message::StreamClose { stream, reason: Some(reason) }));
+            }
+        }
+    });
 }
 
 /// The commands every server answers before phase 7b brings the rest.
@@ -441,6 +527,73 @@ mod tests {
         client.client_closed("w1");
         wait_until(|| gone_list.lock().unwrap().len() == 1);
         drop(client);
+    }
+
+    /// Opens a TCP connection to `port` on this computer, for every
+    /// Workspace: the container's port, as far as the protocol can tell.
+    struct EchoTarget(u16);
+    impl PortStreamTarget for EchoTarget {
+        fn open(&self, ws: &str, port: u16) -> Result<Box<dyn port_forward::Duplex>, String> {
+            if ws != "ws-1" || port != 5173 {
+                return Err(format!("no container port {ws}:{port}"));
+            }
+            Ok(Box::new(std::net::TcpStream::connect(("127.0.0.1", self.0)).map_err(|e| e.to_string())?))
+        }
+    }
+
+    fn echo_server() -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                std::thread::spawn(move || {
+                    let mut r = c.try_clone().unwrap();
+                    let _ = std::io::copy(&mut r, &mut c);
+                    let _ = c.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn port_forward_streams_cross_the_connection_beside_pty_output() {
+        use std::io::{Read, Write};
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        // No target yet: refused, with the reason.
+        let err = client.open_stream("ws-1", 5173, Duration::from_secs(5)).err().unwrap();
+        assert!(err.contains("does not run containers"), "{err}");
+
+        connections.use_port_streams(Arc::new(EchoTarget(echo_server())));
+        let err = client.open_stream("ws-1", 9, Duration::from_secs(5)).err().unwrap();
+        assert!(err.contains("no container port"), "{err}");
+
+        // Two streams at once, with PTY output going on meanwhile.
+        let big: Vec<u8> = (0..2_000_000u32).map(|i| (i % 249) as u8).collect();
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let halves = client.open_stream("ws-1", 5173, Duration::from_secs(5)).unwrap().split();
+            let big = big.clone();
+            joins.push(std::thread::spawn(move || {
+                let (mut r, mut w) = (halves.reader, halves.writer);
+                let writer = std::thread::spawn(move || {
+                    w.write_all(&big).unwrap();
+                    // Dropped: the half-close reaches the echo server.
+                });
+                let mut back = Vec::new();
+                r.read_to_end(&mut back).unwrap();
+                writer.join().unwrap();
+                back
+            }));
+        }
+        for _ in 0..20 {
+            connections.pty_output("p", b"tick");
+        }
+        for j in joins {
+            assert!(j.join().unwrap() == big);
+        }
+        wait_until(|| heard.ptys.lock().unwrap().len() == 20);
     }
 
     #[test]

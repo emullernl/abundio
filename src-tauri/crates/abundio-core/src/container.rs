@@ -1,0 +1,1887 @@
+//! **Container workspaces** (ADR-0071 … ADR-0074,
+//! docs/plans/container-workspaces.md): a Workspace whose panes run inside a
+//! Docker container on its Profile's **Host**, while its folder, layouts,
+//! explorer and git stay on that Host.
+//!
+//! [`Containers`] keeps each Workspace's container through its life: made
+//! and started when the Workspace opens ([`Containers::prepare`], in the
+//! background, its build log streamed to the Window), stopped when it closes
+//! and at quit, removed with the Workspace or by **Reset container**. A pane
+//! of a ready container spawns through [`Containers::exec_target`]: the PTY's
+//! child is `docker exec -it … <container> <shell>`. Until the container is
+//! ready that spawn is refused, and nothing ever falls back to the Host.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::container_store::{ContainerRow, Source};
+use crate::docker::{s, Docker, DockerCli, DockerContext};
+use crate::error::AbundioError;
+use crate::event_sink::{Events, EventsExt};
+use crate::workspace_store::WorkspaceStore;
+
+/// Where Abundio's helpers sit inside every container (read-only).
+pub const HELPERS: &str = "/opt/abundio";
+pub const INTEGRATION_DIR: &str = "/opt/abundio/shell-integration";
+pub const HOOKS_DIR: &str = "/opt/abundio/hooks";
+pub const RELAY_SH: &str = "/opt/abundio/hooks/abundio-hook.sh";
+pub const SERVER_BIN: &str = "/opt/abundio/bin/abundio-server";
+/// The name helpers inside use for the Host (`ABUNDIO_HOOK_HOST`).
+pub const HOOK_HOST: &str = "host.docker.internal";
+/// Log lines kept per Workspace.
+const LOG_LINES: usize = 2000;
+/// How often Shared sign-in compares both sides while a container runs.
+const SIGN_IN_EVERY: Duration = Duration::from_secs(60);
+
+/// A Container workspace's state, as the Window shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    /// Not a Container workspace.
+    Off,
+    /// A Container workspace whose container is not running.
+    Stopped,
+    /// Being built or started.
+    Preparing,
+    Ready,
+    /// The build or start failed: the log says why.
+    Failed,
+    /// Docker is missing, stopped, or its context cannot be used.
+    DockerUnavailable,
+}
+
+/// One Port forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Forward {
+    pub container_port: u16,
+    /// The port on the user's computer; 0 until the computer that shows the
+    /// Workspace has bound it (a remote Host's forwards).
+    pub local_port: u16,
+}
+
+/// What the Window knows of a Workspace's container (`container-changed`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerInfo {
+    pub workspace_id: String,
+    pub enabled: bool,
+    pub phase: Phase,
+    pub container: Option<String>,
+    pub source: Option<Source>,
+    pub image: Option<String>,
+    pub newer_image: bool,
+    pub message: Option<String>,
+    pub skills_offered: bool,
+    pub forwards: Vec<Forward>,
+}
+
+/// How a pane of a ready container is started.
+#[derive(Debug, Clone)]
+pub struct ExecTarget {
+    /// `docker --context <ctx>`.
+    pub docker_argv: Vec<String>,
+    /// The `docker` process's own environment (PATH).
+    pub docker_env: Vec<(String, String)>,
+    pub container: String,
+    pub user: String,
+    /// The shell inside, by path.
+    pub shell: String,
+    pub path_map: crate::container_paths::PathMap,
+    pub hook_host: String,
+    pub hook_port: u16,
+    pub hook_token: String,
+}
+
+impl ExecTarget {
+    /// The PTY child's argv: `docker exec -it -u <user> -w <cwd> -e NAME… <container> <argv…>`.
+    /// Only the names of `env` go on argv; their values travel in the
+    /// `docker` process's environment.
+    pub fn exec_argv(&self, cwd_inside: &str, env_names: &[String], argv: &[String]) -> Vec<String> {
+        let mut v = self.docker_argv.clone();
+        v.extend(s(&["exec", "-it", "-u", &self.user, "-w", cwd_inside]));
+        for name in env_names {
+            v.push("-e".into());
+            v.push(name.clone());
+        }
+        v.push(self.container.clone());
+        v.extend(argv.iter().cloned());
+        v
+    }
+}
+
+// ── Hook tokens (ADR-0072) ──
+
+fn hook_tokens() -> &'static DashMap<String, String> {
+    static T: OnceLock<DashMap<String, String>> = OnceLock::new();
+    T.get_or_init(DashMap::new)
+}
+
+/// The Workspace a container's own hook token was issued to; `None` for any
+/// other token (the shared one included).
+pub fn workspace_of_hook_token(token: &str) -> Option<String> {
+    hook_tokens().get(token).map(|w| w.clone())
+}
+
+fn issue_hook_token(workspace_id: &str) -> String {
+    hook_tokens().retain(|_, w| w != workspace_id);
+    let token = uuid::Uuid::new_v4().to_string();
+    hook_tokens().insert(token.clone(), workspace_id.to_string());
+    token
+}
+
+// ── Names ──
+
+/// The first 12 characters of a Workspace id, without dashes: every Docker
+/// name of that Workspace carries it.
+pub fn short_id(workspace_id: &str) -> String {
+    workspace_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>().to_lowercase()
+}
+pub fn container_name(workspace_id: &str) -> String {
+    format!("abundio-{}", short_id(workspace_id))
+}
+pub fn network_name(workspace_id: &str) -> String {
+    format!("abundio-net-{}", short_id(workspace_id))
+}
+pub fn home_volume(workspace_id: &str) -> String {
+    format!("abundio-home-{}", short_id(workspace_id))
+}
+/// A hostname from a Workspace name: lower-case letters, digits and dashes.
+pub fn hostname_for(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    out = out.trim_matches('-').chars().take(40).collect();
+    if out.is_empty() { "workspace".into() } else { out }
+}
+
+/// The main repository's `.git` folder of a linked worktree (its `.git` is a
+/// file `gitdir: <main>/.git/worktrees/<name>`), which must be mounted too or
+/// git breaks inside.
+pub fn main_git_dir(gitfile_text: &str) -> Option<String> {
+    let path = gitfile_text.trim().strip_prefix("gitdir:")?.trim();
+    let p = Path::new(path);
+    // <main>/.git/worktrees/<name> → <main>/.git
+    let worktrees = p.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    Some(worktrees.parent()?.to_string_lossy().into_owned())
+}
+
+/// The main `.git` folder of a linked worktree at `root`, checked against
+/// the disk: the `.git` file's text is the project's (and a container's) to
+/// write, so it is trusted only when it names a real repository whose
+/// `worktrees/<name>/gitdir` points back at `root`. `Ok(None)`: not a linked
+/// worktree. `Err`: the file names something else, which is never mounted.
+pub fn checked_main_git_dir(root: &Path) -> Result<Option<PathBuf>, String> {
+    let Ok(text) = std::fs::read_to_string(root.join(".git")) else { return Ok(None) };
+    let Some(claimed) = main_git_dir(&text) else {
+        return Err("its `.git` file does not name a linked worktree".into());
+    };
+    let refused = || format!("its `.git` file names {claimed}, which is not this worktree's repository");
+    let main = std::fs::canonicalize(&claimed).map_err(|_| refused())?;
+    if !["HEAD", "objects", "refs"].iter().all(|n| main.join(n).exists()) {
+        return Err(refused());
+    }
+    let name = text.trim().trim_start_matches("gitdir:").trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    let back = std::fs::read_to_string(main.join("worktrees").join(&name).join("gitdir")).map_err(|_| refused())?;
+    let back = std::fs::canonicalize(back.trim()).map_err(|_| refused())?;
+    let own = std::fs::canonicalize(root.join(".git")).map_err(|_| refused())?;
+    if back != own {
+        return Err(refused());
+    }
+    Ok(Some(main))
+}
+
+/// Folders a container has had mounted writable: their `.git` (config,
+/// hooks) may hold anything that container wrote, so the Host never runs the
+/// `git` command line there (ADR-0072). Remembered for as long as the
+/// Workspace has a container record, switched on or off.
+fn container_writable() -> &'static Mutex<Vec<PathBuf>> {
+    static SET: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// `path` with its deepest existing folder resolved (symlinks, `/var` →
+/// `/private/var`), the rest kept as written.
+fn real_path(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            return rest.iter().rev().fold(real, |acc: PathBuf, part| acc.join(part));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn mark_container_writable(path: &Path) {
+    let p = real_path(path);
+    let mut set = container_writable().lock().unwrap();
+    if !set.contains(&p) {
+        set.push(p);
+    }
+}
+
+/// Whether `path` (a repository's common `.git` folder, or any folder) lies
+/// inside a folder a container could write.
+pub fn is_container_writable(path: &Path) -> bool {
+    let p = real_path(path);
+    container_writable().lock().unwrap().iter().any(|root| p.starts_with(root))
+}
+
+/// Whether a Docker engine runs straight on this Linux Host (no VM between):
+/// then `host.docker.internal` is the bridge, not the Host's loopback, and
+/// Abundio listens there too.
+pub fn engine_is_native(host_is_linux: bool, operating_system: &str, endpoint: &str) -> bool {
+    host_is_linux
+        && !operating_system.contains("Docker Desktop")
+        && !["colima", "orbstack", "lima", ".rd/"].iter().any(|v| endpoint.contains(v))
+}
+
+/// The shell inside: the same kind as the Host's when the image has it,
+/// else bash, else sh. `found` is `command -v zsh; command -v bash`'s output.
+pub fn shell_inside(host_shell: &str, found: &str) -> String {
+    let has = |name: &str| found.lines().map(str::trim).find(|l| l.ends_with(&format!("/{name}")));
+    let host_kind = Path::new(host_shell).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if host_kind.starts_with("zsh") {
+        if let Some(p) = has("zsh") {
+            return p.to_string();
+        }
+    }
+    has("bash").map(str::to_string).unwrap_or_else(|| "/bin/sh".into())
+}
+
+// ── The manager ──
+
+/// What the app around it gives [`Containers`].
+pub struct ContainersConfig {
+    /// The computer showing this Host's Windows is this one: Port forwards
+    /// bind here. `false` on a remote Host, whose Client binds them.
+    pub local_forwards: bool,
+    /// The static Linux `abundio-server` for a CPU (`amd64` / `arm64`), to
+    /// mount into containers; `None`: no Port forwards.
+    pub server_binary: Box<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
+    /// Open a second hook listener on this address (native Linux engines);
+    /// answers its port.
+    pub bridge_listener: Box<dyn Fn(std::net::IpAddr) -> Result<u16, String> + Send + Sync>,
+    /// Tests: this Docker instead of the `docker` command.
+    pub docker: Option<Arc<dyn Docker>>,
+}
+
+impl Default for ContainersConfig {
+    fn default() -> Self {
+        ContainersConfig {
+            local_forwards: true,
+            server_binary: Box::new(|_| None),
+            bridge_listener: Box::new(|_| Err("no bridge listener".into())),
+            docker: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WsState {
+    phase: Option<Phase>,
+    message: Option<String>,
+    log: VecDeque<String>,
+    target: Option<ExecTarget>,
+    newer_image: bool,
+    busy: bool,
+    forwards: Vec<Forward>,
+    port_watch: Option<crate::port_forward::PortWatch>,
+    sign_in: Option<crate::shared_signin::SignInSync>,
+    /// Bumped by every stop, Reset and removal: a prepare that began under
+    /// an older one is cancelled and publishes nothing.
+    generation: u64,
+}
+
+/// What runs beside a ready container, taken out of its state so it is
+/// dropped (its thread joined) without the state lock held.
+type Runners = (Option<crate::port_forward::PortWatch>, Option<crate::shared_signin::SignInSync>);
+
+fn take_runners(st: &mut WsState) -> Runners {
+    st.generation += 1;
+    st.target = None;
+    st.forwards.clear();
+    (st.port_watch.take(), st.sign_in.take())
+}
+
+struct Inner {
+    db: WorkspaceStore,
+    events: Events,
+    cfg: ContainersConfig,
+    states: Mutex<HashMap<String, WsState>>,
+    hook_port: Mutex<Option<u16>>,
+    bridge_port: Mutex<Option<u16>>,
+    forwards: crate::port_forward::PortForwards,
+}
+
+/// Every Container workspace of this Host. Cheap to clone.
+#[derive(Clone)]
+pub struct Containers {
+    inner: Arc<Inner>,
+}
+
+/// A Workspace's facts the container needs.
+struct WsFacts {
+    name: String,
+    root: String,
+    profile_id: String,
+}
+
+impl Containers {
+    /// `db` is a connection of its own: a build writes from its thread.
+    pub fn new(db: WorkspaceStore, events: Events, cfg: ContainersConfig) -> Self {
+        let forwards = crate::port_forward::PortForwards::new();
+        let c = Containers {
+            inner: Arc::new(Inner {
+                db,
+                events,
+                cfg,
+                states: Mutex::new(HashMap::new()),
+                hook_port: Mutex::new(None),
+                bridge_port: Mutex::new(None),
+                forwards,
+            }),
+        };
+        let weak = Arc::downgrade(&c.inner);
+        c.inner.forwards.on_change(Box::new(move |ws: &str, list: Vec<crate::port_forward::Forward>| {
+            if let Some(inner) = weak.upgrade() {
+                let c = Containers { inner };
+                c.set_forwards(
+                    ws,
+                    list.into_iter().map(|f| Forward { container_port: f.container_port, local_port: f.local_port }).collect(),
+                );
+            }
+        }));
+        // Folders a container had mounted before this start.
+        for row in c.db().container_rows().unwrap_or_default() {
+            if row.enabled || row.container.is_some() {
+                if let Ok(f) = c.facts(&row.workspace_id) {
+                    c.remember_writable(&f.root);
+                }
+            }
+        }
+        c
+    }
+
+    fn remember_writable(&self, root: &str) {
+        let root = Path::new(root);
+        mark_container_writable(root);
+        if let Ok(Some(main)) = checked_main_git_dir(root) {
+            mark_container_writable(&main);
+        }
+    }
+
+    /// Whether the Workspace still exists: `None` when the database cannot
+    /// tell (so nothing is removed on a read error).
+    fn workspace_exists(&self, workspace_id: &str) -> Option<bool> {
+        let conn = self.db().conn.lock().unwrap();
+        match conn.query_row("SELECT 1 FROM workspaces WHERE id = ?1", [workspace_id], |_| Ok(())) {
+            Ok(()) => Some(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    /// A container pane's path as the Host knows it (the same path except on
+    /// Windows); `None` when the container is not ready or the path is
+    /// outside the Workspace folder.
+    pub fn host_path(&self, workspace_id: &str, container_path: &str) -> Option<String> {
+        let states = self.inner.states.lock().unwrap();
+        states.get(workspace_id)?.target.as_ref()?.path_map.to_host(container_path)
+    }
+
+    /// The hook server's loopback port, once it listens.
+    pub fn set_hook_port(&self, port: u16) {
+        *self.inner.hook_port.lock().unwrap() = Some(port);
+    }
+
+    fn db(&self) -> &WorkspaceStore {
+        &self.inner.db
+    }
+
+    fn facts(&self, workspace_id: &str) -> Result<WsFacts, AbundioError> {
+        let conn = self.db().conn.lock().unwrap();
+        conn.query_row(
+            "SELECT name, root_folder, profile_id FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |r| Ok(WsFacts { name: r.get(0)?, root: r.get(1)?, profile_id: r.get(2)? }),
+        )
+        .map_err(|_| AbundioError::NotFound(format!("Workspace {workspace_id}")))
+    }
+
+    fn row(&self, workspace_id: &str) -> ContainerRow {
+        self.db()
+            .container_row(workspace_id)
+            .ok()
+            .flatten()
+            .unwrap_or(ContainerRow { workspace_id: workspace_id.to_string(), ..Default::default() })
+    }
+
+    /// The Docker this Host uses, per its Docker context setting.
+    fn docker(&self) -> Result<Arc<dyn Docker>, String> {
+        if let Some(d) = &self.inner.cfg.docker {
+            return Ok(d.clone());
+        }
+        let bin = crate::docker::find_docker()
+            .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
+        let contexts = crate::docker::list_contexts(&bin)?;
+        let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
+        let ctx = crate::docker::pick_context(&contexts, setting.as_deref())?;
+        Ok(Arc::new(DockerCli { bin, context: ctx.name }))
+    }
+
+    /// Every Docker context, for Settings ▸ Containers.
+    pub fn docker_contexts(&self) -> Result<Vec<DockerContext>, AbundioError> {
+        let bin = crate::docker::find_docker()
+            .ok_or_else(|| AbundioError::NotFound("Docker is not installed on this computer".into()))?;
+        crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)
+    }
+
+    // ── State ──
+
+    pub fn info(&self, workspace_id: &str) -> ContainerInfo {
+        let row = self.row(workspace_id);
+        let states = self.inner.states.lock().unwrap();
+        let st = states.get(workspace_id);
+        let phase = if !row.enabled {
+            Phase::Off
+        } else {
+            st.and_then(|s| s.phase).unwrap_or(Phase::Stopped)
+        };
+        ContainerInfo {
+            workspace_id: workspace_id.to_string(),
+            enabled: row.enabled,
+            phase,
+            container: row.container.clone(),
+            source: row.source,
+            image: row.image.clone(),
+            newer_image: st.is_some_and(|s| s.newer_image),
+            message: st.and_then(|s| s.message.clone()),
+            skills_offered: row.skills_offered,
+            forwards: st.map(|s| s.forwards.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn changed(&self, workspace_id: &str) {
+        self.inner.events.broadcast("container-changed", self.info(workspace_id));
+    }
+
+    fn set_phase(&self, workspace_id: &str, phase: Phase, message: Option<String>) {
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(workspace_id.to_string()).or_default();
+            st.phase = Some(phase);
+            st.message = message;
+            if phase != Phase::Ready {
+                st.target = None;
+            }
+        }
+        self.changed(workspace_id);
+    }
+
+    fn log(&self, workspace_id: &str, line: &str) {
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(workspace_id.to_string()).or_default();
+            st.log.push_back(line.to_string());
+            while st.log.len() > LOG_LINES {
+                st.log.pop_front();
+            }
+        }
+        self.inner.events.broadcast(
+            "container-log",
+            serde_json::json!({ "workspaceId": workspace_id, "line": line }),
+        );
+    }
+
+    pub fn log_lines(&self, workspace_id: &str) -> Vec<String> {
+        self.inner.states.lock().unwrap().get(workspace_id).map(|s| s.log.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    fn set_forwards(&self, workspace_id: &str, forwards: Vec<Forward>) {
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            states.entry(workspace_id.to_string()).or_default().forwards = forwards;
+        }
+        self.changed(workspace_id);
+    }
+
+    // ── Switching ──
+
+    /// Switch a Workspace to run in a container, or back. Switching off
+    /// stops its container (kept, for switching back).
+    pub fn set_enabled(&self, workspace_id: &str, enabled: bool) -> Result<ContainerInfo, AbundioError> {
+        let facts = self.facts(workspace_id)?;
+        if self.is_orchestrator(workspace_id) {
+            return Err(AbundioError::InvalidOperation("the Orchestrator workspace never runs in a container".into()));
+        }
+        let _ = facts;
+        let mut row = self.row(workspace_id);
+        row.enabled = enabled;
+        self.db().put_container_row(&row)?;
+        if !enabled {
+            self.stop(workspace_id);
+        } else {
+            self.set_phase(workspace_id, Phase::Stopped, None);
+        }
+        self.changed(workspace_id);
+        Ok(self.info(workspace_id))
+    }
+
+    fn is_orchestrator(&self, workspace_id: &str) -> bool {
+        let conn = self.db().conn.lock().unwrap();
+        conn.query_row("SELECT kind FROM workspaces WHERE id = ?1", [workspace_id], |r| r.get::<_, String>(0))
+            .map(|k| k == "orchestrator")
+            .unwrap_or(false)
+    }
+
+    /// A new worktree Workspace of a Container workspace is one too, with a
+    /// container of its own (`made_by`: the Workspace whose Agent made it,
+    /// ADR-0072).
+    pub fn inherit(&self, new_workspace_id: &str, from_workspace_id: &str, made_by: Option<&str>) -> Result<bool, AbundioError> {
+        if !self.db().container_enabled(from_workspace_id)? {
+            return Ok(false);
+        }
+        // A Workspace that already has a record (an existing worktree added
+        // again) keeps it: its container, and the user's own switch.
+        if let Some(row) = self.db().container_row(new_workspace_id)? {
+            return Ok(row.enabled);
+        }
+        self.db().put_container_row(&ContainerRow {
+            workspace_id: new_workspace_id.to_string(),
+            enabled: true,
+            made_by: made_by.map(str::to_string),
+            ..Default::default()
+        })?;
+        self.changed(new_workspace_id);
+        Ok(true)
+    }
+
+    // ── Pane spawn ──
+
+    /// How a pane of this Workspace starts: `Ok(None)` for an ordinary
+    /// Workspace, the container's target when it is ready, and a refusal
+    /// otherwise (ADR-0071: never on the Host instead).
+    pub fn exec_target(&self, workspace_id: &str) -> Result<Option<ExecTarget>, AbundioError> {
+        if !self.db().container_enabled(workspace_id)? {
+            return Ok(None);
+        }
+        let states = self.inner.states.lock().unwrap();
+        let st = states.get(workspace_id);
+        match st.and_then(|s| s.target.clone()) {
+            Some(t) => {
+                drop(states);
+                self.sync_sign_in_soon(workspace_id);
+                Ok(Some(t))
+            }
+            None => {
+                let why = match st.and_then(|s| s.phase) {
+                    Some(Phase::Preparing) => "it is still being prepared".to_string(),
+                    Some(Phase::Failed) => st.and_then(|s| s.message.clone()).unwrap_or_else(|| "its build failed".into()),
+                    Some(Phase::DockerUnavailable) => {
+                        st.and_then(|s| s.message.clone()).unwrap_or_else(|| "Docker isn't running".into())
+                    }
+                    _ => "it is not running".to_string(),
+                };
+                Err(AbundioError::ContainerUnavailable(why))
+            }
+        }
+    }
+
+    // ── Prepare ──
+
+    /// Make and start a Workspace's container, in the background. Answers at
+    /// once; `container-changed` tells how it went.
+    pub fn prepare(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+        if !self.db().container_enabled(workspace_id)? {
+            return Ok(self.info(workspace_id));
+        }
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(workspace_id.to_string()).or_default();
+            if st.busy || st.phase == Some(Phase::Ready) {
+                drop(states);
+                return Ok(self.info(workspace_id));
+            }
+            st.busy = true;
+            st.log.clear();
+        }
+        let generation = self.generation(workspace_id);
+        self.set_phase(workspace_id, Phase::Preparing, None);
+        let me = self.clone();
+        let ws = workspace_id.to_string();
+        std::thread::Builder::new()
+            .name(format!("container-{}", short_id(&ws)))
+            .spawn(move || {
+                let result = me.prepare_now(&ws, generation);
+                if let Some(st) = me.inner.states.lock().unwrap().get_mut(&ws) {
+                    st.busy = false;
+                }
+                match result {
+                    Ok(()) | Err(Fail::Cancelled) => {}
+                    Err(Fail::Docker(m)) => {
+                        me.log(&ws, &m);
+                        me.set_phase(&ws, Phase::DockerUnavailable, Some(m));
+                    }
+                    Err(Fail::Build(m)) => {
+                        me.log(&ws, &format!("abundio: {m}"));
+                        me.set_phase(&ws, Phase::Failed, Some(m));
+                    }
+                }
+            })
+            .map_err(AbundioError::Io)?;
+        Ok(self.info(workspace_id))
+    }
+
+    fn generation(&self, ws: &str) -> u64 {
+        self.inner.states.lock().unwrap().get(ws).map(|s| s.generation).unwrap_or(0)
+    }
+
+    /// A stop, Reset or removal came in since `generation`.
+    fn cancelled(&self, ws: &str, generation: u64) -> bool {
+        self.generation(ws) != generation
+    }
+
+    fn prepare_now(&self, ws: &str, generation: u64) -> Result<(), Fail> {
+        let docker = self.docker().map_err(Fail::Docker)?;
+        let info = docker.run(&s(&["info", "--format", "{{json .}}"]), &[], None);
+        if !info.ok {
+            return Err(Fail::Docker(format!(
+                "Docker isn't running. Start Docker Desktop, Colima or OrbStack, then try again. ({})",
+                first_line(&info.stderr)
+            )));
+        }
+        let engine: serde_json::Value = serde_json::from_str(info.stdout.trim()).unwrap_or_default();
+        let arch = engine.get("Architecture").and_then(|v| v.as_str()).unwrap_or("x86_64").to_string();
+        let os = engine.get("OperatingSystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let endpoint = docker.argv(&[]).join(" ");
+        let native = engine_is_native(cfg!(target_os = "linux"), &os, &endpoint);
+
+        let facts = self.facts(ws).map_err(|e| Fail::Build(e.to_string()))?;
+        if !Path::new(&facts.root).is_dir() {
+            return Err(Fail::Build(format!("the Workspace folder {} does not exist", facts.root)));
+        }
+        if facts.root.contains(',') {
+            return Err(Fail::Build("a Workspace folder whose path has a comma cannot be mounted into a container".into()));
+        }
+        self.remember_writable(&facts.root);
+        // This version's wrapper scripts, for a container made by an older one.
+        container_integration_dir().map_err(Fail::Build)?;
+        let name = container_name(ws);
+        let mut row = self.row(ws);
+
+        // Made once; started below, only once its fence holds (ADR-0074).
+        let inspect = docker.run(&s(&["container", "inspect", "--format", "{{json .}}", &name]), &[], None);
+        let post_create = if inspect.ok { None } else { self.create(&*docker, ws, &facts, &arch, native, &mut row)? };
+        if self.cancelled(ws, generation) {
+            return Err(Fail::Cancelled);
+        }
+        let (hook_port, _) = self.hook_endpoint(&*docker, native)?;
+        if let Err(m) = self.fence(&*docker, ws, native, hook_port) {
+            let _ = docker.run(&s(&["stop", "-t", "1", &name]), &[], None);
+            return Err(Fail::Build(format!("the network fence could not be set, so the container was not started: {m}")));
+        }
+        self.log(ws, &format!("Starting container {name}…"));
+        let started = docker.run(&s(&["start", &name]), &[], None);
+        if !started.ok {
+            return Err(Fail::Build(format!("cannot start {name}: {}", first_line(&started.stderr))));
+        }
+        let mount_root = docker
+            .run(&s(&["container", "inspect", "--format", "{{index .Config.Labels \"dev.abundio.root\"}}", &name]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        let mut path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
+        if mount_root.starts_with('/') {
+            // Where it was mounted when made: a rename since does not move it.
+            path_map.container_root = mount_root;
+        }
+        // The project's own first-run command, fenced like everything else.
+        if let Some(cmd) = post_create {
+            self.log(ws, "Running the project's postCreateCommand…");
+            let user = self.user_of(&*docker, &name);
+            let mut args = s(&["exec", "-u", &user, "-w", path_map.container_root(), &name]);
+            args.extend(cmd);
+            if let Err(Fail::Build(m)) = self.stream(&*docker, ws, &args) {
+                self.log(ws, &format!("abundio: postCreateCommand failed: {m}"));
+            }
+        }
+        // A newer Default image than the one this container was made from.
+        let base = docker
+            .run(&s(&["container", "inspect", "--format", "{{index .Config.Labels \"dev.abundio.base\"}}", &name]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        let newer = row.source == Some(Source::Default)
+            && !base.is_empty()
+            && base != crate::container_image::default_image_tag(env!("CARGO_PKG_VERSION"));
+
+        let user = self.user_of(&*docker, &name);
+        let found = docker.run(&s(&["exec", &name, "sh", "-c", "command -v zsh; command -v bash"]), &[], None).stdout;
+        let host_shell = crate::host_settings::get(self.db())
+            .ok()
+            .flatten()
+            .and_then(|s| s.shell_path)
+            .unwrap_or_else(crate::shell_env::default_shell);
+        let shell = shell_inside(&host_shell, &found);
+        let home = docker
+            .run(&s(&["exec", "-u", &user, &name, "sh", "-c", "printf %s \"$HOME\""]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        let home = if home.is_empty() { "/home/abundio".to_string() } else { home };
+
+        let agents = self.enabled_agents();
+        let files = ExecFiles { docker: docker.clone(), container: name.clone(), user: user.clone() };
+        if let Err(e) = self.provision(&files, &home, &agents) {
+            self.log(ws, &format!("abundio: could not write Agent hooks inside: {e}"));
+        }
+
+        let target = ExecTarget {
+            docker_argv: docker.argv(&[]),
+            docker_env: docker.base_env(),
+            container: name.clone(),
+            user,
+            shell,
+            path_map,
+            hook_host: HOOK_HOST.to_string(),
+            hook_port,
+            hook_token: issue_hook_token(ws),
+        };
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(ws.to_string()).or_default();
+            if st.generation != generation {
+                // Stopped (closed, switched off, Reset) while it was made.
+                drop(states);
+                let _ = docker.run(&s(&["stop", "-t", "1", &name]), &[], None);
+                return Err(Fail::Cancelled);
+            }
+            st.target = Some(target);
+            st.newer_image = newer;
+        }
+        self.start_sign_in(ws, files.clone(), home.clone(), agents);
+        self.start_port_watch(ws, &*docker, &name);
+        self.log(ws, "Container ready.");
+        self.set_phase(ws, Phase::Ready, None);
+        if !row.skills_offered {
+            self.inner.events.broadcast("container-skills-offer", serde_json::json!({ "workspaceId": ws }));
+        }
+        Ok(())
+    }
+
+    /// Build the image and make the container (first open, after Reset).
+    fn create(
+        &self,
+        docker: &dyn Docker,
+        ws: &str,
+        facts: &WsFacts,
+        arch: &str,
+        native: bool,
+        row: &mut ContainerRow,
+    ) -> Result<Option<Vec<String>>, Fail> {
+        use crate::container_image as img;
+        let short = short_id(ws);
+        let version = env!("CARGO_PKG_VERSION");
+        let build_dir = crate::app_paths::versioned_root().join("containers").join(&short);
+        let make_build_dir =
+            || std::fs::create_dir_all(&build_dir).map_err(|e| Fail::Build(format!("cannot make {}: {e}", build_dir.display())));
+
+        // The base: the project's dev container setup, else the Default image.
+        let dc_path = crate::devcontainer::find(Path::new(&facts.root));
+        let parsed = dc_path.as_ref().map(|p| {
+            std::fs::read_to_string(p)
+                .map_err(|e| e.to_string())
+                .and_then(|t| crate::devcontainer::parse(&t))
+        });
+        let dc = parsed.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+        let choice = crate::devcontainer::choose(parsed.clone());
+        for note in choice.notes() {
+            self.log(ws, &format!("abundio: {note}"));
+        }
+        let default_tag = img::default_image_tag(version);
+        let (base, source) = match &choice {
+            crate::devcontainer::ImageSource::Project { .. } => {
+                let dc = dc.clone().expect("a project source has a parsed file");
+                if let Some(build) = &dc.build {
+                    let (dockerfile, context) = crate::devcontainer::build_paths(dc_path.as_ref().unwrap(), build);
+                    // The build context is sent to the builder whole: never a
+                    // folder outside the Workspace (ADR-0072).
+                    let root = std::fs::canonicalize(&facts.root).map_err(|e| Fail::Build(e.to_string()))?;
+                    for (what, p) in [("build context", &context), ("Dockerfile", &dockerfile)] {
+                        let real = std::fs::canonicalize(p)
+                            .map_err(|_| Fail::Build(format!("the dev container's {what} {} does not exist", p.display())))?;
+                        if !real.starts_with(&root) {
+                            return Err(Fail::Build(format!(
+                                "the dev container's {what} {} is outside the Workspace folder, so it is not built",
+                                p.display()
+                            )));
+                        }
+                    }
+                    let tag = format!("abundio-proj-{short}:latest");
+                    self.log(ws, &format!("Building the project's image from {}…", dockerfile.display()));
+                    let mut args = s(&["build", "-t", &tag, "-f"]);
+                    args.push(dockerfile.to_string_lossy().into_owned());
+                    for (k, v) in &build.args {
+                        args.push("--build-arg".into());
+                        args.push(format!("{k}={v}"));
+                    }
+                    args.push(context.to_string_lossy().into_owned());
+                    self.stream(docker, ws, &args)?;
+                    (tag, Source::Project)
+                } else {
+                    let image = dc.image.clone().unwrap_or_default();
+                    self.log(ws, &format!("Pulling the project's image {image}…"));
+                    if !docker.run(&s(&["image", "inspect", &image]), &[], None).ok {
+                        self.stream(docker, ws, &s(&["pull", &image]))?;
+                    }
+                    (image, Source::Project)
+                }
+            }
+            crate::devcontainer::ImageSource::Default { .. } => {
+                if !docker.run(&s(&["image", "inspect", &default_tag]), &[], None).ok {
+                    self.log(ws, "Building Abundio's Default image (the first time takes a few minutes)…");
+                    make_build_dir()?;
+                    let file = build_dir.join("Dockerfile.default");
+                    std::fs::write(&file, img::DEFAULT_DOCKERFILE).map_err(|e| Fail::Build(e.to_string()))?;
+                    let mut args = s(&["build", "-t", &default_tag, "-f"]);
+                    args.push(file.to_string_lossy().into_owned());
+                    args.push(build_dir.to_string_lossy().into_owned());
+                    self.stream(docker, ws, &args)?;
+                }
+                (default_tag.clone(), Source::Default)
+            }
+        };
+
+        // The Agent layer on top: the user, sudo, and the Agents turned on.
+        let (uid, gid) = host_ids();
+        let plan = img::agent_layer_dockerfile(&img::LayerSpec {
+            base_image: base.clone(),
+            uid,
+            gid,
+            user: dc.as_ref().and_then(|d| d.remote_user.clone()),
+            agents: self.enabled_agents(),
+            arch: img::Arch::from_docker(arch),
+        });
+        for (agent, why) in &plan.skipped {
+            self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
+        }
+        let layer = img::layer_tag(&short);
+        make_build_dir()?;
+        let file = build_dir.join("Dockerfile.layer");
+        std::fs::write(&file, &plan.dockerfile).map_err(|e| Fail::Build(e.to_string()))?;
+        self.log(ws, "Adding the Agent layer…");
+        let mut args = s(&["build", "-t", &layer, "-f"]);
+        args.push(file.to_string_lossy().into_owned());
+        args.push(build_dir.to_string_lossy().into_owned());
+        self.stream(docker, ws, &args)?;
+
+        // Its network, then the container.
+        let net = network_name(ws);
+        if !docker.run(&s(&["network", "inspect", &net]), &[], None).ok {
+            let made = docker.run(
+                &s(&["network", "create", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
+                &[],
+                None,
+            );
+            if !made.ok {
+                return Err(Fail::Build(format!("cannot make network {net}: {}", first_line(&made.stderr))));
+            }
+        }
+        let name = container_name(ws);
+        let path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
+        let mut args = s(&["create", "--init", "--name", &name, "--hostname", &hostname_for(&facts.name)]);
+        for label in [
+            format!("dev.abundio.workspace={ws}"),
+            format!("dev.abundio.install={}", install_id()),
+            format!("dev.abundio.root={}", path_map.container_root()),
+            format!("dev.abundio.profile={}", facts.profile_id),
+            format!("dev.abundio.version={version}"),
+            format!("dev.abundio.base={base}"),
+        ] {
+            args.push("--label".into());
+            args.push(label);
+        }
+        args.extend(s(&["--network", &net]));
+        if native {
+            args.extend(s(&["--add-host", "host.docker.internal:host-gateway"]));
+        }
+        let mut mount = |src: &str, dst: &str, ro: bool| {
+            args.push("--mount".into());
+            args.push(format!(
+                "type=bind,source={src},target={dst}{}",
+                if ro { ",readonly" } else { "" }
+            ));
+        };
+        mount(&facts.root, path_map.container_root(), false);
+        match checked_main_git_dir(Path::new(&facts.root)) {
+            Ok(Some(main)) => {
+                let main = main.to_string_lossy().into_owned();
+                if main.contains(',') {
+                    return Err(Fail::Build("the repository's .git folder has a comma in its path, so it cannot be mounted".into()));
+                }
+                let dst = crate::container_paths::git_dir_mount(&main, cfg!(windows));
+                mount(&main, &dst, false);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                return Err(Fail::Build(format!("the Workspace folder is not mounted as a git worktree: {why}")));
+            }
+        }
+        let integration = container_integration_dir().map_err(Fail::Build)?;
+        mount(&integration.to_string_lossy(), INTEGRATION_DIR, true);
+        let _ = crate::agent_hooks::refresh_relay_scripts();
+        mount(&crate::app_paths::hooks_dir().to_string_lossy(), HOOKS_DIR, true);
+        let cpu = if img::Arch::from_docker(arch) == img::Arch::Arm64 { "arm64" } else { "amd64" };
+        match (self.inner.cfg.server_binary)(cpu) {
+            Some(bin) => mount(&bin.to_string_lossy(), SERVER_BIN, true),
+            None => self.log(ws, "abundio: no abundio-server for this CPU in this build, so Port forwards are off."),
+        }
+        let home = self.home_of_image(docker, &layer);
+        args.push("--mount".into());
+        args.push(format!("type=volume,source={},target={home}", home_volume(ws)));
+        if let Some(dc) = &dc {
+            for (k, v) in &dc.container_env {
+                args.push("-e".into());
+                args.push(format!("{k}={v}"));
+            }
+        }
+        args.extend(s(&["--entrypoint", "sleep", &layer, "infinity"]));
+        self.log(ws, &format!("Making container {name}…"));
+        let run = docker.run(&args, &[], None);
+        if !run.ok {
+            let msg = first_line(&run.stderr);
+            let hint = if msg.contains("mounts denied") || msg.contains("not shared") || msg.contains("no such file") {
+                " Docker cannot see this folder: add it to the file sharing settings of Docker Desktop or Colima (Colima shares only your home folder by default)."
+            } else {
+                ""
+            };
+            return Err(Fail::Build(format!("cannot make the container: {msg}.{hint}")));
+        }
+        row.container = Some(name.clone());
+        row.image = Some(layer);
+        row.source = Some(source);
+        let _ = self.db().put_container_row(row);
+        Ok(dc.and_then(|d| d.post_create_command))
+    }
+
+    fn stream(&self, docker: &dyn Docker, ws: &str, args: &[String]) -> Result<(), Fail> {
+        let out = docker.stream(args, &mut |line| self.log(ws, line));
+        if out.ok {
+            Ok(())
+        } else {
+            Err(Fail::Build(format!("`docker {}` failed", args.first().map(String::as_str).unwrap_or(""))))
+        }
+    }
+
+    /// The home folder of an image's user.
+    fn home_of_image(&self, docker: &dyn Docker, image: &str) -> String {
+        let out = docker.run(&s(&["run", "--rm", "--entrypoint", "sh", image, "-c", "printf %s \"$HOME\""]), &[], None);
+        let home = out.stdout.trim();
+        if out.ok && home.starts_with('/') && home != "/" { home.to_string() } else { "/home/abundio".into() }
+    }
+
+    /// The user panes run as: the image's own `USER` (the Agent layer sets
+    /// it).
+    fn user_of(&self, docker: &dyn Docker, container: &str) -> String {
+        let out = docker.run(&s(&["container", "inspect", "--format", "{{.Config.User}}", container]), &[], None);
+        let user = out.stdout.trim();
+        if user.is_empty() { "abundio".into() } else { user.to_string() }
+    }
+
+    /// The hook port the container reaches, and the Host's address there.
+    fn hook_endpoint(&self, docker: &dyn Docker, native: bool) -> Result<(u16, Option<String>), Fail> {
+        let loopback = self.inner.hook_port.lock().unwrap().ok_or_else(|| Fail::Build("Abundio's hook server is not running".into()))?;
+        if !native {
+            return Ok((loopback, None));
+        }
+        if let Some(port) = *self.inner.bridge_port.lock().unwrap() {
+            return Ok((port, None));
+        }
+        let gw = docker
+            .run(&s(&["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        let ip: std::net::IpAddr =
+            gw.parse().map_err(|_| Fail::Build(format!("cannot read Docker's bridge address ({gw:?})")))?;
+        let port = (self.inner.cfg.bridge_listener)(ip).map_err(|e| Fail::Build(format!("cannot listen on {ip}: {e}")))?;
+        *self.inner.bridge_port.lock().unwrap() = Some(port);
+        Ok((port, Some(gw)))
+    }
+
+    /// Set the **Network fence** for a container's network (ADR-0074).
+    fn fence(&self, docker: &dyn Docker, ws: &str, native: bool, hook_port: u16) -> Result<(), String> {
+        use crate::container_fence as f;
+        let version = env!("CARGO_PKG_VERSION");
+        let helper = crate::container_image::helper_image_tag(version);
+        if !docker.run(&s(&["image", "inspect", &helper]), &[], None).ok {
+            self.log(ws, "Building the network fence helper…");
+            let dir = crate::app_paths::versioned_root().join("containers").join("helper");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let file = dir.join("Dockerfile");
+            std::fs::write(&file, crate::container_image::HELPER_DOCKERFILE).map_err(|e| e.to_string())?;
+            let mut args = s(&["build", "-t", &helper, "-f"]);
+            args.push(file.to_string_lossy().into_owned());
+            args.push(dir.to_string_lossy().into_owned());
+            self.stream(docker, ws, &args).map_err(|e| e.message())?;
+        }
+        let net = network_name(ws);
+        let subnet = docker
+            .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        // Resolved by Abundio's own helper on the container's network, before
+        // the container runs: nothing in the project's image is asked.
+        let mut q = s(&["run", "--rm", "--network", &net]);
+        if native {
+            q.extend(s(&["--add-host", "host.docker.internal:host-gateway"]));
+        }
+        q.extend(s(&[&helper, "getent", "ahostsv4", HOOK_HOST]));
+        let resolved = docker.run(&q, &[], None).stdout;
+        let mut host_ips: Vec<String> =
+            resolved.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect();
+        host_ips.sort();
+        host_ips.dedup();
+        if host_ips.is_empty() {
+            return Err(format!("{HOOK_HOST} does not resolve inside the container"));
+        }
+        let spec = f::FenceSpec { chain: f::chain_name(ws), subnet, host_ips, allowed_ports: vec![hook_port] };
+        let script = f::apply_script(&spec)?;
+        let out = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
+        if out.ok && out.stdout.contains("fenced") {
+            self.log(ws, "Network fence set.");
+            Ok(())
+        } else {
+            Err(first_line(if out.stderr.trim().is_empty() { &out.stdout } else { &out.stderr }))
+        }
+    }
+
+    fn enabled_agents(&self) -> Vec<String> {
+        crate::host_settings::get(self.db()).ok().flatten().map(|s| s.enabled_builtins()).unwrap_or_default()
+    }
+
+    /// Agent hooks and the Abundio skill, inside the container's home.
+    fn provision(&self, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
+        let short = files.container.trim_start_matches("abundio-").to_string();
+        let staging = crate::app_paths::versioned_root().join("containers").join(short).join("home");
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let hooks_on = crate::host_settings::get(self.db()).ok().flatten().map(|s| s.agent_hooks_enabled).unwrap_or(true);
+        let mut written: Vec<PathBuf> = Vec::new();
+        if hooks_on {
+            let rels = crate::agent_hooks::container_config_files(agents);
+            for rel in &rels {
+                let inside = format!("{home}/{}", rel.to_string_lossy().replace('\\', "/"));
+                if let Ok(Some(bytes)) = files.read_bytes(&inside) {
+                    let local = staging.join(rel);
+                    if let Some(p) = local.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let _ = std::fs::write(&local, bytes);
+                }
+            }
+            crate::agent_hooks::provision_container_home(&staging, Path::new(RELAY_SH), agents).map_err(|e| e.to_string())?;
+            written.extend(rels);
+        }
+        // The Abundio skill, always (ADR-0071), as plain copies.
+        let skill_dirs = [".agents/skills/abundio", ".claude/skills/abundio"];
+        for dir in skill_dirs {
+            crate::agent_skills::write_skill_copy(&staging.join(dir)).map_err(|e| e.to_string())?;
+            for name in ["SKILL.md", crate::agent_skills::MARKER] {
+                written.push(PathBuf::from(dir).join(name));
+            }
+        }
+        for rel in written {
+            let local = staging.join(&rel);
+            if let Ok(bytes) = std::fs::read(&local) {
+                let inside = format!("{home}/{}", rel.to_string_lossy().replace('\\', "/"));
+                files.write_bytes(&inside, &bytes, false)?;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        Ok(())
+    }
+
+    // ── Shared sign-in (ADR-0073) ──
+
+    fn start_sign_in(&self, ws: &str, files: ExecFiles, home: String, agents: Vec<String>) {
+        let me = self.clone();
+        let ws_id = ws.to_string();
+        let tick = move || {
+            let host = crate::shared_signin::SystemLogins::for_user();
+            let outcomes = crate::shared_signin::sync_once(&agents, &host, &files, &home);
+            for o in outcomes {
+                if let Some(e) = o.error {
+                    me.log(&ws_id, &format!("abundio: Shared sign-in for {}: {e}", o.agent));
+                }
+            }
+        };
+        let sync = crate::shared_signin::SignInSync::start(SIGN_IN_EVERY, tick);
+        if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
+            st.sign_in = Some(sync);
+        }
+    }
+
+    /// Compare logins now (a pane is starting), off the spawn path.
+    fn sync_sign_in_soon(&self, ws: &str) {
+        if let Some(st) = self.inner.states.lock().unwrap().get(ws) {
+            if let Some(sync) = &st.sign_in {
+                sync.poke();
+            }
+        }
+    }
+
+    // ── Port forwards ──
+
+    fn start_port_watch(&self, ws: &str, docker: &dyn Docker, container: &str) {
+        let has_bin = docker.run(&s(&["exec", container, "test", "-x", SERVER_BIN]), &[], None).ok;
+        if !has_bin {
+            return;
+        }
+        let argv = docker.argv(&s(&["exec", container, SERVER_BIN, "ports"]));
+        let me = self.clone();
+        let ws_id = ws.to_string();
+        let opener_argv = docker.argv(&s(&["exec", "-i", container, SERVER_BIN, "forward"]));
+        let env = docker.base_env();
+        let watch = crate::port_forward::watch_ports(argv, env.clone(), move |ports: Vec<u16>| {
+            if me.inner.cfg.local_forwards {
+                let opener = Arc::new(crate::port_forward::DockerExecOpener::new(opener_argv.clone(), env.clone()));
+                me.inner.forwards.set_ports(&ws_id, ports, opener);
+            } else {
+                me.set_forwards(&ws_id, ports.into_iter().map(|p| Forward { container_port: p, local_port: 0 }).collect());
+            }
+        });
+        if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
+            st.port_watch = Some(watch);
+        }
+    }
+
+    /// A stream to a container's port (a remote Host's Client asked, over
+    /// its link).
+    pub fn open_port_stream(
+        &self,
+        workspace_id: &str,
+        port: u16,
+    ) -> Result<Box<dyn crate::port_forward::Duplex>, String> {
+        let target = {
+            let states = self.inner.states.lock().unwrap();
+            states.get(workspace_id).and_then(|s| s.target.clone())
+        }
+        .ok_or_else(|| "the container is not running".to_string())?;
+        let mut argv = target.docker_argv.clone();
+        argv.extend(s(&["exec", "-i", &target.container, SERVER_BIN, "forward"]));
+        use crate::port_forward::StreamOpener;
+        crate::port_forward::DockerExecOpener::new(argv, target.docker_env.clone()).open(workspace_id, port)
+    }
+
+    // ── Stop, Reset, remove ──
+
+    /// Stop a Workspace's container (closed, switched off). Its PTYs die
+    /// with their `docker exec`.
+    pub fn stop(&self, workspace_id: &str) {
+        let (had, runners) = {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(workspace_id.to_string()).or_default();
+            let had = st.phase.is_some_and(|p| p != Phase::Off);
+            (had, take_runners(st))
+        };
+        drop(runners);
+        self.inner.forwards.stop(workspace_id);
+        hook_tokens().retain(|_, w| w != workspace_id);
+        let row = self.row(workspace_id);
+        if let (Some(name), true) = (row.container.as_deref(), had || row.enabled) {
+            if let Ok(docker) = self.docker() {
+                let _ = docker.run(&s(&["stop", "-t", "3", name]), &[], None);
+            }
+        }
+        if row.enabled {
+            self.set_phase(workspace_id, Phase::Stopped, None);
+        } else {
+            self.set_phase(workspace_id, Phase::Off, None);
+        }
+    }
+
+    /// Stop every running container (quit), in parallel; waits at most
+    /// about five seconds.
+    pub fn stop_all(&self) {
+        let running: Vec<String> = {
+            let states = self.inner.states.lock().unwrap();
+            states
+                .iter()
+                .filter(|(_, s)| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for ws in &running {
+            let me = self.clone();
+            let ws = ws.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                me.stop(&ws);
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for _ in &running {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Remove the container, its home volume, network and fence. The
+    /// Workspace folder is never touched.
+    fn remove_docker_things(&self, docker: &dyn Docker, workspace_id: &str) {
+        self.inner.forwards.stop(workspace_id);
+        let runners = {
+            let mut states = self.inner.states.lock().unwrap();
+            take_runners(states.entry(workspace_id.to_string()).or_default())
+        };
+        drop(runners);
+        let name = container_name(workspace_id);
+        let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+        let _ = docker.run(&s(&["volume", "rm", "-f", &home_volume(workspace_id)]), &[], None);
+        let chain = crate::container_fence::chain_name(workspace_id);
+        let helper = crate::container_image::helper_image_tag(env!("CARGO_PKG_VERSION"));
+        if docker.run(&s(&["image", "inspect", &helper]), &[], None).ok {
+            let script = crate::container_fence::remove_script(&chain);
+            let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
+        }
+        let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
+        let _ = docker.run(&s(&["image", "rm", &crate::container_image::layer_tag(&short_id(workspace_id))]), &[], None);
+    }
+
+    /// **Reset container**: remove the container and its home folder, then
+    /// make them afresh.
+    pub fn reset(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
+        self.set_phase(workspace_id, Phase::Preparing, None);
+        self.log(workspace_id, "Removing the container and its home folder…");
+        self.remove_docker_things(&*docker, workspace_id);
+        let mut row = self.row(workspace_id);
+        row.container = None;
+        row.image = None;
+        row.source = None;
+        row.skills_offered = false;
+        self.db().put_container_row(&row)?;
+        if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id) {
+            st.newer_image = false;
+        }
+        self.log(workspace_id, "Removed. The container is made again when the Workspace opens.");
+        // The Window prepares it again when the Workspace is open.
+        self.set_phase(workspace_id, Phase::Stopped, None);
+        Ok(self.info(workspace_id))
+    }
+
+    /// The Workspace is being deleted: remove all it had in Docker.
+    pub fn remove(&self, workspace_id: &str) {
+        let had = self.row(workspace_id).container.is_some();
+        hook_tokens().retain(|_, w| w != workspace_id);
+        let gone = {
+            let mut states = self.inner.states.lock().unwrap();
+            let runners = states.get_mut(workspace_id).map(take_runners);
+            (runners, states.remove(workspace_id))
+        };
+        drop(gone);
+        if had {
+            if let Ok(docker) = self.docker() {
+                self.remove_docker_things(&*docker, workspace_id);
+            }
+        }
+    }
+
+    /// Containers whose Workspace no longer exists (deleted while this Host
+    /// was not running): remove them. Runs in the background at start.
+    pub fn remove_orphans(&self) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let Ok(docker) = me.docker() else { return };
+            let out = docker.run(
+                &s(&[
+                    "ps",
+                    "-a",
+                    "--filter",
+                    &format!("label=dev.abundio.install={}", install_id()),
+                    "--format",
+                    "{{.Label \"dev.abundio.workspace\"}}",
+                ]),
+                &[],
+                None,
+            );
+            if !out.ok {
+                return;
+            }
+            for ws in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if me.workspace_exists(ws) == Some(false) {
+                    log::info!("[container] removing the container of deleted Workspace {ws}");
+                    me.remove_docker_things(&*docker, ws);
+                }
+            }
+        });
+    }
+
+    // ── Skills ──
+
+    /// Answer the skill copy offer.
+    pub fn skills_answer(&self, workspace_id: &str, copy: bool) -> Result<(), AbundioError> {
+        let mut row = self.row(workspace_id);
+        row.skills_offered = true;
+        self.db().put_container_row(&row)?;
+        if copy {
+            self.copy_skills(workspace_id)?;
+        }
+        self.changed(workspace_id);
+        Ok(())
+    }
+
+    /// Copy the user's Agent skills into the container: `~/.agents/skills`
+    /// and Claude Code's skills folder (links followed).
+    pub fn copy_skills(&self, workspace_id: &str) -> Result<(), AbundioError> {
+        let target = self.exec_target(workspace_id)?.ok_or_else(|| {
+            AbundioError::InvalidOperation("not a Container workspace".into())
+        })?;
+        let home = dirs::home_dir().ok_or_else(|| AbundioError::NotFound("home folder".into()))?;
+        let claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
+        let me = self.clone();
+        let ws = workspace_id.to_string();
+        std::thread::spawn(move || {
+            for (parent, dest) in [(home.join(".agents"), ".agents"), (claude, ".claude")] {
+                if !parent.join("skills").is_dir() {
+                    continue;
+                }
+                let tar = std::process::Command::new("tar")
+                    .args(["-h", "-c", "-f", "-", "--exclude", "skills/abundio", "skills"])
+                    .current_dir(&parent)
+                    .output();
+                let Ok(tar) = tar else { continue };
+                if !tar.status.success() {
+                    me.log(&ws, &format!("abundio: cannot pack {}: {}", parent.display(), first_line(&String::from_utf8_lossy(&tar.stderr))));
+                    continue;
+                }
+                let mut args = target.docker_argv[1..].to_vec();
+                args.extend(s(&["exec", "-i", "-u", &target.user, &target.container, "sh", "-c"]));
+                args.push(format!("mkdir -p \"$HOME/{dest}\" && tar -x -f - -C \"$HOME/{dest}\""));
+                let docker = DockerCli { bin: PathBuf::from(&target.docker_argv[0]), context: String::new() };
+                let out = run_raw(&docker.bin, &args, &target.docker_env, Some(&tar.stdout));
+                if out.ok {
+                    me.log(&ws, &format!("Copied skills from {} into the container.", parent.join("skills").display()));
+                } else {
+                    me.log(&ws, &format!("abundio: copying skills failed: {}", first_line(&out.stderr)));
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// A remote Host's Client asks for a stream to a container's port over its
+/// link (Port forwards land on the Client's computer).
+impl crate::port_forward::StreamOpener for Containers {
+    fn open(&self, workspace_id: &str, container_port: u16) -> Result<Box<dyn crate::port_forward::Duplex>, String> {
+        self.open_port_stream(workspace_id, container_port)
+    }
+}
+
+/// Run `bin args` as is (the argv already carries `--context`).
+fn run_raw(bin: &Path, args: &[String], env: &[(String, String)], stdin: Option<&[u8]>) -> crate::docker::Output {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args).envs(env.iter().cloned());
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    let Ok(mut child) = cmd.spawn() else {
+        return crate::docker::Output { ok: false, stdout: String::new(), stderr: "cannot run docker".into() };
+    };
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
+    match child.wait_with_output() {
+        Ok(o) => crate::docker::Output {
+            ok: o.status.success(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        Err(e) => crate::docker::Output { ok: false, stdout: String::new(), stderr: e.to_string() },
+    }
+}
+
+enum Fail {
+    /// Docker itself cannot be used.
+    Docker(String),
+    /// The build or start failed.
+    Build(String),
+    /// Stopped, Reset or removed while it was being prepared.
+    Cancelled,
+}
+
+impl Fail {
+    fn message(self) -> String {
+        match self {
+            Fail::Docker(m) | Fail::Build(m) => m,
+            Fail::Cancelled => "stopped while it was being prepared".into(),
+        }
+    }
+}
+
+/// The shell integration scripts containers see: copies of the files only.
+/// The Host's own folder is also its panes' `ZDOTDIR`, where zsh may keep
+/// their history, which a container must never read.
+fn container_integration_dir() -> Result<PathBuf, String> {
+    let from = crate::pty_manager::prepare_shell_integration();
+    let to = crate::app_paths::versioned_root().join("containers").join("shell-integration");
+    std::fs::create_dir_all(&to).map_err(|e| format!("cannot make {}: {e}", to.display()))?;
+    for name in [".zshenv", ".zshrc", ".bashrc", "abundio", "abundio-env"] {
+        let src = from.join(name);
+        if src.is_file() {
+            std::fs::copy(&src, to.join(name)).map_err(|e| format!("cannot copy {name}: {e}"))?;
+        }
+    }
+    Ok(to)
+}
+
+/// Which install made a container: its data folder. Two installs sharing
+/// one Docker (the app and an `abundio-server` on one machine) never touch
+/// each other's containers.
+fn install_id() -> String {
+    crate::app_paths::versioned_root().to_string_lossy().replace(['=', ','], "_")
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(400).collect()
+}
+
+/// The Host user's UID and GID (files the container makes in the project
+/// stay theirs). 1000 where there is none (Windows).
+fn host_ids() -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        let read = |flag: &str| {
+            std::process::Command::new("id")
+                .arg(flag)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        };
+        (read("-u").unwrap_or(1000), read("-g").unwrap_or(1000))
+    }
+    #[cfg(not(unix))]
+    {
+        (1000, 1000)
+    }
+}
+
+/// Files in a container, read and written as its user through `docker exec`
+/// (Shared sign-in, provisioning).
+#[derive(Clone)]
+pub struct ExecFiles {
+    docker: Arc<dyn Docker>,
+    container: String,
+    user: String,
+}
+
+impl ExecFiles {
+    fn read_bytes(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let out = self.docker.run(
+            &s(&["exec", "-u", &self.user, &self.container, "sh", "-c", "[ -f \"$1\" ] || exit 3; cat \"$1\"", "sh", path]),
+            &[],
+            None,
+        );
+        if out.ok {
+            Ok(Some(out.stdout.into_bytes()))
+        } else if out.stderr.trim().is_empty() {
+            Ok(None)
+        } else {
+            Err(first_line(&out.stderr))
+        }
+    }
+
+    fn write_bytes(&self, path: &str, bytes: &[u8], secret: bool) -> Result<(), String> {
+        let mode = if secret { "umask 077; " } else { "" };
+        let script = format!("{mode}mkdir -p \"$(dirname \"$1\")\" && cat > \"$1.abundio-tmp\" && mv -f \"$1.abundio-tmp\" \"$1\"");
+        let out = self.docker.run(&s(&["exec", "-i", "-u", &self.user, &self.container, "sh", "-c", &script, "sh", path]), &[], Some(bytes));
+        if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
+    }
+
+    fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
+        let out = self.docker.run(&s(&["exec", "-u", &self.user, &self.container, "stat", "-c", "%Y", path]), &[], None);
+        let secs: u64 = out.stdout.trim().parse().ok()?;
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+}
+
+impl crate::shared_signin::ContainerFiles for ExecFiles {
+    fn read(&self, path: &str) -> Result<Option<crate::shared_signin::LoginBlob>, String> {
+        Ok(self.read_bytes(path)?.map(|bytes| crate::shared_signin::LoginBlob { bytes, modified: self.modified(path) }))
+    }
+    fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write_bytes(path, bytes, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docker::FakeDocker;
+
+    #[test]
+    fn names_carry_the_short_workspace_id() {
+        let id = "3f2a9c1e-77aa-4b2b-9d1e-123456789abc";
+        assert_eq!(short_id(id), "3f2a9c1e77aa");
+        assert_eq!(container_name(id), "abundio-3f2a9c1e77aa");
+        assert_eq!(home_volume(id), "abundio-home-3f2a9c1e77aa");
+        assert_eq!(network_name(id), "abundio-net-3f2a9c1e77aa");
+    }
+
+    #[test]
+    fn hostnames_are_tame() {
+        assert_eq!(hostname_for("My App (v2)"), "my-app--v2");
+        assert_eq!(hostname_for("!!!"), "workspace");
+    }
+
+    #[test]
+    fn a_linked_worktree_names_its_main_git_folder() {
+        assert_eq!(main_git_dir("gitdir: /src/app/.git/worktrees/feature\n").as_deref(), Some("/src/app/.git"));
+        assert_eq!(main_git_dir("gitdir: /src/app/.git/modules/sub"), None);
+        assert_eq!(main_git_dir("not a gitfile"), None);
+    }
+
+    #[test]
+    fn only_a_docker_straight_on_linux_is_native() {
+        assert!(engine_is_native(true, "Ubuntu 24.04", "docker --context default"));
+        assert!(!engine_is_native(true, "Docker Desktop", "docker --context desktop-linux"));
+        assert!(!engine_is_native(true, "Ubuntu", "docker --context colima"));
+        assert!(!engine_is_native(false, "Ubuntu", "docker --context colima"));
+    }
+
+    #[test]
+    fn the_shell_inside_follows_the_hosts_kind() {
+        let both = "/usr/bin/zsh\n/bin/bash\n";
+        assert_eq!(shell_inside("/bin/zsh", both), "/usr/bin/zsh");
+        assert_eq!(shell_inside("/bin/bash", both), "/bin/bash");
+        assert_eq!(shell_inside("/bin/zsh", "/bin/bash\n"), "/bin/bash");
+        assert_eq!(shell_inside("/bin/zsh", ""), "/bin/sh");
+        assert_eq!(shell_inside("/opt/homebrew/bin/fish", both), "/bin/bash");
+    }
+
+    #[test]
+    fn a_pane_execs_with_env_names_only() {
+        let t = ExecTarget {
+            docker_argv: s(&["/usr/bin/docker", "--context", "colima"]),
+            docker_env: vec![],
+            container: "abundio-x".into(),
+            user: "abundio".into(),
+            shell: "/usr/bin/zsh".into(),
+            path_map: crate::container_paths::PathMap::for_host("/src/app", "app", false),
+            hook_host: HOOK_HOST.into(),
+            hook_port: 4000,
+            hook_token: "t".into(),
+        };
+        let argv = t.exec_argv("/src/app", &s(&["SECRET"]), &s(&["/usr/bin/zsh", "-l", "-i"]));
+        assert_eq!(
+            argv,
+            s(&["/usr/bin/docker", "--context", "colima", "exec", "-it", "-u", "abundio", "-w", "/src/app", "-e", "SECRET", "abundio-x", "/usr/bin/zsh", "-l", "-i"])
+        );
+    }
+
+    #[test]
+    fn container_hook_tokens_name_their_workspace_only() {
+        let t = issue_hook_token("ws-a");
+        assert_eq!(workspace_of_hook_token(&t).as_deref(), Some("ws-a"));
+        assert_eq!(workspace_of_hook_token("other"), None);
+        let t2 = issue_hook_token("ws-a");
+        assert_eq!(workspace_of_hook_token(&t), None, "a new token replaces the old");
+        assert_eq!(workspace_of_hook_token(&t2).as_deref(), Some("ws-a"));
+    }
+
+    fn manager(docker: Arc<FakeDocker>) -> (Containers, String) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let db = WorkspaceStore::new(conn);
+        let dir = std::env::temp_dir().join(format!("abundio-ct-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = db.create("w", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        let c = Containers::new(db, sink, ContainersConfig { docker: Some(docker), ..Default::default() });
+        c.set_hook_port(4000);
+        (c, ws)
+    }
+
+    #[test]
+    fn an_ordinary_workspace_spawns_on_the_host() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        assert!(c.exec_target(&ws).unwrap().is_none());
+        assert_eq!(c.info(&ws).phase, Phase::Off);
+    }
+
+    #[test]
+    fn a_container_workspace_refuses_a_spawn_until_ready() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        let err = c.exec_target(&ws).unwrap_err().to_string();
+        assert!(err.starts_with("Container not ready: "), "{err}");
+    }
+
+    #[test]
+    fn docker_not_running_is_its_own_state_and_never_ready() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "Cannot connect to the Docker daemon");
+        let (c, ws) = manager(d);
+        c.set_enabled(&ws, true).unwrap();
+        assert!(matches!(c.prepare_now(&ws, 0), Err(Fail::Docker(_))));
+        assert!(c.exec_target(&ws).is_err());
+    }
+
+    #[test]
+    fn a_failed_fence_stops_the_container() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
+        // The helper image exists, the fence script fails.
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["run", "--rm", "--privileged"], false, "iptables: Permission denied");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let err = match c.prepare_now(&ws, 0) {
+            Err(Fail::Build(m)) => m,
+            _ => panic!("expected a build failure"),
+        };
+        assert!(err.contains("network fence"), "{err}");
+        assert!(!d.called(&["start"]), "never started without its fence");
+        assert!(c.exec_target(&ws).is_err());
+    }
+
+    #[test]
+    fn the_fence_holds_before_the_container_starts() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
+        d.answer(&["image", "inspect"], true, "[]");
+        d.answer(&["network", "inspect"], true, "172.30.0.0/16");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let _ = c.prepare_now(&ws, 0);
+        let calls = d.calls();
+        let fence = calls.iter().position(|a| a.starts_with(&s(&["run", "--rm", "--privileged"]))).expect("fenced");
+        let start = calls.iter().position(|a| a.first().map(String::as_str) == Some("start")).expect("started");
+        assert!(fence < start, "{calls:?}");
+    }
+
+    #[test]
+    fn a_stop_while_preparing_cancels_it() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
+        let (c, ws) = manager(d);
+        c.set_enabled(&ws, true).unwrap();
+        let generation = c.generation(&ws);
+        c.stop(&ws);
+        assert!(matches!(c.prepare_now(&ws, generation), Err(Fail::Cancelled)));
+        assert!(c.exec_target(&ws).is_err());
+    }
+
+    #[test]
+    fn adding_an_existing_worktree_again_keeps_its_record() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        let other = c.db().create("wt", "/tmp/abundio-wt-keep", "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        c.set_enabled(&ws, true).unwrap();
+        c.db()
+            .put_container_row(&ContainerRow {
+                workspace_id: other.clone(),
+                enabled: false,
+                container: Some("abundio-kept".into()),
+                skills_offered: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!c.inherit(&other, &ws, None).unwrap(), "the user's switch stays off");
+        let row = c.row(&other);
+        assert_eq!(row.container.as_deref(), Some("abundio-kept"));
+        assert!(row.skills_offered);
+    }
+
+    #[test]
+    fn a_dot_git_file_naming_another_folder_is_refused() {
+        let dir = std::env::temp_dir().join(format!("abundio-gitfile-{}", uuid::Uuid::new_v4()));
+        let other = dir.join("elsewhere");
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(other.join("worktrees").join("x")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        // Not a repository at all.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/worktrees/x\n", other.display())).unwrap();
+        assert!(checked_main_git_dir(&wt).is_err());
+        // A repository, but its worktree record points somewhere else.
+        for n in ["HEAD", "objects", "refs"] {
+            std::fs::create_dir_all(other.join(n)).unwrap();
+        }
+        std::fs::write(other.join("worktrees/x/gitdir"), format!("{}/nope/.git\n", dir.display())).unwrap();
+        assert!(checked_main_git_dir(&wt).is_err());
+        // Its own.
+        std::fs::write(other.join("worktrees/x/gitdir"), format!("{}/.git\n", wt.display())).unwrap();
+        assert_eq!(checked_main_git_dir(&wt).unwrap(), Some(std::fs::canonicalize(&other).unwrap()));
+        // Not a linked worktree.
+        assert_eq!(checked_main_git_dir(&other).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_container_workspaces_folder_is_marked_container_writable() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        let root = c.facts(&ws).unwrap().root;
+        let inside = Path::new(&root).join(".git");
+        assert!(!is_container_writable(&inside));
+        c.remember_writable(&root);
+        assert!(is_container_writable(&inside));
+    }
+
+    #[test]
+    fn a_build_context_outside_the_workspace_is_refused() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
+        let (c, ws) = manager(d.clone());
+        let root = c.facts(&ws).unwrap().root;
+        std::fs::create_dir_all(Path::new(&root).join(".devcontainer")).unwrap();
+        std::fs::write(Path::new(&root).join(".devcontainer/Dockerfile"), "FROM debian\n").unwrap();
+        std::fs::write(
+            Path::new(&root).join(".devcontainer/devcontainer.json"),
+            r#"{ "build": { "dockerfile": "Dockerfile", "context": "../.." } }"#,
+        )
+        .unwrap();
+        c.set_enabled(&ws, true).unwrap();
+        let err = match c.prepare_now(&ws, 0) {
+            Err(Fail::Build(m)) => m,
+            _ => panic!("expected a refusal"),
+        };
+        assert!(err.contains("outside the Workspace folder"), "{err}");
+        assert!(!d.called(&["build"]));
+    }
+
+    #[test]
+    fn switching_off_stops_and_spawns_on_the_host_again() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        c.set_enabled(&ws, false).unwrap();
+        assert!(c.exec_target(&ws).unwrap().is_none());
+        assert_eq!(c.info(&ws).phase, Phase::Off);
+    }
+
+    #[test]
+    fn a_worktree_of_a_container_workspace_is_one_too() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        let other = c
+            .db()
+            .create("wt", "/tmp/abundio-wt-test", "00000000-0000-0000-0000-000000000001")
+            .unwrap()
+            .workspace
+            .id;
+        assert!(!c.inherit(&other, &ws, None).unwrap());
+        c.set_enabled(&ws, true).unwrap();
+        assert!(c.inherit(&other, &ws, Some(&ws)).unwrap());
+        assert!(c.info(&other).enabled);
+        assert_eq!(c.db().containers_made_by(&ws).unwrap(), vec![other]);
+    }
+
+    #[test]
+    fn removing_a_workspace_removes_its_docker_things() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let mut row = c.row(&ws);
+        row.container = Some(container_name(&ws));
+        c.db().put_container_row(&row).unwrap();
+        c.remove(&ws);
+        assert!(d.called(&["rm", "-f", &container_name(&ws)]));
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&ws)]));
+        assert!(d.called(&["network", "rm", &network_name(&ws)]));
+    }
+
+    /// The whole way through on a real Docker (opt-in, like the signed
+    /// server test): `ABUNDIO_DOCKER_TEST=<context> cargo test -p abundio-core
+    /// real_docker -- --ignored --nocapture`. Builds a small project image,
+    /// makes the container, sets the fence, then checks the pane target, the
+    /// user, the fence and the cleanup.
+    #[test]
+    #[ignore]
+    fn real_docker_end_to_end() {
+        let Ok(context) = std::env::var("ABUNDIO_DOCKER_TEST") else { return };
+        let bin = crate::docker::find_docker().expect("docker");
+        let docker: Arc<dyn Docker> = Arc::new(DockerCli { bin, context });
+        // A Host port the fence lets through, and one it must block.
+        let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (allowed_port, blocked_port) =
+            (allowed.local_addr().unwrap().port(), blocked.local_addr().unwrap().port());
+        for l in [allowed, blocked] {
+            std::thread::spawn(move || for c in l.incoming().flatten() { drop(c) });
+        }
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let db = WorkspaceStore::new(conn);
+        let dir = dirs::home_dir().unwrap().join(format!(".abundio-ct-{}", short_id(&uuid::Uuid::new_v4().to_string())));
+        std::fs::create_dir_all(dir.join(".devcontainer")).unwrap();
+        std::fs::write(dir.join(".devcontainer/devcontainer.json"), r#"{ "image": "debian:bookworm-slim" }"#).unwrap();
+        let ws = db.create("e2e", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        let c = Containers::new(db, sink, ContainersConfig { docker: Some(docker.clone()), ..Default::default() });
+        c.set_hook_port(allowed_port);
+        c.set_enabled(&ws, true).unwrap();
+
+        let result = c.prepare_now(&ws, 0);
+        for line in c.log_lines(&ws) {
+            eprintln!("  | {line}");
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(result.is_ok(), "prepare failed: {}", match result { Err(f) => f.message(), _ => String::new() });
+            let target = c.exec_target(&ws).unwrap().expect("a ready target");
+            let run = |cmd: &str| docker.run(&s(&["exec", "-u", &target.user, &target.container, "sh", "-c", cmd]), &[], None);
+            let (uid, _) = host_ids();
+            assert_eq!(run("id -u").stdout.trim(), uid.to_string(), "panes run as the Host user's UID");
+            assert!(run("sudo -n true").ok, "passwordless sudo inside");
+            let folder = dir.to_string_lossy();
+            assert!(run(&format!("test -d '{folder}'")).ok, "the Workspace folder is at the same path");
+            assert!(run("test -x /opt/abundio/hooks/abundio-hook.sh").ok, "the relay is mounted");
+            assert!(!run("test -e /opt/abundio/shell-integration/.zsh_history").ok, "no Host history inside");
+            let reach = |port: u16| run(&format!("timeout 4 bash -c 'exec 3<>/dev/tcp/host.docker.internal/{port}'")).ok;
+            assert!(reach(allowed_port), "Abundio's port is reachable");
+            assert!(!reach(blocked_port), "another Host port is fenced off");
+            assert!(run("test -f \"$HOME/.agents/skills/abundio/SKILL.md\"").ok, "the Abundio skill is inside");
+        }));
+        c.remove(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!docker.run(&s(&["container", "inspect", &container_name(&ws)]), &[], None).ok, "removed");
+        if let Err(p) = outcome {
+            std::panic::resume_unwind(p);
+        }
+    }
+}

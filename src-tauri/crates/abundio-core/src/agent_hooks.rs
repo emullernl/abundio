@@ -51,7 +51,7 @@ curl -s -m 2 -X POST \
   -H "X-Abundio-Workspace: ${ABUNDIO_WORKSPACE_NAME}" \
   -H "X-Abundio-Window-Label: ${ABUNDIO_WINDOW_LABEL}" \
   --data-binary @- \
-  "http://127.0.0.1:${ABUNDIO_HOOK_PORT}/hook?event=$1&agent=$2&pty=${ABUNDIO_PTY_ID}" \
+  "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/hook?event=$1&agent=$2&pty=${ABUNDIO_PTY_ID}" \
   >/dev/null 2>&1 || true
 printf '{}'
 exit 0
@@ -532,7 +532,7 @@ export const AbundioStatus = async () => {
       body = JSON.stringify(properties ?? {});
     } catch {}
     fetch(
-      `http://127.0.0.1:${port}/hook?event=${encodeURIComponent(type)}` +
+      `http://${process.env.ABUNDIO_HOOK_HOST || "127.0.0.1"}:${port}/hook?event=${encodeURIComponent(type)}` +
         `&agent=opencode&pty=${encodeURIComponent(pty)}`,
       { method: "POST", headers: { "X-Abundio-Token": token ?? "" }, body },
     ).catch(() => {});
@@ -595,7 +595,7 @@ export default {
 
     const post = (type, body) => {
       fetch(
-        `http://127.0.0.1:${port}/hook?event=${encodeURIComponent(type)}` +
+        `http://${process.env.ABUNDIO_HOOK_HOST || "127.0.0.1"}:${port}/hook?event=${encodeURIComponent(type)}` +
           `&agent=opencode&pty=${encodeURIComponent(pty)}`,
         {
           method: "POST",
@@ -1327,6 +1327,38 @@ fn owned_content(agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioEr
         }),
         "grok" => grok_config(relay.primary()),
         _ => Ok(String::new()),
+    }
+}
+
+/// The hook config files of these Agents, relative to a home folder: what a
+/// **Container workspace**'s provisioning copies out of the container, merges
+/// and copies back (ADR-0071).
+pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = agent_ids
+        .iter()
+        .filter_map(|id| agent_descriptor(id))
+        .map(|d| d.config_rel)
+        .collect();
+    files.dedup();
+    files
+}
+
+/// Write the hooks of these Agents into `home`, a copy of a container's home
+/// folder, with `relay_sh` (the relay's path inside the container). Config
+/// folders are made when missing: the Agent layer installed these Agents.
+pub fn provision_container_home(home: &Path, relay_sh: &Path, agent_ids: &[String]) -> Result<(), AbundioError> {
+    // Inside a container the relay is always the shell one.
+    let relay = RelayPaths { sh: relay_sh.to_path_buf(), ps1: relay_sh.to_path_buf() };
+    let mut errors = Vec::new();
+    for id in agent_ids {
+        if let Err(e) = provision_agent(home, &relay, id, true, true) {
+            errors.push(format!("{id}: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io_err(errors.join("; ")))
     }
 }
 

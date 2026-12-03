@@ -52,6 +52,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let skill_guard = app.state::<crate::agent_skills::SkillStartupGuard>();
     let pending = app.state::<crate::control_protocol::PendingRequests>();
     let waits = app.state::<crate::control_protocol::WaitGraph>();
+    let containers = app.state::<crate::container::Containers>();
     f(&Host {
         workspaces: &workspaces,
         profiles: &profiles,
@@ -75,6 +76,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         skill_guard: &skill_guard,
         pending: &pending,
         waits: &waits,
+        containers: &containers,
     })
 }
 

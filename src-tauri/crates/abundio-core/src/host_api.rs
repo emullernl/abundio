@@ -61,6 +61,8 @@ pub struct Host<'a> {
     /// waits on whom (`control_host.rs`).
     pub pending: &'a crate::control_protocol::PendingRequests,
     pub waits: &'a crate::control_protocol::WaitGraph,
+    /// This Host's **Container workspaces** (ADR-0071).
+    pub containers: &'a crate::container::Containers,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -313,12 +315,41 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_delete" => {
             let id = a!(c, raw, { id: String }).id;
             let profile_id = host.workspaces.profile_of(&id)?;
+            // Its container, home volume, network and fence go with it.
+            host.containers.remove(&id);
             host.workspaces.delete(&id)?;
             if let Some(profile_id) = profile_id {
                 workspaces_changed(host, client, &profile_id);
             }
             json(())?
         }
+        // ── Container workspaces (ADR-0071) ──
+        "container_get" => json(host.containers.info(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_set_enabled" => {
+            let a = a!(c, raw, { workspace_id: String, enabled: bool });
+            json(host.containers.set_enabled(&a.workspace_id, a.enabled)?)?
+        }
+        "container_prepare" => json(host.containers.prepare(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_stop" => {
+            host.containers.stop(&a!(c, raw, { workspace_id: String }).workspace_id);
+            Value::Null
+        }
+        "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_copy_skills" => {
+            host.containers.copy_skills(&a!(c, raw, { workspace_id: String }).workspace_id)?;
+            Value::Null
+        }
+        "container_skills_answer" => {
+            let a = a!(c, raw, { workspace_id: String, copy: bool });
+            host.containers.skills_answer(&a.workspace_id, a.copy)?;
+            Value::Null
+        }
+        "container_log" => json(host.containers.log_lines(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_inherit" => {
+            let a = a!(c, raw, { workspace_id: String, from_workspace_id: String, made_by: Option<String> });
+            json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
+        }
+        "docker_contexts" => json(host.containers.docker_contexts()?)?,
         "workspace_folder_check" => {
             let a = a!(c, raw, { root_folder: String, profile_id: String });
             json(folder_check(host, &a.root_folder, &a.profile_id, None)?)?
@@ -749,6 +780,9 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                 let rows = host.workspaces.all_folders().unwrap_or_default();
                 !crate::workspace_folders::holds_work(&rows, std::path::Path::new(f))
             });
+            for ws in &workspaces {
+                host.containers.remove(ws);
+            }
             host.profiles.delete(&id)?;
             for pty in host.ptys.ptys_of_workspaces(&workspaces) {
                 let _ = host.ptys.kill(&pty);
@@ -909,11 +943,18 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
         None => crate::host_settings::get(host.workspaces).ok().flatten().and_then(|s| s.shell_path),
     };
     let shell = a.shell.as_deref().or(host_shell.as_deref());
+    // A Container workspace's pane runs in its container, or not at all
+    // (ADR-0071).
+    let container = match a.workspace_id.as_deref() {
+        Some(id) => host.containers.exec_target(id)?,
+        None => None,
+    };
     let pty_id = host.ptys.spawn(
         crate::pty_manager::SpawnDeps {
             events: host.events.clone(),
             hook_env: host.hook_env.clone(),
             env_store: host.env,
+            container,
         },
         client.as_str(),
         &cwd,
@@ -955,6 +996,8 @@ pub fn may_block(command: &str) -> bool {
         || command.starts_with("agent_skill")
         || command.starts_with("agents_")
         || command.starts_with("orchestrator_")
+        || command.starts_with("container_")
+        || command == "docker_contexts"
         || matches!(command, "ensure_agent_hooks" | "list_installed_agent_commands")
 }
 
@@ -1006,7 +1049,8 @@ mod tests {
         skill_guard: crate::agent_skills::SkillStartupGuard,
         pending: crate::control_protocol::PendingRequests,
         waits: crate::control_protocol::WaitGraph,
-    }
+            containers: crate::container::Containers,
+}
 
     const PID: &str = "00000000-0000-0000-0000-000000000001";
 
@@ -1014,6 +1058,11 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
         let sink = Arc::new(Sink::default());
+        let containers = {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::migrations::run_migrations(&conn).unwrap();
+            crate::container::Containers::new(WorkspaceStore::new(conn), sink.clone() as Events, Default::default())
+        };
         let profiles_conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&profiles_conn).unwrap();
         World {
@@ -1042,6 +1091,7 @@ mod tests {
             skill_guard: Default::default(),
             pending: Default::default(),
             waits: Default::default(),
+            containers,
         }
     }
 
@@ -1069,6 +1119,7 @@ mod tests {
             skill_guard: &w.skill_guard,
             pending: &w.pending,
             waits: &w.waits,
+            containers: &w.containers,
         };
         dispatch(&host, &ClientId::from(client), command, a).expect("a host command")
     }
@@ -1348,6 +1399,7 @@ mod tests {
             skill_guard: &w.skill_guard,
             pending: &w.pending,
             waits: &w.waits,
+            containers: &w.containers,
         };
         assert!(dispatch(&host, &ClientId::from("w1"), "open_settings_window", Value::Null).is_none());
     }
@@ -1386,6 +1438,7 @@ mod tests {
             skill_guard: &w.skill_guard,
             pending: &w.pending,
             waits: &w.waits,
+            containers: &w.containers,
         };
         // Commands that take no arguments run for real: never the ones that
         // reach the user's machine (the keychain, the login shell's PATH,

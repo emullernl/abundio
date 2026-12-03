@@ -1,0 +1,189 @@
+//! What the Host remembers of each **Container workspace** (ADR-0071): the
+//! `workspace_containers` table, one row per Workspace that was ever switched
+//! to run in a container. Kept in the Host's own database, beside its
+//! Workspaces, and removed with them (`ON DELETE CASCADE`).
+
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+
+use crate::error::AbundioError;
+use crate::workspace_store::WorkspaceStore;
+
+/// Where a container's image came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    /// The project's own dev container setup.
+    Project,
+    /// Abundio's **Default image**.
+    Default,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::Project => "project",
+            Source::Default => "default",
+        }
+    }
+    fn parse(s: &str) -> Option<Source> {
+        match s {
+            "project" => Some(Source::Project),
+            "default" => Some(Source::Default),
+            _ => None,
+        }
+    }
+}
+
+/// One Workspace's container record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContainerRow {
+    pub workspace_id: String,
+    pub enabled: bool,
+    pub source: Option<Source>,
+    /// The container's name, once made.
+    pub container: Option<String>,
+    /// The image it was made from.
+    pub image: Option<String>,
+    pub skills_offered: bool,
+    /// The Container workspace whose Agent made this one (ADR-0072).
+    pub made_by: Option<String>,
+}
+
+fn read_row(row: &rusqlite::Row) -> rusqlite::Result<ContainerRow> {
+    Ok(ContainerRow {
+        workspace_id: row.get(0)?,
+        enabled: row.get::<_, i64>(1)? != 0,
+        source: row.get::<_, Option<String>>(2)?.as_deref().and_then(Source::parse),
+        container: row.get(3)?,
+        image: row.get(4)?,
+        skills_offered: row.get::<_, i64>(5)? != 0,
+        made_by: row.get(6)?,
+    })
+}
+
+fn with_conn<T>(
+    store: &WorkspaceStore,
+    f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Result<T, AbundioError> {
+    let conn = store.conn.lock().unwrap();
+    f(&conn).map_err(AbundioError::Db)
+}
+
+const COLUMNS: &str = "workspace_id, enabled, source, container, image, skills_offered, made_by";
+
+impl WorkspaceStore {
+    /// A Workspace's container record; `None`: never switched on.
+    pub fn container_row(&self, workspace_id: &str) -> Result<Option<ContainerRow>, AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row(
+                &format!("SELECT {COLUMNS} FROM workspace_containers WHERE workspace_id = ?1"),
+                [workspace_id],
+                read_row,
+            )
+            .optional()
+        })
+    }
+
+    /// Every container record (removing containers whose Workspace is gone,
+    /// quitting).
+    pub fn container_rows(&self) -> Result<Vec<ContainerRow>, AbundioError> {
+        with_conn(self, |conn| {
+            let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM workspace_containers"))?;
+            let rows = stmt.query_map([], read_row)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Whether a Workspace's panes run in a container.
+    pub fn container_enabled(&self, workspace_id: &str) -> Result<bool, AbundioError> {
+        Ok(self.container_row(workspace_id)?.is_some_and(|r| r.enabled))
+    }
+
+    /// Write a whole record (made if missing).
+    pub fn put_container_row(&self, row: &ContainerRow) -> Result<(), AbundioError> {
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, skills_offered, made_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
+                 ON CONFLICT(workspace_id) DO UPDATE SET
+                   enabled = excluded.enabled, source = excluded.source, container = excluded.container,
+                   image = excluded.image, skills_offered = excluded.skills_offered, made_by = excluded.made_by,
+                   updated_at = unixepoch()",
+                rusqlite::params![
+                    row.workspace_id,
+                    row.enabled as i64,
+                    row.source.map(Source::as_str),
+                    row.container,
+                    row.image,
+                    row.skills_offered as i64,
+                    row.made_by,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A Workspace's name (the container's folder name on Windows).
+    pub fn workspace_name(&self, workspace_id: &str) -> Result<Option<String>, AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row("SELECT name FROM workspaces WHERE id = ?1", [workspace_id], |r| r.get(0)).optional()
+        })
+    }
+
+    /// The Container workspaces made by `maker`'s Agents (ADR-0072).
+    pub fn containers_made_by(&self, maker: &str) -> Result<Vec<String>, AbundioError> {
+        with_conn(self, |conn| {
+            let mut stmt =
+                conn.prepare("SELECT workspace_id FROM workspace_containers WHERE made_by = ?1 AND enabled = 1")?;
+            let ids = stmt.query_map([maker], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(ids)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (WorkspaceStore, String) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let store = WorkspaceStore::new(conn);
+        let ws = store.create("w", "/tmp/w", "00000000-0000-0000-0000-000000000001").unwrap();
+        (store, ws.workspace.id)
+    }
+
+    #[test]
+    fn a_workspace_without_a_row_is_not_a_container_workspace() {
+        let (store, id) = store();
+        assert_eq!(store.container_row(&id).unwrap(), None);
+        assert!(!store.container_enabled(&id).unwrap());
+    }
+
+    #[test]
+    fn a_row_round_trips_and_updates_in_place() {
+        let (store, id) = store();
+        let mut row = ContainerRow { workspace_id: id.clone(), enabled: true, ..Default::default() };
+        store.put_container_row(&row).unwrap();
+        assert!(store.container_enabled(&id).unwrap());
+        row.source = Some(Source::Project);
+        row.container = Some("abundio-abc".into());
+        row.image = Some("abundio-ws-abc:latest".into());
+        row.skills_offered = true;
+        row.made_by = Some("maker".into());
+        store.put_container_row(&row).unwrap();
+        assert_eq!(store.container_row(&id).unwrap(), Some(row));
+        assert_eq!(store.container_rows().unwrap().len(), 1);
+        assert_eq!(store.containers_made_by("maker").unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn the_row_goes_with_its_workspace() {
+        let (store, id) = store();
+        store.put_container_row(&ContainerRow { workspace_id: id.clone(), enabled: true, ..Default::default() }).unwrap();
+        store.delete(&id).unwrap();
+        assert_eq!(store.container_row(&id).unwrap(), None);
+    }
+}

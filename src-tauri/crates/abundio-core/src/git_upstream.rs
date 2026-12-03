@@ -297,6 +297,17 @@ pub fn fetch_upstream(cwd: &str, background: bool) -> Result<FetchOutcome, Abund
     }
     let common = std::fs::canonicalize(repo.commondir()).unwrap_or(repo.commondir().into());
     drop(repo);
+    // A container could have written this repository's config and hooks,
+    // which the `git` command line obeys (ADR-0072): never run it here.
+    if crate::container::is_container_writable(&common) || crate::container::is_container_writable(Path::new(cwd)) {
+        return Ok(if background {
+            FetchOutcome::Skipped
+        } else {
+            FetchOutcome::Failed {
+                message: "This repository is mounted into a Container workspace's container, so Abundio does not run git on it here. Fetch and pull in a pane instead.".into(),
+            }
+        });
+    }
     let key = format!("{}\n{remote}", common.display());
     let slot = fetch_slots().entry(key).or_default().clone();
     let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());

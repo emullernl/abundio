@@ -144,6 +144,13 @@ fn entry_state(paths: &SkillPaths, location: &str) -> EntryState {
 }
 
 /// Write Abundio's copy into `dir`, only touching files whose text differs.
+/// Write the Abundio skill as a plain copy (with its marker) into `dir`: a
+/// **Container workspace**'s staging home, copied into the container, where
+/// a link to a Host path would point nowhere.
+pub fn write_skill_copy(dir: &Path) -> io::Result<()> {
+    write_copy(dir)
+}
+
 fn write_copy(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (name, text) in [("SKILL.md", SKILL_MD), (MARKER, MARKER_TEXT)] {

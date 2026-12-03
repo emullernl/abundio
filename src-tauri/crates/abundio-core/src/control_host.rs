@@ -41,6 +41,30 @@ fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, An
     close_scope_for(caller, &target, live)
 }
 
+fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
+    if !cfg!(windows) {
+        return path;
+    }
+    host.containers.host_path(workspace_id, &path).unwrap_or(path)
+}
+
+/// Refuse a call from a **Container workspace**'s pane that names any other
+/// Workspace than its own or one its Agents made (ADR-0072). `None`: allowed.
+fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<Answer> {
+    if target == caller.workspace_id || !host.workspaces.container_enabled(&caller.workspace_id).unwrap_or(false) {
+        return None;
+    }
+    let made = host.workspaces.containers_made_by(&caller.workspace_id).unwrap_or_default();
+    if made.iter().any(|w| w == target) {
+        return None;
+    }
+    Some(error_answer(
+        403,
+        "container_scope",
+        "this pane runs in a container, so it reaches only its own Workspace and the worktrees it made",
+    ))
+}
+
 /// Where a call naming `workspace` goes, for `caller`.
 fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> Result<Scope, Answer> {
     let Some(name) = workspace else {
@@ -507,10 +531,19 @@ fn serve_inner(
         Err(e) => return (error_answer(400, "usage", &e), who),
     };
     let (cwd, argv) = split_cwd(argv);
+    // A container pane's folder, as the Host knows it (ADR-0071: the same
+    // path on macOS and Linux, translated on Windows).
+    let cwd = cwd.map(|c| host_path_of(host, &caller.workspace_id, c));
     // An Agent or Workspace of a Joined profile's Host (ADR-0065): carried
     // there by the desktop app. A server never forwards: a Host's Agents
     // never reach another computer.
     if let (Some(forward), Some((host_name, argv))) = (FORWARD.get(), remote_address(&argv)) {
+        // Never from inside a container (ADR-0072).
+        if host.workspaces.container_enabled(&caller.workspace_id).unwrap_or(false) {
+            if let Some(answer) = container_refusal(host, &caller, "") {
+                return (answer, format!("{who} op=forward refused"));
+            }
+        }
         if let Some(answer) = forward.forward(host, &caller, &host_name, argv, client_id.clone()) {
             let who = format!("caller={} ws={} op=forward host={host_name}", caller.pane_id, caller.workspace_id);
             return (answer, who);
@@ -657,6 +690,11 @@ fn run_call(
         Ok(s) => Scope { client_id, ..s },
         Err(answer) => return (answer, format!("{who} op={op} target=?")),
     };
+    // A pane inside a container reaches its own Workspace and the Container
+    // workspaces its Agents made, nothing else (ADR-0072).
+    if let Some(answer) = container_refusal(host, &caller, &scope.workspace_id) {
+        return (answer, format!("{who} op={op} target=refused"));
+    }
     // Nothing new starts or types in a Removing worktree, the caller's own
     // included: its folder is being deleted (ADR-0068). Reads still answer.
     if crate::control_protocol::is_mutating(&request) && host.removals.is_removing(&scope.workspace_id) {

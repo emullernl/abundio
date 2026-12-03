@@ -130,7 +130,15 @@ pub async fn profile_delete(
             let rows = workspaces.all_folders().unwrap_or_default();
             !crate::workspace_folders::holds_work(&rows, std::path::Path::new(f))
         });
+    // Their containers go with the Workspaces (ADR-0071). Read first: the
+    // delete is refused when this is the last Profile.
+    let gone: Vec<String> = workspaces.list(&id).unwrap_or_default().into_iter().map(|w| w.workspace.id).collect();
     store.delete(&id)?;
+    if let Some(containers) = app.try_state::<crate::container::Containers>() {
+        for ws in &gone {
+            containers.remove(ws);
+        }
+    }
     if let Some(folder) = orchestrator {
         crate::orchestrator::forget_folder_at(
             &crate::app_paths::shared_root(),

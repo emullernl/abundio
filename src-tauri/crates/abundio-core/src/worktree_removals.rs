@@ -214,6 +214,7 @@ impl Drop for EndOnDrop<'_, '_> {
 /// Error status (and no notification).
 fn finish(host: &Host, workspace_id: &str, profile_id: &str) -> Result<(), AbundioError> {
     let tabs = host.workspaces.list_tabs(workspace_id).unwrap_or_default();
+    host.containers.remove(workspace_id);
     host.workspaces.delete(workspace_id)?;
     for tab in &tabs {
         host.layouts.forget(&tab.id);
