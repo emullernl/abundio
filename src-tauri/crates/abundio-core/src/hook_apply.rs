@@ -67,6 +67,9 @@ pub fn apply(
     status.set_open_code_cancelled(pty_id, route.open_code_cancelled);
 
     let adopted = route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd));
+    if !route.steps.is_empty() {
+        status.forget_screen_wait(pty_id);
+    }
     if adopted {
         // The hook proves which Agent runs here; its titles are read by it.
         status.set_agent(pty_id, Some(agent.to_string()));

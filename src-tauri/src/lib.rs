@@ -1199,6 +1199,18 @@ pub fn run() {
                 status_store.clone(),
                 app.state::<event_sink::Events>().inner().clone(),
             );
+            // And, for an Agent with a Screen status (Antigravity), its
+            // approval prompts from the PTY's screen (ADR-0070).
+            {
+                let handle = app.handle().clone();
+                abundio_core::screen_status::listen(
+                    status_store.clone(),
+                    std::sync::Arc::new(move |pty: &str| {
+                        handle.state::<PtyManager>().read_screen(pty, true, None).ok()
+                    }),
+                    app.state::<event_sink::Events>().inner().clone(),
+                );
+            }
             status_store::start_ticker(
                 status_store,
                 app.state::<event_sink::Events>().inner().clone(),

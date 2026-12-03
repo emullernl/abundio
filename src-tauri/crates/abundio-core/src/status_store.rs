@@ -57,6 +57,13 @@ pub struct StatusStore {
     gates: DashMap<String, OutputGate>,
     /// The **Activity byte threshold** setting; 0 means the default.
     byte_threshold: std::sync::atomic::AtomicI64,
+    /// **Screen status** (ADR-0070, `screen_status.rs`): the PTYs of a
+    /// Screen-status Agent whose output has not been read off the screen
+    /// yet: when the first and the last of it came.
+    screen_dirty: DashMap<String, (i64, i64)>,
+    /// PTYs whose Waiting a prompt on the screen set, and only the screen
+    /// may lift.
+    screen_waits: dashmap::DashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -374,6 +381,8 @@ impl StatusStore {
                 self.shell_started.remove(&pty_id);
                 self.gates.remove(&pty_id);
                 self.open_code_cancelled.remove(&pty_id);
+                self.screen_dirty.remove(&pty_id);
+                self.screen_waits.remove(&pty_id);
                 let existed = self.by_pty.contains_key(&pty_id);
                 self.remove(&pty_id);
                 let update = existed.then(|| self.update(&pty_id, None));
@@ -453,6 +462,12 @@ impl StatusStore {
         }
     }
 
+    /// A hook moved the pane: whatever Waiting the screen set is no longer
+    /// the screen's to lift.
+    pub fn forget_screen_wait(&self, pty_id: &str) {
+        self.screen_waits.remove(pty_id);
+    }
+
     pub fn title_status_seen(&self, pty_id: &str) -> bool {
         self.titles.get(pty_id).is_some_and(|t| t.track.seen)
     }
@@ -463,7 +478,66 @@ impl StatusStore {
         if t.agent != agent {
             t.agent = agent;
             t.reset();
+            self.screen_dirty.remove(pty_id);
+            self.screen_waits.remove(pty_id);
         }
+    }
+
+    /// The PTYs whose screen has been quiet for `quiet_ms` since output last
+    /// came, or has had output for `max_ms` without a quiet moment (an
+    /// animation never settles), with their Agent: each is handed out once
+    /// per burst of output.
+    pub fn screens_settled(&self, now: i64, quiet_ms: i64, max_ms: i64) -> Vec<(String, String)> {
+        let due = |(first, last): &(i64, i64)| now - last >= quiet_ms || now - first >= max_ms;
+        let ready: Vec<String> = self
+            .screen_dirty
+            .iter()
+            .filter(|e| due(e.value()))
+            .map(|e| e.key().clone())
+            .collect();
+        ready
+            .into_iter()
+            .filter_map(|pty| {
+                self.screen_dirty.remove_if(&pty, |_, at| due(at))?;
+                let agent = self.titles.get(&pty)?.agent.clone()?;
+                Some((pty, agent))
+            })
+            .collect()
+    }
+
+    /// What the screen shows, read once its output settled: a prompt during
+    /// a Turn (Working, in agent mode) turns the pane Waiting; the prompt
+    /// gone lifts a Waiting the screen set, and no other. Only in a pane
+    /// whose hooks are live (a screen change is applied as a hook would be,
+    /// which would take a pane off the output heuristic), and never while a
+    /// Cancel check runs (a hook would end it; the check settles the pane).
+    pub fn screen_prompt(&self, pty_id: &str, shown: bool, now: i64, config: &StatusConfig) -> Option<StatusUpdate> {
+        let (mode, hook_driven, checking) = {
+            let s = self.by_pty.get(pty_id)?;
+            (s.mode, s.hook_driven, s.cancel_check_since.is_some())
+        };
+        if mode != Mode::Agent || !hook_driven {
+            self.screen_waits.remove(pty_id);
+            return None;
+        }
+        if checking {
+            return None;
+        }
+        let view = self.view(pty_id)?;
+        let transition = if shown {
+            if view.state != DotState::Working {
+                return None;
+            }
+            self.screen_waits.insert(pty_id.to_string());
+            crate::status_machine::Transition::Waiting
+        } else {
+            if self.screen_waits.remove(pty_id).is_none() || view.state != DotState::Waiting {
+                return None;
+            }
+            crate::status_machine::Transition::Resume
+        };
+        let event = StatusEvent::Hook { transition, now, starts_turn: Some(false) };
+        self.apply_from_host(pty_id, event, config)
     }
 
     /// The PTY's terminal title changed (`title_status::change`), in agent
@@ -586,6 +660,17 @@ impl StatusStore {
     pub fn output(&self, pty_id: &str, bytes: usize, now: i64) -> Option<StatusUpdate> {
         if !self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent) {
             return None;
+        }
+        let screen = self
+            .titles
+            .get(pty_id)
+            .and_then(|t| t.agent.as_deref().map(crate::screen_status::has_screen_status))
+            .unwrap_or(false);
+        if screen {
+            self.screen_dirty
+                .entry(pty_id.to_string())
+                .and_modify(|(_, last)| *last = now)
+                .or_insert((now, now));
         }
         let event = StatusEvent::Output { bytes: bytes as i64, now };
         let update = self.apply_change(pty_id, event, &self.config())?;
@@ -1106,6 +1191,127 @@ mod tests {
         let op: StatusOp = serde_json::from_str(r#"{"op":"agent","ptyId":"p","agentId":null}"#).unwrap();
         store.run_op(&crate::event_sink::ClientId::from("w"), op, &StatusConfig::default());
         assert_eq!(store.titles.get("p").unwrap().agent, None);
+    }
+
+    fn agy_pane() -> StatusStore {
+        let store = StatusStore::new();
+        let config = StatusConfig::default();
+        store.run_op(
+            &crate::event_sink::ClientId::from("w"),
+            StatusOp::Init { pty_id: "p".into(), mode: Some(Mode::Agent) },
+            &config,
+        );
+        store.set_agent("p", Some("agy".into()));
+        store
+    }
+
+    fn agy_hook(store: &StatusStore, transition: crate::status_machine::Transition, now: i64) {
+        let event = StatusEvent::Hook { transition, now, starts_turn: None };
+        store.apply_from_host("p", event, &StatusConfig::default());
+    }
+
+    #[test]
+    fn a_screen_status_agents_output_is_read_once_it_settles() {
+        let store = agy_pane();
+        store.output("p", 10, 1_000);
+        assert!(store.screens_settled(1_100, 200, 500).is_empty());
+        store.output("p", 10, 1_150);
+        assert!(store.screens_settled(1_300, 200, 500).is_empty());
+        assert_eq!(store.screens_settled(1_350, 200, 500), vec![("p".to_string(), "agy".to_string())]);
+        // Handed out once per burst.
+        assert!(store.screens_settled(2_000, 200, 500).is_empty());
+        // Output that never pauses (an animation) is still read now and then.
+        for t in (3_000..3_600).step_by(100) {
+            store.output("p", 10, t);
+            let due = store.screens_settled(t, 200, 500);
+            assert_eq!(due.is_empty(), t < 3_500, "{t}");
+        }
+        // Another Agent's screen is never read.
+        let vibe = vibe_pane();
+        vibe.output("p", 10, 1_000);
+        assert!(vibe.screens_settled(5_000, 200, 500).is_empty());
+    }
+
+    #[test]
+    fn an_approval_prompt_on_screen_waits_during_a_turn_only() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        // Before a Turn (Idle) a prompt-shaped menu changes nothing.
+        assert!(store.screen_prompt("p", true, 1, &config).is_none());
+        agy_hook(&store, T::Working, 2);
+        let u = store.screen_prompt("p", true, 3, &config).unwrap();
+        assert_eq!(u.view.unwrap().state, DotState::Waiting);
+        // Still shown: nothing new.
+        assert!(store.screen_prompt("p", true, 4, &config).is_none());
+        let u = store.screen_prompt("p", false, 5, &config).unwrap();
+        assert_eq!(u.view.unwrap().state, DotState::Working);
+        // Gone again: nothing to lift.
+        assert!(store.screen_prompt("p", false, 6, &config).is_none());
+    }
+
+    #[test]
+    fn the_screen_never_lifts_a_waiting_it_did_not_set() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        // The question tool's hook set this Waiting.
+        agy_hook(&store, T::Waiting, 2);
+        assert!(store.screen_prompt("p", true, 3, &config).is_none());
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Waiting);
+    }
+
+    #[test]
+    fn the_screen_leaves_a_pane_without_hooks_and_a_cancel_check_alone() {
+        use crate::status_machine::{Key, Transition as T};
+        let config = StatusConfig::default();
+        // No hooks: the pane is on the output heuristic and stays there.
+        let store = agy_pane();
+        store.apply_from_host("p", StatusEvent::Output { bytes: 100_000, now: 1 }, &config);
+        assert!(store.screen_prompt("p", true, 2, &config).is_none());
+        assert!(!store.view("p").unwrap().hook_driven);
+        // Esc on the prompt: the Cancel check settles the pane, not the screen.
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        store.apply_from_host("p", StatusEvent::Keystroke { key: Key::Cancel, now: 3 }, &config);
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert!(store.by_pty.get("p").unwrap().cancel_check_since.is_some());
+    }
+
+    #[test]
+    fn a_hook_takes_the_screens_waiting_away() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        // The next model call resumed it before the screen saw the prompt go.
+        crate::hook_apply::apply(&store, "p", "agy", "PreInvocation", r#"{"invocationNum":1}"#, 3, &config);
+        // Then the question tool's hook waits; the screen must not lift that.
+        crate::hook_apply::apply(&store, "p", "agy", "PreToolUse", "{}", 4, &config);
+        assert!(store.screen_prompt("p", false, 5, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Waiting);
+    }
+
+    #[test]
+    fn a_turn_that_ends_under_a_prompt_is_not_lifted_later() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        // Esc on the prompt cancelled the Turn: Stop said so.
+        agy_hook(&store, T::Idle, 3);
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        // A new Agent in the pane starts afresh.
+        agy_hook(&store, T::Working, 5);
+        store.screen_prompt("p", true, 6, &config).unwrap();
+        store.set_agent("p", Some("claude".into()));
+        assert!(store.screen_prompt("p", false, 7, &config).is_none());
     }
 
     fn vibe_pane() -> StatusStore {
