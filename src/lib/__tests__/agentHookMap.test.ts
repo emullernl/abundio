@@ -12,6 +12,7 @@ import {
 	OPENCODE_V2_SHOWN,
 	openCodeCancelGate,
 	openCodeEventKey,
+	routeHookEvent,
 } from "../agentHookMap";
 import {
 	OPENCODE_V1_COMPOUND_SUFFIXES,
@@ -872,5 +873,64 @@ describe("isTurnStartEvent (ADR-0027)", () => {
 	it("is false for unknown agents and unrelated events", () => {
 		expect(isTurnStartEvent("aider", "UserPromptSubmit")).toBe(false);
 		expect(isTurnStartEvent("claude", "Stop")).toBe(false);
+	});
+});
+
+describe("Antigravity hooks", () => {
+	const route = (event: string, payload: unknown) =>
+		routeHookEvent("agy", event, payload, {
+			hasSubagent: () => false,
+			titleStatusSeen: false,
+			openCodeCancelled: false,
+		}).steps;
+	const step = (transition: string, turnStart = false) => [
+		{ kind: "transition", transition, turnStart },
+	];
+
+	it("starts a Turn on its first model call only", () => {
+		expect(route("PreInvocation", { invocationNum: 0 })).toEqual(
+			step("active", true),
+		);
+		expect(route("PreInvocation", { invocationNum: 2 })).toEqual(
+			step("resume"),
+		);
+	});
+
+	it("waits while its question is open", () => {
+		expect(route("PreToolUse", { toolCall: { name: "ask_question" } })).toEqual(
+			step("waiting"),
+		);
+		expect(
+			route("PostToolUse", { toolCall: { name: "ask_question" } }),
+		).toEqual(step("active"));
+	});
+
+	it("ends a Turn by its termination reason", () => {
+		expect(route("Stop", { terminationReason: "NO_TOOL_CALL" })).toEqual(
+			step("ready"),
+		);
+		expect(
+			route("Stop", { terminationReason: "NO_TOOL_CALL", fullyIdle: false }),
+		).toEqual(step("ready"));
+		expect(route("Stop", { terminationReason: "MAX_INVOCATIONS" })).toEqual(
+			step("ready"),
+		);
+		expect(route("Stop", { terminationReason: "ERROR" })).toEqual(
+			step("error"),
+		);
+		expect(route("Stop", { terminationReason: "USER_CANCELED" })).toEqual(
+			step("idle"),
+		);
+	});
+
+	it("attaches on SessionStart and drops a Subagent's events", () => {
+		expect(route("SessionStart", {})).toEqual(step("attach"));
+		expect(
+			route("Stop", {
+				conversationId: "child",
+				rootConversationId: "root",
+				terminationReason: "NO_TOOL_CALL",
+			}),
+		).toEqual([]);
 	});
 });

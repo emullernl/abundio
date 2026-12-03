@@ -29,7 +29,7 @@ Turn it off in Settings > Agents instead of editing it.\n";
 
 /// Agents that read the shared `~/.agents/skills/` folder.
 const SHARED_READERS: &[&str] = &[
-    "codex", "copilot", "gemini", "opencode", "qwen", "kimi", "grok", "vibe",
+    "codex", "copilot", "gemini", "opencode", "qwen", "kimi", "grok", "vibe", "agy",
 ];
 
 /// Once per process, like hook provisioning's startup guard.

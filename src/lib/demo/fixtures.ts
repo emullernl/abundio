@@ -1532,6 +1532,7 @@ export const installedAgentCommands = new Set([
 	"kimi",
 	"grok",
 	"vibe",
+	"agy",
 ]);
 
 /** Per-agent hook footprint shown in Settings → Agents (demo, no real files). */
@@ -1649,6 +1650,19 @@ export const agentHookStatuses: AgentHookStatus[] = [
 		configPath: "~/.vibe/hooks.toml",
 		ownership: "merged",
 		events: ["post_agent"],
+		state: "registered",
+	},
+	{
+		agentId: "agy",
+		configPath: "~/.gemini/config/hooks.json",
+		ownership: "merged",
+		events: [
+			"SessionStart",
+			"PreInvocation",
+			"PreToolUse (ask_question)",
+			"PostToolUse (ask_question)",
+			"Stop",
+		],
 		state: "registered",
 	},
 ];

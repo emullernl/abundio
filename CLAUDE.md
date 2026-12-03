@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Abundio is a GPU-accelerated terminal multiplexer desktop app built with Tauri v2. It manages workspaces (each bound to a folder), supports split panes with tabs, and has first-class support for AI coding CLI agents (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe). It includes a built-in file explorer, code editor (Monaco), git integration, GitHub PR panel, and full-text workspace search.
+Abundio is a GPU-accelerated terminal multiplexer desktop app built with Tauri v2. It manages workspaces (each bound to a folder), supports split panes with tabs, and has first-class support for AI coding CLI agents (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity). It includes a built-in file explorer, code editor (Monaco), git integration, GitHub PR panel, and full-text workspace search.
 
 > **Domain language**: see `GLOSSARY.md` for canonical term definitions (Workspace, Pane, PTY, Tab, Agent, etc.) and flagged ambiguities to avoid.
 
@@ -42,6 +42,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `orchestrator.rs` — The **Orchestrator workspace** (ADR-0057): its **Orchestrator folder** (ADR-0059: by default `shared_root()/orchestrator/<Profile name>`, fixed when made; Profiles from before keep `orchestrator/<id>/Orchestrator`; or an empty folder the user chose in Settings ▸ Profiles, `components/Settings/OrchestratorFolderRow.tsx`; a `.abundio-orchestrator` marker; a default one is deleted with its Profile), the instructions it rewrites on every start (`AGENTS.md`, `CLAUDE.md`, never the user's `my-instructions.md`), and the `orchestrator_*` commands (ensure, Agent choice, **Orchestrator tabs**). `orchestrator_ensure` also seeds the Orchestrator-scoped Prompt actions, once.
 - `commands.rs` — All `#[tauri::command]` handlers. All return `Result<T, AbundioError>`.
 - `error.rs` — `AbundioError` enum (variants: `Pty`, `Db`, `Io`, `NotFound`, `Channel`) using thiserror + Serialize.
+- `screen_status.rs` — **Screen status** (ADR-0070): Antigravity's approval prompts, read from the PTY's Rust screen once its output settles (`StatusStore::screens_settled` / `screen_prompt`); during a Turn a prompt means Waiting, and only the screen lifts a Waiting it set. Rust only, no TS twin.
 - `events.rs` — Event structs for PTY status (`PtyStatus`: Running/Exited) and activity.
 - `event_sink.rs` — `EventSink`: where core modules send events instead of holding an `AppHandle` (`TauriSink` in the app, `RecordingSink` in tests); `ClientId`; `PtyChannels`, each Window's raw PTY output channel (`pty_output_subscribe`), framed by `frame_pty_output`. `change_hub.rs` tells the git scheduler of file-watcher changes inside the backend.
 - `config.rs` — `AppConfig` struct (fontFamily, fontSize, theme). Defaults: "JetBrains Mono", 14pt, "default".
@@ -163,7 +164,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `lib/chords.ts` — Pure **Chord** helpers: record from a key event, spell, compare, vet (refuse/warn), and convert to Monaco keybindings and Tauri accelerators.
 - `lib/keymapConflicts.ts` — Pure conflict check and recording plan for Settings ▸ Keyboard.
 - `lib/monacoKeymap.ts` — Applies editor Overrides as Monaco keybinding rules (once per Window) and reads Monaco's action catalogue for Settings.
-- `lib/agents.ts` — Built-in agent definitions (Claude Code, Copilot, Gemini, Codex, OpenCode, Qwen, Kimi, Grok, Vibe). `agentCommandFor()` is the single source of truth for an agent's launch string. `RETIRED_BUILTINS` lists built-ins a later release dropped (Aider); `mergeAgentsWithBuiltins` converts a Watched one into a custom Agent with the same id (ADR-0044).
+- `lib/agents.ts` — Built-in agent definitions (Claude Code, Copilot, Gemini, Codex, OpenCode, Qwen, Kimi, Grok, Vibe, Antigravity). `agentCommandFor()` is the single source of truth for an agent's launch string. `RETIRED_BUILTINS` lists built-ins a later release dropped (Aider); `mergeAgentsWithBuiltins` converts a Watched one into a custom Agent with the same id (ADR-0044).
 - `lib/paneTree.ts` — Pure helper functions for pane tree traversal and manipulation.
 - `lib/appWindow.ts` — `appWindow()` / `appWebview()` / `currentWindowLabel()`: the guarded way to reach Tauri's window APIs. `getCurrentWindow()` **throws** where there is no Tauri webview (the browser demo, jsdom), so never import it directly.
 - `lib/platform.ts` — Platform detection (`isMac`).

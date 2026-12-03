@@ -929,7 +929,7 @@ fn curl_available() -> bool {
 /// agents (including a converted Aider) are intentionally absent — Abundio has no hook
 /// integration for them.
 const SUPPORTED_AGENTS: &[&str] = &[
-    "claude", "gemini", "qwen", "codex", "copilot", "opencode", "kimi", "grok", "vibe",
+    "claude", "gemini", "qwen", "codex", "copilot", "opencode", "kimi", "grok", "vibe", "agy",
 ];
 
 /// Grok Build (xAI) hook events Abundio registers. Grok's hook system is a
@@ -1026,6 +1026,102 @@ fn vibe_home_rel() -> PathBuf {
     }
 }
 
+/// The key Abundio owns in Antigravity's `~/.gemini/config/hooks.json`, whose
+/// top level maps a hook name to its events.
+const AGY_HOOK_NAME: &str = "abundio";
+
+/// The only tool Antigravity's tool hooks are scoped to: its question tool.
+/// Anchored, though Antigravity already matches the whole name (tested on
+/// 1.5.23: `read_fil` does not match `read_file`).
+const AGY_TOOL_MATCHER: &str = "^ask_question$";
+
+/// Antigravity hook events Abundio registers, as shown in Settings.
+/// `PreInvocation` fires before every model call (`invocationNum` 0 starts the
+/// Turn); `Stop` carries `terminationReason`. There is no hook while an
+/// approval prompt waits: that Waiting is a **Screen status**
+/// (screen_status.rs, ADR-0070).
+///
+/// Not on Windows: the question's tool hooks. A pre-tool hook's reply is a
+/// permission decision, and one that fails denies the tool; the reply is
+/// tested only with `sh`. The question's screen has the prompt's shape, so
+/// the Screen status shows it Waiting there.
+#[cfg(not(windows))]
+const AGY_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PreToolUse (ask_question)",
+    "PostToolUse (ask_question)",
+    "Stop",
+];
+#[cfg(windows)]
+const AGY_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "Stop"];
+
+/// The pre-tool hook command. Antigravity reads a pre-tool hook's stdout as
+/// its decision, and an empty `{}`, a failed command or a missing script
+/// denies the tool call (tested on 1.5.21/1.5.23). So the reply is printed
+/// here, after the relay, whatever the relay did: a hook left behind after
+/// Abundio is gone still lets the question through. `allow` defers to
+/// Antigravity's own permission rules; it approves nothing by itself.
+#[cfg(not(windows))]
+fn agy_pre_tool_command(relay: &Path) -> String {
+    let relay_cmd = command_str(relay, "PreToolUse", "agy");
+    format!("{relay_cmd} >/dev/null 2>&1; printf '{{\"decision\":\"allow\"}}'")
+}
+
+/// Abundio's entry in Antigravity's `hooks.json`. Non-tool events take the
+/// handler directly; tool events take `{matcher, hooks: [...]}`.
+fn agy_hook_entry(relay: &Path) -> Value {
+    let handler = |cmd: String| json!({ "type": "command", "command": cmd });
+    let direct = |event: &str| json!([handler(command_str(relay, event, "agy"))]);
+    #[allow(unused_mut)]
+    let mut entry = json!({
+        "SessionStart": direct("SessionStart"),
+        "PreInvocation": direct("PreInvocation"),
+        "Stop": direct("Stop"),
+    });
+    #[cfg(not(windows))]
+    {
+        entry["PreToolUse"] = json!([{
+            "matcher": AGY_TOOL_MATCHER,
+            "hooks": [handler(agy_pre_tool_command(relay))],
+        }]);
+        entry["PostToolUse"] = json!([{
+            "matcher": AGY_TOOL_MATCHER,
+            "hooks": [handler(command_str(relay, "PostToolUse", "agy"))],
+        }]);
+    }
+    entry
+}
+
+/// Merge (or strip) Abundio's named entry in a co-owned JSON file whose top
+/// level maps hook names to hooks (Antigravity's `hooks.json`). Only the
+/// `abundio` key is ever written or removed; a disable that finds no entry
+/// leaves the file untouched.
+fn provision_named_json(path: &Path, enabled: bool, entry: Value) -> Result<(), AbundioError> {
+    let mut root: Value = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => json!({}),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            io_err(format!("{} is not valid JSON ({}) — skipped hook provisioning", path.display(), e))
+        })?,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) if enabled => json!({}),
+        Err(_) => return Ok(()), // nothing to strip
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| io_err(format!("{} is not a JSON object", path.display())))?;
+    if enabled {
+        if obj.get(AGY_HOOK_NAME) == Some(&entry) {
+            return Ok(());
+        }
+        obj.insert(AGY_HOOK_NAME.to_string(), entry);
+    } else if obj.remove(AGY_HOOK_NAME).is_none() {
+        return Ok(());
+    }
+    let serialized = serde_json::to_string_pretty(&root).map_err(|e| io_err(e.to_string()))?;
+    write_atomic(path, &serialized)
+}
+
 /// How one agent's `[[hooks]]` entries look in its TOML config: the key that
 /// names the event, and the events Abundio registers.
 struct TomlHookSchema {
@@ -1085,6 +1181,8 @@ enum Ownership {
 enum ConfigFormat {
     Json,
     Toml,
+    /// A JSON object of named hooks, Abundio's under one key (Antigravity).
+    NamedJson,
 }
 
 /// Static provisioning facts for one supported agent.
@@ -1202,6 +1300,17 @@ fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
             format: ConfigFormat::Toml,
             events: owned_events(VIBE_EVENTS),
         }),
+        // Antigravity loads global hooks only from `~/.gemini/config/hooks.json`
+        // (not its own settings.json). `dir_rel` is its own folder, so a
+        // Gemini CLI user, who also has `~/.gemini`, never gets the file;
+        // write_atomic creates `config/` when it is missing.
+        "agy" => Some(AgentDescriptor {
+            dir_rel: [".gemini", "antigravity-cli"].iter().collect(),
+            config_rel: [".gemini", "config", "hooks.json"].iter().collect(),
+            ownership: Ownership::Merged,
+            format: ConfigFormat::NamedJson,
+            events: owned_events(AGY_EVENTS),
+        }),
         _ => None,
     }
 }
@@ -1259,6 +1368,9 @@ fn provision_agent(
             }
             ConfigFormat::Toml => {
                 provision_merge_toml_hooks(&path, enabled, agent_id, relay.primary())
+            }
+            ConfigFormat::NamedJson => {
+                provision_named_json(&path, enabled, agy_hook_entry(relay.primary()))
             }
         },
         Ownership::Owned => {
@@ -1381,6 +1493,15 @@ fn config_state(home: &Path, relay: &RelayPaths, agent_id: &str) -> HookConfigSt
                             HookConfigState::NotRegistered
                         }
                     }
+                },
+                // Registered only when the entry is exactly what this binary
+                // writes, so a stale relay path or event set gets rewritten.
+                ConfigFormat::NamedJson => match serde_json::from_str::<Value>(&text) {
+                    Err(_) => HookConfigState::ConfigError,
+                    Ok(root) if root.get(AGY_HOOK_NAME) == Some(&agy_hook_entry(relay.primary())) => {
+                        HookConfigState::Registered
+                    }
+                    Ok(_) => HookConfigState::NotRegistered,
                 },
                 ConfigFormat::Toml => match text.parse::<toml_edit::DocumentMut>() {
                     Err(_) => HookConfigState::ConfigError,
@@ -2414,6 +2535,103 @@ command = "uv run python /path/to/guard-bash"
 
         provision_merge_toml_hooks(&path, false, "vibe", &relay()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), VIBE_USER_HOOKS);
+    }
+
+    #[test]
+    fn agy_no_litter_then_named_entry_merge_and_strip() {
+        let home = tempfile::tempdir().unwrap();
+        let relay = test_relay(&home);
+        let gemini = home.path().join(".gemini");
+        let hooks = gemini.join("config").join("hooks.json");
+
+        // A Gemini CLI user (only ~/.gemini) never gets Antigravity's file.
+        fs::create_dir_all(&gemini).unwrap();
+        provision_agent(home.path(), &relay, "agy", true, false).unwrap();
+        assert!(!hooks.exists());
+        assert_eq!(config_state(home.path(), &relay, "agy"), HookConfigState::NotRegistered);
+
+        // Once agy has run, `config/` is created and the user's own named
+        // hooks stay as they are.
+        fs::create_dir_all(gemini.join("antigravity-cli")).unwrap();
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        let mine = json!({ "lint": { "PostToolUse": [{ "matcher": "run_command", "hooks": [{ "command": "./lint.sh" }] }] } });
+        fs::write(&hooks, mine.to_string()).unwrap();
+        provision_agent(home.path(), &relay, "agy", true, false).unwrap();
+        let root: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(root["lint"], mine["lint"]);
+        assert_eq!(root[AGY_HOOK_NAME], agy_hook_entry(relay.primary()));
+        assert_eq!(config_state(home.path(), &relay, "agy"), HookConfigState::Registered);
+
+        // A stale entry (another relay path) reads as not registered.
+        let other = RelayPaths { sh: PathBuf::from("/elsewhere/abundio-hook.sh"), ps1: relay.ps1.clone() };
+        assert_eq!(config_state(home.path(), &other, "agy"), HookConfigState::NotRegistered);
+
+        provision_agent(home.path(), &relay, "agy", false, false).unwrap();
+        let root: Value = serde_json::from_str(&fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert_eq!(root, mine);
+        // Nothing of Abundio's left: a second disable writes nothing.
+        let before = fs::metadata(&hooks).unwrap().modified().unwrap();
+        provision_agent(home.path(), &relay, "agy", false, false).unwrap();
+        assert_eq!(fs::metadata(&hooks).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn agy_hooks_scope_tools_to_the_question_and_always_allow() {
+        let entry = agy_hook_entry(&relay());
+        for event in ["SessionStart", "PreInvocation", "Stop"] {
+            let cmd = entry[event][0]["command"].as_str().unwrap();
+            assert!(cmd.contains("abundio-hook") && cmd.contains(event) && cmd.ends_with(" agy"), "{cmd}");
+        }
+        assert!(entry.get("PostInvocation").is_none());
+        #[cfg(windows)]
+        assert!(entry.get("PreToolUse").is_none() && entry.get("PostToolUse").is_none());
+        #[cfg(not(windows))]
+        {
+            for event in ["PreToolUse", "PostToolUse"] {
+                assert_eq!(entry[event].as_array().unwrap().len(), 1);
+                assert_eq!(entry[event][0]["matcher"], "^ask_question$");
+            }
+            let pre = entry["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(pre.ends_with(r#">/dev/null 2>&1; printf '{"decision":"allow"}'"#), "{pre}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_pre_tool_hook_allows_even_with_no_relay() {
+        // A hook left behind after Abundio is gone must not deny the tool:
+        // run the real command against a relay path that does not exist.
+        let cmd = agy_pre_tool_command(Path::new("/nonexistent/abundio-hook.sh"));
+        let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), r#"{"decision":"allow"}"#);
+    }
+
+    #[test]
+    fn agy_merge_aborts_on_unparseable_file() {
+        let home = tempfile::tempdir().unwrap();
+        let relay = test_relay(&home);
+        fs::create_dir_all(home.path().join(".gemini").join("antigravity-cli")).unwrap();
+        let hooks = home.path().join(".gemini").join("config").join("hooks.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        fs::write(&hooks, "{ not json").unwrap();
+        assert!(provision_agent(home.path(), &relay, "agy", true, false).is_err());
+        assert_eq!(fs::read_to_string(&hooks).unwrap(), "{ not json");
+        assert_eq!(config_state(home.path(), &relay, "agy"), HookConfigState::ConfigError);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_merge_never_overwrites_a_file_it_cannot_read() {
+        let home = tempfile::tempdir().unwrap();
+        let relay = test_relay(&home);
+        fs::create_dir_all(home.path().join(".gemini").join("antigravity-cli")).unwrap();
+        let hooks = home.path().join(".gemini").join("config").join("hooks.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        // Not UTF-8: read_to_string fails with InvalidData, not NotFound.
+        fs::write(&hooks, b"{\"lint\": \"\xff\"}").unwrap();
+        assert!(provision_agent(home.path(), &relay, "agy", true, false).is_err());
+        assert_eq!(fs::read(&hooks).unwrap(), b"{\"lint\": \"\xff\"}");
     }
 
     #[test]

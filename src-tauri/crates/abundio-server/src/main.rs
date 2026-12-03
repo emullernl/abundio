@@ -432,6 +432,14 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     status_store::listen_activity(&ptys, status.clone(), events.clone());
     abundio_core::shell_integration::listen(&ptys, status.clone(), agents.clone(), events.clone());
     abundio_core::title_status::listen(&ptys, status.clone(), events.clone());
+    {
+        let ptys = ptys.clone();
+        abundio_core::screen_status::listen(
+            status.clone(),
+            Arc::new(move |pty: &str| ptys.read_screen(pty, true, None).ok()),
+            events.clone(),
+        );
+    }
     status_store::start_ticker(status.clone(), events.clone());
 
     // File changes reach the git scheduler inside the server, as in the app.

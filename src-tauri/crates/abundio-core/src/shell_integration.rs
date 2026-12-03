@@ -180,7 +180,7 @@ fn has_word(text: &str, word: &str) -> bool {
 /// The built-in Agents (`BUILTIN_AGENTS` in `src/lib/agents.ts`), what a
 /// Host knows before any Window has said otherwise.
 pub fn builtin_agents() -> Vec<AgentCommand> {
-    ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe"]
+    ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy"]
         .iter()
         .map(|id| AgentCommand { id: id.to_string(), command: id.to_string(), enabled: true })
         .collect()

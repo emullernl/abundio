@@ -1,4 +1,5 @@
 import { Bot } from "lucide-react";
+import agyIconUrl from "../assets/agent-icons/agy.svg";
 import aiderIconUrl from "../assets/agent-icons/aider.ico";
 import claudeIconUrl from "../assets/agent-icons/claude.svg";
 import codexIconUrl from "../assets/agent-icons/codex.svg";
@@ -34,6 +35,8 @@ import vibeIconUrl from "../assets/agent-icons/vibe.svg";
 //   - vibe.svg         → mistral.ai/favicon.svg (Mistral's pixel "M" mark,
 //                        used for Mistral Vibe; full-colour, reads on light
 //                        and dark)
+//   - agy.svg          → antigravity.google/favicon.svg (the Antigravity arch
+//                        on a round tile that follows the colour scheme)
 //   - terminal.jpg     → iterm2.com (for the "New Terminal" option)
 
 interface IconProps {
@@ -72,6 +75,7 @@ const QwenIcon = brandImg(qwenIconUrl, "Qwen");
 const KimiIcon = brandImg(kimiIconUrl, "Kimi");
 const GrokIcon = brandImg(grokIconUrl, "Grok");
 const VibeIcon = brandImg(vibeIconUrl, "Mistral Vibe");
+const AntigravityIcon = brandImg(agyIconUrl, "Antigravity");
 
 export const TerminalBrandIcon = brandImg(terminalIconUrl, "New Terminal");
 
@@ -104,6 +108,8 @@ export function getAgentIconComponent(
 			return GrokIcon;
 		case "vibe":
 			return VibeIcon;
+		case "agy":
+			return AntigravityIcon;
 		default:
 			return undefined;
 	}

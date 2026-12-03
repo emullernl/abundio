@@ -28,6 +28,10 @@ describe("agentRelaunchCommandFor", () => {
 		expect(cmd("codex", { sessionId: ID })).toBe(`codex resume ${ID}`);
 	});
 
+	it("resumes an Antigravity conversation by id", () => {
+		expect(cmd("agy", { sessionId: ID })).toBe(`agy --conversation ${ID}`);
+	});
+
 	it("starts fresh with no id: there is no continue-latest fallback", () => {
 		for (const a of BUILTIN_AGENTS) {
 			expect(cmd(a.id), a.id).toBe(a.command);

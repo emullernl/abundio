@@ -148,6 +148,17 @@ fn table(agent: &str, event: &str) -> Option<Mapped> {
             "post_agent" => Some(T(Ready)),
             _ => None,
         },
+        "agy" => match event {
+            "SessionStart" => Some(T(Attach)),
+            "PreInvocation" => Some(T(Active)),
+            "PreInvocation:next" => Some(T(Resume)),
+            "PreToolUse" => Some(T(Waiting)),
+            "PostToolUse" => Some(T(Active)),
+            "Stop" => Some(T(Ready)),
+            "Stop:ERROR" => Some(T(Error)),
+            "Stop:USER_CANCELED" => Some(T(Idle)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -205,6 +216,7 @@ fn is_turn_start(agent: &str, event: &str) -> bool {
         "copilot" => event == "userPromptSubmitted",
         "gemini" => event == "BeforeAgent",
         "opencode" => event == "session.status:busy",
+        "agy" => event == "PreInvocation",
         _ => false,
     }
 }
@@ -217,6 +229,30 @@ fn open_code_event_key(event: &str, p: &Value) -> String {
         "session.error" => inner("error", "name").map_or(event.to_string(), |n| format!("{event}:{n}")),
         _ => event.to_string(),
     }
+}
+
+/// `agyEventKey`: `PreInvocation:next` after a Turn's first model call,
+/// `Stop:<terminationReason>` for a Stop that says why.
+fn agy_event_key(event: &str, p: &Value) -> String {
+    match event {
+        "PreInvocation" => match p.get("invocationNum").and_then(Value::as_f64) {
+            Some(n) if n > 0.0 => "PreInvocation:next".to_string(),
+            _ => event.to_string(),
+        },
+        "Stop" => match nonempty(Some(p), "terminationReason") {
+            Some(reason) => format!("Stop:{reason}"),
+            None => event.to_string(),
+        },
+        _ => event.to_string(),
+    }
+}
+
+/// An Antigravity Subagent's conversation: its own id under a different
+/// `rootConversationId`.
+fn agy_subagent_id(p: &Value) -> Option<&str> {
+    let own = nonempty(Some(p), "conversationId")?;
+    let root = nonempty(Some(p), "rootConversationId")?;
+    (own != root).then_some(own)
 }
 
 /// A Subagent signal (`SubagentSignal`).
@@ -242,6 +278,7 @@ fn map_subagent(agent: &str, event: &str, p: &Value, has_subagent: &dyn Fn(&str)
             Some(if event == "SubagentStart" { Signal::Started(id) } else { Signal::Stopped(id) })
         }
         "vibe" => nonempty(p, "parent_session_id").map(|_| Signal::Ignored),
+        "agy" => agy_subagent_id(p?).map(|_| Signal::Ignored),
         "copilot" => {
             if event != "subagentStart" && event != "subagentStop" {
                 return None;
@@ -360,7 +397,11 @@ pub fn route(agent: &str, event: &str, payload: &Value, state: &RouteState) -> H
     if has_title_status(agent) && !state.title_status_seen {
         return done(vec![], keep, Some("no_title_status"));
     }
-    let key = if agent == "opencode" { open_code_event_key(event, payload) } else { event.to_string() };
+    let key = match agent {
+        "opencode" => open_code_event_key(event, payload),
+        "agy" => agy_event_key(event, payload),
+        _ => event.to_string(),
+    };
     let Some(mapped) = map_hook_event(agent, &key, payload) else {
         return done(vec![], keep, Some("unmapped"));
     };
@@ -393,6 +434,10 @@ pub fn session_id(agent: &str, event: &str, payload: &Value) -> Option<String> {
         },
         "copilot" if event == "preToolUse" => None,
         "copilot" | "grok" => nonempty(p, "sessionId"),
+        "agy" => match agy_subagent_id(payload) {
+            Some(_) => None,
+            None => nonempty(p, "conversationId"),
+        },
         "opencode" if payload.get("v") == Some(&Value::from(2)) && field(payload, "scope") == Some("self") => {
             nonempty(p, "sessionID")
         }

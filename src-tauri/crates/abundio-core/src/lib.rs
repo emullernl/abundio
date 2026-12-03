@@ -55,6 +55,7 @@ pub mod joined_profiles;
 pub mod pty_manager;
 pub mod pty_sizes;
 pub mod screen;
+pub mod screen_status;
 pub mod screen_snapshot;
 pub mod search;
 pub mod shell_env;

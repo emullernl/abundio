@@ -19,6 +19,7 @@ export const BUILTIN_HANDLE_PREFIXES: Readonly<Record<string, string>> = {
 	kimi: "Kimi",
 	grok: "Grok",
 	vibe: "Mistral",
+	agy: "Antigravity",
 };
 
 /** Room left in a 32-character handle for " " and a number up to 99999. */

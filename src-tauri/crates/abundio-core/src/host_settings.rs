@@ -26,7 +26,7 @@ pub const CHANGED_EVENT: &str = "host-settings-changed";
 /// The built-in Agents, by id, which is also each one's command
 /// (`BUILTIN_AGENTS` in `agents.ts`; a test holds the two equal).
 pub const BUILTIN_AGENT_IDS: &[&str] = &[
-    "claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe",
+    "claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

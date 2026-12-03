@@ -196,6 +196,7 @@ const AGENT_COLORS: Record<string, string> = {
 	kimi: "rgb(163 230 53)", // lime
 	grok: "rgb(232 121 249)", // fuchsia
 	vibe: "rgb(251 146 60)", // orange
+	agy: "rgb(251 113 133)", // rose
 };
 
 const FALLBACK_PALETTE = [
@@ -222,6 +223,7 @@ export function agentLabel(agentId: string): string {
 		kimi: "Kimi Code",
 		grok: "Grok Build",
 		vibe: "Mistral Vibe",
+		agy: "Antigravity",
 	};
 	return names[agentId] ?? agentId;
 }
