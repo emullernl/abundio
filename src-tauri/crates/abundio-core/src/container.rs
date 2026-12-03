@@ -161,8 +161,21 @@ fn issue_hook_token(workspace_id: &str) -> String {
 pub fn short_id(workspace_id: &str) -> String {
     workspace_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>().to_lowercase()
 }
+/// The name containers made before ABIO-16's names: still found under it.
 pub fn container_name(workspace_id: &str) -> String {
     format!("abundio-{}", short_id(workspace_id))
+}
+
+/// The names a Workspace's container may take, in order: its name as a
+/// hostname (`project1`), then `project1-2`, `project1-3`, … for a name
+/// another container already has.
+pub fn container_names_for(workspace_name: &str) -> impl Iterator<Item = String> {
+    let mut base = hostname_for(workspace_name);
+    // Docker wants at least two characters.
+    if base.len() < 2 {
+        base = format!("{base}-workspace");
+    }
+    std::iter::once(base.clone()).chain((2..100).map(move |n| format!("{base}-{n}")))
 }
 pub fn network_name(workspace_id: &str) -> String {
     format!("abundio-net-{}", short_id(workspace_id))
@@ -738,12 +751,14 @@ impl Containers {
         self.remember_writable(&facts.root);
         // This version's wrapper scripts, for a container made by an older one.
         container_integration_dir().map_err(Fail::Build)?;
-        let name = container_name(ws);
         let mut row = self.row(ws);
 
         // Made once; started below, only once its fence holds (ADR-0074).
-        let inspect = docker.run(&s(&["container", "inspect", "--format", "{{json .}}", &name]), &[], None);
-        let post_create = if inspect.ok { None } else { self.create(&*docker, ws, &facts, &arch, native, &mut row)? };
+        let made = row.container.clone().filter(|name| {
+            docker.run(&s(&["container", "inspect", "--format", "{{json .}}", name]), &[], None).ok
+        });
+        let post_create = if made.is_some() { None } else { self.create(&*docker, ws, &facts, &arch, native, &mut row)? };
+        let name = row.container.clone().unwrap_or_else(|| container_name(ws));
         if self.cancelled(ws, generation) {
             return Err(Fail::Cancelled);
         }
@@ -804,7 +819,7 @@ impl Containers {
 
         let agents = self.enabled_agents();
         let files = ExecFiles { docker: docker.clone(), container: name.clone(), user: user.clone() };
-        if let Err(e) = self.provision(&files, &home, &agents) {
+        if let Err(e) = self.provision(ws, &files, &home, &agents) {
             self.log(ws, &format!("abundio: could not write Agent hooks inside: {e}"));
         }
 
@@ -959,9 +974,9 @@ impl Containers {
                 return Err(Fail::Build(format!("cannot make network {net}: {}", first_line(&made.stderr))));
             }
         }
-        let name = container_name(ws);
         let path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
-        let mut args = s(&["create", "--init", "--name", &name, "--hostname", &hostname_for(&facts.name)]);
+        // The name is set per try below (index 3).
+        let mut args = s(&["create", "--init", "--name", "", "--hostname", &hostname_for(&facts.name)]);
         for label in [
             format!("dev.abundio.workspace={ws}"),
             format!("dev.abundio.install={}", install_id()),
@@ -1018,8 +1033,25 @@ impl Containers {
             }
         }
         args.extend(s(&["--entrypoint", "sleep", &layer, "infinity"]));
-        self.log(ws, &format!("Making container {name}…"));
-        let run = docker.run(&args, &[], None);
+        // The Workspace's own name, or the next free one after it.
+        let mut made = None;
+        for name in container_names_for(&facts.name) {
+            if docker.run(&s(&["container", "inspect", "--format", "{{.Id}}", &name]), &[], None).ok {
+                continue;
+            }
+            args[3] = name.clone();
+            self.log(ws, &format!("Making container {name}…"));
+            let run = docker.run(&args, &[], None);
+            // Taken meanwhile by another Workspace's container: the next one.
+            if !run.ok && run.stderr.contains("is already in use") {
+                continue;
+            }
+            made = Some((name, run));
+            break;
+        }
+        let Some((name, run)) = made else {
+            return Err(Fail::Build(format!("cannot make the container: every name for {} is taken", facts.name)));
+        };
         if !run.ok {
             let msg = first_line(&run.stderr);
             let hint = if msg.contains("mounts denied") || msg.contains("not shared") || msg.contains("no such file") {
@@ -1134,8 +1166,8 @@ impl Containers {
     }
 
     /// Agent hooks and the Abundio skill, inside the container's home.
-    fn provision(&self, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
-        let short = files.container.trim_start_matches("abundio-").to_string();
+    fn provision(&self, ws: &str, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
+        let short = short_id(ws);
         let staging = crate::app_paths::versioned_root().join("containers").join(short).join("home");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
@@ -1314,8 +1346,27 @@ impl Containers {
             take_runners(states.entry(workspace_id.to_string()).or_default())
         };
         drop(runners);
-        let name = container_name(workspace_id);
-        let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+        // Found by its label, whatever it is called; then by its recorded
+        // name and the name of containers made before (`abundio-<id>`).
+        let labelled = docker.run(
+            &s(&[
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label=dev.abundio.workspace={workspace_id}"),
+                "--filter",
+                &format!("label=dev.abundio.install={}", install_id()),
+            ]),
+            &[],
+            None,
+        );
+        let mut names: Vec<String> = labelled.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        names.extend(self.row(workspace_id).container);
+        names.push(container_name(workspace_id));
+        names.dedup();
+        for name in &names {
+            let _ = docker.run(&s(&["rm", "-f", name]), &[], None);
+        }
         let _ = docker.run(&s(&["volume", "rm", "-f", &home_volume(workspace_id)]), &[], None);
         let chain = crate::container_fence::chain_name(workspace_id);
         let helper = crate::container_image::helper_image_tag(env!("CARGO_PKG_VERSION"));
@@ -1719,6 +1770,38 @@ mod tests {
         assert!(c.exec_target(&ws).is_err());
     }
 
+    /// The Workspace's container exists already (the fake answers every
+    /// inspect of it).
+    fn already_made(c: &Containers, ws: &str) {
+        let mut row = c.row(ws);
+        row.container = Some("project1".into());
+        c.db().put_container_row(&row).unwrap();
+    }
+
+    #[test]
+    fn container_names_follow_the_workspace_name() {
+        let names: Vec<String> = container_names_for("My Project").take(3).collect();
+        assert_eq!(names, ["my-project", "my-project-2", "my-project-3"]);
+        assert_eq!(container_names_for("x").next().unwrap(), "x-workspace");
+        assert_eq!(container_names_for("!!!").next().unwrap(), "workspace");
+    }
+
+    #[test]
+    fn a_new_container_takes_the_next_free_name() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        // The Workspace is "w": `w-workspace` and `w-workspace-2` are other
+        // containers' names (the fake answers ok by default); `-3` is free.
+        d.answer(&["container", "inspect", "--format", "{{.Id}}", "w-workspace-3"], false, "");
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
+        d.answer(&["run", "--rm", "--privileged"], false, "stop here");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let _ = c.prepare_now(&ws, 0);
+        assert!(d.called(&["create", "--init", "--name", "w-workspace-3"]), "{:?}", d.calls());
+        assert_eq!(c.row(&ws).container.as_deref(), Some("w-workspace-3"));
+    }
+
     #[test]
     fn docker_check_tells_running_from_stopped() {
         let d = Arc::new(FakeDocker::default());
@@ -1743,6 +1826,7 @@ mod tests {
         d.answer(&["run", "--rm", "--privileged"], false, "iptables: Permission denied");
         let (c, ws) = manager(d.clone());
         c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
         let err = match c.prepare_now(&ws, 0) {
             Err(Fail::Build(m)) => m,
             _ => panic!("expected a build failure"),
@@ -1763,6 +1847,7 @@ mod tests {
         d.answer(&["network", "inspect"], true, "172.30.0.0/16");
         let (c, ws) = manager(d.clone());
         c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
         let _ = c.prepare_now(&ws, 0);
         let calls = d.calls();
         let fence = calls.iter().position(|a| a.starts_with(&s(&["run", "--rm", "--privileged"]))).expect("fenced");
@@ -1779,6 +1864,7 @@ mod tests {
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
         let (c, ws) = manager(d);
         c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
         let generation = c.generation(&ws);
         c.stop(&ws);
         assert!(matches!(c.prepare_now(&ws, generation), Err(Fail::Cancelled)));
@@ -1963,9 +2049,11 @@ mod tests {
             assert!(!reach(blocked_port), "another Host port is fenced off");
             assert!(run("test -f \"$HOME/.agents/skills/abundio/SKILL.md\"").ok, "the Abundio skill is inside");
         }));
+        let made = c.row(&ws).container.clone().expect("named");
         c.remove(&ws);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!docker.run(&s(&["container", "inspect", &container_name(&ws)]), &[], None).ok, "removed");
+        assert!(!made.starts_with("abundio-"), "named after the Workspace: {made}");
+        assert!(!docker.run(&s(&["container", "inspect", &made]), &[], None).ok, "removed");
         if let Err(p) = outcome {
             std::panic::resume_unwind(p);
         }
