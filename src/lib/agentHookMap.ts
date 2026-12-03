@@ -196,6 +196,45 @@ HOOK_EVENT_MAP.vibe = {
 	post_agent: "ready",
 };
 
+// Antigravity CLI (`agy`): an `abundio` entry in `~/.gemini/config/hooks.json`
+// (agent_hooks.rs). Events are routed by `agyEventKey`:
+// - `PreInvocation` fires before every model call of a Turn, numbered by
+//   `invocationNum` from 0 in each Turn. Only the first starts the Turn; the
+//   rest (`PreInvocation:next`) only lift a stale Waiting.
+// - `PreToolUse` / `PostToolUse` are provisioned matcher-scoped to
+//   `ask_question` alone, so they are the question opening and being answered.
+// - `Stop` carries `terminationReason`: `ERROR` is a Turn failure, a user
+//   cancel goes to Idle, and every other reason (the `MAX_*` limits included)
+//   handed control back: Ready.
+// No hook fires while an approval prompt waits; that Waiting is a **Screen
+// status** read in Rust (screen_status.rs, ADR-0070). There is no Session end
+// hook: leaving agent mode comes from the process exiting.
+HOOK_EVENT_MAP.agy = {
+	SessionStart: "attach",
+	PreInvocation: "active",
+	"PreInvocation:next": "resume",
+	PreToolUse: "waiting",
+	PostToolUse: "active",
+	Stop: "ready",
+	"Stop:ERROR": "error",
+	"Stop:USER_CANCELED": "idle",
+};
+
+/** Antigravity's routing key: `PreInvocation:next` after a Turn's first model
+ *  call, `Stop:<terminationReason>` for a Stop that says why. */
+export function agyEventKey(eventName: string, payload: unknown): string {
+	const p = payload as Record<string, unknown> | undefined;
+	if (eventName === "PreInvocation") {
+		const n = p?.invocationNum;
+		return typeof n === "number" && n > 0 ? "PreInvocation:next" : eventName;
+	}
+	if (eventName === "Stop") {
+		const reason = hookPayloadString(payload, "terminationReason");
+		return reason ? `Stop:${reason}` : eventName;
+	}
+	return eventName;
+}
+
 // Copilot tools whose preToolUse IS the act of blocking on the user: running
 // the tool presents a plan / question and waits for an answer. Copilot emits no
 // `notification` for these (and no permissionRequest) — preToolUse is the only
@@ -390,6 +429,7 @@ const TURN_START_EVENTS: Record<string, ReadonlySet<string>> = {
 	copilot: new Set(["userPromptSubmitted"]),
 	gemini: new Set(["BeforeAgent"]),
 	opencode: new Set(["session.status:busy"]),
+	agy: new Set(["PreInvocation"]),
 };
 
 /** Whether this hook event may open a **Turn**. See `TURN_START_EVENTS`. */
@@ -473,6 +513,16 @@ export function mapSubagentHookEvent(
 		const parent = str(p?.parent_session_id);
 		if (!parent) return null;
 		return { action: "ignored", id: str(p?.session_id) ?? parent };
+	}
+	if (agentId === "agy") {
+		// A Subagent runs in a conversation of its own under the pane's
+		// (`rootConversationId`); its Stop would flip the pane Ready mid-Turn.
+		// Antigravity announces no Subagent start or stop, so they are not
+		// tracked; every event from one is dropped, as for Vibe.
+		const own = str(p?.conversationId);
+		const root = str(p?.rootConversationId);
+		if (!own || !root || own === root) return null;
+		return { action: "ignored", id: own };
 	}
 	if (agentId === "copilot") {
 		if (eventName !== "subagentStart" && eventName !== "subagentStop") {
@@ -706,7 +756,11 @@ export function routeHookEvent(
 		return { steps: [], openCodeCancelled: keep, dropped: "no_title_status" };
 	}
 	const eventKey =
-		agentId === "opencode" ? openCodeEventKey(eventName, payload) : eventName;
+		agentId === "opencode"
+			? openCodeEventKey(eventName, payload)
+			: agentId === "agy"
+				? agyEventKey(eventName, payload)
+				: eventName;
 	const transition = mapHookEvent(
 		agentId,
 		eventKey,

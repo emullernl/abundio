@@ -54,6 +54,25 @@ describe("agentSessionIdFrom", () => {
 		).toBe(ID);
 	});
 
+	it("reads Antigravity's conversationId, never a Subagent's", () => {
+		expect(
+			agentSessionIdFrom("agy", "PreInvocation", {
+				conversationId: ID,
+				rootConversationId: ID,
+			}),
+		).toBe(ID);
+		expect(agentSessionIdFrom("agy", "Stop", { conversationId: ID })).toBe(ID);
+		expect(
+			agentSessionIdFrom("agy", "Stop", {
+				conversationId: "child",
+				rootConversationId: ID,
+			}),
+		).toBeUndefined();
+		expect(
+			agentSessionIdFrom("agy", "Stop", { session_id: ID }),
+		).toBeUndefined();
+	});
+
 	it("takes OpenCode 2.x's on-screen session only", () => {
 		expect(
 			agentSessionIdFrom("opencode", "session.execution.started", {

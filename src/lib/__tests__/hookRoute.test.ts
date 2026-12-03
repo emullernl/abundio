@@ -54,6 +54,7 @@ const EXTRA_EVENTS: Record<string, string[]> = {
 		OPENCODE_V2_SHOWN,
 	],
 	vibe: ["pre_tool", "post_tool"],
+	agy: ["PostInvocation", "Nope"],
 	nobody: ["Stop"],
 };
 
@@ -133,6 +134,31 @@ function payloads(agent: string): unknown[] {
 				{ parent_session_id: "p", session_id: "c" },
 				{ parent_session_id: "p" },
 			];
+		case "agy": {
+			const out: unknown[] = [
+				...base,
+				{ conversationId: SID, rootConversationId: SID },
+				{ conversationId: "child", rootConversationId: SID },
+				{ conversationId: SID },
+				{ rootConversationId: SID },
+			];
+			for (const invocationNum of [0, 1, 2, "1", undefined]) {
+				out.push({ conversationId: SID, invocationNum });
+			}
+			for (const terminationReason of [
+				"NO_TOOL_CALL",
+				"ERROR",
+				"USER_CANCELED",
+				"MAX_INVOCATIONS",
+				"MAX_TOKEN_BUDGET_EXCEEDED",
+				"",
+				undefined,
+			]) {
+				out.push({ conversationId: SID, terminationReason, fullyIdle: false });
+			}
+			out.push({ toolCall: { name: "ask_question" }, conversationId: SID });
+			return out;
+		}
 		default:
 			return base;
 	}

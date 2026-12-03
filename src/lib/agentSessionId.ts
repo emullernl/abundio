@@ -8,6 +8,8 @@
  *
  * - `session_id`: Claude Code, Gemini, Codex, Qwen, Kimi, Vibe.
  * - `sessionId`: Copilot, Grok.
+ * - `conversationId`: Antigravity (a Subagent's carries a different
+ *   `rootConversationId`).
  * - `sessionID`: OpenCode 2.x, only on events its plugin tagged `scope: "self"`
  *   (the session on screen). 1.x is skipped: its payloads mix the Pane's
  *   session with child sessions and cannot be told apart from one event.
@@ -37,6 +39,13 @@ export function agentSessionIdFrom(
 			return eventName === "preToolUse" ? undefined : str(p.sessionId);
 		case "grok":
 			return str(p.sessionId);
+		case "agy":
+			// A Subagent's events carry its own conversation under the pane's
+			// `rootConversationId`.
+			return str(p.rootConversationId) &&
+				p.rootConversationId !== p.conversationId
+				? undefined
+				: str(p.conversationId);
 		case "opencode":
 			return p.v === 2 && p.scope === "self" ? str(p.sessionID) : undefined;
 		default:
