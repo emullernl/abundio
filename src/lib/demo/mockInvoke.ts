@@ -691,6 +691,10 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return null;
 		case "clipboard_is_image_paste":
 			return false;
+		// No remote Hosts in the demo. Unmocked, it answered undefined and
+		// Settings ▸ Agents crashed on `hosts.length`.
+		case "hosts_list":
+			return [];
 
 		default:
 			console.warn(`[demo] unmocked command: ${cmd}`);
