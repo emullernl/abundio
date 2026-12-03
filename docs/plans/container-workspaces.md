@@ -1,0 +1,90 @@
+# Container workspaces (ABIO-16)
+
+Decisions: ADR-0071 … ADR-0074 and the card's Decisions comment. Glossary: Container workspace, Docker context, Default image, Agent layer, Reset container, Shared sign-in, Network fence, Port forward.
+
+Verified on Colima (macOS, x86_64): `host.docker.internal` (192.168.5.2) reaches the Mac's loopback; a privileged `--network host` helper adding `DOCKER-USER` rules for a per-Workspace network's subnet lets one port through, blocks the Mac's other ports, and leaves the internet reachable.
+
+## Shape
+
+Everything that runs Docker lives in the core crate (no Tauri), so the desktop app and `abundio-server` run the same code on their own Host.
+
+| Module (core) | What |
+| --- | --- |
+| `container_store.rs` + migration `027_workspace_containers.sql` | Table `workspace_containers` (one row per Container workspace, cascade on Workspace delete): `enabled`, `source` (`project` / `default`), `container` name, `image` ref it was built from, `skills_offered`, `made_by` (the Workspace whose Agent made it with `worktree new`). |
+| `docker.rs` | `Docker` trait: every Docker CLI call (`DockerCli` runs `docker --context <ctx> …`; tests use `FakeDocker`). Context listing and the local-only rule. |
+| `container_image.rs` | Pure: the embedded Default image Dockerfile, the Agent layer Dockerfile (per built-in install line, per CPU), the helper image Dockerfile, image tags. |
+| `devcontainer.rs` | Pure: read `.devcontainer/devcontainer.json` / `.devcontainer.json` (JSONC): `image`, `build.dockerfile` / `context` / `args`, `forwardPorts`, `containerEnv`, `postCreateCommand`, `remoteUser`; flags compose and features. |
+| `container_paths.rs` | Pure: Host path ↔ container path (same path on macOS/Linux, `/workspace/<name>` on Windows). |
+| `container_fence.rs` | Pure: the iptables script the helper runs (per-Workspace chain from `DOCKER-USER` and `INPUT`). |
+| `container.rs` | `Containers`: the per-Workspace state machine (off → preparing → ready / failed / docker-unavailable / stopped), build log, prepare / stop / reset / remove, the exec target a pane spawns with, provisioning inside (hooks, Abundio skill, skills copy), per-container hook tokens. |
+| `shared_signin.rs` | Shared sign-in: the per-Agent login table, Keychain (macOS `security`) access, newer-wins, sync through a `ContainerFiles` trait. |
+| `port_forward.rs` | Port forwards: the `ports` watcher protocol, the local listeners, the stream opener (local: `docker exec -i … abundio-server forward <port>`; remote: a Host-link stream). |
+
+`abundio-server` gains `ports` (prints the container's listening TCP ports as JSON lines whenever they change) and `forward <port>` (pipes stdin/stdout to `127.0.0.1:<port>`). The matching static Linux binary is mounted read-only at `/opt/abundio/bin/abundio-server`.
+
+## In the container
+
+- One container per Workspace: `abundio-<first 12 of workspace id>`, labels `dev.abundio.workspace`, `dev.abundio.profile`, `dev.abundio.version`. Network `abundio-<…>` (its own subnet). Home volume `abundio-home-<…>` at `/home/abundio` (or the dev container's `remoteUser` home).
+- PID 1 is `sleep infinity`; panes are `docker exec`.
+- Mounts: the Workspace folder (same path; Windows: `/workspace/<name>`); for a linked worktree the main repository's `.git`; `/opt/abundio` read-only (shell integration, `abundio`, `abundio-env`, hook relay, `bin/abundio-server`).
+- User: `abundio` with the Host user's UID/GID and passwordless sudo, made by the Agent layer; a dev container's `remoteUser` wins.
+- Env for a pane: everything the PTY gets today, with `ABUNDIO_HOOK_HOST` (`host.docker.internal`), `ABUNDIO_HOOK_PORT` (the loopback port on VM engines; the bridge listener's port on native Linux), `ABUNDIO_HOOK_TOKEN` (the container's own), `ABUNDIO_INTEGRATION_DIR=/opt/abundio/shell-integration`. Values travel in the `docker` CLI's own environment (`-e NAME` only), never on its argv.
+
+## Host commands (all host-scoped, through `host_api`)
+
+| Command | Args | Returns |
+| --- | --- | --- |
+| `container_get` | `workspaceId` | `ContainerInfo` |
+| `container_set_enabled` | `workspaceId, enabled` | `ContainerInfo` |
+| `container_prepare` | `workspaceId` | `ContainerInfo` (work continues in the background) |
+| `container_stop` | `workspaceId` | `()` |
+| `container_reset` | `workspaceId` | `ContainerInfo` |
+| `container_copy_skills` | `workspaceId` | `()` |
+| `container_skills_answer` | `workspaceId, copy` | `()` |
+| `container_log` | `workspaceId` | `string[]` |
+| `container_inherit` | `workspaceId, fromWorkspaceId, madeBy` | `boolean` (a new worktree Workspace of a Container workspace is one too; an existing record is kept) |
+| `docker_contexts` | – | `DockerContext[]` |
+
+```ts
+type ContainerPhase = "off" | "stopped" | "preparing" | "ready" | "failed" | "dockerUnavailable";
+interface ContainerInfo {
+  workspaceId: string;
+  enabled: boolean;
+  phase: ContainerPhase;
+  container: string | null;      // name
+  source: "project" | "default" | null;
+  image: string | null;          // what it runs
+  newerImage: boolean;           // a newer Default image exists
+  message: string | null;        // the failure / unavailability reason
+  skillsOffered: boolean;
+  forwards: { containerPort: number; localPort: number }[];
+}
+interface DockerContext { name: string; endpoint: string; local: boolean; current: boolean }
+```
+
+Events (to the Profile's Clients): `container-changed` (`ContainerInfo`), `container-log` (`{ workspaceId, line }`), `container-skills-offer` (`{ workspaceId }`).
+
+Host setting: `dockerContext: string | null` (`None`: the current context, if local).
+
+A pane spawn in a Container workspace that is not ready fails with `AbundioError::ContainerUnavailable`, whose message starts `Container not ready: ` (`CONTAINER_UNAVAILABLE_PREFIX` in ipc.ts). Nothing falls back to the Host.
+
+## Boundaries the code keeps
+
+- The fence is set before every `docker start`, and `postCreateCommand` runs only after it holds. The Host's address for the fence is resolved by Abundio's helper image, never by the project's image.
+- A dev container `build.context` / `dockerfile` must resolve inside the Workspace folder.
+- A linked worktree's main `.git` is mounted only when it is a real repository whose `worktrees/<name>/gitdir` points back at the Workspace folder.
+- Containers see a copy of the shell integration scripts only (`containers/shell-integration`), never the Host panes' `ZDOTDIR`, where zsh may keep history.
+- The Host never runs the `git` command line (fetch, pull) in a folder a container has had mounted: the container could have written its config and hooks. libgit2 reads stay.
+- Containers carry `dev.abundio.install=<data folder>`; orphan cleanup touches only this install's.
+- Reset removes and marks Stopped; the Window prepares again when the Workspace is open.
+
+## Frontend
+
+- `stores/containerStore.ts`: `ContainerInfo` per Workspace, log lines, from the events.
+- `NewWorkspaceDialog`: a "Run in container" switch.
+- `WorkspaceSettingsDialog`: a Container section (switch, state, source, image, Reset container, Copy skills again, newer image note); switching with running panes confirms, then `restartWorkspacePtys`.
+- Settings ▸ Containers: the Docker context picker (Host setting).
+- Container icon on the Workspace row and the pane title bar, tooltip: name, state, forwards.
+- `ContainerPanel` in place of the panes while preparing (log), failed (log + Retry) or Docker unavailable (Retry), like `MissingFolderPanel`.
+- Skill copy offer dialog on `container-skills-offer`.
+- A small notice when a Port forward appears.
