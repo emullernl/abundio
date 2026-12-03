@@ -1,13 +1,20 @@
 import { useState } from "react";
-import { forwardLabel, phaseLabel, sourceLabel } from "../../lib/containerInfo";
+import {
+	dockerProblem,
+	forwardLabel,
+	phaseLabel,
+	sourceLabel,
+} from "../../lib/containerInfo";
 import { prepareIfNeeded, takeContainerInfo } from "../../lib/containerSync";
 import { containersApi } from "../../lib/ipc";
 import { collectLivePanes, restartWorkspacePtys } from "../../lib/paneRestart";
 import { useContainerInfo } from "../../stores/containerStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 import { Toggle } from "../Settings/primitives";
+import { DockerNote, useDockerCheck } from "./DockerNote";
 
 /** The confirm text for moving running terminals in or out. */
 export function switchConfirmText(
@@ -47,6 +54,13 @@ export function ContainerSettingsSection({
 	const [copied, setCopied] = useState(false);
 
 	const enabled = !!info?.enabled;
+	const profileId = useWorkspaceStore(
+		(s) => s.workspaces.find((w) => w.id === workspaceId)?.profileId ?? null,
+	);
+	// Asked while the switch is off too: the note says so before it is on.
+	// Once on, the container's own state says it (below).
+	const docker = useDockerCheck(profileId, null, !!info && !enabled);
+	const noDocker = !!info && dockerProblem(info.phase);
 
 	const run = async (work: () => Promise<void>) => {
 		setBusy(true);
@@ -130,6 +144,8 @@ export function ContainerSettingsSection({
 				</div>
 			</div>
 
+			{info && !enabled && <DockerNote check={docker} />}
+
 			{!info && (
 				<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
 					This workspace's host can't run containers.
@@ -151,8 +167,7 @@ export function ContainerSettingsSection({
 							<span
 								style={{
 									color:
-										info.phase === "failed" ||
-										info.phase === "dockerUnavailable"
+										info.phase === "failed" || noDocker
 											? "var(--warning)"
 											: "var(--fg-primary)",
 								}}
@@ -206,7 +221,12 @@ export function ContainerSettingsSection({
 					<div className="flex items-center" style={{ gap: 8 }}>
 						<button
 							type="button"
-							disabled={busy}
+							disabled={busy || noDocker}
+							title={
+								noDocker
+									? "Available once Docker is installed and running"
+									: undefined
+							}
 							onClick={() => setPending({ kind: "reset" })}
 							className={`${secondaryButtonClass} rounded-md`}
 							style={{ padding: "6px 12px", fontSize: 12 }}

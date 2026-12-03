@@ -14,6 +14,12 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 			...real.workspaces,
 			folderCheck: vi.fn(() => new Promise(() => {})),
 		},
+		containersApi: {
+			...real.containersApi,
+			dockerCheck: vi.fn(() =>
+				Promise.resolve({ installed: false, running: false, message: null }),
+			),
+		},
 	};
 });
 
@@ -58,6 +64,10 @@ async function fillAndCreate(onSubmit: (args: unknown) => void, on: boolean) {
 			toggle?.click();
 		});
 		expect(toggle?.getAttribute("aria-checked")).toBe("true");
+		// This Host has no Docker (mocked): said before the Workspace is made.
+		expect(container.querySelector('[role="note"]')?.textContent).toContain(
+			"Docker isn't installed",
+		);
 	}
 	const create = [...container.querySelectorAll("button")].find(
 		(b) => b.textContent?.trim() === "Create",

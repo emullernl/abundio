@@ -138,6 +138,7 @@ export const HOST_API_COMMANDS: ReadonlySet<string> = new Set([
 	"container_skills_answer",
 	"container_log",
 	"docker_contexts",
+	"docker_check",
 	// Prompt actions, notes, statistics
 	"note_get",
 	"note_set",

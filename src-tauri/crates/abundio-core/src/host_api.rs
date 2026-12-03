@@ -350,6 +350,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
         }
         "docker_contexts" => json(host.containers.docker_contexts()?)?,
+        "docker_check" => json(host.containers.docker_check())?,
         "workspace_folder_check" => {
             let a = a!(c, raw, { root_folder: String, profile_id: String });
             json(folder_check(host, &a.root_folder, &a.profile_id, None)?)?
@@ -998,6 +999,7 @@ pub fn may_block(command: &str) -> bool {
         || command.starts_with("orchestrator_")
         || command.starts_with("container_")
         || command == "docker_contexts"
+        || command == "docker_check"
         || matches!(command, "ensure_agent_hooks" | "list_installed_agent_commands")
 }
 

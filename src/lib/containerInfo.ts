@@ -25,6 +25,8 @@ export function phaseLabel(phase: ContainerPhase): string {
 			return "Could not start";
 		case "dockerUnavailable":
 			return "Docker isn't running";
+		case "dockerMissing":
+			return "Docker isn't installed";
 	}
 }
 
@@ -39,6 +41,11 @@ export function forwardLabel(f: PortForward): string {
 	return `localhost:${f.localPort} → ${f.containerPort}`;
 }
 
+/** Docker itself cannot be used: missing, or not running. */
+export function dockerProblem(phase: ContainerPhase): boolean {
+	return phase === "dockerUnavailable" || phase === "dockerMissing";
+}
+
 /** The container icon's look: absent for a Workspace that is not a
  *  Container workspace. */
 export type ContainerMarkTone = "muted" | "busy" | "warning";
@@ -48,8 +55,7 @@ export function containerMarkTone(
 ): ContainerMarkTone | null {
 	if (!info?.enabled) return null;
 	if (info.phase === "preparing") return "busy";
-	if (info.phase === "failed" || info.phase === "dockerUnavailable")
-		return "warning";
+	if (dockerProblem(info.phase) || info.phase === "failed") return "warning";
 	return "muted";
 }
 

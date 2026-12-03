@@ -30,6 +30,13 @@ function copyFor(info: ContainerInfo): {
 				action: "Retry",
 				tone: "warning",
 			};
+		case "dockerMissing":
+			return {
+				title: "Docker isn't installed",
+				body: "This workspace's terminals run in a Docker container. Install Docker Desktop, Colima or OrbStack, start it, then retry.",
+				action: "Retry",
+				tone: "warning",
+			};
 		case "dockerUnavailable":
 			return {
 				title: "Docker isn't running",

@@ -520,7 +520,16 @@ export type ContainerPhase =
 	| "preparing"
 	| "ready"
 	| "failed"
-	| "dockerUnavailable";
+	| "dockerUnavailable"
+	| "dockerMissing";
+
+/** Whether a Host can run containers right now (`docker_check`), for the
+ *  note beside the Run in container switch. */
+export interface DockerCheck {
+	installed: boolean;
+	running: boolean;
+	message: string | null;
+}
 
 /** A **Port forward**: a port a program in the container listens on, reached
  *  at `localhost:<localPort>` on the user's own computer. */

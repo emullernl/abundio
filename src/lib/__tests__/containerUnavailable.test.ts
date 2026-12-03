@@ -57,6 +57,7 @@ describe("containerSpawnBlock", () => {
 			"preparing",
 			"failed",
 			"dockerUnavailable",
+			"dockerMissing",
 		] as const) {
 			const line = containerSpawnBlock(info({ phase }));
 			expect(line?.startsWith(CONTAINER_UNAVAILABLE_PREFIX)).toBe(true);

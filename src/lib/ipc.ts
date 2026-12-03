@@ -33,6 +33,7 @@ import type {
 	ContainerInfo,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerCheck,
 	DockerContext,
 	FetchOutcome,
 	FileContent,
@@ -815,6 +816,10 @@ export const containersApi = {
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
 	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	/** Whether the Profile's Host can run containers right now. `hostId`:
+	 *  in a Joined profile, on its Host. */
+	dockerCheck: (profileId: string, hostId: string | null = null) =>
+		onHost<DockerCheck>(hostId, "docker_check", { profileId }),
 	onChanged: (cb: (info: ContainerInfo) => void): Promise<UnlistenFn> =>
 		listen<ContainerInfo & { fromHost?: string }>("container-changed", (e) => {
 			const p = e.payload;

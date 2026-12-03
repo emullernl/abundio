@@ -30,6 +30,8 @@ export function containerSpawnBlock(
 				? (info.message ?? "it could not be prepared")
 				: info.phase === "dockerUnavailable"
 					? (info.message ?? "Docker isn't running")
-					: "it is not running";
+					: info.phase === "dockerMissing"
+						? (info.message ?? "Docker isn't installed")
+						: "it is not running";
 	return `${CONTAINER_UNAVAILABLE_PREFIX}${why}`;
 }

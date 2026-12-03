@@ -5,6 +5,7 @@ import {
 	containerTooltip,
 	dockerContextOptions,
 	newForwards,
+	phaseLabel,
 	REMOTE_CONTEXT_HINT,
 } from "../containerInfo";
 import type { ContainerInfo, DockerContext } from "../types";
@@ -71,6 +72,8 @@ describe("containerMarkTone", () => {
 		expect(containerMarkTone(info({ phase: "dockerUnavailable" }))).toBe(
 			"warning",
 		);
+		expect(containerMarkTone(info({ phase: "dockerMissing" }))).toBe("warning");
+		expect(phaseLabel("dockerMissing")).toBe("Docker isn't installed");
 	});
 });
 

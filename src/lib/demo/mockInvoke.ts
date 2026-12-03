@@ -734,6 +734,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return undefined;
 		case "docker_contexts":
 			return fixtures.dockerContexts;
+		case "docker_check":
+			return { installed: true, running: true, message: null };
 
 		// No remote Hosts in the demo. Unmocked, it answered undefined and
 		// Settings ▸ Agents crashed on `hosts.length`.

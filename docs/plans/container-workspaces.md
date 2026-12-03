@@ -45,9 +45,10 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_log` | `workspaceId` | `string[]` |
 | `container_inherit` | `workspaceId, fromWorkspaceId, madeBy` | `boolean` (a new worktree Workspace of a Container workspace is one too; an existing record is kept) |
 | `docker_contexts` | – | `DockerContext[]` |
+| `docker_check` | `profileId` (routing only) | `{ installed, running, message }`: the note beside the Run in container switch |
 
 ```ts
-type ContainerPhase = "off" | "stopped" | "preparing" | "ready" | "failed" | "dockerUnavailable";
+type ContainerPhase = "off" | "stopped" | "preparing" | "ready" | "failed" | "dockerUnavailable" | "dockerMissing";
 interface ContainerInfo {
   workspaceId: string;
   enabled: boolean;

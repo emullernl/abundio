@@ -189,6 +189,7 @@ const HOST = [
 	"container_skills_answer",
 	"container_log",
 	"docker_contexts",
+	"docker_check",
 	"note_get",
 	"note_set",
 	"orchestrator_agent_get",

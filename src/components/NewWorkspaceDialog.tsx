@@ -17,6 +17,7 @@ import {
 import { useJoinedStore } from "../stores/joinedStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { DockerNote, useDockerCheck } from "./Container/DockerNote";
 import type { LaunchChoice } from "./LaunchPicker";
 import { secondaryButtonClass } from "./PromptActions/fieldStyles";
 import { Select } from "./PromptActions/Select";
@@ -94,6 +95,12 @@ export function NewWorkspaceDialog({
 	}, [folderPath, location?.remoteProfileId, location?.hostId]);
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const [container, setContainer] = useState(false);
+	// Asked once the switch is on: whether this Host can run containers.
+	const docker = useDockerCheck(
+		location?.remoteProfileId ?? fallbackProfileId(),
+		location?.hostId ?? null,
+		container,
+	);
 	const nameDirtyRef = useRef(false);
 
 	const options: Option[] = useMemo(() => {
@@ -436,6 +443,8 @@ export function NewWorkspaceDialog({
 									</span>
 								</div>
 							</div>
+
+							{container && <DockerNote check={docker} />}
 
 							{/* Agent */}
 							<div className="flex flex-col" style={{ gap: 6 }}>

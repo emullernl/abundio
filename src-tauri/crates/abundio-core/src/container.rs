@@ -51,9 +51,28 @@ pub enum Phase {
     Ready,
     /// The build or start failed: the log says why.
     Failed,
-    /// Docker is missing, stopped, or its context cannot be used.
+    /// Docker is stopped, or its context cannot be used.
     DockerUnavailable,
+    /// No `docker` command on this Host at all.
+    DockerMissing,
 }
+
+/// Whether this Host can run containers right now, for the note beside the
+/// Run in container switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerCheck {
+    /// A `docker` command was found.
+    pub installed: bool,
+    /// Its engine answers.
+    pub running: bool,
+    /// Why not, when it cannot.
+    pub message: Option<String>,
+}
+
+/// What a Host without Docker is told.
+pub const DOCKER_MISSING: &str =
+    "Docker isn't installed on this computer. Install Docker Desktop, Colima or OrbStack, start it, then try again.";
 
 /// One Port forward.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +465,34 @@ impl Containers {
         Ok(Arc::new(DockerCli { bin, context: ctx.name }))
     }
 
+    fn docker_installed(&self) -> bool {
+        self.inner.cfg.docker.is_some() || crate::docker::find_docker().is_some()
+    }
+
+    /// Whether this Host can run containers right now.
+    pub fn docker_check(&self) -> DockerCheck {
+        if !self.docker_installed() {
+            return DockerCheck { installed: false, running: false, message: Some(DOCKER_MISSING.into()) };
+        }
+        let docker = match self.docker() {
+            Ok(d) => d,
+            Err(m) => return DockerCheck { installed: true, running: false, message: Some(m) },
+        };
+        let out = docker.run(&s(&["info", "--format", "{{.ServerVersion}}"]), &[], None);
+        if out.ok {
+            DockerCheck { installed: true, running: true, message: None }
+        } else {
+            DockerCheck {
+                installed: true,
+                running: false,
+                message: Some(format!(
+                    "Docker isn't running. Start Docker Desktop, Colima or OrbStack before opening this workspace. ({})",
+                    first_line(&out.stderr)
+                )),
+            }
+        }
+    }
+
     /// Every Docker context, for Settings ▸ Containers.
     pub fn docker_contexts(&self) -> Result<Vec<DockerContext>, AbundioError> {
         let bin = crate::docker::find_docker()
@@ -597,6 +644,7 @@ impl Containers {
                     Some(Phase::DockerUnavailable) => {
                         st.and_then(|s| s.message.clone()).unwrap_or_else(|| "Docker isn't running".into())
                     }
+                    Some(Phase::DockerMissing) => DOCKER_MISSING.to_string(),
                     _ => "it is not running".to_string(),
                 };
                 Err(AbundioError::ContainerUnavailable(why))
@@ -639,6 +687,10 @@ impl Containers {
                         me.log(&ws, &m);
                         me.set_phase(&ws, Phase::DockerUnavailable, Some(m));
                     }
+                    Err(Fail::DockerMissing) => {
+                        me.log(&ws, DOCKER_MISSING);
+                        me.set_phase(&ws, Phase::DockerMissing, Some(DOCKER_MISSING.into()));
+                    }
                     Err(Fail::Build(m)) => {
                         me.log(&ws, &format!("abundio: {m}"));
                         me.set_phase(&ws, Phase::Failed, Some(m));
@@ -659,6 +711,9 @@ impl Containers {
     }
 
     fn prepare_now(&self, ws: &str, generation: u64) -> Result<(), Fail> {
+        if !self.docker_installed() {
+            return Err(Fail::DockerMissing);
+        }
         let docker = self.docker().map_err(Fail::Docker)?;
         let info = docker.run(&s(&["info", "--format", "{{json .}}"]), &[], None);
         if !info.ok {
@@ -1275,6 +1330,9 @@ impl Containers {
     /// **Reset container**: remove the container and its home folder, then
     /// make them afresh.
     pub fn reset(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+        if !self.docker_installed() {
+            return Err(AbundioError::ContainerUnavailable(DOCKER_MISSING.into()));
+        }
         let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
         self.set_phase(workspace_id, Phase::Preparing, None);
         self.log(workspace_id, "Removing the container and its home folder…");
@@ -1436,6 +1494,8 @@ enum Fail {
     Build(String),
     /// Stopped, Reset or removed while it was being prepared.
     Cancelled,
+    /// No `docker` command on this Host.
+    DockerMissing,
 }
 
 impl Fail {
@@ -1443,6 +1503,7 @@ impl Fail {
         match self {
             Fail::Docker(m) | Fail::Build(m) => m,
             Fail::Cancelled => "stopped while it was being prepared".into(),
+            Fail::DockerMissing => DOCKER_MISSING.into(),
         }
     }
 }
@@ -1656,6 +1717,20 @@ mod tests {
         c.set_enabled(&ws, true).unwrap();
         assert!(matches!(c.prepare_now(&ws, 0), Err(Fail::Docker(_))));
         assert!(c.exec_target(&ws).is_err());
+    }
+
+    #[test]
+    fn docker_check_tells_running_from_stopped() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, "27.3.1");
+        let (c, _) = manager(d);
+        assert_eq!(c.docker_check(), DockerCheck { installed: true, running: true, message: None });
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "Cannot connect to the Docker daemon");
+        let (c, _) = manager(d);
+        let check = c.docker_check();
+        assert!(check.installed && !check.running);
+        assert!(check.message.unwrap().starts_with("Docker isn't running."));
     }
 
     #[test]

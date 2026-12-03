@@ -35,6 +35,7 @@ const PREPARE_FROM = new Set<ContainerInfo["phase"]>([
 	"stopped",
 	"failed",
 	"dockerUnavailable",
+	"dockerMissing",
 ]);
 
 /** Prepare a Container workspace's container, if it is not already
