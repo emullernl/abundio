@@ -296,20 +296,27 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 					/>
 				) : (
 					<div className="flex items-center justify-between gap-2 min-w-0">
-						<span
-							className="truncate font-medium flex-shrink-0 max-w-[50%]"
-							style={{
-								color: isLoaded ? "var(--fg-primary)" : "var(--fg-unopened)",
-								fontSize: 13,
-							}}
-							title={workspace.name}
+						{/* The name and its marks stay together on the left; the
+						    branch chip keeps the right edge. */}
+						<div
+							className="flex items-center min-w-0 flex-shrink-0 max-w-[50%]"
+							style={{ gap: 6 }}
 						>
-							{workspace.name}
-						</span>
-						{folderMissing && (
-							<MissingFolderMark rootFolder={workspace.rootFolder} />
-						)}
-						<ContainerMark workspaceId={workspace.id} />
+							<span
+								className="truncate font-medium min-w-0"
+								style={{
+									color: isLoaded ? "var(--fg-primary)" : "var(--fg-unopened)",
+									fontSize: 13,
+								}}
+								title={workspace.name}
+							>
+								{workspace.name}
+							</span>
+							{folderMissing && (
+								<MissingFolderMark rootFolder={workspace.rootFolder} />
+							)}
+							<ContainerMark workspaceId={workspace.id} />
+						</div>
 						{gitInfo?.isGitRepo && gitInfo.currentBranch && (
 							<div
 								className="inline-flex items-center gap-1 rounded flex-shrink-0 min-w-0 max-w-[50%]"
