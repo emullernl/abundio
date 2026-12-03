@@ -15,6 +15,7 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useIsRemovingWorkspace } from "../../stores/worktreeRemovalStore";
+import { ContainerMark } from "../Container/ContainerMark";
 import { DirtyEdge, DirtyRing } from "../DirtyMarker";
 import { ChevronRight, GitBranch, X } from "../Icons";
 import { IncomingChip } from "../IncomingChip";
@@ -308,6 +309,7 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 						{folderMissing && (
 							<MissingFolderMark rootFolder={workspace.rootFolder} />
 						)}
+						<ContainerMark workspaceId={workspace.id} />
 						{gitInfo?.isGitRepo && gitInfo.currentBranch && (
 							<div
 								className="inline-flex items-center gap-1 rounded flex-shrink-0 min-w-0 max-w-[50%]"

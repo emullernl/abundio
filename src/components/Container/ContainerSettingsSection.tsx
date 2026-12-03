@@ -1,0 +1,311 @@
+import { useState } from "react";
+import { forwardLabel, phaseLabel, sourceLabel } from "../../lib/containerInfo";
+import { prepareIfNeeded, takeContainerInfo } from "../../lib/containerSync";
+import { containersApi } from "../../lib/ipc";
+import { collectLivePanes, restartWorkspacePtys } from "../../lib/paneRestart";
+import { useContainerInfo } from "../../stores/containerStore";
+import { usePtyActivityStore } from "../../stores/ptyActivityStore";
+import { ConfirmDialog } from "../ConfirmDialog";
+import { secondaryButtonClass } from "../PromptActions/fieldStyles";
+import { Toggle } from "../Settings/primitives";
+
+/** The confirm text for moving running terminals in or out. */
+export function switchConfirmText(
+	count: number,
+	on: boolean,
+): { title: string; message: string } {
+	const terminals = count === 1 ? "1 terminal" : `${count} terminals`;
+	return {
+		title: `Restart ${terminals} ${on ? "inside" : "outside"} the container?`,
+		message: "Agents start a fresh conversation.",
+	};
+}
+
+type Pending =
+	| { kind: "switch"; on: boolean; count: number }
+	| { kind: "reset" };
+
+/**
+ * Workspace settings ▸ Container (ABIO-16): whether the Workspace is a
+ * **Container workspace**, its container's state, **Reset container** and
+ * Copy skills again. Turning it on or off with terminals running restarts
+ * them, after asking; their Agents start afresh, since a session does not
+ * cross into or out of a container.
+ */
+export function ContainerSettingsSection({
+	workspaceId,
+}: {
+	workspaceId: string;
+}) {
+	const info = useContainerInfo(workspaceId);
+	const opened = usePtyActivityStore((s) =>
+		s.openedWorkspaceIds.has(workspaceId),
+	);
+	const [pending, setPending] = useState<Pending | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [error, setError] = useState<string | null>(null);
+	const [copied, setCopied] = useState(false);
+
+	const enabled = !!info?.enabled;
+
+	const run = async (work: () => Promise<void>) => {
+		setBusy(true);
+		setError(null);
+		try {
+			await work();
+		} catch (e) {
+			setError(String(e));
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	/** Live terminals restart blocked until the container runs, then start
+	 *  inside it on their own (`retryContainerRefusedPanes`). */
+	const applySwitch = (on: boolean, restart: boolean) =>
+		run(async () => {
+			takeContainerInfo(await containersApi.setEnabled(workspaceId, on));
+			if (restart) await restartWorkspacePtys(workspaceId, { fresh: true });
+			if (on && opened) await prepareIfNeeded(workspaceId);
+		});
+
+	const requestSwitch = (on: boolean) => {
+		const count = collectLivePanes(workspaceId).length;
+		if (count > 0) setPending({ kind: "switch", on, count });
+		else void applySwitch(on, false);
+	};
+
+	const reset = () =>
+		run(async () => {
+			takeContainerInfo(await containersApi.reset(workspaceId));
+			if (!opened) return;
+			// Its terminals ran in the container just removed.
+			if (collectLivePanes(workspaceId).length > 0) {
+				await restartWorkspacePtys(workspaceId, { fresh: true });
+			}
+			await prepareIfNeeded(workspaceId);
+		});
+
+	const copySkills = () =>
+		run(async () => {
+			await containersApi.copySkills(workspaceId);
+			setCopied(true);
+		});
+
+	const source = sourceLabel(info?.source ?? null);
+	const ready = info?.phase === "ready";
+
+	return (
+		<div className="flex flex-col" style={{ gap: 16 }}>
+			<div
+				className="flex items-center rounded-lg"
+				style={{
+					gap: 12,
+					padding: "10px 12px",
+					border: "1px solid var(--border)",
+					backgroundColor: "var(--bg-primary)",
+				}}
+			>
+				<Toggle
+					checked={enabled}
+					onChange={requestSwitch}
+					ariaLabel="Run in container"
+					disabled={busy || !info}
+				/>
+				<div className="flex flex-col min-w-0" style={{ gap: 2 }}>
+					<span style={{ fontSize: 13, color: "var(--fg-primary)" }}>
+						Run in container
+					</span>
+					<span
+						style={{
+							fontSize: 11,
+							lineHeight: 1.4,
+							color: "var(--fg-secondary)",
+						}}
+					>
+						Terminals and agents run in a Docker container that sees only this
+						folder, its own home folder and Abundio. The explorer, git and notes
+						stay here.
+					</span>
+				</div>
+			</div>
+
+			{!info && (
+				<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+					This workspace's host can't run containers.
+				</span>
+			)}
+
+			{info && enabled && (
+				<>
+					<dl
+						className="grid"
+						style={{
+							gridTemplateColumns: "88px 1fr",
+							rowGap: 8,
+							columnGap: 12,
+							fontSize: 12,
+						}}
+					>
+						<Row label="State">
+							<span
+								style={{
+									color:
+										info.phase === "failed" ||
+										info.phase === "dockerUnavailable"
+											? "var(--warning)"
+											: "var(--fg-primary)",
+								}}
+							>
+								{phaseLabel(info.phase)}
+								{info.phase !== "ready" && info.message && (
+									<span style={{ color: "var(--fg-secondary)" }}>
+										{" "}
+										— {info.message}
+									</span>
+								)}
+							</span>
+						</Row>
+						{info.container && (
+							<Row label="Container" mono>
+								{info.container}
+							</Row>
+						)}
+						{source && <Row label="Source">{source}</Row>}
+						{info.image && (
+							<Row label="Image" mono>
+								{info.image}
+							</Row>
+						)}
+						{info.forwards.length > 0 && (
+							<Row label="Ports" mono>
+								{info.forwards.map(forwardLabel).join(", ")}
+							</Row>
+						)}
+					</dl>
+
+					{info.newerImage && (
+						<div
+							role="note"
+							className="rounded-md"
+							style={{
+								padding: "8px 10px",
+								fontSize: 12,
+								lineHeight: 1.45,
+								color: "var(--fg-primary)",
+								backgroundColor:
+									"color-mix(in srgb, var(--accent) 10%, transparent)",
+								border:
+									"1px solid color-mix(in srgb, var(--accent) 25%, transparent)",
+							}}
+						>
+							A newer image is available. Reset container to use it.
+						</div>
+					)}
+
+					<div className="flex items-center" style={{ gap: 8 }}>
+						<button
+							type="button"
+							disabled={busy}
+							onClick={() => setPending({ kind: "reset" })}
+							className={`${secondaryButtonClass} rounded-md`}
+							style={{ padding: "6px 12px", fontSize: 12 }}
+						>
+							Reset container
+						</button>
+						<button
+							type="button"
+							disabled={busy || !ready}
+							title={ready ? undefined : "Available while the container runs"}
+							onClick={() => void copySkills()}
+							className={`${secondaryButtonClass} rounded-md`}
+							style={{ padding: "6px 12px", fontSize: 12 }}
+						>
+							Copy skills again
+						</button>
+						{copied && (
+							<span
+								role="status"
+								style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}
+							>
+								Skills copied.
+							</span>
+						)}
+					</div>
+				</>
+			)}
+
+			{info && (
+				<span
+					style={{
+						fontSize: 11,
+						lineHeight: 1.45,
+						color: "var(--fg-secondary)",
+					}}
+				>
+					The container reaches the internet and Abundio, but no other program
+					on this computer. Agents stay signed in: their login is kept the same
+					inside and out.
+				</span>
+			)}
+
+			{error && (
+				<span role="alert" style={{ fontSize: 12, color: "var(--error)" }}>
+					{error}
+				</span>
+			)}
+
+			{pending?.kind === "switch" && (
+				<ConfirmDialog
+					{...switchConfirmText(pending.count, pending.on)}
+					confirmLabel="Restart terminals"
+					onConfirm={() => {
+						const { on } = pending;
+						setPending(null);
+						void applySwitch(on, true);
+					}}
+					onCancel={() => setPending(null)}
+				/>
+			)}
+			{pending?.kind === "reset" && (
+				<ConfirmDialog
+					title="Reset container?"
+					message="This removes the container and its home folder: anything installed there, agent sessions and copied skills. Your project folder is never touched. It is built again the next time this workspace opens."
+					confirmLabel="Reset container"
+					confirmVariant="danger"
+					onConfirm={() => {
+						setPending(null);
+						void reset();
+					}}
+					onCancel={() => setPending(null)}
+				/>
+			)}
+		</div>
+	);
+}
+
+function Row({
+	label,
+	mono,
+	children,
+}: {
+	label: string;
+	mono?: boolean;
+	children: React.ReactNode;
+}) {
+	return (
+		<>
+			<dt style={{ color: "var(--fg-secondary)" }}>{label}</dt>
+			<dd
+				className="min-w-0 break-all"
+				style={{
+					color: "var(--fg-primary)",
+					fontFamily: mono ? "var(--font-mono)" : undefined,
+					fontSize: mono ? 11.5 : 12,
+				}}
+			>
+				{children}
+			</dd>
+		</>
+	);
+}

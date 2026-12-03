@@ -16,6 +16,8 @@ interface ConfirmDialogProps {
 	hideCancel?: boolean;
 	/** Shown under the message, e.g. a list of files. */
 	details?: ReactNode;
+	/** The second button's text; "Cancel" by default. */
+	cancelLabel?: string;
 }
 
 function ConfirmDialogBody({
@@ -27,6 +29,7 @@ function ConfirmDialogBody({
 	onCancel,
 	hideCancel = false,
 	details,
+	cancelLabel = "Cancel",
 }: ConfirmDialogProps) {
 	const confirmRef = useRef<HTMLButtonElement>(null);
 
@@ -150,7 +153,7 @@ function ConfirmDialogBody({
 									e.currentTarget.style.color = "var(--fg-secondary)";
 								}}
 							>
-								Cancel
+								{cancelLabel}
 							</button>
 						)}
 					</div>

@@ -16,6 +16,7 @@ import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useIsRemovingWorkspace } from "../../stores/worktreeRemovalStore";
 import { DOT_STATUS_COLOR } from "../AgentStatusIcon";
+import { ContainerMark } from "../Container/ContainerMark";
 import { DirtyEdge, DirtyRing } from "../DirtyMarker";
 import { StatusComposite } from "../StatusComposite";
 import { MissingFolderDot } from "./MissingFolderMark";
@@ -224,6 +225,12 @@ export const CollapsedStrip = memo(function CollapsedStrip({
 					{folderMissing && (
 						<MissingFolderDot rootFolder={workspace.rootFolder} />
 					)}
+					{/* Bottom-left: a **Container workspace** (ABIO-16). */}
+					<ContainerMark
+						workspaceId={workspace.id}
+						size={8}
+						style={{ position: "absolute", left: -4, bottom: -3 }}
+					/>
 					{/* A hidden member's Dirty marker sits at the composite's
 					    TOP-right: the bottom-right corner now belongs to the Status
 					    badge, so the two would otherwise collide. The strip's own

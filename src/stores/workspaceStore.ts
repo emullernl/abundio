@@ -13,6 +13,7 @@ import {
 import { setJoinedWorkspace, setRoutingLookups } from "../lib/hostRouting";
 import {
 	agentControl as agentControlApi,
+	containersApi,
 	fileWindows,
 	pty,
 	tabs as tabsApi,
@@ -71,6 +72,7 @@ import {
 	type RemovalEnded,
 	removalErrorText,
 } from "../lib/worktreeRemoval";
+import { stopContainerOnClose, useContainerStore } from "./containerStore";
 import { useExplorerStore } from "./explorerStore";
 import { useNotesStore } from "./notesStore";
 import { useOrchestratorStore } from "./orchestratorStore";
@@ -237,6 +239,8 @@ interface WorkspaceState {
 		agent?: CodingAgent,
 		/** In a Joined profile, on its Host (phase 10e). */
 		joined?: { hostId: string; profileId: string },
+		/** `container`: a **Container workspace** from the start (ABIO-16). */
+		opts?: { container?: boolean },
 	) => Promise<WorkspaceWithTabs>;
 	/** Create + activate a Workspace for a freshly created worktree, seeding its
 	 *  focal terminal with the primary's setup commands then the chosen agent. */
@@ -244,7 +248,7 @@ interface WorkspaceState {
 		entry: WorktreeEntry,
 		setupCommands: string,
 		agent?: CodingAgent,
-		opts?: { background?: boolean; task?: TaskSeed },
+		opts?: { background?: boolean; task?: TaskSeed } & WorktreeContainerOpts,
 	) => Promise<WorkspaceWithTabs>;
 	/** Create the worktree on disk (worktrees.add) then create + activate its
 	 *  Workspace — one awaitable op so the sidebar can show a single waiting
@@ -258,8 +262,9 @@ interface WorkspaceState {
 		/** `background`: open the new Workspace without making it Active — the
 		 *  Fleet Console starts Agents without rearranging the Workspace view.
 		 *  `task`: start `agent` on a **New task** (setup commands then run
-		 *  inside the task's shell, ahead of the Agent — ADR-0042). */
-		opts?: { background?: boolean; task?: TaskSeed },
+		 *  inside the task's shell, ahead of the Agent — ADR-0042).
+		 *  `inheritFrom` defaults to the primary's Workspace. */
+		opts?: { background?: boolean; task?: TaskSeed } & WorktreeContainerOpts,
 	) => Promise<WorkspaceWithTabs>;
 	/** Add a discovered worktree as an unopened Workspace (no PTY, no agent),
 	 *  deduped by folder. Used by sibling expansion and live reconcile. */
@@ -843,7 +848,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			.catch(() => {});
 	},
 
-	createWorkspace: async (name, rootFolder, agent, joined) => {
+	createWorkspace: async (name, rootFolder, agent, joined, opts) => {
 		const profileId = joined?.profileId ?? fallbackProfileId();
 
 		// Worktree expansion: if the picked folder is part of a repo with ≥2
@@ -881,6 +886,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			? { ...created, joined: { hostId: joined.hostId } }
 			: created;
 		if (joined) setJoinedWorkspace(workspaceWithTabs.id, joined.hostId);
+		// A Container workspace is one before its first pane spawns, which
+		// opening it below starts: that pane waits for the container.
+		if (opts?.container) {
+			try {
+				const info = await containersApi.setEnabled(workspaceWithTabs.id, true);
+				useContainerStore.getState().apply(info);
+			} catch (e) {
+				console.warn("[container] cannot turn on for the new workspace", e);
+			}
+		}
 		usePtyActivityStore.getState().markWorkspaceOpened(workspaceWithTabs.id);
 		const { firstTabId, firstPaneId } = seedFocalPane(workspaceWithTabs, {
 			agent,
@@ -920,13 +935,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Disk-level git worktree add (slow on large repos), then the in-app
 		// Workspace.
 		const entry = await worktreesApi.add(primaryCwd, branch, absolutePath);
+		const inheritFrom =
+			opts?.inheritFrom ??
+			get().workspaces.find((w) => w.rootFolder === primaryCwd && !w.joined)
+				?.id;
 		try {
-			return await get().addWorktreeWorkspace(
-				entry,
-				setupCommands,
-				agent,
-				opts,
-			);
+			return await get().addWorktreeWorkspace(entry, setupCommands, agent, {
+				...opts,
+				inheritFrom,
+			});
 		} catch (e) {
 			// The worktree exists on disk but registering its Workspace failed
 			// (rare — local DB insert). Best-effort rollback so the user isn't left
@@ -955,6 +972,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			const alreadyOpen = usePtyActivityStore
 				.getState()
 				.openedWorkspaceIds.has(existing.id);
+			if (!alreadyOpen) await inheritContainer(existing.id, opts);
 			if (alreadyOpen && opts?.task && agent) {
 				// Its focal pane already has a PTY, so a seed would never be
 				// consumed and the task would vanish without a word. Start the
@@ -990,6 +1008,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			entry.path,
 			profileId,
 		);
+		// Before its first pane spawns, which opening it starts.
+		await inheritContainer(created.id, opts);
 		usePtyActivityStore.getState().markWorkspaceOpened(created.id);
 		const { firstTabId, firstPaneId, tabName } = seedFocalPane(created, {
 			setupCommands,
@@ -1142,6 +1162,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 		// Reset dot to grey
 		activityStore.unmarkWorkspaceOpened(id);
+		stopContainerOnClose(id);
 
 		// Its File windows close with it and are remembered, to reopen with
 		// it. Unsaved edits were asked about by the caller (ADR-0046).
@@ -2000,6 +2021,37 @@ export function onJoinedWorkspacesChanged(
 ): () => void {
 	joinedListeners.add(fn);
 	return () => joinedListeners.delete(fn);
+}
+
+/** Which Workspace a new worktree's Workspace takes its container setting
+ *  from (ABIO-16), and which Workspace's Agent made it (`worktree new`). */
+export interface WorktreeContainerOpts {
+	inheritFrom?: string;
+	madeBy?: string | null;
+}
+
+/**
+ * A worktree of a **Container workspace** is one too, with a container of
+ * its own (`container_inherit`). Asked before the new Workspace is opened,
+ * so its first pane waits for that container; opening it prepares it
+ * (`containerSync`). Never blocks the worktree on a failure.
+ */
+async function inheritContainer(
+	workspaceId: string,
+	opts: WorktreeContainerOpts | undefined,
+): Promise<void> {
+	if (!opts?.inheritFrom) return;
+	try {
+		const became = await containersApi.inherit(
+			workspaceId,
+			opts.inheritFrom,
+			opts.madeBy ?? null,
+		);
+		if (!became) return;
+		useContainerStore.getState().apply(await containersApi.get(workspaceId));
+	} catch (e) {
+		console.warn("[container] cannot inherit for the worktree", e);
+	}
 }
 
 /** Tear down what this Window shows of Workspaces it no longer has: their

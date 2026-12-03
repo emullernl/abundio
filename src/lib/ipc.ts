@@ -30,8 +30,10 @@ import type {
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
+	ContainerInfo,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerContext,
 	FetchOutcome,
 	FileContent,
 	FileEntry,
@@ -771,6 +773,74 @@ export const workspaces = {
 /** How Rust words a spawn refused for a **Missing folder** (ADR-0053),
  *  followed by the folder's path. Matches `AbundioError::FolderMissing`. */
 export const FOLDER_MISSING_PREFIX = "Folder not found: ";
+
+/** How Rust words a pane spawn refused because the Workspace's container is
+ *  not ready (**Container workspace**, ABIO-16), followed by why. Matches
+ *  `AbundioError::ContainerUnavailable`. Nothing falls back to the Host. */
+export const CONTAINER_UNAVAILABLE_PREFIX = "Container not ready: ";
+
+/** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
+ *  host commands, run where the Workspace's PTYs run. */
+export const containersApi = {
+	get: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_get", { workspaceId }),
+	setEnabled: (workspaceId: string, enabled: boolean) =>
+		invoke<ContainerInfo>("container_set_enabled", { workspaceId, enabled }),
+	/** Build or start it; the work goes on in the background, reported by
+	 *  `container-changed` and `container-log`. */
+	prepare: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_prepare", { workspaceId }),
+	stop: (workspaceId: string) =>
+		invoke<void>("container_stop", { workspaceId }),
+	/** A new worktree's Workspace becomes a Container workspace when the one
+	 *  it was added from is; `true` when it did. `madeBy`: the Workspace whose
+	 *  Agent made it (`worktree new`). */
+	inherit: (
+		workspaceId: string,
+		fromWorkspaceId: string,
+		madeBy: string | null,
+	) =>
+		invoke<boolean>("container_inherit", {
+			workspaceId,
+			fromWorkspaceId,
+			madeBy,
+		}),
+	/** **Reset container**: remove it and its home folder. */
+	reset: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_reset", { workspaceId }),
+	copySkills: (workspaceId: string) =>
+		invoke<void>("container_copy_skills", { workspaceId }),
+	skillsAnswer: (workspaceId: string, copy: boolean) =>
+		invoke<void>("container_skills_answer", { workspaceId, copy }),
+	log: (workspaceId: string) =>
+		invoke<string[]>("container_log", { workspaceId }),
+	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	onChanged: (cb: (info: ContainerInfo) => void): Promise<UnlistenFn> =>
+		listen<ContainerInfo & { fromHost?: string }>("container-changed", (e) => {
+			const p = e.payload;
+			if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+		}),
+	onLog: (
+		cb: (entry: { workspaceId: string; line: string }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; line: string; fromHost?: string }>(
+			"container-log",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	onSkillsOffer: (
+		cb: (offer: { workspaceId: string }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; fromHost?: string }>(
+			"container-skills-offer",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+};
 
 /** See `workspaces.restoreSet`. `opened` is in sidebar order. */
 export interface WorkspaceRestoreSet {

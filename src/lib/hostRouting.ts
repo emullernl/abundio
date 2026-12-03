@@ -209,6 +209,17 @@ export const HOST_ROUTES: Record<string, Route> = {
 	list_installed_agent_commands: own,
 	agent_control_reply: own, // Rust sends it back to the Host that asked
 	agent_control_pane_closed: pane(),
+	// Container workspaces (ABIO-16): the Workspace's own Host
+	container_get: w(),
+	container_set_enabled: w(),
+	container_prepare: w(),
+	container_stop: w(),
+	container_inherit: w(),
+	container_reset: w(),
+	container_copy_skills: w(),
+	container_skills_answer: w(),
+	container_log: w(),
+	docker_contexts: own,
 	// Notes, Prompt actions, statistics
 	note_get: w(),
 	note_set: w(),

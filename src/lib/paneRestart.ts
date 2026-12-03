@@ -113,6 +113,12 @@ export function collectLivePanes(workspaceId: string): LivePane[] {
  */
 export async function restartWorkspacePtys(
 	workspaceId: string,
+	opts: {
+		/** Agents start a fresh conversation instead of resuming theirs: a
+		 *  move into or out of a container, where the session is not
+		 *  (ABIO-16). */
+		fresh?: boolean;
+	} = {},
 ): Promise<{ restarted: number; failed: number }> {
 	const panes = collectLivePanes(workspaceId);
 	let restarted = 0;
@@ -120,7 +126,9 @@ export async function restartWorkspacePtys(
 
 	for (const pane of panes) {
 		try {
-			await restartLivePane(pane);
+			await restartLivePane(
+				opts.fresh ? { ...pane, agentSessionId: undefined } : pane,
+			);
 			restarted++;
 		} catch {
 			failed++;

@@ -1,10 +1,12 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
 import { collectLivePanes } from "../lib/paneRestart";
+import { isOrchestrator } from "../lib/workspaceKind";
 import { inheritSourceWorkspaceId } from "../lib/worktreeGrouping";
 import { useWorkspaceEnvStore } from "../stores/workspaceEnvStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { ContainerSettingsSection } from "./Container/ContainerSettingsSection";
 import { ApplyEnvToTerminalsDialog } from "./WorkspaceEnv/ApplyEnvToTerminalsDialog";
 import { EnvUsageView } from "./WorkspaceEnv/EnvUsageView";
 import { EnvVarsSection } from "./WorkspaceEnv/EnvVarsSection";
@@ -16,7 +18,7 @@ interface Props {
 	onClose: () => void;
 }
 
-type Tab = "general" | "environment";
+type Tab = "general" | "environment" | "container";
 /** Sub-view of the Environment tab. Reference material is a *view of*
  *  Environment, not a peer of it — making it a third top-level tab read as an
  *  unrelated section. */
@@ -196,6 +198,15 @@ export function WorkspaceSettingsDialog({
 								active={tab === "environment"}
 								onSelect={setTab}
 							/>
+							{/* The Orchestrator never runs in a container. */}
+							{!isOrchestrator(workspace) && (
+								<TabButton
+									id="container"
+									label="Container"
+									active={tab === "container"}
+									onSelect={setTab}
+								/>
+							)}
 						</div>
 					</div>
 
@@ -292,6 +303,8 @@ export function WorkspaceSettingsDialog({
 											</div>
 										)}
 									</>
+								) : tab === "container" ? (
+									<ContainerSettingsSection workspaceId={workspaceId} />
 								) : envView === "variables" ? (
 									<EnvVarsSection
 										workspaceId={workspaceId}
@@ -325,9 +338,11 @@ export function WorkspaceSettingsDialog({
 						<span>
 							{tab === "general"
 								? "Esc to cancel"
-								: envView === "usage"
-									? "Click any command to copy it"
-									: "Changes are saved as you make them"}
+								: tab === "container"
+									? "Changes take effect at once"
+									: envView === "usage"
+										? "Click any command to copy it"
+										: "Changes are saved as you make them"}
 						</span>
 						<button
 							type="button"

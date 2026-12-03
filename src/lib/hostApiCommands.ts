@@ -127,6 +127,17 @@ export const HOST_API_COMMANDS: ReadonlySet<string> = new Set([
 	"list_installed_agent_commands",
 	"agent_control_reply",
 	"agent_control_pane_closed",
+	// Container workspaces (ABIO-16)
+	"container_get",
+	"container_set_enabled",
+	"container_prepare",
+	"container_stop",
+	"container_inherit",
+	"container_reset",
+	"container_copy_skills",
+	"container_skills_answer",
+	"container_log",
+	"docker_contexts",
 	// Prompt actions, notes, statistics
 	"note_get",
 	"note_set",

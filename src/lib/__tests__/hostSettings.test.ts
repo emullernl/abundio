@@ -37,6 +37,7 @@ describe("hostSettingsFromApp", () => {
 			shellPath: "/bin/zsh",
 			scrollback: 5000,
 			declinedAgents: ["codex"],
+			dockerContext: null,
 		});
 	});
 });

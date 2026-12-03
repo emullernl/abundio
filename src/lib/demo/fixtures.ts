@@ -24,8 +24,10 @@ import type {
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
+	ContainerInfo,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerContext,
 	FileContent,
 	FileEntry,
 	GhStatus,
@@ -1664,5 +1666,59 @@ export const agentHookStatuses: AgentHookStatus[] = [
 			"Stop",
 		],
 		state: "registered",
+	},
+];
+
+// ── Container workspaces (ABIO-16) ──
+/** One demo Workspace runs in a container, with a dev server forwarded. */
+export const DEMO_CONTAINER_WORKSPACE = "ws-acme";
+
+export function containerInfo(workspaceId: string): ContainerInfo {
+	if (workspaceId === DEMO_CONTAINER_WORKSPACE) {
+		return {
+			workspaceId,
+			enabled: true,
+			phase: "ready",
+			container: "abundio-wsacme000000",
+			source: "project",
+			image: "abundio/acme-web-dev:latest",
+			newerImage: false,
+			message: null,
+			skillsOffered: true,
+			forwards: [{ containerPort: 5173, localPort: 5173 }],
+		};
+	}
+	return {
+		workspaceId,
+		enabled: false,
+		phase: "off",
+		container: null,
+		source: null,
+		image: null,
+		newerImage: false,
+		message: null,
+		skillsOffered: false,
+		forwards: [],
+	};
+}
+
+export const dockerContexts: DockerContext[] = [
+	{
+		name: "colima",
+		endpoint: "unix:///Users/demo/.colima/default/docker.sock",
+		local: true,
+		current: true,
+	},
+	{
+		name: "default",
+		endpoint: "unix:///var/run/docker.sock",
+		local: true,
+		current: false,
+	},
+	{
+		name: "build-box",
+		endpoint: "ssh://ci@build-box",
+		local: false,
+		current: false,
 	},
 ];

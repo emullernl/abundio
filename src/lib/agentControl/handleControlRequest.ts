@@ -710,7 +710,14 @@ async function newWorktree(
 			path,
 			primary.worktreeSetupCommands ?? "",
 			agent,
-			{ background: !request.focus, task },
+			{
+				background: !request.focus,
+				task,
+				// A worktree of a Container workspace gets a container of its
+				// own; it records which Workspace's Agent made it (ABIO-16).
+				inheritFrom: primary.id,
+				madeBy: scope.workspaceId,
+			},
 		);
 	} catch (e) {
 		const message = String(e);

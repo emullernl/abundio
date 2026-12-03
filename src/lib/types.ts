@@ -510,3 +510,50 @@ export interface PromptActionUpdate {
 	paramsJson?: string;
 	showInBar?: boolean;
 }
+
+/** Where a **Container workspace**'s container is (ABIO-16,
+ *  docs/plans/container-workspaces.md). `off`: never prepared since it was
+ *  turned on (or turned off); `stopped`: made but not running. */
+export type ContainerPhase =
+	| "off"
+	| "stopped"
+	| "preparing"
+	| "ready"
+	| "failed"
+	| "dockerUnavailable";
+
+/** A **Port forward**: a port a program in the container listens on, reached
+ *  at `localhost:<localPort>` on the user's own computer. */
+export interface PortForward {
+	containerPort: number;
+	localPort: number;
+}
+
+/** A Workspace's container, as its Host reports it (`container_get`,
+ *  `container-changed`). */
+export interface ContainerInfo {
+	workspaceId: string;
+	/** A **Container workspace**: its panes run in the container. */
+	enabled: boolean;
+	phase: ContainerPhase;
+	/** The container's name. */
+	container: string | null;
+	/** The project's own dev container setup, or the **Default image**. */
+	source: "project" | "default" | null;
+	/** The image the container runs. */
+	image: string | null;
+	/** A newer Default image exists; **Reset container** would use it. */
+	newerImage: boolean;
+	/** Why it failed or Docker is unavailable. */
+	message: string | null;
+	skillsOffered: boolean;
+	forwards: PortForward[];
+}
+
+/** A **Docker context** a Host could use. Only `local` ones qualify. */
+export interface DockerContext {
+	name: string;
+	endpoint: string;
+	local: boolean;
+	current: boolean;
+}

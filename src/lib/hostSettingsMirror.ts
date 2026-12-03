@@ -32,7 +32,8 @@ export function startHostSettingsMirror(): () => void {
 			s.agentSkillEnabled === prev.agentSkillEnabled &&
 			s.shellPath === prev.shellPath &&
 			s.terminalScrollback === prev.terminalScrollback &&
-			s.declinedWatchOffers === prev.declinedWatchOffers
+			s.declinedWatchOffers === prev.declinedWatchOffers &&
+			s.dockerContext === prev.dockerContext
 		) {
 			return;
 		}

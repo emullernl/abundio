@@ -66,6 +66,9 @@ interface SettingsState {
 	activityByteThreshold: number;
 	terminalScrollback: number;
 	shellPath: string | null;
+	/** This computer's **Docker context** for Container workspaces (a Host
+	 *  setting, ADR-0064); `null`: the current context. */
+	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;
 	editorWordWrap: boolean;
@@ -148,6 +151,7 @@ interface SettingsState {
 	keybindingOverrides: KeybindingOverrides;
 
 	setShellPath: (path: string | null) => void;
+	setDockerContext: (name: string | null) => void;
 	setTerminalFontFamily: (font: string) => void;
 	setUiFontFamily: (font: string) => void;
 	setFontSize: (size: number) => void;
@@ -268,6 +272,7 @@ export const PERSISTED_KEYS = [
 	"activityByteThreshold",
 	"terminalScrollback",
 	"shellPath",
+	"dockerContext",
 	"agents",
 	"lastOpenedDevEnvId",
 	"editorWordWrap",
@@ -329,6 +334,9 @@ const PERSISTED_DEFAULTS: {
 	activityByteThreshold: number;
 	terminalScrollback: number;
 	shellPath: string | null;
+	/** This computer's **Docker context** for Container workspaces (a Host
+	 *  setting, ADR-0064); `null`: the current context. */
+	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;
 	editorWordWrap: boolean;
@@ -379,6 +387,7 @@ const PERSISTED_DEFAULTS: {
 		activityByteThreshold: 1024,
 		terminalScrollback: 50000,
 		shellPath: null as string | null,
+		dockerContext: null as string | null,
 		agents: BUILTIN_AGENTS as CodingAgent[],
 		lastOpenedDevEnvId: null as string | null,
 		editorWordWrap: true,
@@ -486,6 +495,10 @@ const PERSISTED_DEFAULTS: {
 				typeof s.shellPath === "string" || s.shellPath === null
 					? s.shellPath
 					: defaults.shellPath,
+			dockerContext:
+				typeof s.dockerContext === "string" || s.dockerContext === null
+					? s.dockerContext
+					: defaults.dockerContext,
 			agents: Array.isArray(s.agents)
 				? mergeAgentsWithBuiltins(s.agents)
 				: defaults.agents,
@@ -740,6 +753,7 @@ export const useSettingsStore = create<SettingsState>()(
 			activityByteThreshold: PERSISTED_DEFAULTS.activityByteThreshold,
 			terminalScrollback: PERSISTED_DEFAULTS.terminalScrollback,
 			shellPath: PERSISTED_DEFAULTS.shellPath,
+			dockerContext: PERSISTED_DEFAULTS.dockerContext,
 			agents: PERSISTED_DEFAULTS.agents,
 			lastOpenedDevEnvId: PERSISTED_DEFAULTS.lastOpenedDevEnvId,
 			editorWordWrap: PERSISTED_DEFAULTS.editorWordWrap,
@@ -771,6 +785,7 @@ export const useSettingsStore = create<SettingsState>()(
 			keybindingOverrides: PERSISTED_DEFAULTS.keybindingOverrides,
 
 			setShellPath: (shellPath) => set({ shellPath }),
+			setDockerContext: (dockerContext) => set({ dockerContext }),
 			setTerminalFontFamily: (terminalFontFamily) => {
 				document.documentElement.style.setProperty(
 					"--font-mono",
