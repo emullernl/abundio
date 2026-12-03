@@ -64,6 +64,10 @@ pub struct StatusStore {
     /// PTYs whose Waiting a prompt on the screen set, and only the screen
     /// may lift.
     screen_waits: dashmap::DashSet<String>,
+    /// Held while the screen checks a pane's state and applies its change,
+    /// and while a hook is applied (`hook_apply::apply`), so a hook that
+    /// lands between the two (a `Stop`) is never overwritten by the screen.
+    screen_gate: std::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -464,6 +468,11 @@ impl StatusStore {
 
     /// A hook moved the pane: whatever Waiting the screen set is no longer
     /// the screen's to lift.
+    /// Serialises the screen's check-then-apply with hooks (`screen_gate`).
+    pub fn screen_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.screen_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn forget_screen_wait(&self, pty_id: &str) {
         self.screen_waits.remove(pty_id);
     }
@@ -512,6 +521,7 @@ impl StatusStore {
     /// which would take a pane off the output heuristic), and never while a
     /// Cancel check runs (a hook would end it; the check settles the pane).
     pub fn screen_prompt(&self, pty_id: &str, shown: bool, now: i64, config: &StatusConfig) -> Option<StatusUpdate> {
+        let _gate = self.screen_gate();
         let (mode, hook_driven, checking) = {
             let s = self.by_pty.get(pty_id)?;
             (s.mode, s.hook_driven, s.cancel_check_since.is_some())

@@ -67,7 +67,9 @@ pub fn apply(
     status.set_open_code_cancelled(pty_id, route.open_code_cancelled);
 
     let adopted = route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd));
-    if !route.steps.is_empty() {
+    // Held to the end, so the screen cannot apply between these steps.
+    let _gate = (!route.steps.is_empty()).then(|| status.screen_gate());
+    if _gate.is_some() {
         status.forget_screen_wait(pty_id);
     }
     if adopted {

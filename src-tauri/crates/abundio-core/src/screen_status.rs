@@ -243,6 +243,28 @@ esc to cancel                                                                   
         assert!(prompt_shown("agy", &screen(&moved)));
     }
 
+    /// The approval at 45 columns (a narrow split or Fleet tile), seen on
+    /// 1.5.23: the choices wrap and the footer drops its right part.
+    const NARROW: &str = "\
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this
+conversation for commands that start with
+'touch'
+  3. Yes, and always allow for commands that
+start with 'touch' (Persist to
+settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expa
+esc to cancel
+";
+
+    #[test]
+    fn a_narrow_pane_still_shows_the_prompt() {
+        assert!(prompt_shown("agy", &screen(NARROW)));
+    }
+
     #[test]
     fn a_picker_under_an_old_question_is_no_prompt() {
         // The user's echoed prompt ends in `?`, then a picker opens mid-Turn.
