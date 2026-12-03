@@ -166,15 +166,11 @@ pub fn container_name(workspace_id: &str) -> String {
     format!("abundio-{}", short_id(workspace_id))
 }
 
-/// The names a Workspace's container may take, in order: its name as a
-/// hostname (`project1`), then `project1-2`, `project1-3`, … for a name
-/// another container already has.
+/// The names a Workspace's container may take, in order: `abundio-` and its
+/// name as a hostname (`abundio-project1`), then `abundio-project1-2`, … for
+/// a name another container already has.
 pub fn container_names_for(workspace_name: &str) -> impl Iterator<Item = String> {
-    let mut base = hostname_for(workspace_name);
-    // Docker wants at least two characters.
-    if base.len() < 2 {
-        base = format!("{base}-workspace");
-    }
+    let base = format!("abundio-{}", hostname_for(workspace_name));
     std::iter::once(base.clone()).chain((2..100).map(move |n| format!("{base}-{n}")))
 }
 pub fn network_name(workspace_id: &str) -> String {
@@ -1781,25 +1777,24 @@ mod tests {
     #[test]
     fn container_names_follow_the_workspace_name() {
         let names: Vec<String> = container_names_for("My Project").take(3).collect();
-        assert_eq!(names, ["my-project", "my-project-2", "my-project-3"]);
-        assert_eq!(container_names_for("x").next().unwrap(), "x-workspace");
-        assert_eq!(container_names_for("!!!").next().unwrap(), "workspace");
+        assert_eq!(names, ["abundio-my-project", "abundio-my-project-2", "abundio-my-project-3"]);
+        assert_eq!(container_names_for("!!!").next().unwrap(), "abundio-workspace");
     }
 
     #[test]
     fn a_new_container_takes_the_next_free_name() {
         let d = Arc::new(FakeDocker::default());
         d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
-        // The Workspace is "w": `w-workspace` and `w-workspace-2` are other
+        // The Workspace is "w": `abundio-w` and `abundio-w-2` are other
         // containers' names (the fake answers ok by default); `-3` is free.
-        d.answer(&["container", "inspect", "--format", "{{.Id}}", "w-workspace-3"], false, "");
+        d.answer(&["container", "inspect", "--format", "{{.Id}}", "abundio-w-3"], false, "");
         d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
         d.answer(&["run", "--rm", "--privileged"], false, "stop here");
         let (c, ws) = manager(d.clone());
         c.set_enabled(&ws, true).unwrap();
         let _ = c.prepare_now(&ws, 0);
-        assert!(d.called(&["create", "--init", "--name", "w-workspace-3"]), "{:?}", d.calls());
-        assert_eq!(c.row(&ws).container.as_deref(), Some("w-workspace-3"));
+        assert!(d.called(&["create", "--init", "--name", "abundio-w-3"]), "{:?}", d.calls());
+        assert_eq!(c.row(&ws).container.as_deref(), Some("abundio-w-3"));
     }
 
     #[test]
@@ -2052,7 +2047,7 @@ mod tests {
         let made = c.row(&ws).container.clone().expect("named");
         c.remove(&ws);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!made.starts_with("abundio-"), "named after the Workspace: {made}");
+        assert_eq!(made, "abundio-e2e", "named after the Workspace");
         assert!(!docker.run(&s(&["container", "inspect", &made]), &[], None).ok, "removed");
         if let Err(p) = outcome {
             std::panic::resume_unwind(p);
