@@ -9,7 +9,7 @@ export const SESSION_ID_PLACEHOLDER = "{session}";
 // Task-capable forms (see **Task-capable** in GLOSSARY.md). Each keeps the
 // Agent interactive; the one-shot flags (`-p`, `exec`, `run`, `--single`)
 // would print an answer and exit. Kimi Code has no such form, so it carries
-// no `taskArgs`. Note Qwen: a bare positional prompt there is
+// no `taskArgs`. Note Qwen and Antigravity: a bare positional prompt there is
 // one-shot, so it needs `-i` even though Claude/Codex/Grok/Vibe take it bare
 // (Vibe's one-shot form is `-p`).
 
@@ -91,6 +91,17 @@ export const BUILTIN_AGENTS: CodingAgent[] = [
 		command: "vibe",
 		taskArgs: ["{prompt}"],
 		resumeArgs: ["--resume", "{session}"],
+		builtin: true,
+		enabled: true,
+	},
+	{
+		// Google's Antigravity CLI. Its id is its command, as Rust's built-in
+		// lists assume. `-i` keeps it interactive (`-p` is one-shot).
+		id: "agy",
+		name: "Antigravity",
+		command: "agy",
+		taskArgs: ["-i", "{prompt}"],
+		resumeArgs: ["--conversation", "{session}"],
 		builtin: true,
 		enabled: true,
 	},

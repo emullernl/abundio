@@ -24,6 +24,7 @@ describe("BUILTIN_AGENTS", () => {
 		expect(commands).toContain("kimi");
 		expect(commands).toContain("grok");
 		expect(commands).toContain("vibe");
+		expect(commands).toContain("agy");
 	});
 
 	it("no longer ships Aider (a retired built-in)", () => {
@@ -267,6 +268,7 @@ describe("Task-capable agents", () => {
 				"opencode",
 				"qwen",
 				"vibe",
+				"agy",
 			].sort(),
 		);
 	});
