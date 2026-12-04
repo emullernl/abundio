@@ -132,12 +132,18 @@ pub async fn profile_delete(
         });
     // Their containers go with the Workspaces (ADR-0071). Read first: the
     // delete is refused when this is the last Profile.
+    // Their records go with the rows, so they are read before too.
     let gone: Vec<String> = workspaces.list(&id).unwrap_or_default().into_iter().map(|w| w.workspace.id).collect();
+    let containers = app.try_state::<crate::container::Containers>().map(|c| (*c).clone());
+    let rows = containers.as_ref().map(|c| c.rows_of(&gone)).unwrap_or_default();
     store.delete(&id)?;
-    if let Some(containers) = app.try_state::<crate::container::Containers>() {
-        for ws in &gone {
-            containers.remove(ws);
-        }
+    if let Some(containers) = containers {
+        // Docker can be slow: not on this command's thread.
+        std::thread::spawn(move || {
+            for row in rows {
+                containers.remove_row(row);
+            }
+        });
     }
     if let Some(folder) = orchestrator {
         crate::orchestrator::forget_folder_at(

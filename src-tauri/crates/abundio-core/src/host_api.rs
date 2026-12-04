@@ -306,7 +306,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                     crate::workspace_folders::enforce(&folder_check(host, folder, &profile_id, Some(&a.id))?)?;
                 }
             }
+            let before = a.updates.root_folder.as_ref().and_then(|_| host.containers.folder_of(&a.id));
             host.workspaces.update(&a.id, a.updates)?;
+            // A container mounts the folder it was made for (ADR-0071).
+            if before.is_some_and(|b| host.containers.folder_of(&a.id).is_some_and(|now| now != b)) {
+                host.containers.folder_changed(&a.id);
+            }
             if let Some(profile_id) = host.workspaces.profile_of(&a.id)? {
                 workspaces_changed(host, client, &profile_id);
             }
@@ -315,9 +320,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_delete" => {
             let id = a!(c, raw, { id: String }).id;
             let profile_id = host.workspaces.profile_of(&id)?;
-            // Its container, home volume, network and fence go with it.
-            host.containers.remove(&id);
+            // Its container, home volume, network and fence go with it, once
+            // the delete is done; its record goes with the row, so read first.
+            let rows = host.containers.rows_of([&id]);
             host.workspaces.delete(&id)?;
+            for row in rows {
+                host.containers.remove_row(row);
+            }
             if let Some(profile_id) = profile_id {
                 workspaces_changed(host, client, &profile_id);
             }
@@ -784,10 +793,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                 let rows = host.workspaces.all_folders().unwrap_or_default();
                 !crate::workspace_folders::holds_work(&rows, std::path::Path::new(f))
             });
-            for ws in &workspaces {
-                host.containers.remove(ws);
-            }
+            // Their containers go too, only once the delete is allowed (it is
+            // refused for the last Profile). Their records go with the rows.
+            let containers = host.containers.rows_of(&workspaces);
             host.profiles.delete(&id)?;
+            for row in containers {
+                host.containers.remove_row(row);
+            }
             for pty in host.ptys.ptys_of_workspaces(&workspaces) {
                 let _ = host.ptys.kill(&pty);
             }
@@ -987,7 +999,17 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
 /// The commands that may block on the disk for long (a `stat` on a hung
 /// mount): the desktop runs them off its async runtime.
 pub fn may_block(command: &str) -> bool {
-    matches!(command, "pty_spawn" | "workspace_missing_folders" | "workspace_create" | "workspace_update" | "workspace_folder_check")
+    matches!(
+        command,
+        "pty_spawn"
+            | "workspace_missing_folders"
+            | "workspace_create"
+            | "workspace_update"
+            | "workspace_folder_check"
+            // These remove a deleted Workspace's container through Docker.
+            | "workspace_delete"
+            | "server_profile_delete"
+    )
         || command.starts_with("fs_")
         || command.starts_with("git_")
         || command.starts_with("gh_")
@@ -1162,6 +1184,44 @@ mod tests {
         // This Host's switch governs its panes whoever calls.
         w.workspaces.set_setting(crate::control_protocol::SETTING_KEY, "0").unwrap();
         assert_eq!(run("w1", &["workspace", "list"]).0, 403);
+    }
+
+    /// ADR-0072: a Container workspace's caller is told only of its own
+    /// Workspace and the ones its Agents made.
+    #[test]
+    fn a_container_caller_lists_only_the_workspaces_it_reaches() {
+        let w = world();
+        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let mut ids = Vec::new();
+        for (name, dir) in ["Boxed", "Other", "Made"].iter().zip(&dirs) {
+            let folder = dir.path().to_string_lossy().to_string();
+            let made = call(&w, "w1", "workspace_create", serde_json::json!({ "name": name, "rootFolder": folder, "profileId": PID }))
+                .unwrap();
+            ids.push(made["id"].as_str().unwrap().to_string());
+        }
+        let row = |id: &str, made_by: Option<&str>| crate::container_store::ContainerRow {
+            workspace_id: id.to_string(),
+            enabled: true,
+            made_by: made_by.map(str::to_string),
+            ..Default::default()
+        };
+        w.workspaces.put_container_row(&row(&ids[0], None)).unwrap();
+        w.workspaces.put_container_row(&row(&ids[2], Some(&ids[0]))).unwrap();
+        let list = |named: &str| {
+            let v = call(
+                &w,
+                "w1",
+                "control_call",
+                serde_json::json!({ "argv": ["--workspace", named, "workspace", "list"], "label": "Agent One@laptop", "owner": "pane-1" }),
+            )
+            .unwrap();
+            assert_eq!(v["status"].as_u64(), Some(200), "{v}");
+            let body: Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+            body["workspaces"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(list("Boxed"), ["Boxed", "Made"]);
+        // An ordinary Workspace's caller still sees the whole Profile.
+        assert_eq!(list("Other").len(), 3);
     }
 
     /// ADR-0065: when the owner on the Client's computer closes, or the

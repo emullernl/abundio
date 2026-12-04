@@ -1339,6 +1339,8 @@ pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
         .filter_map(|id| agent_descriptor(id))
         .map(|d| d.config_rel)
         .collect();
+    // Two Agents may share one file, and need not be listed side by side.
+    files.sort();
     files.dedup();
     files
 }

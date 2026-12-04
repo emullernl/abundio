@@ -426,7 +426,11 @@ struct WsState {
     log: VecDeque<String>,
     target: Option<ExecTarget>,
     newer_image: bool,
-    busy: bool,
+    /// The generation a prepare in flight began under.
+    busy: Option<u64>,
+    /// A prepare asked while a cancelled one was still finishing: run it
+    /// when that one ends.
+    prepare_again: bool,
     agents_updating: bool,
     agents_message: Option<String>,
     forwards: Vec<Forward>,
@@ -435,6 +439,16 @@ struct WsState {
     /// Bumped by every stop, Reset and removal: a prepare that began under
     /// an older one is cancelled and publishes nothing.
     generation: u64,
+}
+
+/// The label naming the Workspace folder a container mounts.
+const FOLDER_LABEL: &str = "dev.abundio.folder";
+const FOLDER_LABEL_FORMAT: &str = "{{index .Config.Labels \"dev.abundio.folder\"}}";
+
+/// Whether a container labelled with `label` mounts another folder than
+/// `root`. A container with no label (made before it) is kept.
+pub fn folder_moved(label: &str, root: &str) -> bool {
+    !label.is_empty() && label != "<no value>" && label != root
 }
 
 /// What runs beside a ready container, taken out of its state so it is
@@ -700,6 +714,9 @@ impl Containers {
         }
         let _ = facts;
         let mut row = self.row(workspace_id);
+        if row.enabled == enabled {
+            return Ok(self.info(workspace_id));
+        }
         row.enabled = enabled;
         self.db().put_container_row(&row)?;
         if !enabled {
@@ -709,6 +726,29 @@ impl Containers {
         }
         self.changed(workspace_id);
         Ok(self.info(workspace_id))
+    }
+
+    /// A Workspace's folder, as recorded.
+    pub fn folder_of(&self, workspace_id: &str) -> Option<String> {
+        self.facts(workspace_id).ok().map(|f| f.root)
+    }
+
+    /// The Workspace's folder changed. Its container mounts the old one, so
+    /// a running one is stopped and prepared again, which makes it anew for
+    /// the new folder (one that is not running is made anew when it next
+    /// starts).
+    pub fn folder_changed(&self, workspace_id: &str) {
+        if !self.db().container_enabled(workspace_id).unwrap_or(false) {
+            return;
+        }
+        let live = {
+            let states = self.inner.states.lock().unwrap();
+            states.get(workspace_id).is_some_and(|s| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
+        };
+        if live {
+            self.stop(workspace_id);
+            let _ = self.prepare(workspace_id);
+        }
     }
 
     fn is_orchestrator(&self, workspace_id: &str) -> bool {
@@ -780,17 +820,33 @@ impl Containers {
         if !self.db().container_enabled(workspace_id)? {
             return Ok(self.info(workspace_id));
         }
-        {
+        let generation = {
             let mut states = self.inner.states.lock().unwrap();
             let st = states.entry(workspace_id.to_string()).or_default();
-            if st.busy || st.phase == Some(Phase::Ready) {
-                drop(states);
-                return Ok(self.info(workspace_id));
+            match st.busy {
+                // A stop, Reset or removal cancelled the one in flight: it
+                // starts this one when it ends.
+                Some(g) if g != st.generation => {
+                    st.prepare_again = true;
+                    drop(states);
+                    self.set_phase(workspace_id, Phase::Preparing, None);
+                    return Ok(self.info(workspace_id));
+                }
+                Some(_) => {
+                    drop(states);
+                    return Ok(self.info(workspace_id));
+                }
+                None if st.phase == Some(Phase::Ready) => {
+                    drop(states);
+                    return Ok(self.info(workspace_id));
+                }
+                None => {}
             }
-            st.busy = true;
+            st.busy = Some(st.generation);
+            st.prepare_again = false;
             st.log.clear();
-        }
-        let generation = self.generation(workspace_id);
+            st.generation
+        };
         self.set_phase(workspace_id, Phase::Preparing, None);
         let me = self.clone();
         let ws = workspace_id.to_string();
@@ -798,27 +854,49 @@ impl Containers {
             .name(format!("container-{}", short_id(&ws)))
             .spawn(move || {
                 let result = me.prepare_now(&ws, generation);
-                if let Some(st) = me.inner.states.lock().unwrap().get_mut(&ws) {
-                    st.busy = false;
-                }
-                match result {
-                    Ok(()) | Err(Fail::Cancelled) => {}
-                    Err(Fail::Docker(m)) => {
-                        me.log(&ws, &m);
-                        me.set_phase(&ws, Phase::DockerUnavailable, Some(m));
-                    }
-                    Err(Fail::DockerMissing) => {
-                        me.log(&ws, DOCKER_MISSING);
-                        me.set_phase(&ws, Phase::DockerMissing, Some(DOCKER_MISSING.into()));
-                    }
-                    Err(Fail::Build(m)) => {
-                        me.log(&ws, &format!("abundio: {m}"));
-                        me.set_phase(&ws, Phase::Failed, Some(m));
-                    }
-                }
+                me.prepare_ended(&ws, generation, result);
             })
-            .map_err(AbundioError::Io)?;
+            .map_err(|e| {
+                if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id) {
+                    st.busy = None;
+                }
+                AbundioError::Io(e)
+            })?;
         Ok(self.info(workspace_id))
+    }
+
+    /// A prepare that began under `generation` ended with `result`.
+    fn prepare_ended(&self, ws: &str, generation: u64, result: Result<(), Fail>) {
+        let (cancelled, again) = match self.inner.states.lock().unwrap().get_mut(ws) {
+            Some(st) => {
+                st.busy = None;
+                (st.generation != generation, std::mem::take(&mut st.prepare_again))
+            }
+            None => (true, false),
+        };
+        if cancelled {
+            // Whatever it ended with, a stop came since: say nothing,
+            // and start the prepare asked meanwhile.
+            if again {
+                let _ = self.prepare(ws);
+            }
+            return;
+        }
+        match result {
+            Ok(()) | Err(Fail::Cancelled) => {}
+            Err(Fail::Docker(m)) => {
+                self.log(ws, &m);
+                self.set_phase(ws, Phase::DockerUnavailable, Some(m));
+            }
+            Err(Fail::DockerMissing) => {
+                self.log(ws, DOCKER_MISSING);
+                self.set_phase(ws, Phase::DockerMissing, Some(DOCKER_MISSING.into()));
+            }
+            Err(Fail::Build(m)) => {
+                self.log(ws, &format!("abundio: {m}"));
+                self.set_phase(ws, Phase::Failed, Some(m));
+            }
+        }
     }
 
     fn generation(&self, ws: &str) -> u64 {
@@ -864,6 +942,27 @@ impl Containers {
         let made = row.container.clone().filter(|name| {
             docker.run(&s(&["container", "inspect", "--format", "{{json .}}", name]), &[], None).ok
         });
+        // One made for the folder the Workspace had before mounts that one:
+        // make it again (its home folder stays).
+        let made = match made {
+            Some(name) => {
+                let folder = docker
+                    .run(&s(&["container", "inspect", "--format", FOLDER_LABEL_FORMAT, &name]), &[], None)
+                    .stdout
+                    .trim()
+                    .to_string();
+                if folder_moved(&folder, &facts.root) {
+                    self.log(ws, &format!("The Workspace folder changed: making {name} again for {}…", facts.root));
+                    let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+                    row.container = None;
+                    self.db().put_container_row(&row).map_err(|e| Fail::Build(e.to_string()))?;
+                    None
+                } else {
+                    Some(name)
+                }
+            }
+            None => None,
+        };
         let post_create = if made.is_some() { None } else { self.create(&*docker, ws, &facts, &arch, native, &mut row)? };
         let name = row.container.clone().unwrap_or_else(|| container_name(ws));
         if self.cancelled(ws, generation) {
@@ -1130,6 +1229,7 @@ impl Containers {
             format!("dev.abundio.workspace={ws}"),
             format!("dev.abundio.install={}", install_id()),
             format!("dev.abundio.root={}", path_map.container_root()),
+            format!("{FOLDER_LABEL}={}", facts.root),
             format!("dev.abundio.profile={}", facts.profile_id),
             format!("dev.abundio.version={version}"),
             format!("dev.abundio.base={base}"),
@@ -1614,7 +1714,8 @@ impl Containers {
 
     /// Remove the container, its home volume, network and fence. The
     /// Workspace folder is never touched.
-    fn remove_docker_things(&self, docker: &dyn Docker, workspace_id: &str) {
+    fn remove_docker_things(&self, docker: &dyn Docker, row: &ContainerRow) {
+        let workspace_id = row.workspace_id.as_str();
         self.inner.forwards.stop(workspace_id);
         let runners = {
             let mut states = self.inner.states.lock().unwrap();
@@ -1635,10 +1736,10 @@ impl Containers {
             &[],
             None,
         );
-        let row = self.row(workspace_id);
         let mut names: Vec<String> = labelled.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
         names.extend(row.container.clone());
         names.push(container_name(workspace_id));
+        names.sort();
         names.dedup();
         for name in &names {
             let _ = docker.run(&s(&["rm", "-f", name]), &[], None);
@@ -1669,8 +1770,8 @@ impl Containers {
         let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
         self.set_phase(workspace_id, Phase::Preparing, None);
         self.log(workspace_id, "Removing the container and its home folder…");
-        self.remove_docker_things(&*docker, workspace_id);
         let mut row = self.row(workspace_id);
+        self.remove_docker_things(&*docker, &row);
         row.container = None;
         row.image = None;
         row.source = None;
@@ -1687,7 +1788,20 @@ impl Containers {
 
     /// The Workspace is being deleted: remove all it had in Docker.
     pub fn remove(&self, workspace_id: &str) {
-        let had = self.row(workspace_id).container.is_some();
+        self.remove_row(self.row(workspace_id));
+    }
+
+    /// The records of these Workspaces, read before a delete that may be
+    /// refused, for `remove_row` once it is done.
+    pub fn rows_of<'a>(&self, workspace_ids: impl IntoIterator<Item = &'a String>) -> Vec<ContainerRow> {
+        workspace_ids.into_iter().filter_map(|id| self.db().container_row(id).ok().flatten()).collect()
+    }
+
+    /// Remove all a Workspace had in Docker, from its record read before
+    /// the Workspace was deleted (the record goes with it).
+    pub fn remove_row(&self, row: ContainerRow) {
+        let workspace_id = row.workspace_id.as_str();
+        let had = row.container.is_some();
         hook_tokens().retain(|_, w| w != workspace_id);
         let gone = {
             let mut states = self.inner.states.lock().unwrap();
@@ -1698,7 +1812,7 @@ impl Containers {
         remove_build_dir(workspace_id);
         if had {
             if let Ok(docker) = self.docker() {
-                self.remove_docker_things(&*docker, workspace_id);
+                self.remove_docker_things(&*docker, &row);
             }
         }
     }
@@ -1727,7 +1841,7 @@ impl Containers {
             for ws in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if me.workspace_exists(ws) == Some(false) {
                     log::info!("[container] removing the container of deleted Workspace {ws}");
-                    me.remove_docker_things(&*docker, ws);
+                    me.remove_docker_things(&*docker, &me.row(ws));
                 }
             }
         });
@@ -2317,6 +2431,103 @@ mod tests {
         c.stop(&ws);
         assert!(matches!(c.prepare_now(&ws, generation), Err(Fail::Cancelled)));
         assert!(c.exec_target(&ws).is_err());
+    }
+
+    /// Closed and opened again while its build was still running: the
+    /// cancelled build starts the new one when it ends.
+    #[test]
+    fn opening_again_during_a_cancelled_prepare_prepares_once_it_ends() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "");
+        let (c, ws) = manager(d);
+        c.set_enabled(&ws, true).unwrap();
+        // A prepare in flight, then a close.
+        c.inner.states.lock().unwrap().get_mut(&ws).unwrap().busy = Some(c.generation(&ws));
+        let old = c.generation(&ws);
+        c.stop(&ws);
+        assert_eq!(c.prepare(&ws).unwrap().phase, Phase::Preparing);
+        assert!(c.inner.states.lock().unwrap()[&ws].prepare_again);
+        // The old one ends, cancelled: a new one starts under the new generation.
+        c.prepare_ended(&ws, old, Err(Fail::Cancelled));
+        let busy = c.inner.states.lock().unwrap()[&ws].busy;
+        assert!(busy.is_none() || busy == Some(c.generation(&ws)), "{busy:?}");
+        assert_ne!(busy, Some(old));
+        // It ends (Docker does not answer here) with a real state, not Stopped.
+        for _ in 0..200 {
+            if c.info(&ws).phase != Phase::Preparing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(c.info(&ws).phase, Phase::DockerUnavailable);
+        c.remove(&ws);
+    }
+
+    /// A build that fails after a close says nothing: the container is
+    /// Stopped, not Failed.
+    #[test]
+    fn a_failure_after_a_stop_leaves_it_stopped() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        let old = c.generation(&ws);
+        c.inner.states.lock().unwrap().get_mut(&ws).unwrap().busy = Some(old);
+        c.stop(&ws);
+        c.prepare_ended(&ws, old, Err(Fail::Build("cannot build".into())));
+        assert_eq!(c.info(&ws).phase, Phase::Stopped);
+        assert!(c.inner.states.lock().unwrap()[&ws].busy.is_none());
+    }
+
+    #[test]
+    fn switching_on_what_is_on_leaves_a_running_container_alone() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        ready(&c, &ws);
+        c.set_enabled(&ws, true).unwrap();
+        assert_eq!(c.info(&ws).phase, Phase::Ready);
+        assert!(c.exec_target(&ws).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_container_made_for_another_folder_is_made_again() {
+        assert!(folder_moved("/old", "/new"));
+        assert!(!folder_moved("/new", "/new"));
+        // Made before the label: kept.
+        assert!(!folder_moved("", "/new"));
+        assert!(!folder_moved("<no value>", "/new"));
+
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", FOLDER_LABEL_FORMAT], true, "/somewhere/else\n");
+        d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
+        d.answer(&["run", "--rm", "--privileged"], false, "stop here");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
+        let _ = c.prepare_now(&ws, 0);
+        assert!(d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
+        assert!(d.called(&["create", "--init"]), "{:?}", d.calls());
+        let root = c.folder_of(&ws).unwrap();
+        assert!(d.calls().iter().any(|a| a.contains(&format!("{FOLDER_LABEL}={root}"))), "{:?}", d.calls());
+        // Its home folder stays.
+        assert!(!d.called(&["volume", "rm"]));
+        c.remove(&ws);
+    }
+
+    #[test]
+    fn a_deleted_workspaces_container_is_removed_from_its_record_read_before() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
+        let rows = c.rows_of([&ws]);
+        c.db().delete(&ws).unwrap();
+        // The record went with the Workspace.
+        assert!(c.db().container_row(&ws).unwrap().is_none());
+        for row in rows {
+            c.remove_row(row);
+        }
+        assert!(d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&ws)]));
     }
 
     #[test]
