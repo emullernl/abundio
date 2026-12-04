@@ -100,6 +100,9 @@ _Avoid_: Rebuild, wipe
 
 **Shared sign-in**: An Agent's login on a **Host**, kept the same as the login inside that Host's containers: whichever side is newer is copied to the other. Only the login itself is copied.
 
+**Shared MCP servers**: The MCP servers an Agent has on a **Host** (its own, and those it keeps for the **Workspace**'s folder), copied into that Workspace's container each time it starts, when the Workspace's switch for it is on. Only from the Host into the container; a server added inside stays there. Their logins (OAuth tokens) are kept the same both ways, like **Shared sign-in**. A server that cannot run in the container is left out, with the reason shown.
+_Avoid_: MCP sync, MCP sharing
+
 **Network fence**: The rule that a **Container workspace**'s container reaches the internet and Abundio, but no other program on its **Host**. A container whose fence cannot be set does not start.
 
 **Port forward**: A port a program inside a container listens on, made reachable on `localhost` of the user's own computer, under the same number when it is free.
