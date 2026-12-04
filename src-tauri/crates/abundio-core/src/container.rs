@@ -1027,7 +1027,12 @@ impl Containers {
         for (agent, why) in &plan.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
         }
-        let layer = img::layer_tag(&hostname_for(&facts.name), &plan.dockerfile);
+        // On the Default image every Workspace with the same Agents shares one;
+        // on a project's own image it is named after its Workspace.
+        let layer = match source {
+            Source::Default => img::shared_layer_tag(&plan.dockerfile),
+            Source::Project => img::layer_tag(&hostname_for(&facts.name), &plan.dockerfile),
+        };
         used.push(UsedDockerfile {
             title: "Agent layer".into(),
             origin: None,
@@ -1456,8 +1461,8 @@ impl Containers {
             let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         }
         let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
-        // Another Workspace of the same name may use the same layer: a plain
-        // `image rm` leaves an image while any container uses it.
+        // The Agent layer may be another Workspace's too (`abundio-agents`):
+        // a plain `image rm` leaves an image while any container uses it.
         let legacy = crate::container_image::legacy_layer_tag(&short_id(workspace_id));
         for tag in row.image.iter().filter(|t| **t != legacy).chain([&legacy]) {
             let _ = docker.run(&s(&["image", "rm", tag]), &[], None);
@@ -1906,7 +1911,7 @@ mod tests {
         assert_eq!(titles, ["Abundio's Default image", "Agent layer"]);
         assert_eq!(used[0].text, crate::container_image::DEFAULT_DOCKERFILE);
         let layer = &used[1];
-        assert_eq!(layer.image, crate::container_image::layer_tag("w", &layer.text));
+        assert_eq!(layer.image, crate::container_image::shared_layer_tag(&layer.text));
         assert!(layer.text.starts_with(&format!("FROM {}\n", used[0].image)), "{}", layer.text);
         assert_eq!(c.row(&ws).image.as_deref(), Some(layer.image.as_str()));
         assert!(d.called(&["build", "-t", &layer.image]));

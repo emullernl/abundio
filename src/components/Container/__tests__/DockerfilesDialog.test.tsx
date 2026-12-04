@@ -60,7 +60,7 @@ describe("DockerfilesLink (ABIO-16)", () => {
 			{
 				title: "Agent layer",
 				origin: null,
-				image: "abundio-workspace-project1:0123456789ab",
+				image: "abundio-agents:0123456789ab",
 				text: "FROM abundio-default:4.3.0\n",
 			},
 		]);
@@ -74,7 +74,7 @@ describe("DockerfilesLink (ABIO-16)", () => {
 		expect(sections[1].querySelector("pre")?.textContent).toBe(
 			"FROM abundio-default:4.3.0\n",
 		);
-		expect(sections[1].textContent).toContain("abundio-workspace-project1:0123456789ab");
+		expect(sections[1].textContent).toContain("abundio-agents:0123456789ab");
 	});
 
 	it("says when an image is pulled with no Dockerfile", async () => {

@@ -103,11 +103,16 @@ pub fn helper_image_tag(app_version: &str) -> String {
     format!("abundio-helper:{app_version}")
 }
 
-/// The Agent layer's tag: `abundio-workspace-<Workspace name, as a
-/// hostname>:<first 12 hex of its Dockerfile's SHA-256>`. The name makes it
-/// easy to find in `docker image ls`; the tag changes with what is in it.
-/// Workspaces whose layers are the same get the same image underneath (one
-/// ID, its disk shared), under a name each.
+/// The Agent layer's tag on the Default image: `abundio-agents:<first 12 hex
+/// of its Dockerfile's SHA-256>`. Every Workspace on the Default image with
+/// the same Agents shares it, so `docker image ls` lists it once.
+pub fn shared_layer_tag(dockerfile: &str) -> String {
+    format!("abundio-agents:{}", short_hash(dockerfile))
+}
+
+/// The Agent layer's tag on a project's own dev container:
+/// `abundio-workspace-<Workspace name, as a hostname>:<first 12 hex of its
+/// Dockerfile's SHA-256>`, so `docker image ls` shows whose it is.
 pub fn layer_tag(workspace_slug: &str, dockerfile: &str) -> String {
     format!("abundio-workspace-{workspace_slug}:{}", short_hash(dockerfile))
 }
@@ -505,6 +510,9 @@ mod tests {
         assert!(a.starts_with(prefix) && a.len() == prefix.len() + 12, "{a}");
         assert_eq!(a, layer_tag("project1", "FROM x\n"));
         assert_ne!(a, layer_tag("project1", "FROM y\n"));
+        let s = shared_layer_tag("FROM x\n");
+        assert!(s.starts_with("abundio-agents:") && s.len() == "abundio-agents:".len() + 12, "{s}");
+        assert_eq!(s.rsplit(':').next(), a.rsplit(':').next());
     }
 
     #[test]
