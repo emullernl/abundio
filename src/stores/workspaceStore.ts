@@ -899,12 +899,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		if (joined) setJoinedWorkspace(workspaceWithTabs.id, joined.hostId);
 		// A Container workspace is one before its first pane spawns, which
 		// opening it below starts: that pane waits for the container.
+		// If it cannot be turned on, the Workspace is not made: opening it would
+		// start its panes (and its Agent) on the Host instead.
 		if (opts?.container) {
 			try {
 				const info = await containersApi.setEnabled(workspaceWithTabs.id, true);
 				useContainerStore.getState().apply(info);
 			} catch (e) {
-				console.warn("[container] cannot turn on for the new workspace", e);
+				await discardNewWorkspace(workspaceWithTabs.id);
+				throw new Error(
+					`The workspace was not created: its container could not be turned on (${String(e)}).`,
+				);
 			}
 		}
 		usePtyActivityStore.getState().markWorkspaceOpened(workspaceWithTabs.id);
@@ -1043,8 +1048,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// A Joined profile's is marked and routed to its Host first.
 		const created = hostId ? { ...made, joined: { hostId } } : made;
 		if (hostId) setJoinedWorkspace(created.id, hostId);
-		// Before its first pane spawns, which opening it starts.
-		await inheritContainer(created.id, opts);
+		// Before its first pane spawns, which opening it starts. A worktree that
+		// should be a container and cannot become one is not kept.
+		try {
+			await inheritContainer(created.id, opts);
+		} catch (e) {
+			await discardNewWorkspace(created.id);
+			throw e;
+		}
 		usePtyActivityStore.getState().markWorkspaceOpened(created.id);
 		const { firstTabId, firstPaneId, tabName } = seedFocalPane(created, {
 			setupCommands,
@@ -2090,9 +2101,23 @@ async function inheritContainer(
 		if (!became) return;
 		useContainerStore.getState().apply(await containersApi.get(workspaceId));
 	} catch (e) {
-		if (opts.madeBy) throw e;
-		console.warn("[container] cannot inherit for the worktree", e);
+		// Never fall back to the Host: a worktree of a Container workspace
+		// would otherwise run its Agents unsandboxed.
+		throw new Error(
+			`The worktree's workspace could not be made a container (${String(e)}).`,
+		);
 	}
+}
+
+/** Delete a Workspace this Window just made and has not shown yet (its
+ *  container could not be set up). */
+async function discardNewWorkspace(workspaceId: string): Promise<void> {
+	try {
+		await workspacesApi.delete(workspaceId);
+	} catch (e) {
+		console.warn("[container] cannot delete the unfinished workspace", e);
+	}
+	setJoinedWorkspace(workspaceId, null);
 }
 
 /** Tear down what this Window shows of Workspaces it no longer has: their

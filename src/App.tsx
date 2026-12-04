@@ -444,6 +444,8 @@ export function App() {
 		[launchPicker, createTab, splitPaneWithChoice],
 	);
 
+	// Why the last New workspace was refused (its container could not be set up).
+	const [createError, setCreateError] = useState<string | null>(null);
 	const handleCreateWorkspace = useCallback(
 		({
 			name,
@@ -461,7 +463,10 @@ export function App() {
 			const agent = choice.kind === "agent" ? choice.agent : undefined;
 			createWorkspace(name, folderPath, agent, location ?? undefined, {
 				container: !!container,
-			}).catch((err) => console.error("Failed to create workspace:", err));
+			}).catch((err) => {
+				console.error("Failed to create workspace:", err);
+				setCreateError(err instanceof Error ? err.message : String(err));
+			});
 		},
 		[createWorkspace],
 	);
@@ -1612,6 +1617,16 @@ export function App() {
 			<FileOpenDropOverlay />
 			{closeTerminalTabDialogProps && (
 				<ConfirmDialog {...closeTerminalTabDialogProps} />
+			)}
+			{createError && (
+				<ConfirmDialog
+					title="Workspace not created"
+					message={createError}
+					confirmLabel="OK"
+					hideCancel
+					onConfirm={() => setCreateError(null)}
+					onCancel={() => setCreateError(null)}
+				/>
 			)}
 			{closePanePendingId &&
 				(closePaneDirtyFileName ? (

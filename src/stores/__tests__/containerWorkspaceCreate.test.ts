@@ -4,7 +4,7 @@ const order: string[] = [];
 
 vi.mock("../../lib/ipc", () => ({
 	fileWindows: { close: vi.fn(() => Promise.resolve()) },
-	workspaces: { create: vi.fn() },
+	workspaces: { create: vi.fn(), delete: vi.fn(() => Promise.resolve()) },
 	worktrees: { list: vi.fn(() => Promise.resolve([])) },
 	containersApi: {
 		setEnabled: vi.fn((workspaceId: string, enabled: boolean) => {
@@ -57,6 +57,7 @@ const made = {
 beforeEach(() => {
 	order.length = 0;
 	vi.mocked(containersApi.setEnabled).mockClear();
+	vi.mocked(workspaces.delete).mockClear();
 	vi.mocked(workspaces.create).mockResolvedValue(made);
 	useContainerStore.setState({ byWorkspace: {} });
 	useWorkspaceStore.setState({ workspaces: [], activeWorkspaceId: null });
@@ -75,6 +76,22 @@ describe("createWorkspace as a Container workspace (ABIO-16)", () => {
 		expect(useContainerStore.getState().byWorkspace["new-ws"]?.enabled).toBe(
 			true,
 		);
+	});
+
+	it("is not made, and never opened on the Host, when its container cannot be turned on", async () => {
+		vi.mocked(containersApi.setEnabled).mockRejectedValueOnce(
+			new Error("unknown command"),
+		);
+		await expect(
+			useWorkspaceStore
+				.getState()
+				.createWorkspace("app", "/home/dev/app", undefined, undefined, {
+					container: true,
+				}),
+		).rejects.toThrow(/could not be turned on/);
+		expect(workspaces.delete).toHaveBeenCalledWith("new-ws");
+		expect(order).not.toContain("opened");
+		expect(useWorkspaceStore.getState().workspaces).toEqual([]);
 	});
 
 	it("leaves an ordinary Workspace alone", async () => {

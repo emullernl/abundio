@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const add = vi.fn();
 const remove = vi.fn((..._a: unknown[]) => Promise.resolve());
 const create = vi.fn();
+const del = vi.fn((..._a: unknown[]) => Promise.resolve());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../../lib/ipc", () => ({
 	containersApi: {
@@ -15,7 +16,10 @@ vi.mock("../../lib/ipc", () => ({
 		restore: vi.fn(() => Promise.resolve()),
 	},
 	listen: vi.fn(() => Promise.resolve(() => {})),
-	workspaces: { create: (...a: unknown[]) => create(...a) },
+	workspaces: {
+		create: (...a: unknown[]) => create(...a),
+		delete: (...a: unknown[]) => del(...a),
+	},
 	worktrees: {
 		add: (...a: unknown[]) => add(...a),
 		remove: (...a: unknown[]) => remove(...a),
@@ -149,6 +153,7 @@ describe("a worktree an Agent in a container makes (ABIO-16)", () => {
 	beforeEach(() => {
 		add.mockReset();
 		create.mockReset();
+		del.mockClear();
 		useWorkspaceStore.setState({
 			workspaces: [workspace("local", "/home/me/app")],
 			activeWorkspaceId: "local",
@@ -179,5 +184,30 @@ describe("a worktree an Agent in a container makes (ABIO-16)", () => {
 		expect(
 			useWorkspaceStore.getState().workspaces.some((w) => w.id === "new"),
 		).toBe(false);
+		// Its record is deleted too, so no orphan shows as "Folder not found".
+		expect(del).toHaveBeenCalledWith("new");
+	});
+
+	it("is refused for a user's worktree of a Container workspace too", async () => {
+		add.mockResolvedValue({ path: "/home/me/app.wt", branch: "b" });
+		create.mockImplementation((_name: string, rootFolder: string) =>
+			Promise.resolve(workspace("new", rootFolder)),
+		);
+		vi.mocked(containersApi.inherit).mockRejectedValueOnce(
+			new Error("no network"),
+		);
+		await expect(
+			useWorkspaceStore
+				.getState()
+				.createWorktreeWorkspace(
+					"/home/me/app",
+					"b",
+					"/home/me/app.wt",
+					"",
+					undefined,
+					{ background: true, inheritFrom: "local" },
+				),
+		).rejects.toThrow("could not be made a container");
+		expect(del).toHaveBeenCalledWith("new");
 	});
 });
