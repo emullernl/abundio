@@ -827,6 +827,8 @@ impl Containers {
         let st = states.get(workspace_id);
         match st.and_then(|s| s.target.clone()) {
             Some(t) => {
+                drop(states);
+                self.check_alive_soon(workspace_id);
                 Ok(Some(t))
             }
             None => {
@@ -870,6 +872,7 @@ impl Containers {
                 }
                 None if st.phase == Some(Phase::Ready) => {
                     drop(states);
+                    self.check_alive_soon(workspace_id);
                     return Ok(self.info(workspace_id));
                 }
                 None => {}
@@ -1084,10 +1087,14 @@ impl Containers {
             st.target = Some(target);
             st.newer_image = newer;
             st.home = Some(home.clone());
+            // Ready in the same step as the generation check: a stop that
+            // comes after sees Ready and undoes it; none can come between.
+            st.phase = Some(Phase::Ready);
+            st.message = None;
         }
-        self.start_port_watch(ws, &*docker, &name);
+        self.start_port_watch(ws, &*docker, &name, generation);
         self.log(ws, "Container ready.");
-        self.set_phase(ws, Phase::Ready, None);
+        self.changed(ws);
         // The Host's skills as they are now, so an update there reaches it.
         if row.copy_skills {
             if let Err(e) = self.copy_skills(ws) {
@@ -1636,7 +1643,7 @@ impl Containers {
 
     // ── Port forwards ──
 
-    fn start_port_watch(&self, ws: &str, docker: &dyn Docker, container: &str) {
+    fn start_port_watch(&self, ws: &str, docker: &dyn Docker, container: &str, generation: u64) {
         let has_bin = docker.run(&s(&["exec", container, "test", "-x", SERVER_BIN]), &[], None).ok;
         if !has_bin {
             return;
@@ -1654,9 +1661,64 @@ impl Containers {
                 me.set_forwards(&ws_id, ports.into_iter().map(|p| Forward { container_port: p, local_port: 0 }).collect());
             }
         });
-        if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
-            st.port_watch = Some(watch);
+        let mut states = self.inner.states.lock().unwrap();
+        match states.get_mut(ws) {
+            // Stopped meanwhile: the watch is dropped (outside the lock).
+            Some(st) if st.generation == generation => st.port_watch = Some(watch),
+            _ => {
+                drop(states);
+                drop(watch);
+            }
         }
+    }
+
+    /// A container that is Ready here but no longer runs (Docker restarted,
+    /// the container was stopped or removed outside Abundio): forget what
+    /// ran beside it and prepare it again. Checked when the Workspace opens
+    /// and when a pane starts, off the caller's thread.
+    fn check_alive_soon(&self, ws: &str) {
+        let me = self.clone();
+        let ws = ws.to_string();
+        let _ = std::thread::Builder::new().name("container-alive".into()).spawn(move || {
+            me.revive_if_gone(&ws);
+        });
+    }
+
+    /// See [`Containers::check_alive_soon`]. Whether it was found gone.
+    fn revive_if_gone(&self, ws: &str) -> bool {
+        let (name, generation) = {
+            let states = self.inner.states.lock().unwrap();
+            let Some(st) = states.get(ws) else { return false };
+            match (&st.target, st.phase) {
+                (Some(t), Some(Phase::Ready)) => (t.container.clone(), st.generation),
+                _ => return false,
+            }
+        };
+        let Ok(docker) = self.docker() else { return false };
+        let out = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", &name]), &[], None);
+        // Only a clear answer counts: stopped, or no such container. Docker
+        // not answering at all is shown by the pane that fails.
+        let gone = (out.ok && out.stdout.trim() == "false") || (!out.ok && out.stderr.contains("No such"));
+        if !gone {
+            return false;
+        }
+        let runners = {
+            let mut states = self.inner.states.lock().unwrap();
+            let Some(st) = states.get_mut(ws) else { return false };
+            if st.generation != generation || st.phase != Some(Phase::Ready) {
+                return false;
+            }
+            st.phase = Some(Phase::Stopped);
+            take_runners(st)
+        };
+        drop(runners);
+        self.inner.forwards.stop(ws);
+        self.log(ws, "The container had stopped outside Abundio; starting it again.");
+        self.changed(ws);
+        if let Err(e) = self.prepare(ws) {
+            self.log(ws, &format!("abundio: cannot start the container again: {e}"));
+        }
+        true
     }
 
     /// A stream to a container's port (a remote Host's Client asked, over
@@ -2279,6 +2341,26 @@ mod tests {
             hook_port: 4000,
             hook_token: "t".into(),
         });
+    }
+
+    #[test]
+    fn a_container_that_stopped_outside_abundio_is_prepared_again() {
+        let docker = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(docker.clone());
+        c.db().put_container_row(&ContainerRow { workspace_id: ws.clone(), enabled: true, ..Default::default() }).unwrap();
+        ready(&c, &ws);
+        docker.answer(&["container", "inspect", "--format", "{{.State.Running}}"], true, "true\n");
+        assert!(!c.revive_if_gone(&ws), "a running one is left alone");
+        assert_eq!(c.info(&ws).phase, Phase::Ready);
+
+        let docker = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(docker.clone());
+        c.db().put_container_row(&ContainerRow { workspace_id: ws.clone(), enabled: true, ..Default::default() }).unwrap();
+        ready(&c, &ws);
+        docker.answer(&["container", "inspect", "--format", "{{.State.Running}}"], true, "false\n");
+        assert!(c.revive_if_gone(&ws));
+        assert!(c.inner.states.lock().unwrap()[&ws].target.is_none(), "panes no longer start in it");
+        assert_ne!(c.info(&ws).phase, Phase::Ready);
     }
 
     fn turn_on_agents(c: &Containers, agents: &[&str]) {
