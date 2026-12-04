@@ -505,6 +505,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
                     HookServer::listen_extra(bridge_host.clone(), bridge_token.clone(), ip)
                 }),
                 docker: None,
+                agents_asked_file: None,
             },
         )
     };

@@ -154,6 +154,81 @@ pub struct LayerSpec {
     /// Built-in Agent ids to install.
     pub agents: Vec<String>,
     pub arch: Arch,
+    /// When the Agents were last asked for afresh (`agents_stamp`): a new
+    /// value misses Docker's build cache, so each Agent's newest release is
+    /// installed again.
+    pub agents_stamp: String,
+}
+
+/// How a set of Agents is installed: npm lines (as root), install script
+/// lines (as the user, in its home), and the root lines that link a script
+/// Agent's command into `/usr/local/bin`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentInstall {
+    pub npm: Vec<String>,
+    pub scripts: Vec<String>,
+    pub links: Vec<String>,
+    /// Agents left out, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
+/// The install lines for `agents`, each Agent once.
+pub fn agent_install(agents: &[String], arch: Arch, home: &str) -> AgentInstall {
+    let mut out = AgentInstall::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for agent in agents {
+        if seen.contains(&agent.as_str()) {
+            continue;
+        }
+        seen.push(agent);
+        match (how(agent), install_line(agent, arch)) {
+            (None, _) => out.skipped.push((agent.clone(), "not a built-in Agent".to_string())),
+            (Some(_), None) => out.skipped.push((agent.clone(), format!("no Linux build for {arch:?}").to_lowercase())),
+            (Some(How::Npm(_)), Some(line)) => out.npm.push(line),
+            (Some(How::Script { .. }), Some(line)) => {
+                if let Some(link) = link_line(agent, home) {
+                    out.links.push(link);
+                }
+                out.scripts.push(line);
+            }
+        }
+    }
+    out
+}
+
+impl AgentInstall {
+    pub fn is_empty(&self) -> bool {
+        self.npm.is_empty() && self.scripts.is_empty()
+    }
+
+    /// The npm installs, run as root; `None` with none.
+    pub fn npm_script(&self) -> Option<String> {
+        (!self.npm.is_empty()).then(|| join_lines(&self.npm))
+    }
+
+    /// The install scripts, run as the user in `home`; `None` with none.
+    pub fn user_script(&self, home: &str) -> Option<String> {
+        (!self.scripts.is_empty()).then(|| {
+            let mut lines = vec![format!("export HOME={home}"), format!("cd {home}")];
+            lines.extend(self.scripts.iter().cloned());
+            join_lines(&lines)
+        })
+    }
+
+    /// The links, run as root; `None` with none.
+    pub fn link_script(&self) -> Option<String> {
+        (!self.links.is_empty()).then(|| join_lines(&self.links))
+    }
+}
+
+/// Shell lines, each ended with `;`, one per line.
+fn join_lines(lines: &[String]) -> String {
+    lines.iter().map(|l| format!("{l};")).collect::<Vec<_>>().join("\n")
+}
+
+/// `stamp` with only the characters a stamp has (digits, letters, `-`, `:`).
+fn clean_stamp(stamp: &str) -> String {
+    stamp.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':')).take(40).collect()
 }
 
 /// The Agent layer's Dockerfile, and which Agents were left out and why.
@@ -427,26 +502,8 @@ pub fn agent_layer_dockerfile(spec: &LayerSpec) -> LayerPlan {
         None => (DEFAULT_USER.to_string(), true),
     };
     let home = if user == "root" { "/root".to_string() } else { format!("/home/{user}") };
-
-    let mut npm = Vec::new();
-    let mut scripts = Vec::new();
-    let mut links = Vec::new();
-    for agent in &spec.agents {
-        if npm.iter().chain(&scripts).any(|(a, _): &(String, String)| a == agent) {
-            continue;
-        }
-        match (how(agent), install_line(agent, spec.arch)) {
-            (None, _) => skipped.push((agent.clone(), "not a built-in Agent".to_string())),
-            (Some(_), None) => skipped.push((agent.clone(), format!("no Linux build for {:?}", spec.arch).to_lowercase())),
-            (Some(How::Npm(_)), Some(line)) => npm.push((agent.clone(), line)),
-            (Some(How::Script { .. }), Some(line)) => {
-                if let Some(link) = link_line(agent, &home) {
-                    links.push(link);
-                }
-                scripts.push((agent.clone(), line));
-            }
-        }
-    }
+    let install = agent_install(&spec.agents, spec.arch, &home);
+    skipped.extend(install.skipped.iter().cloned());
 
     let mut d = format!("FROM {base_image}\n");
     d.push_str(&format!("LABEL dev.abundio.user=\"{user}\" dev.abundio.home=\"{home}\"\n"));
@@ -455,18 +512,21 @@ pub fn agent_layer_dockerfile(spec: &LayerSpec) -> LayerPlan {
         d.push_str(&run(&user_script(&user, &home, spec.uid, spec.gid, create)));
     }
     d.push_str(&run(&prompt_script()));
-    if !npm.is_empty() {
-        let lines: Vec<String> = npm.iter().map(|(_, l)| format!("{l};")).collect();
-        d.push_str(&run(&lines.join("\n")));
+    if !install.is_empty() {
+        // A new stamp changes this line, so Docker installs every Agent
+        // afresh instead of reusing the cached install.
+        d.push_str(&format!("RUN echo \"abundio: Agents of {}\"\n", clean_stamp(&spec.agents_stamp)));
     }
-    if !scripts.is_empty() {
+    if let Some(script) = install.npm_script() {
+        d.push_str(&run(&script));
+    }
+    if let Some(script) = install.user_script(&home) {
         d.push_str(&format!("USER {user}\n"));
-        let mut lines = vec![format!("export HOME={home};"), format!("cd {home};")];
-        lines.extend(scripts.iter().map(|(_, l)| format!("{l};")));
-        d.push_str(&run(&lines.join("\n")));
+        d.push_str(&run(&script));
         d.push_str("USER root\n");
-        let lines: Vec<String> = links.iter().map(|l| format!("{l};")).collect();
-        d.push_str(&run(&lines.join("\n")));
+        if let Some(links) = install.link_script() {
+            d.push_str(&run(&links));
+        }
     }
     d.push_str(&format!("USER {user}\n"));
     d.push_str(&format!("WORKDIR {home}\n"));
@@ -496,7 +556,26 @@ mod tests {
             user: None,
             agents: agents.iter().map(|a| a.to_string()).collect(),
             arch: Arch::Arm64,
+            agents_stamp: "2026-W49".into(),
         }
+    }
+
+    #[test]
+    fn a_new_agents_stamp_changes_the_layer() {
+        let a = agent_layer_dockerfile(&spec(&["claude"])).dockerfile;
+        assert!(a.contains("RUN echo \"abundio: Agents of 2026-W49\"\n"), "{a}");
+        let mut s = spec(&["claude"]);
+        s.agents_stamp = "2026-12-04T09:15:00Z".into();
+        let b = agent_layer_dockerfile(&s).dockerfile;
+        assert!(b.contains("RUN echo \"abundio: Agents of 2026-12-04T09:15:00Z\"\n"));
+        assert_ne!(shared_layer_tag(&a), shared_layer_tag(&b));
+        // The line comes before the installs, so they run again.
+        assert!(b.find("Agents of").unwrap() < b.find("claude.ai/install.sh").unwrap());
+        // Only a stamp's own characters reach the Dockerfile.
+        s.agents_stamp = "x\"; rm -rf /".into();
+        assert!(agent_layer_dockerfile(&s).dockerfile.contains("Agents of xrm-rf\"\n"));
+        // No Agents: nothing to install afresh.
+        assert!(!agent_layer_dockerfile(&spec(&[])).dockerfile.contains("Agents of"));
     }
 
     #[test]

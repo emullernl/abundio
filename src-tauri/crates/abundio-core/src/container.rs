@@ -98,6 +98,67 @@ pub struct ContainerInfo {
     pub message: Option<String>,
     pub skills_offered: bool,
     pub forwards: Vec<Forward>,
+    /// **Update Agents** is running in the container.
+    #[serde(default)]
+    pub agents_updating: bool,
+    /// Why the last Update Agents failed.
+    #[serde(default)]
+    pub agents_message: Option<String>,
+}
+
+/// One Agent's version inside a container (`container_agent_versions`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersion {
+    /// The built-in Agent's id, which is also its command.
+    pub agent: String,
+    /// The first line its `--version` printed; `None` when it is not
+    /// installed or printed nothing.
+    pub version: Option<String>,
+}
+
+
+/// The Agent layer's stamp: the week (`2026-W49`), so its Agents are
+/// installed afresh at the first build of each week; or, when the user asked
+/// for the newest Agents this week, that moment.
+pub fn agents_stamp_at(now: chrono::DateTime<chrono::Utc>, asked: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    use chrono::Datelike;
+    let week = now.iso_week();
+    let monday = now.date_naive() - chrono::Duration::days(i64::from(now.weekday().num_days_from_monday()));
+    let week_start = monday.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+    match asked {
+        Some(a) if a >= week_start && a <= now => a.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        _ => format!("{}-W{:02}", week.year(), week.week()),
+    }
+}
+
+/// The shell that prints each Agent's version, one `<agent>\t<version>` line
+/// each. Agent ids come from the built-in list, so they are plain words.
+fn versions_script(agents: &[String]) -> String {
+    let list: Vec<&str> = agents
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .collect();
+    format!(
+        "if command -v timeout >/dev/null 2>&1; then T='timeout 20'; else T=''; fi; \
+for a in {}; do v=''; if command -v \"$a\" >/dev/null 2>&1; then v=$($T \"$a\" --version </dev/null 2>/dev/null | head -n 1); fi; printf '%s\\t%s\\n' \"$a\" \"$v\"; done",
+        list.join(" ")
+    )
+}
+
+/// Reads `versions_script`'s output, in `agents`' order.
+fn parse_versions(agents: &[String], out: &str) -> Vec<AgentVersion> {
+    agents
+        .iter()
+        .map(|agent| {
+            let version = out
+                .lines()
+                .find_map(|l| l.split_once('\t').filter(|(a, _)| a == agent).map(|(_, v)| v.trim().to_string()))
+                .filter(|v| !v.is_empty());
+            AgentVersion { agent: agent.clone(), version }
+        })
+        .collect()
 }
 
 /// A Dockerfile a Workspace's container was built from, as the Container
@@ -342,6 +403,8 @@ pub struct ContainersConfig {
     pub bridge_listener: Box<dyn Fn(std::net::IpAddr) -> Result<u16, String> + Send + Sync>,
     /// Tests: this Docker instead of the `docker` command.
     pub docker: Option<Arc<dyn Docker>>,
+    /// Tests: this file instead of `<data>/v3/containers/agents-updated`.
+    pub agents_asked_file: Option<PathBuf>,
 }
 
 impl Default for ContainersConfig {
@@ -351,6 +414,7 @@ impl Default for ContainersConfig {
             server_binary: Box::new(|_| None),
             bridge_listener: Box::new(|_| Err("no bridge listener".into())),
             docker: None,
+            agents_asked_file: None,
         }
     }
 }
@@ -363,6 +427,8 @@ struct WsState {
     target: Option<ExecTarget>,
     newer_image: bool,
     busy: bool,
+    agents_updating: bool,
+    agents_message: Option<String>,
     forwards: Vec<Forward>,
     port_watch: Option<crate::port_forward::PortWatch>,
     sign_in: Option<crate::shared_signin::SignInSync>,
@@ -574,6 +640,8 @@ impl Containers {
             message: st.and_then(|s| s.message.clone()),
             skills_offered: row.skills_offered,
             forwards: st.map(|s| s.forwards.clone()).unwrap_or_default(),
+            agents_updating: st.is_some_and(|s| s.agents_updating),
+            agents_message: st.and_then(|s| s.agents_message.clone()),
         }
     }
 
@@ -1015,14 +1083,9 @@ impl Containers {
             uid,
             gid,
             user: dc.as_ref().and_then(|d| d.remote_user.clone()),
-            agents: {
-                // One order, so the same Agents name the same image.
-                let mut a = self.enabled_agents();
-                a.sort();
-                a.dedup();
-                a
-            },
+            agents: self.agents_in_order(),
             arch: img::Arch::from_docker(arch),
+            agents_stamp: agents_stamp_at(chrono::Utc::now(), self.agents_asked()),
         });
         for (agent, why) in &plan.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
@@ -1245,6 +1308,133 @@ impl Containers {
         } else {
             Err(first_line(if out.stderr.trim().is_empty() { &out.stdout } else { &out.stderr }))
         }
+    }
+
+    /// The file whose time says when the user last asked for the newest
+    /// Agents (Update Agents), shared by every Workspace of the Host.
+    fn agents_asked_file(&self) -> PathBuf {
+        self.inner.cfg.agents_asked_file.clone().unwrap_or_else(|| {
+            crate::app_paths::versioned_root().join("containers").join("agents-updated")
+        })
+    }
+
+    /// When the user last asked for the newest Agents, if ever.
+    fn agents_asked(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let text = std::fs::read_to_string(self.agents_asked_file()).ok()?;
+        chrono::DateTime::from_timestamp(text.trim().parse().ok()?, 0)
+    }
+
+    /// The Agents turned on, in one order, so the same Agents name the
+    /// same image.
+    fn agents_in_order(&self) -> Vec<String> {
+        let mut a = self.enabled_agents();
+        a.sort();
+        a.dedup();
+        a
+    }
+
+    /// Each Agent turned on, with its version in the running container.
+    pub fn agent_versions(&self, workspace_id: &str) -> Result<Vec<AgentVersion>, AbundioError> {
+        let target = self
+            .exec_target(workspace_id)?
+            .ok_or_else(|| AbundioError::InvalidOperation("not a Container workspace".into()))?;
+        let agents = self.agents_in_order();
+        if agents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
+        let out = docker.run(
+            &s(&["exec", "-u", &target.user, &target.container, "sh", "-c", &versions_script(&agents)]),
+            &[],
+            None,
+        );
+        if !out.ok {
+            return Err(AbundioError::ContainerUnavailable(format!("cannot read the Agents' versions: {}", first_line(&out.stderr))));
+        }
+        Ok(parse_versions(&agents, &out.stdout))
+    }
+
+    /// **Update Agents**: install each Agent's newest release in the running
+    /// container, now (its home folder included, which no image reaches),
+    /// and have the next build of the Agent layer skip Docker's cache. Runs
+    /// in the background; `container-changed` says when it is done.
+    pub fn update_agents(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+        let target = self
+            .exec_target(workspace_id)?
+            .ok_or_else(|| AbundioError::InvalidOperation("not a Container workspace".into()))?;
+        {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(workspace_id.to_string()).or_default();
+            if st.agents_updating {
+                drop(states);
+                return Ok(self.info(workspace_id));
+            }
+            st.agents_updating = true;
+            st.agents_message = None;
+        }
+        let path = self.agents_asked_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, chrono::Utc::now().timestamp().to_string());
+        self.changed(workspace_id);
+        let me = self.clone();
+        let ws = workspace_id.to_string();
+        let finish = |me: &Containers, ws: &str, result: Result<(), String>| {
+            {
+                let mut states = me.inner.states.lock().unwrap();
+                let st = states.entry(ws.to_string()).or_default();
+                st.agents_updating = false;
+                st.agents_message = result.err();
+            }
+            me.changed(ws);
+        };
+        let spawned = std::thread::Builder::new().name(format!("agents-{}", short_id(&ws))).spawn(move || {
+            let result = me.update_agents_now(&ws, &target);
+            finish(&me, &ws, result);
+        });
+        if let Err(e) = spawned {
+            finish(self, workspace_id, Err(e.to_string()));
+            return Err(AbundioError::Io(e));
+        }
+        Ok(self.info(workspace_id))
+    }
+
+    fn update_agents_now(&self, ws: &str, target: &ExecTarget) -> Result<(), String> {
+        use crate::container_image as img;
+        let docker = self.docker()?;
+        let ask = |user: &str, script: &str| {
+            docker.run(&s(&["exec", "-u", user, &target.container, "sh", "-c", script]), &[], None)
+        };
+        let arch = ask("root", "uname -m");
+        let home = ask(&target.user, "printf %s \"$HOME\"");
+        let home = home.stdout.trim();
+        if !home.starts_with('/') || home.contains(|c: char| c.is_whitespace() || c == ';' || c == '\'' || c == '"') {
+            return Err("cannot find the container user's home folder".into());
+        }
+        let install = img::agent_install(&self.agents_in_order(), img::Arch::from_docker(&arch.stdout), home);
+        for (agent, why) in &install.skipped {
+            self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
+        }
+        if install.is_empty() {
+            self.log(ws, "abundio: no Agents are turned on in Settings.");
+            return Ok(());
+        }
+        self.log(ws, "Updating the Agents…");
+        for (user, script) in [
+            ("root", install.npm_script()),
+            (target.user.as_str(), install.user_script(home)),
+            ("root", install.link_script()),
+        ] {
+            let Some(script) = script else { continue };
+            let args = s(&["exec", "-u", user, &target.container, "sh", "-c", &script]);
+            let out = docker.stream(&args, &mut |line| self.log(ws, line));
+            if !out.ok {
+                return Err(format!("the update stopped: {}", first_line(&out.stderr)));
+            }
+        }
+        self.log(ws, "Agents updated.");
+        Ok(())
     }
 
     fn enabled_agents(&self) -> Vec<String> {
@@ -1833,9 +2023,149 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = db.create("w", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
         let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
-        let c = Containers::new(db, sink, ContainersConfig { docker: Some(docker), ..Default::default() });
+        let c = Containers::new(
+            db,
+            sink,
+            ContainersConfig { docker: Some(docker), agents_asked_file: Some(dir.join("agents-updated")), ..Default::default() },
+        );
         c.set_hook_port(4000);
         (c, ws)
+    }
+
+    /// The container counts as running, as `abundio-w`, user `abundio`.
+    fn ready(c: &Containers, ws: &str) {
+        let mut states = c.inner.states.lock().unwrap();
+        let st = states.entry(ws.to_string()).or_default();
+        st.phase = Some(Phase::Ready);
+        st.target = Some(ExecTarget {
+            docker_argv: vec!["docker".into()],
+            docker_env: Vec::new(),
+            container: "abundio-w".into(),
+            user: "abundio".into(),
+            shell: "/bin/zsh".into(),
+            path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            hook_host: HOOK_HOST.into(),
+            hook_port: 4000,
+            hook_token: "t".into(),
+        });
+    }
+
+    fn turn_on_agents(c: &Containers, agents: &[&str]) {
+        let mut settings: crate::host_settings::HostSettings = serde_json::from_str("{}").unwrap();
+        for a in agents {
+            settings.agent_switches.insert(a.to_string(), true);
+        }
+        crate::host_settings::set(c.db(), &settings).unwrap();
+    }
+
+    #[test]
+    fn the_agents_stamp_is_the_week_unless_asked_this_week() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        // Friday 4 December 2026 is in ISO week 49; its Monday is 30 November.
+        let now = at("2026-12-04T10:00:00Z");
+        assert_eq!(agents_stamp_at(now, None), "2026-W49");
+        assert_eq!(agents_stamp_at(now, Some(at("2026-11-29T23:59:59Z"))), "2026-W49");
+        assert_eq!(agents_stamp_at(now, Some(at("2026-11-30T00:00:00Z"))), "2026-11-30T00:00:00Z");
+        assert_eq!(agents_stamp_at(now, Some(at("2026-12-04T09:15:00Z"))), "2026-12-04T09:15:00Z");
+        // A clock set back never yields a stamp from the future.
+        assert_eq!(agents_stamp_at(now, Some(at("2026-12-05T00:00:00Z"))), "2026-W49");
+        // The first days of January can belong to the year before's last week.
+        assert_eq!(agents_stamp_at(at("2027-01-01T12:00:00Z"), None), "2026-W53");
+    }
+
+    #[test]
+    fn the_versions_script_reads_each_agent_in_a_real_shell() {
+        let dir = std::env::temp_dir().join(format!("abundio-vers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho '2.1.0 (Claude Code)'\necho second line\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let agents = vec!["claude".to_string(), "codex".to_string()];
+        let out = std::process::Command::new("sh")
+            .args(["-c", &versions_script(&agents)])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let versions = parse_versions(&agents, &String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            versions,
+            vec![
+                AgentVersion { agent: "claude".into(), version: Some("2.1.0 (Claude Code)".into()) },
+                AgentVersion { agent: "codex".into(), version: None },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_versions_ask_the_running_container() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c"], true, "claude\t2.1.0 (Claude Code)\ncodex\tcodex-cli 0.9.1\n");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &["codex", "claude"]);
+        assert!(c.agent_versions(&ws).is_err(), "not running yet");
+        ready(&c, &ws);
+        let versions = c.agent_versions(&ws).unwrap();
+        assert_eq!(versions[0], AgentVersion { agent: "claude".into(), version: Some("2.1.0 (Claude Code)".into()) });
+        assert_eq!(versions[1], AgentVersion { agent: "codex".into(), version: Some("codex-cli 0.9.1".into()) });
+    }
+
+    #[test]
+    fn update_agents_installs_them_again_in_the_running_container() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "root", "abundio-w", "sh", "-c", "uname -m"], true, "x86_64\n");
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", "printf %s \"$HOME\""], true, "/home/abundio");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &["codex", "claude"]);
+        assert!(c.update_agents(&ws).is_err(), "not running yet");
+        ready(&c, &ws);
+        assert!(c.update_agents(&ws).unwrap().agents_updating);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while c.info(&ws).agents_updating {
+            assert!(std::time::Instant::now() < deadline, "the update never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(c.info(&ws).agents_message, None);
+        let scripts: Vec<(String, String)> = d
+            .calls()
+            .into_iter()
+            .filter(|a| a.len() == 7 && a[0] == "exec" && a[5] == "-c")
+            .map(|a| (a[2].clone(), a[6].clone()))
+            .collect();
+        assert!(scripts.iter().any(|(u, s)| u == "root" && s.contains("npm install -g --no-fund --no-audit @openai/codex")), "{scripts:?}");
+        assert!(scripts.iter().any(|(u, s)| u == "abundio" && s.contains("export HOME=/home/abundio;") && s.contains("claude.ai/install.sh")), "{scripts:?}");
+        assert!(scripts.iter().any(|(u, s)| u == "root" && s.contains("ln -sf /home/abundio/.local/bin/claude /usr/local/bin/claude")), "{scripts:?}");
+        // The next Agent layer build skips the cache: its stamp is now.
+        let asked = c.agents_asked().expect("recorded");
+        assert!(agents_stamp_at(chrono::Utc::now(), Some(asked)).ends_with('Z'));
+        assert!(c.log_lines(&ws).iter().any(|l| l == "Agents updated."));
+    }
+
+    #[test]
+    fn a_failed_update_says_why() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", "printf %s \"$HOME\""], true, "/home/abundio");
+        d.answer(&["exec", "-u", "root", "abundio-w", "sh", "-c", "uname -m"], true, "x86_64\n");
+        // Every other root script (the npm installs) fails.
+        d.answer(&["exec", "-u", "root", "abundio-w", "sh", "-c"], false, "npm: network unreachable");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &["codex"]);
+        ready(&c, &ws);
+        c.update_agents(&ws).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while c.info(&ws).agents_updating {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(c.info(&ws).agents_message.as_deref(), Some("the update stopped: npm: network unreachable"));
     }
 
     #[test]
@@ -2154,9 +2484,20 @@ mod tests {
         std::fs::write(dir.join(".devcontainer/devcontainer.json"), r#"{ "image": "debian:bookworm-slim" }"#).unwrap();
         let ws = db.create("e2e", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
         let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
-        let c = Containers::new(db, sink, ContainersConfig { docker: Some(docker.clone()), ..Default::default() });
+        let c = Containers::new(
+            db,
+            sink,
+            ContainersConfig {
+                docker: Some(docker.clone()),
+                agents_asked_file: Some(dir.join("agents-updated")),
+                ..Default::default()
+            },
+        );
         c.set_hook_port(allowed_port);
         c.set_enabled(&ws, true).unwrap();
+        // An npm Agent: this image has no npm, so it is skipped, both in the
+        // build and in Update Agents, which still runs every step.
+        turn_on_agents(&c, &["codex"]);
 
         let result = c.prepare_now(&ws, 0);
         for line in c.log_lines(&ws) {
@@ -2186,6 +2527,17 @@ mod tests {
             assert!(reach(allowed_port), "Abundio's port is reachable");
             assert!(!reach(blocked_port), "another Host port is fenced off");
             assert!(run("test -f \"$HOME/.agents/skills/abundio/SKILL.md\"").ok, "the Abundio skill is inside");
+            assert_eq!(c.agent_versions(&ws).unwrap(), vec![AgentVersion { agent: "codex".into(), version: None }]);
+            c.update_agents(&ws).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            while c.info(&ws).agents_updating {
+                assert!(std::time::Instant::now() < deadline, "Update Agents never finished");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(c.info(&ws).agents_message, None, "{:?}", c.log_lines(&ws));
+            let log = c.log_lines(&ws);
+            assert!(log.iter().any(|l| l == "abundio: codex skipped: npm is not installed"), "{log:?}");
+            assert!(log.iter().any(|l| l == "Agents updated."), "{log:?}");
         }));
         let made = c.row(&ws).container.clone().expect("named");
         c.remove(&ws);

@@ -345,6 +345,8 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             Value::Null
         }
         "container_log" => json(host.containers.log_lines(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_agent_versions" => json(host.containers.agent_versions(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_update_agents" => json(host.containers.update_agents(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
         "container_dockerfiles" => json(host.containers.dockerfiles(&a!(c, raw, { workspace_id: String }).workspace_id))?,
         "container_inherit" => {
             let a = a!(c, raw, { workspace_id: String, from_workspace_id: String, made_by: Option<String> });
