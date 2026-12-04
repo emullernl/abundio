@@ -55,7 +55,8 @@ export async function applyContainerSwitch(
  * Workspace settings ▸ Container (ABIO-16): whether the Workspace is a
  * **Container workspace**, its container's state, **Reset container** and
  * Copy my skills (a switch, on by default) and Copy skills now. The Run in
- * container switch is a draft (`draftEnabled`): the dialog applies it on
+ * container and Copy my skills switches are drafts (`draftEnabled`,
+ * `draftCopySkills`): the dialog applies them on
  * Done, restarting live terminals after asking; their Agents start afresh,
  * since a session does not cross into or out of a container.
  */
@@ -63,11 +64,16 @@ export function ContainerSettingsSection({
 	workspaceId,
 	draftEnabled,
 	onDraftEnabled,
+	draftCopySkills,
+	onDraftCopySkills,
 }: {
 	workspaceId: string;
 	/** The switch as the user left it; `undefined`: as it is. */
 	draftEnabled?: boolean;
 	onDraftEnabled: (on: boolean) => void;
+	/** The Copy my skills switch as the user left it; `undefined`: as it is. */
+	draftCopySkills?: boolean;
+	onDraftCopySkills: (copy: boolean) => void;
 }) {
 	const info = useContainerInfo(workspaceId);
 	const opened = usePtyActivityStore((s) =>
@@ -121,11 +127,6 @@ export function ContainerSettingsSection({
 		run(async () => {
 			await containersApi.copySkills(workspaceId);
 			setCopied(true);
-		});
-
-	const setCopySkills = (copy: boolean) =>
-		run(async () => {
-			takeContainerInfo(await containersApi.setCopySkills(workspaceId, copy));
 		});
 
 	const source = sourceLabel(info?.source ?? null);
@@ -253,8 +254,8 @@ export function ContainerSettingsSection({
 						}}
 					>
 						<Toggle
-							checked={info.copySkills}
-							onChange={(on) => void setCopySkills(on)}
+							checked={draftCopySkills ?? info.copySkills}
+							onChange={onDraftCopySkills}
 							ariaLabel="Copy my skills into the container"
 							disabled={busy}
 						/>

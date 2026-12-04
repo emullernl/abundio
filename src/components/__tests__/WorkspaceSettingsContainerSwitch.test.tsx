@@ -18,6 +18,8 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 });
 
 const setEnabled = vi.fn<(id: string, on: boolean) => Promise<ContainerInfo>>();
+const setCopySkills =
+	vi.fn<(id: string, copy: boolean) => Promise<ContainerInfo>>();
 vi.mock("../../lib/ipc", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../lib/ipc")>();
 	return {
@@ -25,6 +27,7 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 		containersApi: {
 			...real.containersApi,
 			setEnabled: (id: string, on: boolean) => setEnabled(id, on),
+			setCopySkills: (id: string, copy: boolean) => setCopySkills(id, copy),
 			dockerCheck: () => Promise.resolve({ installed: true, running: true }),
 		},
 	};
@@ -56,6 +59,8 @@ const onClose = vi.fn();
 
 beforeEach(() => {
 	setEnabled.mockReset();
+	setCopySkills.mockReset();
+	setCopySkills.mockResolvedValue(info({ copySkills: false }));
 	setEnabled.mockResolvedValue(info({ enabled: true, phase: "stopped" }));
 	onClose.mockReset();
 	useWorkspaceStore.setState({
@@ -128,6 +133,31 @@ describe("Workspace settings: Run in container (ABIO-16)", () => {
 			done()?.click();
 		});
 		expect(setEnabled).toHaveBeenCalledWith("ws-1", true);
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it("applies Copy my skills on Done too", async () => {
+		useContainerStore.setState({
+			byWorkspace: { "ws-1": info({ enabled: true, phase: "stopped" }) },
+		});
+		// Opening the tab flips Run in container off; turn it back on.
+		const runSwitch = await openContainerTab();
+		await act(async () => {
+			runSwitch?.click();
+		});
+		const copy = container.querySelector<HTMLButtonElement>(
+			'[data-copy-skills] [role="switch"]',
+		);
+		await act(async () => {
+			copy?.click();
+		});
+		expect(copy?.getAttribute("aria-checked")).toBe("false");
+		expect(setCopySkills).not.toHaveBeenCalled();
+		await act(async () => {
+			done()?.click();
+		});
+		expect(setCopySkills).toHaveBeenCalledWith("ws-1", false);
+		expect(setEnabled).not.toHaveBeenCalled();
 		expect(onClose).toHaveBeenCalled();
 	});
 

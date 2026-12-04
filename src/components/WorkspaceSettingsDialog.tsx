@@ -1,5 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
+import { takeContainerInfo } from "../lib/containerSync";
+import { containersApi } from "../lib/ipc";
 import { collectLivePanes } from "../lib/paneRestart";
 import { isOrchestrator } from "../lib/workspaceKind";
 import { inheritSourceWorkspaceId } from "../lib/worktreeGrouping";
@@ -54,6 +56,11 @@ export function WorkspaceSettingsDialog({
 		!!containerInfo &&
 		containerDraft !== undefined &&
 		containerDraft !== containerInfo.enabled;
+	const [copySkillsDraft, setCopySkillsDraft] = useState<boolean | undefined>();
+	const copySkillsDirty =
+		!!containerInfo &&
+		copySkillsDraft !== undefined &&
+		copySkillsDraft !== containerInfo.copySkills;
 	const [switchConfirm, setSwitchConfirm] = useState<{
 		on: boolean;
 		count: number;
@@ -105,6 +112,18 @@ export function WorkspaceSettingsDialog({
 	/** Apply the container switch, if changed, then close. With terminals
 	 *  running it asks first; they restart in or out of the container. */
 	const finish = async (restartConfirmed = false) => {
+		// First, so a container switched on now starts with the user's choice.
+		if (copySkillsDirty && copySkillsDraft !== undefined) {
+			try {
+				setFinishError(null);
+				takeContainerInfo(
+					await containersApi.setCopySkills(workspaceId, copySkillsDraft),
+				);
+			} catch (e) {
+				setFinishError(String(e));
+				return;
+			}
+		}
 		if (containerDirty && containerDraft !== undefined) {
 			const count = collectLivePanes(workspaceId).length;
 			if (count > 0 && !restartConfirmed) {
@@ -242,7 +261,7 @@ export function WorkspaceSettingsDialog({
 									id="container"
 									label="Container"
 									active={tab === "container"}
-									badge={containerDirty ? "•" : undefined}
+									badge={containerDirty || copySkillsDirty ? "•" : undefined}
 									onSelect={setTab}
 								/>
 							)}
@@ -347,6 +366,8 @@ export function WorkspaceSettingsDialog({
 										workspaceId={workspaceId}
 										draftEnabled={containerDraft}
 										onDraftEnabled={setContainerDraft}
+										draftCopySkills={copySkillsDraft}
+										onDraftCopySkills={setCopySkillsDraft}
 									/>
 								) : envView === "variables" ? (
 									<EnvVarsSection
@@ -392,7 +413,7 @@ export function WorkspaceSettingsDialog({
 								{tab === "general"
 									? "Esc to cancel"
 									: tab === "container"
-										? "Run in container applies when you press Done"
+										? "Switches apply when you press Done"
 										: envView === "usage"
 											? "Click any command to copy it"
 											: "Changes are saved as you make them"}

@@ -60,13 +60,14 @@ const toggle = () =>
 	);
 
 describe("ContainerSettingsSection: Copy my skills (ABIO-16)", () => {
-	it("is a switch, on by default, that the Host remembers", async () => {
-		setCopySkills.mockResolvedValue(info({ copySkills: false }));
+	it("is a switch, on by default, that only drafts the change", async () => {
+		const onDraft = vi.fn();
 		await act(async () => {
 			root.render(
 				<ContainerSettingsSection
 					workspaceId="ws-1"
 					onDraftEnabled={() => {}}
+					onDraftCopySkills={onDraft}
 				/>,
 			);
 		});
@@ -74,7 +75,7 @@ describe("ContainerSettingsSection: Copy my skills (ABIO-16)", () => {
 		await act(async () => {
 			toggle()?.click();
 		});
-		expect(setCopySkills).toHaveBeenCalledWith("ws-1", false);
-		expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+		expect(onDraft).toHaveBeenCalledWith(false);
+		expect(setCopySkills).not.toHaveBeenCalled();
 	});
 });
