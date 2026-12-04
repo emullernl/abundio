@@ -525,6 +525,18 @@ export type ContainerPhase =
 
 /** Whether a Host can run containers right now (`docker_check`), for the
  *  note beside the Run in container switch. */
+/** A Dockerfile a Workspace's container was built from (ABIO-16). */
+export interface UsedDockerfile {
+	/** What it builds: "Abundio's Default image", "Agent layer", …. */
+	title: string;
+	/** Where it came from, when it is the project's own file. */
+	origin: string | null;
+	/** The image it built, or the image pulled as it is. */
+	image: string;
+	/** Its text; empty for an image pulled as it is. */
+	text: string;
+}
+
 export interface DockerCheck {
 	installed: boolean;
 	running: boolean;

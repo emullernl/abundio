@@ -5,6 +5,7 @@ import { prepareContainer } from "../../lib/containerSync";
 import type { ContainerInfo, WorkspaceWithTabs } from "../../lib/types";
 import { useContainerStore } from "../../stores/containerStore";
 import { primaryButtonClass } from "../PromptActions/fieldStyles";
+import { DockerfilesLink } from "./DockerfilesDialog";
 
 const EMPTY: string[] = [];
 
@@ -186,6 +187,15 @@ export function ContainerPanel({
 								</div>
 							)
 						)}
+					</div>
+				)}
+
+				{(info.phase === "preparing" || info.phase === "failed") && (
+					<div style={{ fontSize: 11.5 }}>
+						<DockerfilesLink
+							workspaceId={workspace.id}
+							label="View the Dockerfiles"
+						/>
 					</div>
 				)}
 

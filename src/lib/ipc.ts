@@ -57,6 +57,7 @@ import type {
 	Tab,
 	TabUpdate,
 	UpstreamState,
+	UsedDockerfile,
 	WorkspaceUpdate,
 	WorkspaceWithTabs,
 	WorktreeEntry,
@@ -815,6 +816,9 @@ export const containersApi = {
 		invoke<void>("container_skills_answer", { workspaceId, copy }),
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
+	/** The Dockerfiles the container was built from, in build order. */
+	dockerfiles: (workspaceId: string) =>
+		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),
 	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
 	/** Whether the Profile's Host can run containers right now. `hostId`:
 	 *  in a Joined profile, on its Host. */

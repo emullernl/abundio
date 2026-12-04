@@ -219,6 +219,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	container_copy_skills: w(),
 	container_skills_answer: w(),
 	container_log: w(),
+	container_dockerfiles: w(),
 	docker_contexts: own,
 	docker_check: profile(),
 	// Notes, Prompt actions, statistics

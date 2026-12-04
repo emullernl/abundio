@@ -725,6 +725,7 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				forwards: [],
 			};
 		case "container_log":
+		case "container_dockerfiles":
 			return [];
 		case "container_inherit":
 			return false;

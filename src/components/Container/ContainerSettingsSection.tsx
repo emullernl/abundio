@@ -14,6 +14,7 @@ import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 import { Toggle } from "../Settings/primitives";
+import { DockerfilesLink } from "./DockerfilesDialog";
 import { DockerNote, useDockerCheck } from "./DockerNote";
 
 /** The confirm text for moving running terminals in or out. */
@@ -195,6 +196,13 @@ export function ContainerSettingsSection({
 						{info.image && (
 							<Row label="Image" mono>
 								{info.image}
+							</Row>
+						)}
+						{(info.image ||
+							info.phase === "preparing" ||
+							info.phase === "failed") && (
+							<Row label="Dockerfile">
+								<DockerfilesLink workspaceId={workspaceId} />
 							</Row>
 						)}
 						{info.forwards.length > 0 && (
