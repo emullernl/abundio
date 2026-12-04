@@ -206,6 +206,9 @@ struct State {
     targets: HashMap<String, HostTarget>,
     /// Hosts being tried again in the background.
     retrying: HashSet<String>,
+    /// Host → the Workspaces whose container this computer asked about
+    /// (`container_*` calls): the only ones whose ports it forwards.
+    shown: HashMap<String, HashSet<String>>,
     generation: u64,
 }
 
@@ -320,8 +323,10 @@ struct Listener {
 impl HostListener for Listener {
     fn event(&self, client: Option<&str>, name: &str, mut payload: Value) {
         let Some(router) = self.router.upgrade() else { return };
+        // Only a container this computer shows: a shared Host runs other
+        // Profiles' containers too.
         if name == "container-changed" {
-            router.forward_container_ports(&self.host, &mut payload);
+            router.forward_shown_container_ports(&self.host, &mut payload);
         }
         // A Host may be shared or less trusted (ADR-0065): only the events a
         // server sends reach a Window, never one the app's own Windows trust
@@ -409,6 +414,7 @@ impl HostListener for Listener {
             }
             s.connections.remove(&self.host);
         }
+        router.close_host_forwards(&self.host);
         let windows = router.windows_on(&self.host);
         if !windows.is_empty() {
             let first = router.backoff.lock().unwrap()[0];
@@ -613,6 +619,9 @@ impl HostRouter {
         if !bound {
             self.forget_window_on(window, host);
         }
+        if self.windows_on(host).is_empty() {
+            self.close_host_forwards(host);
+        }
     }
 
     /// The Hosts `window` joined.
@@ -649,6 +658,9 @@ impl HostRouter {
         };
         for host in hosts {
             self.forget_window_on(window, &host);
+            if self.windows_on(&host).is_empty() {
+                self.close_host_forwards(&host);
+            }
         }
     }
 
@@ -700,6 +712,34 @@ impl HostRouter {
         let Some(workspace_id) = info.get("workspaceId").and_then(Value::as_str).map(str::to_string) else {
             return;
         };
+        if info.get("forwards").is_some() {
+            self.state.lock().unwrap().shown.entry(host.to_string()).or_default().insert(workspace_id.clone());
+        }
+        self.forward_ports(host, workspace_id, info);
+    }
+
+    /// A `container-changed` a Host broadcast: forwarded only for a
+    /// Workspace this computer asked about.
+    fn forward_shown_container_ports(&self, host: &str, info: &mut Value) {
+        let Some(workspace_id) = info.get("workspaceId").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        let shown = self.state.lock().unwrap().shown.get(host).is_some_and(|ws| ws.contains(&workspace_id));
+        if shown {
+            self.forward_ports(host, workspace_id, info);
+        }
+    }
+
+    /// Close a Host's Port forwards here (its connection ended, or no
+    /// Window here shows it any more).
+    fn close_host_forwards(&self, host: &str) {
+        let ids = self.state.lock().unwrap().shown.remove(host).unwrap_or_default();
+        for ws in ids {
+            self.forwards.stop(&format!("{host}\n{ws}"));
+        }
+    }
+
+    fn forward_ports(&self, host: &str, workspace_id: String, info: &mut Value) {
         let Some(forwards) = info.get_mut("forwards").and_then(Value::as_array_mut) else { return };
         let ports: Vec<u16> = forwards
             .iter()
@@ -864,6 +904,15 @@ mod tests {
         router.join("w", "box");
         let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
+        // Another Profile's container on the shared Host: nothing here.
+        listener.event(
+            None,
+            "container-changed",
+            serde_json::json!({ "workspaceId": "theirs", "forwards": [{ "containerPort": free, "localPort": 0 }] }),
+        );
+        assert!(router.forwards.forwards("box\ntheirs").is_empty());
+        // This computer asked about "ws" (a Window shows it).
+        router.forward_container_ports("box", &mut serde_json::json!({ "workspaceId": "ws", "forwards": [] }));
         listener.event(
             None,
             "container-changed",
@@ -892,6 +941,23 @@ mod tests {
         let mut other = serde_json::json!({ "forwards": [{ "containerPort": 1 }] });
         router.forward_container_ports("box", &mut other);
         assert_eq!(other["forwards"][0].get("localPort"), None);
+    }
+
+    #[test]
+    fn leaving_a_host_closes_its_forwards() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let router = HostRouter::new(sink.clone());
+        router.join("w", "box");
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let mut info = serde_json::json!({ "workspaceId": "ws", "forwards": [{ "containerPort": free, "localPort": 0 }] });
+        router.forward_container_ports("box", &mut info);
+        assert_eq!(router.forwards.forwards("box\nws").len(), 1);
+        router.leave("w", "box");
+        assert!(router.forwards.forwards("box\nws").is_empty());
+        // And an event after that opens none again.
+        let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
+        listener.event(None, "container-changed", info);
+        assert!(router.forwards.forwards("box\nws").is_empty());
     }
 
     /// Ids are unique only within one backend: a forwarded event says

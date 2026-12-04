@@ -556,10 +556,24 @@ pub fn choose_local_port(wanted: u16, is_free: impl FnOnce(u16) -> bool) -> u16 
     }
 }
 
+/// Listen on `127.0.0.1:port` only if nothing here answers there. On macOS
+/// (and other BSDs) a bind to 127.0.0.1 succeeds even while another program
+/// listens on the wildcard address (`*:5432`), and would then take its local
+/// connections: a forward must never hide the user's own server.
+fn bind_if_unused(port: u16) -> io::Result<TcpListener> {
+    if port != 0 {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "another program listens there"));
+        }
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+}
+
 /// Listen on `127.0.0.1` for container port `wanted`.
 fn bind_local(wanted: u16) -> io::Result<TcpListener> {
     let mut held = None;
-    let port = choose_local_port(wanted, |p| match TcpListener::bind((Ipv4Addr::LOCALHOST, p)) {
+    let port = choose_local_port(wanted, |p| match bind_if_unused(p) {
         Ok(l) => {
             held = Some(l);
             true
@@ -1022,6 +1036,16 @@ mod tests {
    2: 0000000000000000FFFF00000100007F:1435 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2003 1 0000000000000000 100 0 0 10 0
    3: 000080FE00000000FF0000000100A8C0:2710 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2004 1 0000000000000000 100 0 0 10 0
 ";
+
+    #[test]
+    fn a_port_a_server_here_listens_on_is_never_taken() {
+        // A server of the user's on every address, as Postgres does.
+        let theirs = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = theirs.local_addr().unwrap().port();
+        assert!(bind_if_unused(port).is_err());
+        let l = bind_local(port).unwrap();
+        assert_ne!(l.local_addr().unwrap().port(), port, "another port instead");
+    }
 
     #[test]
     #[cfg(target_endian = "little")]
