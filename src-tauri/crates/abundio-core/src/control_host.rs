@@ -51,11 +51,7 @@ fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
 /// Refuse a call from a **Container workspace**'s pane that names any other
 /// Workspace than its own or one its Agents made (ADR-0072). `None`: allowed.
 fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<Answer> {
-    if target == caller.workspace_id || !host.workspaces.container_enabled(&caller.workspace_id).unwrap_or(false) {
-        return None;
-    }
-    let made = host.workspaces.containers_made_by(&caller.workspace_id).unwrap_or_default();
-    if made.iter().any(|w| w == target) {
+    if container_reach(host, caller).is_none_or(|reach| reach.iter().any(|w| w == target)) {
         return None;
     }
     Some(error_answer(
@@ -63,6 +59,18 @@ fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<A
         "container_scope",
         "this pane runs in a container, so it reaches only its own Workspace and the worktrees it made",
     ))
+}
+
+/// The Workspaces a **Container workspace**'s pane reaches: its own and the
+/// ones its Agents made (ADR-0072). `None`: not a container pane, so its
+/// whole Profile.
+fn container_reach(host: &Host<'_>, caller: &Caller) -> Option<Vec<String>> {
+    if !host.workspaces.container_enabled(&caller.workspace_id).unwrap_or(false) {
+        return None;
+    }
+    let mut reach = host.workspaces.containers_made_by(&caller.workspace_id).unwrap_or_default();
+    reach.push(caller.workspace_id.clone());
+    Some(reach)
 }
 
 /// Where a call naming `workspace` goes, for `caller`.
@@ -112,11 +120,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
 fn workspace_list_answer(host: &Host<'_>, caller: &Caller) -> Answer {
     let store = host.workspaces;
     let is_open = |ws: &str| host.ptys.control_tokens().window_for_workspace(ws).is_some();
-    match workspace_listing(store, caller, &is_open) {
+    // A container pane is not told of Workspaces it cannot reach.
+    let reach = container_reach(host, caller);
+    let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
+    match crate::control_protocol::workspace_listing_within(store, caller, &is_open, &within) {
         Ok(mut v) => {
             // Then each Joined profile's Host's, by their `@host` names
             // (ADR-0065); never for a caller that is not this computer's.
-            if caller.label.is_none() {
+            if caller.label.is_none() && reach.is_none() {
                 if let (Some(f), Some(list)) = (FORWARD.get(), v.get_mut("workspaces").and_then(Value::as_array_mut)) {
                     list.extend(f.joined_workspaces(host, caller));
                 }

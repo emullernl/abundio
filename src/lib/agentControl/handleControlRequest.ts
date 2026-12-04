@@ -717,7 +717,7 @@ async function newWorktree(
 				// A worktree of a Container workspace gets a container of its
 				// own; it records which Workspace's Agent made it (ABIO-16).
 				inheritFrom: primary.id,
-				madeBy: scope.workspaceId,
+				madeBy: scope.caller.workspaceId,
 			},
 		);
 	} catch (e) {

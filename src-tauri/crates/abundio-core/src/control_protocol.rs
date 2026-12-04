@@ -1656,11 +1656,25 @@ pub fn workspace_listing(
     caller: &Caller,
     is_open: &dyn Fn(&str) -> bool,
 ) -> Result<Value, crate::error::AbundioError> {
+    workspace_listing_within(store, caller, is_open, &|_| true)
+}
+
+/// [`workspace_listing`], only the Workspaces `within` lets the caller
+/// reach (a container pane's, ADR-0072).
+pub fn workspace_listing_within(
+    store: &crate::workspace_store::WorkspaceStore,
+    caller: &Caller,
+    is_open: &dyn Fn(&str) -> bool,
+    within: &dyn Fn(&str) -> bool,
+) -> Result<Value, crate::error::AbundioError> {
     let Some(profile) = store.profile_of(&caller.workspace_id)? else {
         return Ok(json!({ "workspaces": [] }));
     };
     let mut out = Vec::new();
     for w in store.list_work(&profile)? {
+        if !within(&w.workspace.id) {
+            continue;
+        }
         let mut panes = Vec::new();
         for tab in &w.tabs {
             if let Ok(tree) = serde_json::from_str::<Value>(&tab.layout_json) {

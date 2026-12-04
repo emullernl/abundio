@@ -367,6 +367,36 @@ describe("worktree new", () => {
 		});
 	});
 
+	it("records the caller's Workspace as the maker of a worktree of another one", async () => {
+		useWorkspaceStore.setState((st) => ({
+			workspaces: [
+				...st.workspaces,
+				{
+					...st.workspaces[0],
+					id: "other",
+					name: "other",
+					rootFolder: "/src/other",
+					tabs: [],
+				},
+			],
+		}));
+		useWorkspaceGitStore.setState({
+			worktreeFacts: {
+				ws: { isMainWorktree: true } as never,
+				other: { isMainWorktree: true } as never,
+			},
+		});
+		await runRequest(
+			agent,
+			{ op: "worktree.new", branch: "feat/x", agent: null, focus: false },
+			new AbortController().signal,
+			{ workspaceId: "other", open: false },
+		);
+		expect(created[0][0]).toBe("/src/other");
+		// The container check (ADR-0072) is about the Agent's own Workspace.
+		expect(created[0][5]).toMatchObject({ inheritFrom: "other", madeBy: "ws" });
+	});
+
 	it("starts an Agent there that the caller owns, named as asked", async () => {
 		usePtyActivityStore.setState((st) => ({
 			panePtyMap: { ...st.panePtyMap, n1: "pty-n1" },
