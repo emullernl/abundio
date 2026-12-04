@@ -68,6 +68,7 @@ describe("ContainerSettingsSection: Copy my skills (ABIO-16)", () => {
 					workspaceId="ws-1"
 					onDraftEnabled={() => {}}
 					onDraftCopySkills={onDraft}
+					onDraftCopyMcp={() => {}}
 				/>,
 			);
 		});
@@ -77,5 +78,84 @@ describe("ContainerSettingsSection: Copy my skills (ABIO-16)", () => {
 		});
 		expect(onDraft).toHaveBeenCalledWith(false);
 		expect(setCopySkills).not.toHaveBeenCalled();
+	});
+});
+
+describe("ContainerSettingsSection: Copy my MCP servers (ADR-0075)", () => {
+	const mcpToggle = () =>
+		container.querySelector<HTMLButtonElement>(
+			'[data-copy-mcp] [role="switch"]',
+		);
+	const render = async (onDraft = vi.fn()) => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={onDraft}
+				/>,
+			);
+		});
+		return onDraft;
+	};
+
+	it("is a switch, on by default, that only drafts the change", async () => {
+		const onDraft = await render();
+		expect(mcpToggle()?.getAttribute("aria-checked")).toBe("true");
+		await act(async () => {
+			mcpToggle()?.click();
+		});
+		expect(onDraft).toHaveBeenCalledWith(false);
+	});
+
+	it("lists what the last copy did, each skipped server with its reason", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({
+					copyMcp: true,
+					mcp: {
+						copied: [
+							{ agent: "claude", name: "github" },
+							{ agent: "codex", name: "docs" },
+						],
+						skipped: [
+							{
+								agent: "claude",
+								name: "figma",
+								reason:
+									"its address http://localhost:3845 is this computer's own",
+							},
+						],
+						errors: [],
+					},
+				}),
+			},
+		});
+		await render();
+		const report = container.querySelector("[data-mcp-report]");
+		expect(report?.textContent).toContain(
+			"Copied 2 MCP servers: github (Claude Code), docs (Codex).",
+		);
+		expect(report?.textContent).toContain("1 not copied");
+		expect(
+			container.querySelector('[data-mcp-skipped="figma"]')?.textContent,
+		).toBe(
+			"figma (Claude Code): its address http://localhost:3845 is this computer's own",
+		);
+	});
+
+	it("shows no list while switched off", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({
+					copyMcp: false,
+					mcp: { copied: [], skipped: [], errors: [] },
+				}),
+			},
+		});
+		await render();
+		expect(container.querySelector("[data-mcp-report]")).toBeNull();
+		expect(mcpToggle()?.getAttribute("aria-checked")).toBe("false");
 	});
 });

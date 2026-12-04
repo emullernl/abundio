@@ -552,6 +552,13 @@ export interface PortForward {
 
 /** A Workspace's container, as its Host reports it (`container_get`,
  *  `container-changed`). */
+/** What the last copy of MCP servers into a container did (ADR-0075). */
+export interface McpReport {
+	copied: { agent: string; name: string }[];
+	skipped: { agent: string; name: string; reason: string }[];
+	errors: string[];
+}
+
 export interface ContainerInfo {
 	workspaceId: string;
 	/** A **Container workspace**: its panes run in the container. */
@@ -570,6 +577,11 @@ export interface ContainerInfo {
 	/** The user's own skills are copied in each time the container starts
 	 *  (Workspace settings ▸ Container; on by default). */
 	copySkills: boolean;
+	/** This computer's MCP servers are copied in each time it starts
+	 *  (**Shared MCP servers**). Absent from an older Host. */
+	copyMcp?: boolean;
+	/** What the last copy of MCP servers did. */
+	mcp?: McpReport | null;
 	forwards: PortForward[];
 	/** **Update Agents** is running in the container. Absent from an older
 	 *  Host. */

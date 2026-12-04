@@ -1685,6 +1685,7 @@ export function containerInfo(workspaceId: string): ContainerInfo {
 			newerImage: false,
 			message: null,
 			copySkills: true,
+			copyMcp: true,
 			forwards: [{ containerPort: 5173, localPort: 5173 }],
 		};
 	}
@@ -1698,6 +1699,7 @@ export function containerInfo(workspaceId: string): ContainerInfo {
 		newerImage: false,
 		message: null,
 		copySkills: true,
+		copyMcp: true,
 		forwards: [],
 	};
 }

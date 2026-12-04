@@ -811,11 +811,17 @@ export const containersApi = {
 	/** **Reset container**: remove it and its home folder. */
 	reset: (workspaceId: string) =>
 		invoke<ContainerInfo>("container_reset", { workspaceId }),
-	copySkills: (workspaceId: string) =>
-		invoke<void>("container_copy_skills", { workspaceId }),
+	/** **Copy now**: the user's skills, and the MCP servers while that
+	 *  switch is on. */
+	copyNow: (workspaceId: string) =>
+		invoke<void>("container_copy_now", { workspaceId }),
 	/** Copy the user's own skills in each time the container starts. */
 	setCopySkills: (workspaceId: string, copy: boolean) =>
 		invoke<ContainerInfo>("container_set_copy_skills", { workspaceId, copy }),
+	/** Copy this computer's MCP servers in each time the container starts
+	 *  (**Shared MCP servers**, ADR-0075); off removes what was copied. */
+	setCopyMcp: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_mcp", { workspaceId, copy }),
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
 	/** Each Agent turned on, with its version in the running container. */

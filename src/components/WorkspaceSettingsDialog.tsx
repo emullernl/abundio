@@ -61,6 +61,11 @@ export function WorkspaceSettingsDialog({
 		!!containerInfo &&
 		copySkillsDraft !== undefined &&
 		copySkillsDraft !== containerInfo.copySkills;
+	const [copyMcpDraft, setCopyMcpDraft] = useState<boolean | undefined>();
+	const copyMcpDirty =
+		!!containerInfo &&
+		copyMcpDraft !== undefined &&
+		copyMcpDraft !== (containerInfo.copyMcp ?? true);
 	const [switchConfirm, setSwitchConfirm] = useState<{
 		on: boolean;
 		count: number;
@@ -113,16 +118,21 @@ export function WorkspaceSettingsDialog({
 	 *  running it asks first; they restart in or out of the container. */
 	const finish = async (restartConfirmed = false) => {
 		// First, so a container switched on now starts with the user's choice.
-		if (copySkillsDirty && copySkillsDraft !== undefined) {
-			try {
-				setFinishError(null);
+		try {
+			setFinishError(null);
+			if (copySkillsDirty && copySkillsDraft !== undefined) {
 				takeContainerInfo(
 					await containersApi.setCopySkills(workspaceId, copySkillsDraft),
 				);
-			} catch (e) {
-				setFinishError(String(e));
-				return;
 			}
+			if (copyMcpDirty && copyMcpDraft !== undefined) {
+				takeContainerInfo(
+					await containersApi.setCopyMcp(workspaceId, copyMcpDraft),
+				);
+			}
+		} catch (e) {
+			setFinishError(String(e));
+			return;
 		}
 		if (containerDirty && containerDraft !== undefined) {
 			const count = collectLivePanes(workspaceId).length;
@@ -261,7 +271,11 @@ export function WorkspaceSettingsDialog({
 									id="container"
 									label="Container"
 									active={tab === "container"}
-									badge={containerDirty || copySkillsDirty ? "•" : undefined}
+									badge={
+										containerDirty || copySkillsDirty || copyMcpDirty
+											? "•"
+											: undefined
+									}
 									onSelect={setTab}
 								/>
 							)}
@@ -368,6 +382,8 @@ export function WorkspaceSettingsDialog({
 										onDraftEnabled={setContainerDraft}
 										draftCopySkills={copySkillsDraft}
 										onDraftCopySkills={setCopySkillsDraft}
+										draftCopyMcp={copyMcpDraft}
+										onDraftCopyMcp={setCopyMcpDraft}
 									/>
 								) : envView === "variables" ? (
 									<EnvVarsSection

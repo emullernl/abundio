@@ -20,6 +20,8 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 const setEnabled = vi.fn<(id: string, on: boolean) => Promise<ContainerInfo>>();
 const setCopySkills =
 	vi.fn<(id: string, copy: boolean) => Promise<ContainerInfo>>();
+const setCopyMcp =
+	vi.fn<(id: string, copy: boolean) => Promise<ContainerInfo>>();
 vi.mock("../../lib/ipc", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../lib/ipc")>();
 	return {
@@ -28,6 +30,7 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 			...real.containersApi,
 			setEnabled: (id: string, on: boolean) => setEnabled(id, on),
 			setCopySkills: (id: string, copy: boolean) => setCopySkills(id, copy),
+			setCopyMcp: (id: string, copy: boolean) => setCopyMcp(id, copy),
 			dockerCheck: () => Promise.resolve({ installed: true, running: true }),
 		},
 	};
@@ -61,6 +64,8 @@ beforeEach(() => {
 	setEnabled.mockReset();
 	setCopySkills.mockReset();
 	setCopySkills.mockResolvedValue(info({ copySkills: false }));
+	setCopyMcp.mockReset();
+	setCopyMcp.mockResolvedValue(info({ copyMcp: false }));
 	setEnabled.mockResolvedValue(info({ enabled: true, phase: "stopped" }));
 	onClose.mockReset();
 	useWorkspaceStore.setState({
@@ -158,6 +163,30 @@ describe("Workspace settings: Run in container (ABIO-16)", () => {
 		});
 		expect(setCopySkills).toHaveBeenCalledWith("ws-1", false);
 		expect(setEnabled).not.toHaveBeenCalled();
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it("applies Copy my MCP servers on Done too", async () => {
+		useContainerStore.setState({
+			byWorkspace: { "ws-1": info({ enabled: true, phase: "stopped" }) },
+		});
+		const runSwitch = await openContainerTab();
+		await act(async () => {
+			runSwitch?.click();
+		});
+		const mcp = container.querySelector<HTMLButtonElement>(
+			'[data-copy-mcp] [role="switch"]',
+		);
+		await act(async () => {
+			mcp?.click();
+		});
+		expect(mcp?.getAttribute("aria-checked")).toBe("false");
+		expect(setCopyMcp).not.toHaveBeenCalled();
+		await act(async () => {
+			done()?.click();
+		});
+		expect(setCopyMcp).toHaveBeenCalledWith("ws-1", false);
+		expect(setCopySkills).not.toHaveBeenCalled();
 		expect(onClose).toHaveBeenCalled();
 	});
 
