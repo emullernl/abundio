@@ -25,6 +25,7 @@ import type { PdfPosition } from "./pdfView";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
 	AgentHookEvent,
+	AgentVersion,
 	AppMetrics,
 	AvailableShell,
 	BranchInfo,
@@ -816,6 +817,13 @@ export const containersApi = {
 		invoke<void>("container_skills_answer", { workspaceId, copy }),
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
+	/** Each Agent turned on, with its version in the running container. */
+	agentVersions: (workspaceId: string) =>
+		invoke<AgentVersion[]>("container_agent_versions", { workspaceId }),
+	/** **Update Agents**: their newest releases, installed in the running
+	 *  container; `agentsUpdating` says when it is done. */
+	updateAgents: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_update_agents", { workspaceId }),
 	/** The Dockerfiles the container was built from, in build order. */
 	dockerfiles: (workspaceId: string) =>
 		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),

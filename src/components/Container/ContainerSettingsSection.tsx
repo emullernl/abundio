@@ -14,6 +14,7 @@ import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 import { Toggle } from "../Settings/primitives";
+import { ContainerAgents } from "./ContainerAgents";
 import { DockerfilesLink } from "./DockerfilesDialog";
 import { DockerNote, useDockerCheck } from "./DockerNote";
 
@@ -211,6 +212,8 @@ export function ContainerSettingsSection({
 							</Row>
 						)}
 					</dl>
+
+					{ready && <ContainerAgents workspaceId={workspaceId} info={info} />}
 
 					{info.newerImage && (
 						<div

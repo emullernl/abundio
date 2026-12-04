@@ -727,6 +727,13 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "container_log":
 		case "container_dockerfiles":
 			return [];
+		case "container_agent_versions":
+			return [
+				{ agent: "claude", version: "2.1.0 (Claude Code)" },
+				{ agent: "codex", version: "codex-cli 0.9.1" },
+			];
+		case "container_update_agents":
+			return fixtures.containerInfo(String(args?.workspaceId));
 		case "container_inherit":
 			return false;
 		case "container_stop":

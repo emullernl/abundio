@@ -569,6 +569,19 @@ export interface ContainerInfo {
 	message: string | null;
 	skillsOffered: boolean;
 	forwards: PortForward[];
+	/** **Update Agents** is running in the container. Absent from an older
+	 *  Host. */
+	agentsUpdating?: boolean;
+	/** Why the last Update Agents failed. */
+	agentsMessage?: string | null;
+}
+
+/** One Agent's version inside a container. */
+export interface AgentVersion {
+	/** The built-in Agent's id, which is also its command. */
+	agent: string;
+	/** The first line its `--version` printed; null when not installed. */
+	version: string | null;
 }
 
 /** A **Docker context** a Host could use. Only `local` ones qualify. */
