@@ -1,6 +1,6 @@
 //! **Shared MCP servers** (ADR-0075): each Agent's MCP servers on the Host,
 //! copied into a Container workspace's container home, and their OAuth logins
-//! kept the same both ways, newer wins per server.
+//! copied in one way without refresh tokens, so only the Host refreshes.
 //!
 //! - Only the servers are merged into each Agent's config file in the
 //!   container; every other key of that file stays as it is.
@@ -188,9 +188,9 @@ fn is_toml(layout: Layout) -> bool {
 /// The Host's Agent config files, read whole. `Ok(None)` when missing.
 pub trait HostConfig {
     fn read_config(&self, file: &McpFile) -> Result<Option<Vec<u8>>, String>;
-    /// A file under the Host home (token files).
+    /// A file under the Host home (token files), read only: logins never
+    /// go back to the Host.
     fn read_home(&self, rel: &str) -> Result<Option<Vec<u8>>, String>;
-    fn write_home(&self, rel: &str, bytes: &[u8]) -> Result<(), String>;
 }
 
 impl HostConfig for SystemLogins {
@@ -204,9 +204,6 @@ impl HostConfig for SystemLogins {
     }
     fn read_home(&self, rel: &str) -> Result<Option<Vec<u8>>, String> {
         read_file(&self.home.join(rel))
-    }
-    fn write_home(&self, rel: &str, bytes: &[u8]) -> Result<(), String> {
-        crate::shared_signin::write_private_file(&self.home.join(rel), bytes)
     }
 }
 
@@ -1038,18 +1035,20 @@ fn json_to_value(v: &Value) -> Option<toml_edit::Value> {
 
 // ── OAuth logins of copied servers ──────────────────────────────────────────
 
-/// What one round of token comparisons did, per Agent.
+/// What one round of copying logins did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenOutcome {
-    pub to_container: usize,
-    pub to_host: usize,
+    /// Logins written into the container.
+    pub copied: usize,
     /// Never with token bytes.
     pub errors: Vec<String>,
 }
 
-/// Keeps the OAuth logins of the servers Abundio copied the same on both
-/// sides, newer wins per server (by its expiry). Run with the Shared sign-in
-/// tick. `claude_login` is Claude Code's login row of the sign-in table.
+/// Copies the OAuth logins of the servers Abundio copied from the Host into
+/// the container: one way, and without their refresh tokens, so only the
+/// Host ever refreshes them (ADR-0075). The Host's login replaces any the
+/// container has for that server; nothing is ever copied back. Run with the
+/// Shared sign-in tick.
 pub fn sync_tokens(
     agents: &[String],
     host: &dyn HostConfig,
@@ -1073,71 +1072,60 @@ pub fn sync_tokens(
         }
         let r = match file.tokens {
             Tokens::None => continue,
-            Tokens::Claude => sync_claude_tokens(logins, container, home, &names),
-            Tokens::TokenFile(rel) => sync_token_file(host, container, home, rel, &names),
+            Tokens::Claude => copy_claude_tokens(logins, container, home, &names),
+            Tokens::TokenFile(rel) => copy_token_file(host, container, home, rel, &names),
         };
         match r {
-            Ok((c, h)) => {
-                out.to_container += c;
-                out.to_host += h;
-            }
+            Ok(n) => out.copied += n,
             Err(e) => out.errors.push(format!("{}: {e}", agent_label(agent))),
         }
     }
     out
 }
 
-/// Which of two entries is newer: `Some(true)` the container's.
-fn container_newer(h: &Value, c: &Value, expiry: &dyn Fn(&Value) -> Option<f64>) -> bool {
-    match (expiry(h), expiry(c)) {
-        (Some(he), Some(ce)) => ce > he,
-        _ => false,
-    }
-}
+/// The refresh token's names, at the top of a login and in its `token`.
+const REFRESH_KEYS: &[&str] = &["refreshToken", "refresh_token"];
 
-/// Merges entries by key between two maps for `names`; returns the new maps
-/// and how many moved each way.
-fn merge_entries(
-    host: &Map<String, Value>,
-    cont: &Map<String, Value>,
-    wanted: &dyn Fn(&str, &Value) -> bool,
-    expiry: &dyn Fn(&Value) -> Option<f64>,
-) -> (Map<String, Value>, Map<String, Value>, usize, usize) {
-    let mut h = host.clone();
-    let mut c = cont.clone();
-    let (mut to_c, mut to_h) = (0, 0);
-    let keys: BTreeSet<&String> = host.keys().chain(cont.keys()).collect();
-    for k in keys {
-        match (host.get(k), cont.get(k)) {
-            (Some(hv), None) if wanted(k, hv) => {
-                c.insert(k.clone(), hv.clone());
-                to_c += 1;
+/// A login as the container gets it: without its refresh token.
+pub fn without_refresh(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for k in REFRESH_KEYS {
+            o.remove(*k);
+        }
+        if let Some(Value::Object(t)) = o.get_mut("token") {
+            for k in REFRESH_KEYS {
+                t.remove(*k);
             }
-            (None, Some(cv)) if wanted(k, cv) => {
-                h.insert(k.clone(), cv.clone());
-                to_h += 1;
-            }
-            (Some(hv), Some(cv)) if hv != cv && wanted(k, hv) => {
-                if container_newer(hv, cv, expiry) {
-                    h.insert(k.clone(), cv.clone());
-                    to_h += 1;
-                } else {
-                    c.insert(k.clone(), hv.clone());
-                    to_c += 1;
-                }
-            }
-            _ => {}
         }
     }
-    (h, c, to_c, to_h)
+    v
 }
 
-fn number(v: Option<&Value>) -> Option<f64> {
-    match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
+/// Puts the Host's logins for wanted servers into the container's, without
+/// refresh tokens, and takes the refresh token out of any other login the
+/// container has for a wanted server. How many changed.
+fn copy_entries(host: &Map<String, Value>, cont: &mut Map<String, Value>, wanted: &dyn Fn(&str, &Value) -> bool) -> usize {
+    let mut n = 0;
+    for (k, hv) in host {
+        if wanted(k, hv) {
+            let v = without_refresh(hv);
+            if cont.get(k) != Some(&v) {
+                cont.insert(k.clone(), v);
+                n += 1;
+            }
+        }
     }
+    for (k, cv) in cont.iter_mut() {
+        if wanted(k, cv) {
+            let v = without_refresh(cv);
+            if *cv != v {
+                *cv = v;
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 const CLAUDE_TOKENS_KEY: &str = "mcpOAuth";
@@ -1158,15 +1146,15 @@ fn json_obj(bytes: Option<&[u8]>, side: &str) -> Result<Map<String, Value>, Stri
     }
 }
 
-fn sync_claude_tokens(
+fn copy_claude_tokens(
     logins: &dyn HostLogins,
     container: &dyn ContainerFiles,
     home: &str,
     names: &BTreeSet<String>,
-) -> Result<(usize, usize), String> {
+) -> Result<usize, String> {
     let entry = claude_login_entry();
     let host_raw = logins.read(entry).map_err(|e| format!("cannot read this computer's login: {e}"))?;
-    let mut host_obj = json_obj(host_raw.as_ref().map(|b| b.bytes.as_slice()), "this computer's")?;
+    let host_obj = json_obj(host_raw.as_ref().map(|b| b.bytes.as_slice()), "this computer's")?;
     if !host_obj.contains_key(CLAUDE_TOKENS_KEY) && host_obj.contains_key("keychainOverflow") {
         return Err("its MCP logins are sealed in the Keychain and cannot be copied".into());
     }
@@ -1174,71 +1162,60 @@ fn sync_claude_tokens(
     let cont_raw = container.read(&path).map_err(|e| format!("cannot read the container's login: {e}"))?;
     let mut cont_obj = json_obj(cont_raw.as_ref().map(|b| b.bytes.as_slice()), "the container's")?;
     let empty = Map::new();
-    let hm = host_obj.get(CLAUDE_TOKENS_KEY).and_then(Value::as_object).unwrap_or(&empty).clone();
-    let cm = cont_obj.get(CLAUDE_TOKENS_KEY).and_then(Value::as_object).unwrap_or(&empty).clone();
-    // Claude Code keys each login `<server name>|<hash>`. The key must
-    // belong to the server the entry names, or the container could plant a
-    // login under the key of a server that was never copied.
+    let hm = host_obj.get(CLAUDE_TOKENS_KEY).and_then(Value::as_object).unwrap_or(&empty);
+    let mut cm = cont_obj.get(CLAUDE_TOKENS_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+    // Claude Code keys each login `<server name>|<hash>`: only a key that
+    // belongs to the server it names counts.
     let wanted = |k: &str, v: &Value| {
         v.get("serverName")
             .and_then(Value::as_str)
             .is_some_and(|n| names.contains(n) && k.strip_prefix(n).is_some_and(|rest| rest.starts_with('|')))
     };
-    let expiry = |v: &Value| number(v.get("expiresAt"));
-    let (h, c, to_c, to_h) = merge_entries(&hm, &cm, &wanted, &expiry);
-    if to_c > 0 {
-        cont_obj.insert(CLAUDE_TOKENS_KEY.into(), Value::Object(c));
+    let n = copy_entries(hm, &mut cm, &wanted);
+    if n > 0 {
+        cont_obj.insert(CLAUDE_TOKENS_KEY.into(), Value::Object(cm));
         let bytes = serde_json::to_vec_pretty(&Value::Object(cont_obj)).map_err(|e| e.to_string())?;
         container.write(&path, &bytes).map_err(|e| format!("cannot write the container's login: {e}"))?;
     }
-    if to_h > 0 {
-        if host_raw.is_none() {
-            // No login here at all: don't make one for MCP logins alone.
-            return Ok((to_c, 0));
-        }
-        host_obj.insert(CLAUDE_TOKENS_KEY.into(), Value::Object(h));
-        let bytes = serde_json::to_vec(&Value::Object(host_obj)).map_err(|e| e.to_string())?;
-        logins.write(entry, &bytes).map_err(|e| format!("cannot write this computer's login: {e}"))?;
-    }
-    Ok((to_c, to_h))
+    Ok(n)
 }
 
 /// Gemini CLI / Qwen Code: an array of `{serverName, token, updatedAt}`.
-fn sync_token_file(
+fn copy_token_file(
     host: &dyn HostConfig,
     container: &dyn ContainerFiles,
     home: &str,
     rel: &str,
     names: &BTreeSet<String>,
-) -> Result<(usize, usize), String> {
-    let to_map = |bytes: Option<&[u8]>, side: &str| -> Result<Map<String, Value>, String> {
-        let Some(b) = bytes.filter(|b| !trim(b).is_empty()) else { return Ok(Map::new()) };
+) -> Result<usize, String> {
+    let to_list = |bytes: Option<&[u8]>, side: &str| -> Result<Vec<Value>, String> {
+        let Some(b) = bytes.filter(|b| !trim(b).is_empty()) else { return Ok(Vec::new()) };
         match serde_json::from_slice::<Value>(b) {
-            Ok(Value::Array(a)) => Ok(a
-                .into_iter()
-                .filter_map(|v| Some((v.get("serverName")?.as_str()?.to_string(), v)))
-                .collect()),
+            Ok(Value::Array(a)) => Ok(a),
             _ => Err(format!("{side} MCP login file is not what Abundio expects")),
         }
+    };
+    let by_name = |list: Vec<Value>| -> Map<String, Value> {
+        list.into_iter().filter_map(|v| Some((v.get("serverName")?.as_str()?.to_string(), v))).collect()
     };
     let host_raw = host.read_home(rel).map_err(|e| format!("cannot read this computer's MCP logins: {e}"))?;
     let path = format!("{}/{rel}", home.trim_end_matches('/'));
     let cont_raw = container.read(&path).map_err(|e| format!("cannot read the container's MCP logins: {e}"))?;
-    let hm = to_map(host_raw.as_deref(), "this computer's")?;
-    let cm = to_map(cont_raw.as_ref().map(|b| b.bytes.as_slice()), "the container's")?;
+    let hm = by_name(to_list(host_raw.as_deref(), "this computer's")?);
+    let cont_list = to_list(cont_raw.as_ref().map(|b| b.bytes.as_slice()), "the container's")?;
+    // Entries without a server name stay as they are.
+    let unnamed: Vec<Value> =
+        cont_list.iter().filter(|v| v.get("serverName").and_then(Value::as_str).is_none()).cloned().collect();
+    let mut cm = by_name(cont_list);
     let wanted = |k: &str, _: &Value| names.contains(k);
-    let expiry = |v: &Value| number(v.pointer("/token/expiresAt")).or_else(|| number(v.get("updatedAt")));
-    let (h, c, to_c, to_h) = merge_entries(&hm, &cm, &wanted, &expiry);
-    let to_bytes = |m: Map<String, Value>| serde_json::to_vec_pretty(&Value::Array(m.into_iter().map(|(_, v)| v).collect()));
-    if to_c > 0 {
-        let bytes = to_bytes(c).map_err(|e| e.to_string())?;
+    let n = copy_entries(&hm, &mut cm, &wanted);
+    if n > 0 {
+        let mut list: Vec<Value> = cm.into_iter().map(|(_, v)| v).collect();
+        list.extend(unnamed);
+        let bytes = serde_json::to_vec_pretty(&Value::Array(list)).map_err(|e| e.to_string())?;
         container.write(&path, &bytes).map_err(|e| format!("cannot write the container's MCP logins: {e}"))?;
     }
-    if to_h > 0 {
-        let bytes = to_bytes(h).map_err(|e| e.to_string())?;
-        host.write_home(rel, &bytes).map_err(|e| format!("cannot write this computer's MCP logins: {e}"))?;
-    }
-    Ok((to_c, to_h))
+    Ok(n)
 }
 
 /// Removes the container's OAuth logins of `names` (the switch went off).
@@ -1350,10 +1327,6 @@ mod tests {
         }
         fn read_home(&self, rel: &str) -> Result<Option<Vec<u8>>, String> {
             Ok(self.home.borrow().get(rel).cloned())
-        }
-        fn write_home(&self, rel: &str, bytes: &[u8]) -> Result<(), String> {
-            self.home.borrow_mut().insert(rel.into(), bytes.to_vec());
-            Ok(())
         }
     }
     impl HostLogins for FakeHost {
@@ -1594,66 +1567,61 @@ mod tests {
     }
 
     #[test]
-    fn claude_mcp_logins_are_shared_per_server_newer_wins() {
+    fn claude_mcp_logins_go_one_way_without_refresh_tokens() {
         let c = FakeContainer::default();
-        c.put(RECORD, r#"{"claude":{"global":["a","b","c"]}}"#);
+        c.put(RECORD, r#"{"claude":{"global":["a","b"]}}"#);
         let host = FakeHost::default();
-        *host.login.borrow_mut() = Some(
-            br#"{"claudeAiOauth":{"k":1},"mcpOAuth":{
-                "a|1":{"serverName":"a","expiresAt":200},
-                "b|1":{"serverName":"b","expiresAt":100},
-                "c|1":{"serverName":"c","expiresAt":5},
-                "x|1":{"serverName":"x","expiresAt":9}}}"#
-                .to_vec(),
-        );
+        let host_login = br#"{"claudeAiOauth":{"k":1},"mcpOAuth":{
+            "a|1":{"serverName":"a","accessToken":"A2","refreshToken":"R","expiresAt":200},
+            "x|1":{"serverName":"x","accessToken":"X","expiresAt":9}}}"#
+            .to_vec();
+        *host.login.borrow_mut() = Some(host_login.clone());
+        // Inside: a newer login for a (refreshed there), and one made for b.
         c.put(
             CLAUDE_CONTAINER_LOGIN,
-            r#"{"mcpOAuth":{"a|1":{"serverName":"a","expiresAt":100},"b|1":{"serverName":"b","expiresAt":300},"d|1":{"serverName":"d","expiresAt":1}}}"#,
+            r#"{"mcpOAuth":{"a|1":{"serverName":"a","accessToken":"A9","refreshToken":"R9","expiresAt":900},"b|1":{"serverName":"b","refreshToken":"RB","expiresAt":5}}}"#,
         );
         let out = sync_tokens(&agents(&["claude"]), &host, &host, &c, HOME);
-        assert_eq!((out.to_container, out.to_host, out.errors.len()), (2, 1, 0));
+        assert_eq!((out.copied, out.errors.len()), (2, 0));
         let inside = c.json(CLAUDE_CONTAINER_LOGIN)["mcpOAuth"].clone();
-        assert_eq!(inside["a|1"]["expiresAt"], 200);
-        assert_eq!(inside["c|1"]["expiresAt"], 5);
+        assert_eq!(inside["a|1"], serde_json::json!({"serverName":"a","accessToken":"A2","expiresAt":200}), "the Host wins");
+        assert!(inside["b|1"].get("refreshToken").is_none(), "no copied server keeps a refresh token inside");
         assert!(inside.get("x|1").is_none(), "a server not copied keeps its login here");
-        let here: Value = serde_json::from_slice(host.login.borrow().as_ref().unwrap()).unwrap();
-        assert_eq!(here["mcpOAuth"]["b|1"]["expiresAt"], 300);
-        assert!(here["mcpOAuth"].get("d|1").is_none());
-        assert_eq!(here["claudeAiOauth"]["k"], 1);
+        assert_eq!(*host.login.borrow(), Some(host_login), "nothing goes back");
+        assert_eq!(sync_tokens(&agents(&["claude"]), &host, &host, &c, HOME).copied, 0, "settled");
     }
 
     #[test]
-    fn a_claude_login_under_another_servers_key_is_never_taken() {
+    fn a_claude_login_under_another_servers_key_is_ignored() {
         let c = FakeContainer::default();
         c.put(RECORD, r#"{"claude":{"global":["a"]}}"#);
         let host = FakeHost::default();
-        *host.login.borrow_mut() = Some(br#"{"mcpOAuth":{"x|9":{"serverName":"x","expiresAt":1}}}"#.to_vec());
-        c.put(
-            CLAUDE_CONTAINER_LOGIN,
-            r#"{"mcpOAuth":{"x|9":{"serverName":"a","expiresAt":999},"ab|1":{"serverName":"a","expiresAt":999}}}"#,
-        );
+        *host.login.borrow_mut() =
+            Some(br#"{"mcpOAuth":{"x|9":{"serverName":"a","refreshToken":"R","expiresAt":1}}}"#.to_vec());
         let out = sync_tokens(&agents(&["claude"]), &host, &host, &c, HOME);
-        assert_eq!((out.to_container, out.to_host), (0, 0));
-        let here: Value = serde_json::from_slice(host.login.borrow().as_ref().unwrap()).unwrap();
-        assert_eq!(here["mcpOAuth"]["x|9"]["expiresAt"], 1);
+        assert_eq!(out.copied, 0);
+        assert!(c.get(CLAUDE_CONTAINER_LOGIN).is_none());
     }
 
     #[test]
-    fn gemini_token_files_are_shared_per_server() {
+    fn gemini_token_files_go_one_way_without_refresh_tokens() {
         let c = FakeContainer::default();
         c.put(RECORD, r#"{"gemini":{"global":["a","b"]}}"#);
         let host = FakeHost::default();
-        host.home.borrow_mut().insert(
-            ".gemini/mcp-oauth-tokens.json".into(),
-            br#"[{"serverName":"a","token":{"expiresAt":50}},{"serverName":"other","token":{"expiresAt":1}}]"#.to_vec(),
+        let here = br#"[{"serverName":"a","token":{"accessToken":"A","refreshToken":"R","expiresAt":50}},{"serverName":"other","token":{"expiresAt":1}}]"#.to_vec();
+        host.home.borrow_mut().insert(".gemini/mcp-oauth-tokens.json".into(), here.clone());
+        c.put(
+            ".gemini/mcp-oauth-tokens.json",
+            r#"[{"serverName":"a","token":{"expiresAt":99}},{"serverName":"b","token":{"expiresAt":7}}]"#,
         );
-        c.put(".gemini/mcp-oauth-tokens.json", r#"[{"serverName":"a","token":{"expiresAt":10}},{"serverName":"b","token":{"expiresAt":7}}]"#);
         let out = sync_tokens(&agents(&["gemini"]), &host, &host, &c, HOME);
-        assert_eq!((out.to_container, out.to_host), (1, 1));
+        assert_eq!(out.copied, 1);
         let inside = c.json(".gemini/mcp-oauth-tokens.json");
-        assert_eq!(inside[0]["token"]["expiresAt"], 50);
-        let here: Value = serde_json::from_slice(&host.home.borrow()[".gemini/mcp-oauth-tokens.json"]).unwrap();
-        assert_eq!(here.as_array().unwrap().len(), 3);
+        let list = inside.as_array().unwrap();
+        let a = list.iter().find(|v| v["serverName"] == "a").unwrap();
+        assert_eq!(a["token"], serde_json::json!({"accessToken":"A","expiresAt":50}));
+        assert!(list.iter().all(|v| v["serverName"] != "other"));
+        assert_eq!(host.home.borrow()[".gemini/mcp-oauth-tokens.json"], here, "nothing goes back");
     }
 
     #[test]
