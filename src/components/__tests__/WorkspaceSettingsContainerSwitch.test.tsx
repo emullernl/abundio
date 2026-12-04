@@ -1,0 +1,145 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ContainerInfo, WorkspaceWithTabs } from "../../lib/types";
+
+const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
+	workspaceId: "ws-1",
+	enabled: false,
+	phase: "off",
+	container: null,
+	source: null,
+	image: null,
+	newerImage: false,
+	message: null,
+	copySkills: true,
+	forwards: [],
+	...over,
+});
+
+const setEnabled = vi.fn<(id: string, on: boolean) => Promise<ContainerInfo>>();
+vi.mock("../../lib/ipc", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../lib/ipc")>();
+	return {
+		...real,
+		containersApi: {
+			...real.containersApi,
+			setEnabled: (id: string, on: boolean) => setEnabled(id, on),
+			dockerCheck: () => Promise.resolve({ installed: true, running: true }),
+		},
+	};
+});
+vi.mock("../../lib/paneRestart", () => ({
+	collectLivePanes: () => [],
+	restartWorkspacePtys: vi.fn(() => Promise.resolve()),
+}));
+vi.mock("../../lib/containerSync", () => ({
+	takeContainerInfo: vi.fn(),
+	prepareIfNeeded: vi.fn(() => Promise.resolve()),
+}));
+vi.mock("../../stores/workspaceEnvStore", () => ({
+	useWorkspaceEnvStore: (sel: (s: unknown) => unknown) =>
+		sel({ load: () => {}, reset: () => {} }),
+}));
+
+import { useContainerStore } from "../../stores/containerStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
+import { WorkspaceSettingsDialog } from "../WorkspaceSettingsDialog";
+
+(
+	globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLDivElement;
+let root: Root;
+const onClose = vi.fn();
+
+beforeEach(() => {
+	setEnabled.mockReset();
+	setEnabled.mockResolvedValue(info({ enabled: true, phase: "stopped" }));
+	onClose.mockReset();
+	useWorkspaceStore.setState({
+		workspaces: [
+			{
+				id: "ws-1",
+				name: "api",
+				rootFolder: "/src/api",
+				kind: "work",
+				worktreeSetupCommands: "",
+				tabs: [],
+			} as unknown as WorkspaceWithTabs,
+		],
+	});
+	useContainerStore.setState({ byWorkspace: { "ws-1": info() } });
+	container = document.createElement("div");
+	document.body.appendChild(container);
+	root = createRoot(container);
+});
+
+afterEach(() => {
+	act(() => root.unmount());
+	container.remove();
+});
+
+async function openContainerTab() {
+	await act(async () => {
+		root.render(
+			<WorkspaceSettingsDialog
+				workspaceId="ws-1"
+				isMainWorktree={false}
+				onClose={onClose}
+			/>,
+		);
+	});
+	const tab = [...container.querySelectorAll("button")].find(
+		(b) => b.textContent === "Container",
+	);
+	await act(async () => {
+		tab?.click();
+	});
+	// The tab's content swaps after its exit animation.
+	let runSwitch: HTMLButtonElement | null = null;
+	for (let i = 0; i < 50 && !runSwitch; i++) {
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 20));
+		});
+		runSwitch = container.querySelector<HTMLButtonElement>(
+			'[aria-label="Run in container"]',
+		);
+	}
+	await act(async () => {
+		runSwitch?.click();
+	});
+	return runSwitch;
+}
+
+const done = () =>
+	[...container.querySelectorAll("button")].find(
+		(b) => b.textContent === "Done",
+	);
+
+describe("Workspace settings: Run in container (ABIO-16)", () => {
+	it("waits for Done before switching", async () => {
+		const runSwitch = await openContainerTab();
+		expect(runSwitch?.getAttribute("aria-checked")).toBe("true");
+		expect(setEnabled).not.toHaveBeenCalled();
+		expect(container.querySelector("[data-container-pending]")).not.toBeNull();
+		await act(async () => {
+			done()?.click();
+		});
+		expect(setEnabled).toHaveBeenCalledWith("ws-1", true);
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it("drops the change on Escape", async () => {
+		await openContainerTab();
+		const dialog = container.querySelector('[role="dialog"]');
+		await act(async () => {
+			dialog?.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+			);
+		});
+		expect(onClose).toHaveBeenCalled();
+		expect(setEnabled).not.toHaveBeenCalled();
+	});
+});

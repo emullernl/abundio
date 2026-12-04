@@ -63,7 +63,12 @@ describe("ContainerSettingsSection: Copy my skills (ABIO-16)", () => {
 	it("is a switch, on by default, that the Host remembers", async () => {
 		setCopySkills.mockResolvedValue(info({ copySkills: false }));
 		await act(async () => {
-			root.render(<ContainerSettingsSection workspaceId="ws-1" />);
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+				/>,
+			);
 		});
 		expect(toggle()?.getAttribute("aria-checked")).toBe("true");
 		await act(async () => {

@@ -30,21 +30,44 @@ export function switchConfirmText(
 	};
 }
 
-type Pending =
-	| { kind: "switch"; on: boolean; count: number }
-	| { kind: "reset" };
+type Pending = { kind: "reset" };
+
+/**
+ * Switch a Workspace into or out of its container: what Workspace settings
+ * does when the user presses Done (not when the switch is flipped). Live
+ * terminals restart blocked until the container runs, then start inside it
+ * on their own (`retryContainerRefusedPanes`).
+ */
+export async function applyContainerSwitch(
+	workspaceId: string,
+	on: boolean,
+	restart: boolean,
+): Promise<void> {
+	takeContainerInfo(await containersApi.setEnabled(workspaceId, on));
+	if (restart) await restartWorkspacePtys(workspaceId, { fresh: true });
+	const opened = usePtyActivityStore
+		.getState()
+		.openedWorkspaceIds.has(workspaceId);
+	if (on && opened) await prepareIfNeeded(workspaceId);
+}
 
 /**
  * Workspace settings ▸ Container (ABIO-16): whether the Workspace is a
  * **Container workspace**, its container's state, **Reset container** and
- * Copy my skills (a switch, on by default) and Copy skills now. Turning it on or off with terminals running restarts
- * them, after asking; their Agents start afresh, since a session does not
- * cross into or out of a container.
+ * Copy my skills (a switch, on by default) and Copy skills now. The Run in
+ * container switch is a draft (`draftEnabled`): the dialog applies it on
+ * Done, restarting live terminals after asking; their Agents start afresh,
+ * since a session does not cross into or out of a container.
  */
 export function ContainerSettingsSection({
 	workspaceId,
+	draftEnabled,
+	onDraftEnabled,
 }: {
 	workspaceId: string;
+	/** The switch as the user left it; `undefined`: as it is. */
+	draftEnabled?: boolean;
+	onDraftEnabled: (on: boolean) => void;
 }) {
 	const info = useContainerInfo(workspaceId);
 	const opened = usePtyActivityStore((s) =>
@@ -56,6 +79,8 @@ export function ContainerSettingsSection({
 	const [copied, setCopied] = useState(false);
 
 	const enabled = !!info?.enabled;
+	const shown = draftEnabled ?? enabled;
+	const changing = !!info && shown !== enabled;
 	const profileId = useWorkspaceStore(
 		(s) => s.workspaces.find((w) => w.id === workspaceId)?.profileId ?? null,
 	);
@@ -79,21 +104,6 @@ export function ContainerSettingsSection({
 		} finally {
 			setBusy(false);
 		}
-	};
-
-	/** Live terminals restart blocked until the container runs, then start
-	 *  inside it on their own (`retryContainerRefusedPanes`). */
-	const applySwitch = (on: boolean, restart: boolean) =>
-		run(async () => {
-			takeContainerInfo(await containersApi.setEnabled(workspaceId, on));
-			if (restart) await restartWorkspacePtys(workspaceId, { fresh: true });
-			if (on && opened) await prepareIfNeeded(workspaceId);
-		});
-
-	const requestSwitch = (on: boolean) => {
-		const count = collectLivePanes(workspaceId).length;
-		if (count > 0) setPending({ kind: "switch", on, count });
-		else void applySwitch(on, false);
 	};
 
 	const reset = () =>
@@ -133,8 +143,8 @@ export function ContainerSettingsSection({
 				}}
 			>
 				<Toggle
-					checked={enabled}
-					onChange={requestSwitch}
+					checked={shown}
+					onChange={onDraftEnabled}
 					ariaLabel="Run in container"
 					disabled={busy || !info}
 				/>
@@ -155,6 +165,18 @@ export function ContainerSettingsSection({
 					</span>
 				</div>
 			</div>
+
+			{changing && (
+				<span
+					data-container-pending
+					role="status"
+					style={{ fontSize: 12, color: "var(--fg-primary)" }}
+				>
+					{shown
+						? "The workspace moves into its container when you press Done."
+						: "The workspace leaves its container when you press Done."}
+				</span>
+			)}
 
 			{info && !enabled && <DockerNote check={docker} />}
 
@@ -329,18 +351,6 @@ export function ContainerSettingsSection({
 				</span>
 			)}
 
-			{pending?.kind === "switch" && (
-				<ConfirmDialog
-					{...switchConfirmText(pending.count, pending.on)}
-					confirmLabel="Restart terminals"
-					onConfirm={() => {
-						const { on } = pending;
-						setPending(null);
-						void applySwitch(on, true);
-					}}
-					onCancel={() => setPending(null)}
-				/>
-			)}
 			{pending?.kind === "reset" && (
 				<ConfirmDialog
 					title="Reset container?"

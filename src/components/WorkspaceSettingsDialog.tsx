@@ -3,10 +3,16 @@ import { useEffect, useRef, useState } from "react";
 import { collectLivePanes } from "../lib/paneRestart";
 import { isOrchestrator } from "../lib/workspaceKind";
 import { inheritSourceWorkspaceId } from "../lib/worktreeGrouping";
+import { useContainerInfo } from "../stores/containerStore";
 import { useWorkspaceEnvStore } from "../stores/workspaceEnvStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { ContainerSettingsSection } from "./Container/ContainerSettingsSection";
+import { ConfirmDialog } from "./ConfirmDialog";
+import {
+	applyContainerSwitch,
+	ContainerSettingsSection,
+	switchConfirmText,
+} from "./Container/ContainerSettingsSection";
 import { ApplyEnvToTerminalsDialog } from "./WorkspaceEnv/ApplyEnvToTerminalsDialog";
 import { EnvUsageView } from "./WorkspaceEnv/EnvUsageView";
 import { EnvVarsSection } from "./WorkspaceEnv/EnvVarsSection";
@@ -41,6 +47,18 @@ export function WorkspaceSettingsDialog({
 	const inheritFromName = workspaces.find((w) => w.id === inheritFromId)?.name;
 	const livePanes = collectLivePanes(workspaceId);
 	const [applyOpen, setApplyOpen] = useState(false);
+	// The Run in container switch, applied on Save / Done (never at once).
+	const containerInfo = useContainerInfo(workspaceId);
+	const [containerDraft, setContainerDraft] = useState<boolean | undefined>();
+	const containerDirty =
+		!!containerInfo &&
+		containerDraft !== undefined &&
+		containerDraft !== containerInfo.enabled;
+	const [switchConfirm, setSwitchConfirm] = useState<{
+		on: boolean;
+		count: number;
+	} | null>(null);
+	const [finishError, setFinishError] = useState<string | null>(null);
 	const workspace = useWorkspaceStore((s) =>
 		s.workspaces.find((w) => w.id === workspaceId),
 	);
@@ -84,6 +102,26 @@ export function WorkspaceSettingsDialog({
 		(name.trim().length > 0 && name.trim() !== workspace.name) ||
 		(isMainWorktree && commands !== workspace.worktreeSetupCommands);
 
+	/** Apply the container switch, if changed, then close. With terminals
+	 *  running it asks first; they restart in or out of the container. */
+	const finish = async (restartConfirmed = false) => {
+		if (containerDirty && containerDraft !== undefined) {
+			const count = collectLivePanes(workspaceId).length;
+			if (count > 0 && !restartConfirmed) {
+				setSwitchConfirm({ on: containerDraft, count });
+				return;
+			}
+			try {
+				setFinishError(null);
+				await applyContainerSwitch(workspaceId, containerDraft, count > 0);
+			} catch (e) {
+				setFinishError(String(e));
+				return;
+			}
+		}
+		onClose();
+	};
+
 	const save = () => {
 		const trimmed = name.trim();
 		if (trimmed && trimmed !== workspace.name) {
@@ -92,7 +130,7 @@ export function WorkspaceSettingsDialog({
 		if (isMainWorktree && commands !== workspace.worktreeSetupCommands) {
 			setWorktreeSetupCommands(workspace.id, commands);
 		}
-		onClose();
+		void finish();
 	};
 
 	return (
@@ -204,6 +242,7 @@ export function WorkspaceSettingsDialog({
 									id="container"
 									label="Container"
 									active={tab === "container"}
+									badge={containerDirty ? "•" : undefined}
 									onSelect={setTab}
 								/>
 							)}
@@ -304,7 +343,11 @@ export function WorkspaceSettingsDialog({
 										)}
 									</>
 								) : tab === "container" ? (
-									<ContainerSettingsSection workspaceId={workspaceId} />
+									<ContainerSettingsSection
+										workspaceId={workspaceId}
+										draftEnabled={containerDraft}
+										onDraftEnabled={setContainerDraft}
+									/>
 								) : envView === "variables" ? (
 									<EnvVarsSection
 										workspaceId={workspaceId}
@@ -335,18 +378,29 @@ export function WorkspaceSettingsDialog({
 							fontSize: 11,
 						}}
 					>
-						<span>
-							{tab === "general"
-								? "Esc to cancel"
-								: tab === "container"
-									? "Changes take effect at once"
-									: envView === "usage"
-										? "Click any command to copy it"
-										: "Changes are saved as you make them"}
-						</span>
+						{finishError ? (
+							<span
+								role="alert"
+								className="min-w-0 truncate"
+								style={{ color: "var(--error)" }}
+								title={finishError}
+							>
+								{finishError}
+							</span>
+						) : (
+							<span>
+								{tab === "general"
+									? "Esc to cancel"
+									: tab === "container"
+										? "Run in container applies when you press Done"
+										: envView === "usage"
+											? "Click any command to copy it"
+											: "Changes are saved as you make them"}
+							</span>
+						)}
 						<button
 							type="button"
-							onClick={tab === "general" ? save : onClose}
+							onClick={tab === "general" ? save : () => void finish()}
 							className="flex items-center transition-opacity"
 							style={{
 								marginLeft: "auto",
@@ -367,6 +421,17 @@ export function WorkspaceSettingsDialog({
 					</div>
 				</motion.div>
 
+				{switchConfirm && (
+					<ConfirmDialog
+						{...switchConfirmText(switchConfirm.count, switchConfirm.on)}
+						confirmLabel="Restart terminals"
+						onConfirm={() => {
+							setSwitchConfirm(null);
+							void finish(true);
+						}}
+						onCancel={() => setSwitchConfirm(null)}
+					/>
+				)}
 				{applyOpen && (
 					<ApplyEnvToTerminalsDialog
 						workspaceId={workspaceId}
