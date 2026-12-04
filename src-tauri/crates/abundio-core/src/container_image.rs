@@ -95,8 +95,18 @@ pub fn helper_image_tag(app_version: &str) -> String {
     format!("abundio-helper:{app_version}")
 }
 
-/// The Agent layer's tag for a Workspace (its short id).
-pub fn layer_tag(workspace_short: &str) -> String {
+/// The Agent layer's tag, named after its Dockerfile: Workspaces with the
+/// same base image, user, Agents and CPU share one image.
+pub fn layer_tag(dockerfile: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(dockerfile.as_bytes());
+    let hex: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("abundio-layer:{hex}")
+}
+
+/// The tag Agent layers had before they were named after their Dockerfile:
+/// one per Workspace (its short id). Only removed now.
+pub fn legacy_layer_tag(workspace_short: &str) -> String {
     format!("abundio-ws-{workspace_short}:latest")
 }
 
@@ -480,7 +490,11 @@ mod tests {
     fn tags() {
         assert_eq!(default_image_tag("4.3.0"), "abundio-default:4.3.0");
         assert_eq!(helper_image_tag("4.3.0"), "abundio-helper:4.3.0");
-        assert_eq!(layer_tag("3f2a9c1e77b0"), "abundio-ws-3f2a9c1e77b0:latest");
+        assert_eq!(legacy_layer_tag("3f2a9c1e77b0"), "abundio-ws-3f2a9c1e77b0:latest");
+        let a = layer_tag("FROM x\n");
+        assert!(a.starts_with("abundio-layer:") && a.len() == "abundio-layer:".len() + 12, "{a}");
+        assert_eq!(a, layer_tag("FROM x\n"));
+        assert_ne!(a, layer_tag("FROM y\n"));
     }
 
     #[test]

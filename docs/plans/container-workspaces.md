@@ -25,6 +25,8 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 ## In the container
 
 - One container per Workspace, named `abundio-` plus the Workspace name as a hostname (`abundio-project1`; `abundio-project1-2`, … when another container has that name), chosen when it is made and kept (recorded in its row) until Reset, even if the Workspace is renamed. Containers made before this keep `abundio-<first 12 of workspace id>`. Removal finds it by its `dev.abundio.workspace` and `dev.abundio.install` labels. Labels `dev.abundio.workspace`, `dev.abundio.profile`, `dev.abundio.version`. Network `abundio-<…>` (its own subnet). Home volume `abundio-home-<…>` at `/home/abundio` (or the dev container's `remoteUser` home).
+- Images: the Agent layer is tagged after its own Dockerfile (`abundio-layer:<first 12 hex of its SHA-256>`), so Workspaces with the same base image, user, Agents and CPU share one image; removing a Workspace or Reset untags it with a plain `docker image rm`, which Docker refuses while another container uses it. Layers made before this were `abundio-ws-<…>:latest`, one per Workspace, and are removed the same way. A project's own Dockerfile still builds `abundio-proj-<…>:latest` per Workspace.
+- Build folder: `<data>/v3/containers/<first 12 of workspace id>/` holds the Dockerfiles built, `dockerfiles.json` (what the Container tab shows) and the home staging; removed with the Workspace and on Reset.
 - PID 1 is `sleep infinity`; panes are `docker exec`.
 - Mounts: the Workspace folder (same path; Windows: `/workspace/<name>`); for a linked worktree the main repository's `.git`; `/opt/abundio` read-only (shell integration, `abundio`, `abundio-env`, hook relay, `bin/abundio-server`).
 - Prompt: Starship, in Omarchy's style (its `config/starship.toml`, MIT, credited in `container_image.rs`), installed by the Agent layer and set up by the wrapper rc files only when `ABUNDIO_CONTAINER` is set and the user has no `starship.toml` of their own. In bash, Starship's prompt hook is wrapped so our `command_end` still gets the command's status.
@@ -43,6 +45,7 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_copy_skills` | `workspaceId` | `()` |
 | `container_skills_answer` | `workspaceId, copy` | `()` |
 | `container_log` | `workspaceId` | `string[]` |
+| `container_dockerfiles` | `workspaceId` | `UsedDockerfile[]`: the Dockerfiles it was built from, in build order (Workspace settings ▸ Container and the build panel show them) |
 | `container_inherit` | `workspaceId, fromWorkspaceId, madeBy` | `boolean` (a new worktree Workspace of a Container workspace is one too; an existing record is kept) |
 | `docker_contexts` | – | `DockerContext[]` |
 | `docker_check` | `profileId` (routing only) | `{ installed, running, message }`: the note beside the Run in container switch |

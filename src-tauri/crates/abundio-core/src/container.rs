@@ -100,6 +100,40 @@ pub struct ContainerInfo {
     pub forwards: Vec<Forward>,
 }
 
+/// A Dockerfile a Workspace's container was built from, as the Container
+/// panel shows it (`container_dockerfiles`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsedDockerfile {
+    /// What it builds: "Abundio's Default image", "Agent layer", ….
+    pub title: String,
+    /// Where it came from, when it is the project's own file.
+    pub origin: Option<String>,
+    /// The image it built (or, with no Dockerfile, the image pulled).
+    pub image: String,
+    /// Its text; empty for an image pulled as it is.
+    pub text: String,
+}
+
+/// The file in a Workspace's build folder that lists its `UsedDockerfile`s.
+const USED_DOCKERFILES: &str = "dockerfiles.json";
+
+/// Remove a Workspace's build folder, if it has one.
+fn remove_build_dir(workspace_id: &str) {
+    let dir = build_dir_of(workspace_id);
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("[container] cannot remove {}: {e}", dir.display());
+        }
+    }
+}
+
+/// A Workspace's build folder: the Dockerfiles it was built from, and the
+/// staging of its home. Removed with its container.
+fn build_dir_of(workspace_id: &str) -> PathBuf {
+    crate::app_paths::versioned_root().join("containers").join(short_id(workspace_id))
+}
+
 /// How a pane of a ready container is started.
 #[derive(Debug, Clone)]
 pub struct ExecTarget {
@@ -509,6 +543,15 @@ impl Containers {
         crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)
     }
 
+    /// The Dockerfiles the Workspace's container was built from, in build
+    /// order; empty for a container made before they were recorded.
+    pub fn dockerfiles(&self, workspace_id: &str) -> Vec<UsedDockerfile> {
+        std::fs::read_to_string(build_dir_of(workspace_id).join(USED_DOCKERFILES))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
     // ── State ──
 
     pub fn info(&self, workspace_id: &str) -> ContainerInfo {
@@ -865,9 +908,18 @@ impl Containers {
         use crate::container_image as img;
         let short = short_id(ws);
         let version = env!("CARGO_PKG_VERSION");
-        let build_dir = crate::app_paths::versioned_root().join("containers").join(&short);
+        let build_dir = build_dir_of(ws);
         let make_build_dir =
             || std::fs::create_dir_all(&build_dir).map_err(|e| Fail::Build(format!("cannot make {}: {e}", build_dir.display())));
+        // What it is built from, written as each step starts, so the
+        // Container panel shows it even when that step fails.
+        let mut used: Vec<UsedDockerfile> = Vec::new();
+        let save_used = |used: &[UsedDockerfile]| -> Result<(), Fail> {
+            make_build_dir()?;
+            let text = serde_json::to_string_pretty(used).map_err(|e| Fail::Build(e.to_string()))?;
+            std::fs::write(build_dir.join(USED_DOCKERFILES), text).map_err(|e| Fail::Build(e.to_string()))
+        };
+        let _ = std::fs::remove_file(build_dir.join(USED_DOCKERFILES));
 
         // The base: the project's dev container setup, else the Default image.
         let dc_path = crate::devcontainer::find(Path::new(&facts.root));
@@ -901,6 +953,13 @@ impl Containers {
                         }
                     }
                     let tag = format!("abundio-proj-{short}:latest");
+                    used.push(UsedDockerfile {
+                        title: "The project's dev container".into(),
+                        origin: Some(dockerfile.to_string_lossy().into_owned()),
+                        image: tag.clone(),
+                        text: std::fs::read_to_string(&dockerfile).unwrap_or_default(),
+                    });
+                    save_used(&used)?;
                     self.log(ws, &format!("Building the project's image from {}…", dockerfile.display()));
                     let mut args = s(&["build", "-t", &tag, "-f"]);
                     args.push(dockerfile.to_string_lossy().into_owned());
@@ -913,6 +972,13 @@ impl Containers {
                     (tag, Source::Project)
                 } else {
                     let image = dc.image.clone().unwrap_or_default();
+                    used.push(UsedDockerfile {
+                        title: "The project's image".into(),
+                        origin: dc_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        image: image.clone(),
+                        text: String::new(),
+                    });
+                    save_used(&used)?;
                     self.log(ws, &format!("Pulling the project's image {image}…"));
                     if !docker.run(&s(&["image", "inspect", &image]), &[], None).ok {
                         self.stream(docker, ws, &s(&["pull", &image]))?;
@@ -921,6 +987,13 @@ impl Containers {
                 }
             }
             crate::devcontainer::ImageSource::Default { .. } => {
+                used.push(UsedDockerfile {
+                    title: "Abundio's Default image".into(),
+                    origin: None,
+                    image: default_tag.clone(),
+                    text: img::DEFAULT_DOCKERFILE.to_string(),
+                });
+                save_used(&used)?;
                 if !docker.run(&s(&["image", "inspect", &default_tag]), &[], None).ok {
                     self.log(ws, "Building Abundio's Default image (the first time takes a few minutes)…");
                     make_build_dir()?;
@@ -942,14 +1015,26 @@ impl Containers {
             uid,
             gid,
             user: dc.as_ref().and_then(|d| d.remote_user.clone()),
-            agents: self.enabled_agents(),
+            agents: {
+                // One order, so the same Agents name the same image.
+                let mut a = self.enabled_agents();
+                a.sort();
+                a.dedup();
+                a
+            },
             arch: img::Arch::from_docker(arch),
         });
         for (agent, why) in &plan.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
         }
-        let layer = img::layer_tag(&short);
-        make_build_dir()?;
+        let layer = img::layer_tag(&plan.dockerfile);
+        used.push(UsedDockerfile {
+            title: "Agent layer".into(),
+            origin: None,
+            image: layer.clone(),
+            text: plan.dockerfile.clone(),
+        });
+        save_used(&used)?;
         let file = build_dir.join("Dockerfile.layer");
         std::fs::write(&file, &plan.dockerfile).map_err(|e| Fail::Build(e.to_string()))?;
         self.log(ws, "Adding the Agent layer…");
@@ -1163,8 +1248,7 @@ impl Containers {
 
     /// Agent hooks and the Abundio skill, inside the container's home.
     fn provision(&self, ws: &str, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
-        let short = short_id(ws);
-        let staging = crate::app_paths::versioned_root().join("containers").join(short).join("home");
+        let staging = build_dir_of(ws).join("home");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         let hooks_on = crate::host_settings::get(self.db()).ok().flatten().map(|s| s.agent_hooks_enabled).unwrap_or(true);
@@ -1356,8 +1440,9 @@ impl Containers {
             &[],
             None,
         );
+        let row = self.row(workspace_id);
         let mut names: Vec<String> = labelled.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-        names.extend(self.row(workspace_id).container);
+        names.extend(row.container.clone());
         names.push(container_name(workspace_id));
         names.dedup();
         for name in &names {
@@ -1371,7 +1456,13 @@ impl Containers {
             let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         }
         let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
-        let _ = docker.run(&s(&["image", "rm", &crate::container_image::layer_tag(&short_id(workspace_id))]), &[], None);
+        // The Agent layer may be another Workspace's too: a plain `image rm`
+        // leaves an image while any container uses it.
+        let legacy = crate::container_image::legacy_layer_tag(&short_id(workspace_id));
+        for tag in row.image.iter().filter(|t| **t != legacy).chain([&legacy]) {
+            let _ = docker.run(&s(&["image", "rm", tag]), &[], None);
+        }
+        remove_build_dir(workspace_id);
     }
 
     /// **Reset container**: remove the container and its home folder, then
@@ -1409,6 +1500,7 @@ impl Containers {
             (runners, states.remove(workspace_id))
         };
         drop(gone);
+        remove_build_dir(workspace_id);
         if had {
             if let Ok(docker) = self.docker() {
                 self.remove_docker_things(&*docker, workspace_id);
@@ -1795,6 +1887,32 @@ mod tests {
         let _ = c.prepare_now(&ws, 0);
         assert!(d.called(&["create", "--init", "--name", "abundio-w-3"]), "{:?}", d.calls());
         assert_eq!(c.row(&ws).container.as_deref(), Some("abundio-w-3"));
+        c.remove(&ws);
+    }
+
+    #[test]
+    fn the_dockerfiles_used_are_recorded_and_the_layer_is_named_after_its_own() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
+        d.answer(&["run", "--rm", "--privileged"], false, "stop here");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        assert!(c.dockerfiles(&ws).is_empty());
+        let _ = c.prepare_now(&ws, 0);
+        let used = c.dockerfiles(&ws);
+        let titles: Vec<&str> = used.iter().map(|u| u.title.as_str()).collect();
+        assert_eq!(titles, ["Abundio's Default image", "Agent layer"]);
+        assert_eq!(used[0].text, crate::container_image::DEFAULT_DOCKERFILE);
+        let layer = &used[1];
+        assert_eq!(layer.image, crate::container_image::layer_tag(&layer.text));
+        assert!(layer.text.starts_with(&format!("FROM {}\n", used[0].image)), "{}", layer.text);
+        assert_eq!(c.row(&ws).image.as_deref(), Some(layer.image.as_str()));
+        assert!(d.called(&["build", "-t", &layer.image]));
+        c.remove(&ws);
+        assert!(!build_dir_of(&ws).exists());
+        assert!(c.dockerfiles(&ws).is_empty());
     }
 
     #[test]
@@ -1976,10 +2094,30 @@ mod tests {
         let mut row = c.row(&ws);
         row.container = Some(container_name(&ws));
         c.db().put_container_row(&row).unwrap();
+        row.image = Some("abundio-layer:0123456789ab".into());
+        c.db().put_container_row(&row).unwrap();
+        std::fs::create_dir_all(build_dir_of(&ws)).unwrap();
+        std::fs::write(build_dir_of(&ws).join("Dockerfile.layer"), "FROM x\n").unwrap();
         c.remove(&ws);
         assert!(d.called(&["rm", "-f", &container_name(&ws)]));
         assert!(d.called(&["volume", "rm", "-f", &home_volume(&ws)]));
         assert!(d.called(&["network", "rm", &network_name(&ws)]));
+        // Not forced: another Workspace's container may use the same layer.
+        assert!(d.called(&["image", "rm", "abundio-layer:0123456789ab"]));
+        assert!(d.called(&["image", "rm", &crate::container_image::legacy_layer_tag(&short_id(&ws))]));
+        assert!(!d.calls().iter().any(|c| c.starts_with(&s(&["image", "rm", "-f"]))));
+        assert!(!build_dir_of(&ws).exists());
+    }
+
+    #[test]
+    fn reset_removes_the_build_folder() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        std::fs::create_dir_all(build_dir_of(&ws)).unwrap();
+        c.reset(&ws).unwrap();
+        assert!(!build_dir_of(&ws).exists());
+        assert!(c.row(&ws).image.is_none());
     }
 
     /// The whole way through on a real Docker (opt-in, like the signed
