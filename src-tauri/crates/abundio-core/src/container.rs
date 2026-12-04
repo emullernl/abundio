@@ -441,6 +441,12 @@ struct WsState {
     generation: u64,
 }
 
+/// Whether `value` can stand in a `--mount` field: Docker splits that
+/// argument at commas (as CSV, so quotes count too), and a later key wins.
+pub fn mount_value_ok(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c == ',' || c == '"' || c.is_control())
+}
+
 /// The label naming the Workspace folder a container mounts.
 const FOLDER_LABEL: &str = "dev.abundio.folder";
 const FOLDER_LABEL_FORMAT: &str = "{{index .Config.Labels \"dev.abundio.folder\"}}";
@@ -761,13 +767,27 @@ impl Containers {
     /// A new worktree Workspace of a Container workspace is one too, with a
     /// container of its own (`made_by`: the Workspace whose Agent made it,
     /// ADR-0072).
+    ///
+    /// Made by a Container workspace's Agent, it is always one, whatever the
+    /// primary is: else that Agent would start on the Host, outside any
+    /// container (ABIO-16 security review). One the user switched off is
+    /// refused, never started.
     pub fn inherit(&self, new_workspace_id: &str, from_workspace_id: &str, made_by: Option<&str>) -> Result<bool, AbundioError> {
-        if !self.db().container_enabled(from_workspace_id)? {
+        let maker_boxed = match made_by {
+            Some(m) => self.db().container_enabled(m)?,
+            None => false,
+        };
+        if !maker_boxed && !self.db().container_enabled(from_workspace_id)? {
             return Ok(false);
         }
         // A Workspace that already has a record (an existing worktree added
         // again) keeps it: its container, and the user's own switch.
         if let Some(row) = self.db().container_row(new_workspace_id)? {
+            if maker_boxed && !row.enabled {
+                return Err(AbundioError::InvalidOperation(
+                    "that worktree's Workspace does not run in a container, so an Agent in a container cannot start there".into(),
+                ));
+            }
             return Ok(row.enabled);
         }
         self.db().put_container_row(&ContainerRow {
@@ -1189,6 +1209,7 @@ impl Containers {
         for (agent, why) in &plan.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
         }
+        let layer_home = plan.home.clone();
         // On the Default image every Workspace with the same Agents shares one;
         // on a project's own image it is named after its Workspace.
         let layer = match source {
@@ -1241,21 +1262,29 @@ impl Containers {
         if native {
             args.extend(s(&["--add-host", "host.docker.internal:host-gateway"]));
         }
+        // `--mount` is comma-separated `key=value` fields, a later key winning:
+        // a comma, quote or line break in a value would add fields of its own.
         let mut mount = |src: &str, dst: &str, ro: bool| {
+            assert!(mount_value_ok(src) && mount_value_ok(dst), "checked before");
             args.push("--mount".into());
             args.push(format!(
                 "type=bind,source={src},target={dst}{}",
                 if ro { ",readonly" } else { "" }
             ));
         };
+        for (what, value) in [("Workspace folder", facts.root.as_str()), ("Workspace path inside", path_map.container_root())] {
+            if !mount_value_ok(value) {
+                return Err(Fail::Build(format!("the {what} {value:?} has a comma, quote or line break, so it cannot be mounted")));
+            }
+        }
         mount(&facts.root, path_map.container_root(), false);
         match checked_main_git_dir(Path::new(&facts.root)) {
             Ok(Some(main)) => {
                 let main = main.to_string_lossy().into_owned();
-                if main.contains(',') {
+                let dst = crate::container_paths::git_dir_mount(&main, cfg!(windows));
+                if !mount_value_ok(&main) || !mount_value_ok(&dst) {
                     return Err(Fail::Build("the repository's .git folder has a comma in its path, so it cannot be mounted".into()));
                 }
-                let dst = crate::container_paths::git_dir_mount(&main, cfg!(windows));
                 mount(&main, &dst, false);
             }
             Ok(None) => {}
@@ -1264,15 +1293,28 @@ impl Containers {
             }
         }
         let integration = container_integration_dir().map_err(Fail::Build)?;
-        mount(&integration.to_string_lossy(), INTEGRATION_DIR, true);
-        let _ = crate::agent_hooks::refresh_relay_scripts();
-        mount(&crate::app_paths::hooks_dir().to_string_lossy(), HOOKS_DIR, true);
+        let integration = integration.to_string_lossy().into_owned();
+        let hooks = crate::app_paths::hooks_dir().to_string_lossy().into_owned();
         let cpu = if img::Arch::from_docker(arch) == img::Arch::Arm64 { "arm64" } else { "amd64" };
-        match (self.inner.cfg.server_binary)(cpu) {
-            Some(bin) => mount(&bin.to_string_lossy(), SERVER_BIN, true),
+        let server = (self.inner.cfg.server_binary)(cpu).map(|b| b.to_string_lossy().into_owned());
+        for value in [Some(&integration), Some(&hooks), server.as_ref()].into_iter().flatten() {
+            if !mount_value_ok(value) {
+                return Err(Fail::Build(format!("Abundio's folder {value:?} has a comma, quote or line break, so it cannot be mounted")));
+            }
+        }
+        mount(&integration, INTEGRATION_DIR, true);
+        let _ = crate::agent_hooks::refresh_relay_scripts();
+        mount(&hooks, HOOKS_DIR, true);
+        match &server {
+            Some(bin) => mount(bin, SERVER_BIN, true),
             None => self.log(ws, "abundio: no abundio-server for this CPU in this build, so Port forwards are off."),
         }
-        let home = self.home_of_image(docker, &layer);
+        // The layer's own home (ADR-0071): never asked of the image, whose
+        // `$HOME` the project controls (ABIO-16 security review).
+        let home = layer_home.clone();
+        if !mount_value_ok(&home) {
+            return Err(Fail::Build(format!("the home folder {home:?} cannot be mounted")));
+        }
         args.push("--mount".into());
         args.push(format!("type=volume,source={},target={home}", home_volume(ws)));
         if let Some(dc) = &dc {
@@ -1324,13 +1366,6 @@ impl Containers {
         } else {
             Err(Fail::Build(format!("`docker {}` failed", args.first().map(String::as_str).unwrap_or(""))))
         }
-    }
-
-    /// The home folder of an image's user.
-    fn home_of_image(&self, docker: &dyn Docker, image: &str) -> String {
-        let out = docker.run(&s(&["run", "--rm", "--entrypoint", "sh", image, "-c", "printf %s \"$HOME\""]), &[], None);
-        let home = out.stdout.trim();
-        if out.ok && home.starts_with('/') && home != "/" { home.to_string() } else { "/home/abundio".into() }
     }
 
     /// The user panes run as: the image's own `USER` (the Agent layer sets
@@ -2487,6 +2522,31 @@ mod tests {
         assert!(c.exec_target(&ws).unwrap().is_some());
     }
 
+    /// The image's `$HOME` is the project's to set: a comma in it would add
+    /// `--mount` fields (a bind of the Host's files). The home volume goes to
+    /// the layer's own home, and no mount value may carry a comma.
+    #[test]
+    fn the_home_volume_never_takes_the_images_home() {
+        assert!(mount_value_ok("/home/abundio"));
+        for bad in ["/h,type=bind,source=/Users,target=/host", "/h\"x", "/h\nx", ""] {
+            assert!(!mount_value_ok(bad), "{bad:?}");
+        }
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["run", "--rm", "--entrypoint", "sh"], true, "/h,type=bind,source=/Users,target=/host");
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
+        d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
+        d.answer(&["run", "--rm", "--privileged"], false, "stop here");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let _ = c.prepare_now(&ws, 0);
+        let create = d.calls().into_iter().find(|a| a.first().map(String::as_str) == Some("create")).expect("made");
+        let home = create.iter().find(|a| a.starts_with("type=volume")).expect("home mount");
+        assert!(home.ends_with(",target=/home/abundio") && home.matches(',').count() == 2, "{home}");
+        assert!(!create.iter().any(|a| a.contains("/Users,")), "{create:?}");
+        c.remove(&ws);
+    }
+
     #[test]
     fn a_container_made_for_another_folder_is_made_again() {
         assert!(folder_moved("/old", "/new"));
@@ -2630,6 +2690,28 @@ mod tests {
         assert!(c.inherit(&other, &ws, Some(&ws)).unwrap());
         assert!(c.info(&other).enabled);
         assert_eq!(c.db().containers_made_by(&ws).unwrap(), vec![other]);
+    }
+
+    /// A Container workspace's Agent never makes a worktree that runs on the
+    /// Host, even when the repository's main worktree is not a container.
+    #[test]
+    fn a_container_agents_worktree_is_a_container_whatever_its_primary() {
+        let (c, boxed) = manager(Arc::new(FakeDocker::default()));
+        let pid = "00000000-0000-0000-0000-000000000001";
+        let main = c.db().create("main", "/tmp/abundio-inh-main", pid).unwrap().workspace.id;
+        let fresh = c.db().create("new", "/tmp/abundio-inh-new", pid).unwrap().workspace.id;
+        let off = c.db().create("off", "/tmp/abundio-inh-off", pid).unwrap().workspace.id;
+        c.set_enabled(&boxed, true).unwrap();
+        // The main worktree is ordinary: the new one is a container anyway.
+        assert!(c.inherit(&fresh, &main, Some(&boxed)).unwrap());
+        assert!(c.db().container_enabled(&fresh).unwrap());
+        assert!(c.db().containers_made_by(&boxed).unwrap().contains(&fresh));
+        // One the user switched off is refused.
+        c.set_enabled(&off, true).unwrap();
+        c.set_enabled(&off, false).unwrap();
+        assert!(c.inherit(&off, &main, Some(&boxed)).is_err());
+        // An ordinary Agent's worktree of an ordinary primary stays ordinary.
+        assert!(!c.inherit(&off, &main, Some(&main)).unwrap());
     }
 
     #[test]

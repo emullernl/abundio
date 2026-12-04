@@ -98,3 +98,4 @@ A pane spawn in a Container workspace that is not ready fails with `AbundioError
 - `ContainerPanel` in place of the panes while preparing (log), failed (log + Retry) or Docker unavailable (Retry), like `MissingFolderPanel`.
 - Skill copy offer dialog on `container-skills-offer`.
 - A small notice when a Port forward appears.
+- Security review: the home volume is mounted at the Agent layer's own home (`ENV HOME` is set in the layer), never at the `$HOME` the project's image reports, and every `--mount` value is refused with a comma, quote or control character. A worktree made by a Container workspace's Agent is always a Container workspace, whatever its main worktree is; one the user switched off is refused, and the Window then starts nothing.

@@ -23,6 +23,7 @@ vi.mock("../../lib/ipc", () => ({
 	},
 }));
 
+import { containersApi } from "../../lib/ipc";
 import type { WorkspaceWithTabs } from "../../lib/types";
 import { EMPTY_REMOVALS } from "../../lib/worktreeRemoval";
 import { useWorkspaceStore } from "../workspaceStore";
@@ -141,5 +142,42 @@ describe("a Joined profile's worktrees", () => {
 			"wt",
 			"box",
 		);
+	});
+});
+
+describe("a worktree an Agent in a container makes (ABIO-16)", () => {
+	beforeEach(() => {
+		add.mockReset();
+		create.mockReset();
+		useWorkspaceStore.setState({
+			workspaces: [workspace("local", "/home/me/app")],
+			activeWorkspaceId: "local",
+			switchingWorkspaceId: null,
+		});
+	});
+
+	it("is refused, never opened, when the Host refuses its container", async () => {
+		add.mockResolvedValue({ path: "/home/me/app.wt", branch: "b" });
+		create.mockImplementation((_name: string, rootFolder: string) =>
+			Promise.resolve(workspace("new", rootFolder)),
+		);
+		vi.mocked(containersApi.inherit).mockRejectedValueOnce(
+			new Error("an Agent in a container cannot start there"),
+		);
+		await expect(
+			useWorkspaceStore
+				.getState()
+				.createWorktreeWorkspace(
+					"/home/me/app",
+					"b",
+					"/home/me/app.wt",
+					"",
+					undefined,
+					{ background: true, inheritFrom: "local", madeBy: "boxed" },
+				),
+		).rejects.toThrow("cannot start there");
+		expect(
+			useWorkspaceStore.getState().workspaces.some((w) => w.id === "new"),
+		).toBe(false);
 	});
 });

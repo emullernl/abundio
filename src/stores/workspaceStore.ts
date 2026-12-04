@@ -1000,7 +1000,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			const alreadyOpen = usePtyActivityStore
 				.getState()
 				.openedWorkspaceIds.has(existing.id);
-			if (!alreadyOpen) await inheritContainer(existing.id, opts);
+			// Asked when already open too if an Agent made it: a task it
+			// starts there must not run on the Host.
+			if (!alreadyOpen || opts?.madeBy)
+				await inheritContainer(existing.id, opts);
 			if (alreadyOpen && opts?.task && agent) {
 				// Its focal pane already has a PTY, so a seed would never be
 				// consumed and the task would vanish without a word. Start the
@@ -2069,7 +2072,9 @@ export interface WorktreeContainerOpts {
  * A worktree of a **Container workspace** is one too, with a container of
  * its own (`container_inherit`). Asked before the new Workspace is opened,
  * so its first pane waits for that container; opening it prepares it
- * (`containerSync`). Never blocks the worktree on a failure.
+ * (`containerSync`). A failure does not block a worktree the user made;
+ * one an Agent made (`madeBy`) is refused instead, so a container's Agent
+ * never starts on the Host (the Host refuses a Workspace switched off).
  */
 async function inheritContainer(
 	workspaceId: string,
@@ -2085,6 +2090,7 @@ async function inheritContainer(
 		if (!became) return;
 		useContainerStore.getState().apply(await containersApi.get(workspaceId));
 	} catch (e) {
+		if (opts.madeBy) throw e;
 		console.warn("[container] cannot inherit for the worktree", e);
 	}
 }

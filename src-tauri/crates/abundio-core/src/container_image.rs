@@ -529,6 +529,9 @@ pub fn agent_layer_dockerfile(spec: &LayerSpec) -> LayerPlan {
         }
     }
     d.push_str(&format!("USER {user}\n"));
+    // Its own home, whatever the project's image set: the container's home
+    // volume is mounted there, by this checked path, never by the image's.
+    d.push_str(&format!("ENV HOME={home}\n"));
     d.push_str(&format!("WORKDIR {home}\n"));
     LayerPlan { dockerfile: d, skipped, user, home }
 }
@@ -661,7 +664,7 @@ mod tests {
         assert!(d.contains("N=abundio; H=/home/abundio; U=501; G=20; ADOPT=1;"));
         assert!(d.contains("NOPASSWD:ALL"));
         assert!(d.contains("usermod -l \"$N\""), "takes over a user that has the UID");
-        assert!(d.trim_end().ends_with("USER abundio\nWORKDIR /home/abundio"));
+        assert!(d.trim_end().ends_with("USER abundio\nENV HOME=/home/abundio\nWORKDIR /home/abundio"));
         assert!(plan.skipped.is_empty());
     }
 
@@ -704,7 +707,7 @@ mod tests {
         assert_eq!(plan.home, "/home/vscode");
         assert!(plan.dockerfile.contains("N=vscode; H=/home/vscode; U=501; G=20; ADOPT=0;"));
         assert!(plan.dockerfile.contains("ln -sf /home/vscode/.local/bin/claude"));
-        assert!(plan.dockerfile.trim_end().ends_with("USER vscode\nWORKDIR /home/vscode"));
+        assert!(plan.dockerfile.trim_end().ends_with("USER vscode\nENV HOME=/home/vscode\nWORKDIR /home/vscode"));
     }
 
     #[test]
