@@ -1027,7 +1027,7 @@ impl Containers {
         for (agent, why) in &plan.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
         }
-        let layer = img::layer_tag(&plan.dockerfile);
+        let layer = img::layer_tag(&hostname_for(&facts.name), &plan.dockerfile);
         used.push(UsedDockerfile {
             title: "Agent layer".into(),
             origin: None,
@@ -1456,8 +1456,8 @@ impl Containers {
             let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         }
         let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
-        // The Agent layer may be another Workspace's too: a plain `image rm`
-        // leaves an image while any container uses it.
+        // Another Workspace of the same name may use the same layer: a plain
+        // `image rm` leaves an image while any container uses it.
         let legacy = crate::container_image::legacy_layer_tag(&short_id(workspace_id));
         for tag in row.image.iter().filter(|t| **t != legacy).chain([&legacy]) {
             let _ = docker.run(&s(&["image", "rm", tag]), &[], None);
@@ -1906,7 +1906,7 @@ mod tests {
         assert_eq!(titles, ["Abundio's Default image", "Agent layer"]);
         assert_eq!(used[0].text, crate::container_image::DEFAULT_DOCKERFILE);
         let layer = &used[1];
-        assert_eq!(layer.image, crate::container_image::layer_tag(&layer.text));
+        assert_eq!(layer.image, crate::container_image::layer_tag("w", &layer.text));
         assert!(layer.text.starts_with(&format!("FROM {}\n", used[0].image)), "{}", layer.text);
         assert_eq!(c.row(&ws).image.as_deref(), Some(layer.image.as_str()));
         assert!(d.called(&["build", "-t", &layer.image]));
@@ -2094,7 +2094,7 @@ mod tests {
         let mut row = c.row(&ws);
         row.container = Some(container_name(&ws));
         c.db().put_container_row(&row).unwrap();
-        row.image = Some("abundio-layer:0123456789ab".into());
+        row.image = Some("abundio-workspace-w:0123456789ab".into());
         c.db().put_container_row(&row).unwrap();
         std::fs::create_dir_all(build_dir_of(&ws)).unwrap();
         std::fs::write(build_dir_of(&ws).join("Dockerfile.layer"), "FROM x\n").unwrap();
@@ -2103,7 +2103,7 @@ mod tests {
         assert!(d.called(&["volume", "rm", "-f", &home_volume(&ws)]));
         assert!(d.called(&["network", "rm", &network_name(&ws)]));
         // Not forced: another Workspace's container may use the same layer.
-        assert!(d.called(&["image", "rm", "abundio-layer:0123456789ab"]));
+        assert!(d.called(&["image", "rm", "abundio-workspace-w:0123456789ab"]));
         assert!(d.called(&["image", "rm", &crate::container_image::legacy_layer_tag(&short_id(&ws))]));
         assert!(!d.calls().iter().any(|c| c.starts_with(&s(&["image", "rm", "-f"]))));
         assert!(!build_dir_of(&ws).exists());
