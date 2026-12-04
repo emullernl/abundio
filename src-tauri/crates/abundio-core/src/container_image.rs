@@ -44,11 +44,11 @@
 //!
 //! See docs/plans/container-workspaces.md.
 
-/// The **Default image**: Debian with common development tools, Node.js 22,
+/// The **Default image**: Debian stable (13, trixie) with common development tools, Node.js 22,
 /// Python 3 and the GitHub CLI. No Agents and no user: the Agent layer
 /// adds both. Node comes from nodejs.org's tarball for the CPU, checked
 /// against its `SHASUMS256.txt`.
-pub const DEFAULT_DOCKERFILE: &str = r#"FROM debian:bookworm-slim
+pub const DEFAULT_DOCKERFILE: &str = r#"FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8
@@ -85,9 +85,17 @@ RUN case "$(dpkg --print-architecture)" in \
 /// backends (nf_tables and legacy).
 pub const HELPER_DOCKERFILE: &str = "FROM alpine:3.20\nRUN apk add --no-cache iptables iptables-legacy ip6tables\n";
 
-/// The Default image's tag for this version of Abundio.
+/// The Default image's tag: this version of Abundio and its Dockerfile, so
+/// a changed Dockerfile builds a new image (and existing containers are
+/// told a newer one is available) even within one version.
 pub fn default_image_tag(app_version: &str) -> String {
-    format!("abundio-default:{app_version}")
+    format!("abundio-default:{app_version}-{}", short_hash(DEFAULT_DOCKERFILE))
+}
+
+/// The first 12 hex digits of `text`'s SHA-256.
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
 /// The helper image's tag for this version of Abundio.
@@ -101,10 +109,7 @@ pub fn helper_image_tag(app_version: &str) -> String {
 /// Workspaces whose layers are the same get the same image underneath (one
 /// ID, its disk shared), under a name each.
 pub fn layer_tag(workspace_slug: &str, dockerfile: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(dockerfile.as_bytes());
-    let hex: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    format!("abundio-workspace-{workspace_slug}:{hex}")
+    format!("abundio-workspace-{workspace_slug}:{}", short_hash(dockerfile))
 }
 
 /// The tag Agent layers had before they were named after their Dockerfile:
@@ -491,7 +496,8 @@ mod tests {
 
     #[test]
     fn tags() {
-        assert_eq!(default_image_tag("4.3.0"), "abundio-default:4.3.0");
+        let d = default_image_tag("4.3.0");
+        assert!(d.starts_with("abundio-default:4.3.0-") && d.len() == "abundio-default:4.3.0-".len() + 12, "{d}");
         assert_eq!(helper_image_tag("4.3.0"), "abundio-helper:4.3.0");
         assert_eq!(legacy_layer_tag("3f2a9c1e77b0"), "abundio-ws-3f2a9c1e77b0:latest");
         let a = layer_tag("project1", "FROM x\n");
@@ -513,7 +519,7 @@ mod tests {
     #[test]
     fn default_dockerfile_has_the_tools() {
         let d = DEFAULT_DOCKERFILE;
-        assert!(d.starts_with("FROM debian:bookworm-slim\n"));
+        assert!(d.starts_with("FROM debian:trixie-slim\n"));
         for tool in [
             "git", "zsh", "bash", "curl", "wget", "ca-certificates", "ripgrep", "fd-find", "jq", "less", "procps",
             "iproute2", "sudo", "unzip", "openssh-client", "build-essential", "python3-pip", "python3-venv", "locales", " gh",
@@ -564,7 +570,7 @@ mod tests {
         let d = &plan.dockerfile;
         assert_eq!(plan.user, "abundio");
         assert_eq!(plan.home, "/home/abundio");
-        assert!(d.starts_with("FROM abundio-default:4.3.0\n"));
+        assert!(d.starts_with(&format!("FROM {}\n", default_image_tag("4.3.0"))));
         assert!(d.contains("N=abundio; H=/home/abundio; U=501; G=20; ADOPT=1;"));
         assert!(d.contains("NOPASSWD:ALL"));
         assert!(d.contains("usermod -l \"$N\""), "takes over a user that has the UID");

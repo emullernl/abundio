@@ -55,7 +55,7 @@ describe("DockerfilesLink (ABIO-16)", () => {
 				title: "Abundio's Default image",
 				origin: null,
 				image: "abundio-default:4.3.0",
-				text: "FROM debian:bookworm-slim\n",
+				text: "FROM debian:trixie-slim\n",
 			},
 			{
 				title: "Agent layer",
