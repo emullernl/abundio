@@ -312,9 +312,9 @@ export function ContainerSettingsSection({
 							>
 								Each time it starts, every Agent's MCP servers here (and Claude
 								Code's for this folder) are copied in, with the keys in their
-								settings, so code in the container can read them. Their sign-ins
-								follow, but only this computer renews them. Turning this off
-								removes what was copied.
+								settings, so code in the container can read them. A server you
+								signed in to in the browser needs signing in again inside.
+								Turning this off removes what was copied.
 							</span>
 						</div>
 					</div>

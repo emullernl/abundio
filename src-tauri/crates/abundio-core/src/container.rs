@@ -1654,13 +1654,6 @@ impl Containers {
                     me.log(&ws_id, &format!("abundio: Shared sign-in for {}: {e}", o.agent));
                 }
             }
-            // The OAuth logins of the MCP servers Abundio copied (ADR-0075).
-            if me.row(&ws_id).copy_mcp {
-                let out = crate::shared_mcp::sync_tokens(&agents, &host, &host, &files, &home);
-                for e in out.errors {
-                    me.log(&ws_id, &format!("abundio: MCP logins for {e}"));
-                }
-            }
         };
         let sync = crate::shared_signin::SignInSync::start(SIGN_IN_EVERY, tick);
         if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
