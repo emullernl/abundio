@@ -68,6 +68,7 @@ pub mod screen_snapshot;
 pub mod search;
 pub mod shell_env;
 pub mod shell_integration;
+pub mod shared_mcp;
 pub mod shared_signin;
 pub mod status_machine;
 pub mod status_store;

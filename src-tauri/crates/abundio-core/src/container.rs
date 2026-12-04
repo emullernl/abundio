@@ -98,6 +98,12 @@ pub struct ContainerInfo {
     pub message: Option<String>,
     /// The user's own skills are copied in each time it starts.
     pub copy_skills: bool,
+    /// The Host's MCP servers are copied in each time it starts (ADR-0075).
+    #[serde(default)]
+    pub copy_mcp: bool,
+    /// What the last copy of MCP servers did.
+    #[serde(default)]
+    pub mcp: Option<crate::shared_mcp::McpReport>,
     pub forwards: Vec<Forward>,
     /// **Update Agents** is running in the container.
     #[serde(default)]
@@ -437,6 +443,10 @@ struct WsState {
     forwards: Vec<Forward>,
     port_watch: Option<crate::port_forward::PortWatch>,
     sign_in: Option<crate::shared_signin::SignInSync>,
+    /// The container user's home while it runs.
+    home: Option<String>,
+    /// What the last copy of MCP servers did (ADR-0075).
+    mcp: Option<crate::shared_mcp::McpReport>,
     /// Bumped by every stop, Reset and removal: a prepare that began under
     /// an older one is cancelled and publishes nothing.
     generation: u64,
@@ -477,6 +487,9 @@ struct Inner {
     hook_port: Mutex<Option<u16>>,
     bridge_port: Mutex<Option<u16>>,
     forwards: crate::port_forward::PortForwards,
+    /// Held while Abundio edits files in a container home (Shared sign-in,
+    /// Shared MCP servers), so two never overwrite each other's change.
+    home_files: Mutex<()>,
 }
 
 /// Every Container workspace of this Host. Cheap to clone.
@@ -505,6 +518,7 @@ impl Containers {
                 hook_port: Mutex::new(None),
                 bridge_port: Mutex::new(None),
                 forwards,
+                home_files: Mutex::new(()),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -660,6 +674,8 @@ impl Containers {
             newer_image: st.is_some_and(|s| s.newer_image),
             message: st.and_then(|s| s.message.clone()),
             copy_skills: row.copy_skills,
+            copy_mcp: row.copy_mcp,
+            mcp: if row.copy_mcp { st.and_then(|s| s.mcp.clone()) } else { None },
             forwards: st.map(|s| s.forwards.clone()).unwrap_or_default(),
             agents_updating: st.is_some_and(|s| s.agents_updating),
             agents_message: st.and_then(|s| s.agents_message.clone()),
@@ -1072,6 +1088,7 @@ impl Containers {
             }
             st.target = Some(target);
             st.newer_image = newer;
+            st.home = Some(home.clone());
         }
         self.start_sign_in(ws, files.clone(), home.clone(), agents);
         self.start_port_watch(ws, &*docker, &name);
@@ -1083,6 +1100,8 @@ impl Containers {
                 self.log(ws, &format!("abundio: cannot copy your skills: {e}"));
             }
         }
+        // Copied while switched on, removed once switched off.
+        self.share_mcp(ws);
         Ok(())
     }
 
@@ -1627,11 +1646,19 @@ impl Containers {
         let me = self.clone();
         let ws_id = ws.to_string();
         let tick = move || {
+            let _files = me.inner.home_files.lock().unwrap();
             let host = crate::shared_signin::SystemLogins::for_user();
             let outcomes = crate::shared_signin::sync_once(&agents, &host, &files, &home);
             for o in outcomes {
                 if let Some(e) = o.error {
                     me.log(&ws_id, &format!("abundio: Shared sign-in for {}: {e}", o.agent));
+                }
+            }
+            // The OAuth logins of the MCP servers Abundio copied (ADR-0075).
+            if me.row(&ws_id).copy_mcp {
+                let out = crate::shared_mcp::sync_tokens(&agents, &host, &host, &files, &home);
+                for e in out.errors {
+                    me.log(&ws_id, &format!("abundio: MCP logins for {e}"));
                 }
             }
         };
@@ -1902,6 +1929,81 @@ impl Containers {
         Ok(self.info(workspace_id))
     }
 
+    /// **Copy now** (Workspace settings ▸ Container): the user's skills, and
+    /// the Host's MCP servers while that switch is on.
+    pub fn copy_now(&self, workspace_id: &str) -> Result<(), AbundioError> {
+        self.copy_skills(workspace_id)?;
+        let me = self.clone();
+        let ws = workspace_id.to_string();
+        std::thread::spawn(move || me.share_mcp(&ws));
+        Ok(())
+    }
+
+    // ── Shared MCP servers (ADR-0075) ──
+
+    /// Switch copying the Host's MCP servers in. Switched on while it runs,
+    /// they are copied now; switched off, what Abundio copied is removed.
+    pub fn set_copy_mcp(&self, workspace_id: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
+        let mut row = self.row(workspace_id);
+        if row.copy_mcp != copy {
+            row.copy_mcp = copy;
+            self.db().put_container_row(&row)?;
+            let me = self.clone();
+            let ws = workspace_id.to_string();
+            std::thread::spawn(move || me.share_mcp(&ws));
+            self.changed(workspace_id);
+        }
+        Ok(self.info(workspace_id))
+    }
+
+    /// The running container's files, probe, home and folder map.
+    fn mcp_sides(&self, ws: &str) -> Option<(ExecFiles, ExecProbe, String, crate::container_paths::PathMap)> {
+        let (target, home) = {
+            let states = self.inner.states.lock().unwrap();
+            let st = states.get(ws)?;
+            (st.target.clone()?, st.home.clone()?)
+        };
+        let docker = self.docker().ok()?;
+        let files = ExecFiles { docker: docker.clone(), container: target.container.clone(), user: target.user.clone() };
+        let probe = ExecProbe { docker, container: target.container, user: target.user, shell: target.shell };
+        Some((files, probe, home, target.path_map))
+    }
+
+    /// Copy the Host's MCP servers in (switch on) or remove the ones Abundio
+    /// copied (switch off). Runs docker exec: never on a command's thread.
+    fn share_mcp(&self, ws: &str) {
+        let Some((files, probe, home, map)) = self.mcp_sides(ws) else { return };
+        let _files = self.inner.home_files.lock().unwrap();
+        if self.row(ws).copy_mcp {
+            let host = crate::shared_signin::SystemLogins::for_user();
+            let report = crate::shared_mcp::copy_servers(&self.enabled_agents(), &host, &files, &probe, &home, &map);
+            if !report.copied.is_empty() {
+                let n = report.copied.len();
+                self.log(ws, &format!("Copied {n} MCP server{} into the container.", if n == 1 { "" } else { "s" }));
+            }
+            for s in &report.skipped {
+                let agent = crate::shared_mcp::agent_label(&s.agent);
+                self.log(ws, &format!("abundio: MCP server {} ({agent}) not copied: {}", s.name, s.reason));
+            }
+            for e in &report.errors {
+                self.log(ws, &format!("abundio: copying MCP servers for {e}"));
+            }
+            if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
+                st.mcp = Some(report);
+            }
+        } else {
+            match crate::shared_mcp::remove_copied(&files, &home, &map) {
+                Ok(0) => {}
+                Ok(n) => self.log(ws, &format!("Removed the {n} MCP server{} Abundio had copied.", if n == 1 { "" } else { "s" })),
+                Err(e) => self.log(ws, &format!("abundio: cannot remove the copied MCP servers: {e}")),
+            }
+            if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
+                st.mcp = None;
+            }
+        }
+        self.changed(ws);
+    }
+
     /// Copy the user's Agent skills into the container: `~/.agents/skills`
     /// and Claude Code's skills folder (links followed).
     pub fn copy_skills(&self, workspace_id: &str) -> Result<(), AbundioError> {
@@ -2082,6 +2184,28 @@ impl ExecFiles {
         let out = self.docker.run(&s(&["exec", "-u", &self.user, &self.container, "stat", "-c", "%Y", path]), &[], None);
         let secs: u64 = out.stdout.trim().parse().ok()?;
         Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+}
+
+/// Asks a running container what exists, in its user's login shell (the
+/// PATH a pane gets).
+pub struct ExecProbe {
+    docker: Arc<dyn Docker>,
+    container: String,
+    user: String,
+    shell: String,
+}
+
+impl crate::shared_mcp::Probe for ExecProbe {
+    fn found(&self, asks: &[String]) -> Result<std::collections::HashSet<String>, String> {
+        // Every ask starts with `c:` or `p:`, so none is read as an option.
+        let mut args = s(&["exec", "-u", &self.user, &self.container, &self.shell, "-lc", crate::shared_mcp::PROBE_SCRIPT, "abundio-probe"]);
+        args.extend(asks.iter().cloned());
+        let out = self.docker.run(&args, &[], None);
+        if !out.ok {
+            return Err(first_line(&out.stderr));
+        }
+        Ok(out.stdout.lines().map(str::to_string).collect())
     }
 }
 
@@ -2527,6 +2651,12 @@ mod tests {
         assert!(!c.row(&ws).copy_skills);
         // Switched back on while it is not running: nothing to copy into yet.
         assert!(c.set_copy_skills(&ws, true).unwrap().copy_skills);
+        // Shared MCP servers (ADR-0075): on by default, switched per Workspace.
+        assert!(c.info(&ws).copy_mcp);
+        assert!(!c.set_copy_mcp(&ws, false).unwrap().copy_mcp);
+        assert!(!c.row(&ws).copy_mcp);
+        assert!(c.info(&ws).mcp.is_none());
+        assert!(c.set_copy_mcp(&ws, true).unwrap().copy_mcp);
     }
 
     #[test]

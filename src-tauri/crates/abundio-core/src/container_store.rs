@@ -48,6 +48,9 @@ pub struct ContainerRow {
     /// Copy the user's own Agent skills in each time it starts (on unless
     /// switched off).
     pub copy_skills: bool,
+    /// Copy the Host's MCP servers in each time it starts (ADR-0075; on
+    /// unless switched off).
+    pub copy_mcp: bool,
     /// The Container workspace whose Agent made this one (ADR-0072).
     pub made_by: Option<String>,
 }
@@ -61,6 +64,7 @@ impl Default for ContainerRow {
             container: None,
             image: None,
             copy_skills: true,
+            copy_mcp: true,
             made_by: None,
         }
     }
@@ -75,6 +79,7 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<ContainerRow> {
         image: row.get(4)?,
         copy_skills: row.get::<_, i64>(5)? != 0,
         made_by: row.get(6)?,
+        copy_mcp: row.get::<_, i64>(7)? != 0,
     })
 }
 
@@ -86,7 +91,7 @@ fn with_conn<T>(
     f(&conn).map_err(AbundioError::Db)
 }
 
-const COLUMNS: &str = "workspace_id, enabled, source, container, image, copy_skills, made_by";
+const COLUMNS: &str = "workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp";
 
 impl WorkspaceStore {
     /// A Workspace's container record; `None`: never switched on.
@@ -120,12 +125,12 @@ impl WorkspaceStore {
     pub fn put_container_row(&self, row: &ContainerRow) -> Result<(), AbundioError> {
         with_conn(self, |conn| {
             conn.execute(
-                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, copy_skills, made_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
+                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch())
                  ON CONFLICT(workspace_id) DO UPDATE SET
                    enabled = excluded.enabled, source = excluded.source, container = excluded.container,
                    image = excluded.image, copy_skills = excluded.copy_skills, made_by = excluded.made_by,
-                   updated_at = unixepoch()",
+                   copy_mcp = excluded.copy_mcp, updated_at = unixepoch()",
                 rusqlite::params![
                     row.workspace_id,
                     row.enabled as i64,
@@ -134,6 +139,7 @@ impl WorkspaceStore {
                     row.image,
                     row.copy_skills as i64,
                     row.made_by,
+                    row.copy_mcp as i64,
                 ],
             )?;
             Ok(())
@@ -188,6 +194,7 @@ mod tests {
         row.container = Some("abundio-abc".into());
         row.image = Some("abundio-ws-abc:latest".into());
         row.copy_skills = false;
+        row.copy_mcp = false;
         row.made_by = Some("maker".into());
         store.put_container_row(&row).unwrap();
         assert_eq!(store.container_row(&id).unwrap(), Some(row));

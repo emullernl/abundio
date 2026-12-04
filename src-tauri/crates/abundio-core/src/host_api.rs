@@ -344,13 +344,17 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             Value::Null
         }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
-        "container_copy_skills" => {
-            host.containers.copy_skills(&a!(c, raw, { workspace_id: String }).workspace_id)?;
+        "container_copy_now" => {
+            host.containers.copy_now(&a!(c, raw, { workspace_id: String }).workspace_id)?;
             Value::Null
         }
         "container_set_copy_skills" => {
             let a = a!(c, raw, { workspace_id: String, copy: bool });
             json(host.containers.set_copy_skills(&a.workspace_id, a.copy)?)?
+        }
+        "container_set_copy_mcp" => {
+            let a = a!(c, raw, { workspace_id: String, copy: bool });
+            json(host.containers.set_copy_mcp(&a.workspace_id, a.copy)?)?
         }
         "container_log" => json(host.containers.log_lines(&a!(c, raw, { workspace_id: String }).workspace_id))?,
         "container_agent_versions" => json(host.containers.agent_versions(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,

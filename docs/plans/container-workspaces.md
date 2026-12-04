@@ -10,7 +10,8 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 
 | Module (core) | What |
 | --- | --- |
-| `container_store.rs` + migrations `027_workspace_containers.sql`, `028_container_copy_skills.sql` | Table `workspace_containers` (one row per Container workspace, cascade on Workspace delete): `enabled`, `source` (`project` / `default`), `container` name, `image` ref it was built from, `copy_skills` (copy the user's skills in on each start, on by default; replaces the unused `skills_offered`), `made_by` (the Workspace whose Agent made it with `worktree new`). |
+| `shared_mcp.rs` | **Shared MCP servers** (ADR-0075): each Agent's MCP config (table `MCP_TABLE`), merged into the container home on ready and Copy now (Host wins, servers added inside stay, removals only of what the record `~/.abundio/mcp-copied.json` says Abundio copied); servers skipped with a reason when the container lacks their command or a path (`Probe`, `command -v` in the login shell) or their URL is the Host's localhost, after unwrapping `cmd /c` and translating Workspace paths (`PathMap`). OAuth logins of copied servers (Claude Code's `mcpOAuth`, Gemini / Qwen token files) synced both ways in the Shared sign-in tick, newer per server; `Containers::home_files` serialises edits of the container home. |
+| `container_store.rs` + migrations `027_workspace_containers.sql`, `028_container_copy_skills.sql`, `029_container_copy_mcp.sql` | Table `workspace_containers` (one row per Container workspace, cascade on Workspace delete): `enabled`, `source` (`project` / `default`), `container` name, `image` ref it was built from, `copy_skills` (copy the user's skills in on each start, on by default; replaces the unused `skills_offered`), `copy_mcp` (**Shared MCP servers**, on by default), `made_by` (the Workspace whose Agent made it with `worktree new`). |
 | `docker.rs` | `Docker` trait: every Docker CLI call (`DockerCli` runs `docker --context <ctx> …`; tests use `FakeDocker`). Context listing and the local-only rule. |
 | `container_image.rs` | Pure: the embedded Default image Dockerfile, the Agent layer Dockerfile (per built-in install line, per CPU), the helper image Dockerfile, image tags. |
 | `devcontainer.rs` | Pure: read `.devcontainer/devcontainer.json` / `.devcontainer.json` (JSONC): `image`, `build.dockerfile` / `context` / `args`, `forwardPorts`, `containerEnv`, `postCreateCommand`, `remoteUser`; flags compose and features. |
@@ -45,8 +46,9 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_prepare` | `workspaceId` | `ContainerInfo` (work continues in the background) |
 | `container_stop` | `workspaceId` | `()` |
 | `container_reset` | `workspaceId` | `ContainerInfo` |
-| `container_copy_skills` | `workspaceId` | `()` |
+| `container_copy_now` | `workspaceId` | `()` (skills, and MCP servers while `copy_mcp`) |
 | `container_set_copy_skills` | `workspaceId, copy` | `ContainerInfo` |
+| `container_set_copy_mcp` | `workspaceId, copy` | `ContainerInfo` (off removes what Abundio copied) |
 | `container_log` | `workspaceId` | `string[]` |
 | `container_dockerfiles` | `workspaceId` | `UsedDockerfile[]`: the Dockerfiles it was built from, in build order (Workspace settings ▸ Container and the build panel show them) |
 | `container_agent_versions` | `workspaceId` | `AgentVersion[]`: each Agent turned on, with the first line of its `--version` in the running container (`null`: not installed) |
@@ -92,7 +94,7 @@ A pane spawn in a Container workspace that is not ready fails with `AbundioError
 
 - `stores/containerStore.ts`: `ContainerInfo` per Workspace, log lines, from the events.
 - `NewWorkspaceDialog`: a "Run in container" switch.
-- `WorkspaceSettingsDialog`: a Container section (switch, state, source, image, Reset container, the Copy my skills switch, Copy skills now, newer image note); switching with running panes confirms, then `restartWorkspacePtys`.
+- `WorkspaceSettingsDialog`: a Container section (switch, state, source, image, Reset container, the Copy my skills and Copy my MCP servers switches (applied on Done), Copy now, the last MCP copy's list, newer image note); switching with running panes confirms, then `restartWorkspacePtys`.
 - Settings ▸ Containers: the Docker context picker (Host setting).
 - Container icon on the Workspace row and the pane title bar, tooltip: name, state, forwards.
 - `ContainerPanel` in place of the panes while preparing (log), failed (log + Retry) or Docker unavailable (Retry), like `MissingFolderPanel`.

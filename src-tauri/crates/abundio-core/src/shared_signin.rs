@@ -342,7 +342,7 @@ pub struct SystemLogins {
 }
 
 const VARS: &[&str] =
-    &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "GROK_HOME", "KIMI_CODE_HOME", "VIBE_HOME", "COPILOT_HOME", "USER"];
+    &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "GROK_HOME", "KIMI_CODE_HOME", "VIBE_HOME", "COPILOT_HOME", "USER"];
 
 impl SystemLogins {
     /// The current user's home and environment.
@@ -370,9 +370,14 @@ impl SystemLogins {
 
     /// The entry's Host file, with environment overrides applied.
     pub fn host_file(&self, entry: &LoginEntry) -> PathBuf {
-        match entry.host.env.and_then(|k| self.var(k)) {
-            Some(dir) => self.expand(dir).join(entry.host.under_env),
-            None => self.home.join(entry.host.default),
+        self.resolve(&entry.host)
+    }
+
+    /// A [`HostPath`] on this Host, with environment overrides applied.
+    pub fn resolve(&self, host: &HostPath) -> PathBuf {
+        match host.env.and_then(|k| self.var(k)) {
+            Some(dir) => self.expand(dir).join(host.under_env),
+            None => self.home.join(host.default),
         }
     }
 
@@ -453,7 +458,7 @@ impl HostLogins for SystemLogins {
 
 /// Writes a file readable only by its owner: a temporary file in the same
 /// folder (mode 0600), then a rename, so a reader never sees half a login.
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("a login path has no folder")?;
     if !dir.exists() {
