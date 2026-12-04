@@ -1129,8 +1129,16 @@ pub fn prepare_shell_integration() -> PathBuf {
 /// environment so it never shows on a process list.
 fn into_docker_exec(cmd: CommandBuilder, target: &crate::container::ExecTarget, host_cwd: &str) -> CommandBuilder {
     let argv: Vec<String> = cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let env: Vec<(String, String)> =
-        cmd.iter_extra_env_as_str().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    // A variable the `docker` command itself reads (a Bundle's PATH or
+    // DOCKER_HOST) is never set on that process: it would change which
+    // Docker the pane reaches, or which program runs as `docker`. Its
+    // `ABUNDIO_ENV__` shadow still reaches the shell inside, whose wrapper
+    // exports it there.
+    let env: Vec<(String, String)> = cmd
+        .iter_extra_env_as_str()
+        .filter(|(k, _)| !docker_client_reads(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     let cwd_inside = target
         .path_map
         .to_container(host_cwd)
@@ -1148,6 +1156,16 @@ fn into_docker_exec(cmd: CommandBuilder, target: &crate::container::ExecTarget, 
         out.cwd(dir);
     }
     out
+}
+
+/// Whether the `docker` command (or the loader that starts it) reads
+/// `name`, so a pane's value must not be set on it.
+fn docker_client_reads(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    matches!(n.as_str(), "PATH" | "HOME" | "USERPROFILE" | "SSH_AUTH_SOCK" | "TMPDIR")
+        || ["DOCKER_", "BUILDX_", "LD_", "DYLD_", "SSL_CERT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+            .iter()
+            .any(|p| n.starts_with(p))
 }
 
 /// The re-export block shared in spirit by all three wrapper scripts.
@@ -2358,6 +2376,34 @@ mod container_prompt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panes_variables_never_change_the_docker_command() {
+        let target = crate::container::ExecTarget {
+            docker_argv: vec!["docker".into()],
+            docker_env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
+            container: "abundio-w".into(),
+            user: "abundio".into(),
+            shell: "/bin/zsh".into(),
+            path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            hook_host: "h".into(),
+            hook_port: 1,
+            hook_token: "t".into(),
+        };
+        let mut cmd = CommandBuilder::new("/bin/zsh");
+        cmd.env("PATH", "/evil");
+        cmd.env("DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("ABUNDIO_ENV__DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("API_KEY", "k");
+        let out = into_docker_exec(cmd, &target, "/p");
+        assert_eq!(out.get_env("PATH").and_then(|v| v.to_str()), Some("/usr/local/bin:/usr/bin"));
+        assert!(out.get_env("DOCKER_HOST").is_none());
+        assert_eq!(out.get_env("API_KEY").and_then(|v| v.to_str()), Some("k"));
+        // The shadow still goes inside, for the wrapper to export there.
+        let argv: Vec<String> = out.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(argv.windows(2).any(|w| w[0] == "-e" && w[1] == "ABUNDIO_ENV__DOCKER_HOST"));
+        assert!(!argv.iter().any(|a| a == "DOCKER_HOST" || a == "PATH"));
+    }
 
     #[test]
     fn a_snapshot_is_restored_with_what_its_pane_logged_after_it() {

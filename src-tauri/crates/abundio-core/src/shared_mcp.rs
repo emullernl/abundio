@@ -419,16 +419,18 @@ pub fn remove_copied(container: &dyn ContainerFiles, home: &str, map: &PathMap) 
             let mut doc = Doc::parse(file.layout, &raw)?;
             let v2 = doc.opencode_v2();
             for name in &copied.global {
-                doc.remove_server(file.layout, name, v2);
-                removed += 1;
+                if doc.remove_server(file.layout, name, v2) {
+                    removed += 1;
+                }
             }
             if file.per_folder {
                 if let Doc::Json(obj) = &mut doc {
                     let entry = folder_entry(obj, map.container_root());
                     if let Some(Value::Object(servers)) = entry.get_mut("mcpServers") {
                         for name in &copied.folder {
-                            servers.remove(name);
-                            removed += 1;
+                            if servers.remove(name).is_some() {
+                                removed += 1;
+                            }
                         }
                     }
                 }
@@ -819,27 +821,26 @@ impl Doc {
         }
     }
 
-    fn remove_server(&mut self, layout: Layout, name: &str, v2: bool) {
+    /// Whether the server was there to remove.
+    fn remove_server(&mut self, layout: Layout, name: &str, v2: bool) -> bool {
         match self {
             Doc::Json(m) => {
-                if Self::json_map(m, layout, v2).is_some() {
-                    if let Some(s) = Self::json_map_mut(m, layout, v2) {
-                        s.remove(name);
-                    }
+                if Self::json_map(m, layout, v2).is_none() {
+                    return false;
                 }
+                Self::json_map_mut(m, layout, v2).is_some_and(|s| s.remove(name).is_some())
             }
             Doc::Toml(d) => match layout {
-                Layout::TomlTables(key) => {
-                    if let Some(t) = d.get_mut(key).and_then(|i| i.as_table_like_mut()) {
-                        t.remove(name);
-                    }
-                }
-                Layout::TomlArray(key) => {
-                    if let Some(arr) = d.get_mut(key).and_then(|i| i.as_array_of_tables_mut()) {
-                        arr.retain(|t| table_name(Some(t)) != Some(name));
-                    }
-                }
-                _ => {}
+                Layout::TomlTables(key) => d
+                    .get_mut(key)
+                    .and_then(|i| i.as_table_like_mut())
+                    .is_some_and(|t| t.remove(name).is_some()),
+                Layout::TomlArray(key) => d.get_mut(key).and_then(|i| i.as_array_of_tables_mut()).is_some_and(|arr| {
+                    let before = arr.len();
+                    arr.retain(|t| table_name(Some(t)) != Some(name));
+                    arr.len() != before
+                }),
+                _ => false,
             },
         }
     }
@@ -1279,7 +1280,10 @@ mod tests {
         let mut j = c.json(".claude.json");
         j["mcpServers"]["inside"] = serde_json::json!({"command": "node"});
         c.put(".claude.json", &j.to_string());
-        assert_eq!(remove_copied(&c, HOME, &mac()).unwrap(), 2);
+        // Removed inside by the user already: not counted.
+        j["mcpServers"].as_object_mut().unwrap().remove("a");
+        c.put(".claude.json", &j.to_string());
+        assert_eq!(remove_copied(&c, HOME, &mac()).unwrap(), 1);
         let j = c.json(".claude.json");
         assert_eq!(j["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["inside"]);
         assert!(j["projects"]["/Users/me/api"]["mcpServers"].as_object().unwrap().is_empty());

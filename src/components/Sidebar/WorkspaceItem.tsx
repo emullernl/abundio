@@ -317,7 +317,11 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 							)}
 							<ContainerMark workspaceId={workspace.id} />
 						</div>
-						<div className="flex items-center justify-end gap-1.5 min-w-0 ml-auto">
+						{/* Inline: Tailwind margins are dead here (CLAUDE.md). */}
+						<div
+							className="flex items-center justify-end gap-1.5 min-w-0"
+							style={{ marginLeft: "auto" }}
+						>
 							{gitInfo?.isGitRepo && gitInfo.currentBranch && (
 								<div
 									className="inline-flex items-center gap-1 rounded min-w-0"
