@@ -10,7 +10,7 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 
 | Module (core) | What |
 | --- | --- |
-| `container_store.rs` + migration `027_workspace_containers.sql` | Table `workspace_containers` (one row per Container workspace, cascade on Workspace delete): `enabled`, `source` (`project` / `default`), `container` name, `image` ref it was built from, `skills_offered`, `made_by` (the Workspace whose Agent made it with `worktree new`). |
+| `container_store.rs` + migrations `027_workspace_containers.sql`, `028_container_copy_skills.sql` | Table `workspace_containers` (one row per Container workspace, cascade on Workspace delete): `enabled`, `source` (`project` / `default`), `container` name, `image` ref it was built from, `copy_skills` (copy the user's skills in on each start, on by default; replaces the unused `skills_offered`), `made_by` (the Workspace whose Agent made it with `worktree new`). |
 | `docker.rs` | `Docker` trait: every Docker CLI call (`DockerCli` runs `docker --context <ctx> …`; tests use `FakeDocker`). Context listing and the local-only rule. |
 | `container_image.rs` | Pure: the embedded Default image Dockerfile, the Agent layer Dockerfile (per built-in install line, per CPU), the helper image Dockerfile, image tags. |
 | `devcontainer.rs` | Pure: read `.devcontainer/devcontainer.json` / `.devcontainer.json` (JSONC): `image`, `build.dockerfile` / `context` / `args`, `forwardPorts`, `containerEnv`, `postCreateCommand`, `remoteUser`; flags compose and features. |
@@ -46,7 +46,7 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_stop` | `workspaceId` | `()` |
 | `container_reset` | `workspaceId` | `ContainerInfo` |
 | `container_copy_skills` | `workspaceId` | `()` |
-| `container_skills_answer` | `workspaceId, copy` | `()` |
+| `container_set_copy_skills` | `workspaceId, copy` | `ContainerInfo` |
 | `container_log` | `workspaceId` | `string[]` |
 | `container_dockerfiles` | `workspaceId` | `UsedDockerfile[]`: the Dockerfiles it was built from, in build order (Workspace settings ▸ Container and the build panel show them) |
 | `container_agent_versions` | `workspaceId` | `AgentVersion[]`: each Agent turned on, with the first line of its `--version` in the running container (`null`: not installed) |
@@ -66,13 +66,13 @@ interface ContainerInfo {
   image: string | null;          // what it runs
   newerImage: boolean;           // a newer Default image exists
   message: string | null;        // the failure / unavailability reason
-  skillsOffered: boolean;
+  copySkills: boolean;
   forwards: { containerPort: number; localPort: number }[];
 }
 interface DockerContext { name: string; endpoint: string; local: boolean; current: boolean }
 ```
 
-Events (to the Profile's Clients): `container-changed` (`ContainerInfo`), `container-log` (`{ workspaceId, line }`), `container-skills-offer` (`{ workspaceId }`).
+Events (to the Profile's Clients): `container-changed` (`ContainerInfo`), `container-log` (`{ workspaceId, line }`).
 
 Host setting: `dockerContext: string | null` (`None`: the current context, if local).
 
@@ -92,10 +92,9 @@ A pane spawn in a Container workspace that is not ready fails with `AbundioError
 
 - `stores/containerStore.ts`: `ContainerInfo` per Workspace, log lines, from the events.
 - `NewWorkspaceDialog`: a "Run in container" switch.
-- `WorkspaceSettingsDialog`: a Container section (switch, state, source, image, Reset container, Copy skills again, newer image note); switching with running panes confirms, then `restartWorkspacePtys`.
+- `WorkspaceSettingsDialog`: a Container section (switch, state, source, image, Reset container, the Copy my skills switch, Copy skills now, newer image note); switching with running panes confirms, then `restartWorkspacePtys`.
 - Settings ▸ Containers: the Docker context picker (Host setting).
 - Container icon on the Workspace row and the pane title bar, tooltip: name, state, forwards.
 - `ContainerPanel` in place of the panes while preparing (log), failed (log + Retry) or Docker unavailable (Retry), like `MissingFolderPanel`.
-- Skill copy offer dialog on `container-skills-offer`.
 - A small notice when a Port forward appears.
 - Security review: the home volume is mounted at the Agent layer's own home (`ENV HOME` is set in the layer), never at the `$HOME` the project's image reports, and every `--mount` value is refused with a comma, quote or control character. A worktree made by a Container workspace's Agent is always a Container workspace, whatever its main worktree is; one the user switched off is refused, and the Window then starts nothing.

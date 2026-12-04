@@ -736,9 +736,10 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return fixtures.containerInfo(String(args?.workspaceId));
 		case "container_inherit":
 			return false;
+		case "container_set_copy_skills":
+			return fixtures.containerInfo(String(args?.workspaceId));
 		case "container_stop":
 		case "container_copy_skills":
-		case "container_skills_answer":
 			return undefined;
 		case "docker_contexts":
 			return fixtures.dockerContexts;

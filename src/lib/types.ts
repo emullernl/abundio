@@ -567,7 +567,9 @@ export interface ContainerInfo {
 	newerImage: boolean;
 	/** Why it failed or Docker is unavailable. */
 	message: string | null;
-	skillsOffered: boolean;
+	/** The user's own skills are copied in each time the container starts
+	 *  (Workspace settings ▸ Container; on by default). */
+	copySkills: boolean;
 	forwards: PortForward[];
 	/** **Update Agents** is running in the container. Absent from an older
 	 *  Host. */

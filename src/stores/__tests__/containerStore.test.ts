@@ -11,7 +11,7 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 	image: "img",
 	newerImage: false,
 	message: null,
-	skillsOffered: false,
+	copySkills: true,
 	forwards: [],
 	...over,
 });
@@ -20,7 +20,6 @@ beforeEach(() => {
 	useContainerStore.setState({
 		byWorkspace: {},
 		logs: {},
-		skillsOffers: [],
 		notices: [],
 	});
 });
@@ -72,25 +71,13 @@ describe("containerStore", () => {
 		expect(useContainerStore.getState().logs.w).toEqual([]);
 	});
 
-	it("holds one skills offer per Workspace until it is answered", () => {
-		const s = useContainerStore.getState();
-		s.offerSkills("a");
-		s.offerSkills("a");
-		s.offerSkills("b");
-		expect(useContainerStore.getState().skillsOffers).toEqual(["a", "b"]);
-		s.answerSkills("a");
-		expect(useContainerStore.getState().skillsOffers).toEqual(["b"]);
-	});
-
 	it("forgets a Workspace that is gone", () => {
 		const s = useContainerStore.getState();
 		s.apply(info());
 		s.appendLog("w", "x");
-		s.offerSkills("w");
 		s.forget("w");
 		const after = useContainerStore.getState();
 		expect(after.byWorkspace.w).toBeUndefined();
 		expect(after.logs.w).toBeUndefined();
-		expect(after.skillsOffers).toEqual([]);
 	});
 });

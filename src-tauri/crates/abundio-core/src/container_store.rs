@@ -36,7 +36,7 @@ impl Source {
 }
 
 /// One Workspace's container record.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContainerRow {
     pub workspace_id: String,
     pub enabled: bool,
@@ -45,9 +45,25 @@ pub struct ContainerRow {
     pub container: Option<String>,
     /// The image it was made from.
     pub image: Option<String>,
-    pub skills_offered: bool,
+    /// Copy the user's own Agent skills in each time it starts (on unless
+    /// switched off).
+    pub copy_skills: bool,
     /// The Container workspace whose Agent made this one (ADR-0072).
     pub made_by: Option<String>,
+}
+
+impl Default for ContainerRow {
+    fn default() -> Self {
+        ContainerRow {
+            workspace_id: String::new(),
+            enabled: false,
+            source: None,
+            container: None,
+            image: None,
+            copy_skills: true,
+            made_by: None,
+        }
+    }
 }
 
 fn read_row(row: &rusqlite::Row) -> rusqlite::Result<ContainerRow> {
@@ -57,7 +73,7 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<ContainerRow> {
         source: row.get::<_, Option<String>>(2)?.as_deref().and_then(Source::parse),
         container: row.get(3)?,
         image: row.get(4)?,
-        skills_offered: row.get::<_, i64>(5)? != 0,
+        copy_skills: row.get::<_, i64>(5)? != 0,
         made_by: row.get(6)?,
     })
 }
@@ -70,7 +86,7 @@ fn with_conn<T>(
     f(&conn).map_err(AbundioError::Db)
 }
 
-const COLUMNS: &str = "workspace_id, enabled, source, container, image, skills_offered, made_by";
+const COLUMNS: &str = "workspace_id, enabled, source, container, image, copy_skills, made_by";
 
 impl WorkspaceStore {
     /// A Workspace's container record; `None`: never switched on.
@@ -104,11 +120,11 @@ impl WorkspaceStore {
     pub fn put_container_row(&self, row: &ContainerRow) -> Result<(), AbundioError> {
         with_conn(self, |conn| {
             conn.execute(
-                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, skills_offered, made_by, updated_at)
+                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, copy_skills, made_by, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
                  ON CONFLICT(workspace_id) DO UPDATE SET
                    enabled = excluded.enabled, source = excluded.source, container = excluded.container,
-                   image = excluded.image, skills_offered = excluded.skills_offered, made_by = excluded.made_by,
+                   image = excluded.image, copy_skills = excluded.copy_skills, made_by = excluded.made_by,
                    updated_at = unixepoch()",
                 rusqlite::params![
                     row.workspace_id,
@@ -116,7 +132,7 @@ impl WorkspaceStore {
                     row.source.map(Source::as_str),
                     row.container,
                     row.image,
-                    row.skills_offered as i64,
+                    row.copy_skills as i64,
                     row.made_by,
                 ],
             )?;
@@ -171,7 +187,7 @@ mod tests {
         row.source = Some(Source::Project);
         row.container = Some("abundio-abc".into());
         row.image = Some("abundio-ws-abc:latest".into());
-        row.skills_offered = true;
+        row.copy_skills = false;
         row.made_by = Some("maker".into());
         store.put_container_row(&row).unwrap();
         assert_eq!(store.container_row(&id).unwrap(), Some(row));

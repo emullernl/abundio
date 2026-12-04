@@ -277,7 +277,6 @@ const HOST_EVENTS: &[&str] = &[
     "agent-hook-applied",
     "container-changed",
     "container-log",
-    "container-skills-offer",
     "env-vars-unavailable",
     "fs-change",
     "git-change",

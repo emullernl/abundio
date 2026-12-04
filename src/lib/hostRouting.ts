@@ -217,7 +217,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	container_inherit: w(),
 	container_reset: w(),
 	container_copy_skills: w(),
-	container_skills_answer: w(),
+	container_set_copy_skills: w(),
 	container_log: w(),
 	container_dockerfiles: w(),
 	container_agent_versions: w(),

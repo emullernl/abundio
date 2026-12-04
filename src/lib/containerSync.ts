@@ -118,9 +118,6 @@ export function startContainerSync(): () => void {
 		containersApi.onLog(({ workspaceId, line }) =>
 			useContainerStore.getState().appendLog(workspaceId, line),
 		),
-		containersApi.onSkillsOffer(({ workspaceId }) =>
-			useContainerStore.getState().offerSkills(workspaceId),
-		),
 	];
 
 	syncWorkspaces();

@@ -1684,7 +1684,7 @@ export function containerInfo(workspaceId: string): ContainerInfo {
 			image: "abundio/acme-web-dev:latest",
 			newerImage: false,
 			message: null,
-			skillsOffered: true,
+			copySkills: true,
 			forwards: [{ containerPort: 5173, localPort: 5173 }],
 		};
 	}
@@ -1697,7 +1697,7 @@ export function containerInfo(workspaceId: string): ContainerInfo {
 		image: null,
 		newerImage: false,
 		message: null,
-		skillsOffered: false,
+		copySkills: true,
 		forwards: [],
 	};
 }

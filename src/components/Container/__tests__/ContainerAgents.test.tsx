@@ -36,7 +36,7 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 	image: "abundio-agents:0123456789ab",
 	newerImage: false,
 	message: null,
-	skillsOffered: false,
+	copySkills: true,
 	forwards: [],
 	...over,
 });

@@ -813,8 +813,9 @@ export const containersApi = {
 		invoke<ContainerInfo>("container_reset", { workspaceId }),
 	copySkills: (workspaceId: string) =>
 		invoke<void>("container_copy_skills", { workspaceId }),
-	skillsAnswer: (workspaceId: string, copy: boolean) =>
-		invoke<void>("container_skills_answer", { workspaceId, copy }),
+	/** Copy the user's own skills in each time the container starts. */
+	setCopySkills: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_skills", { workspaceId, copy }),
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
 	/** Each Agent turned on, with its version in the running container. */
@@ -842,16 +843,6 @@ export const containersApi = {
 	): Promise<UnlistenFn> =>
 		listen<{ workspaceId: string; line: string; fromHost?: string }>(
 			"container-log",
-			(e) => {
-				const p = e.payload;
-				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
-			},
-		),
-	onSkillsOffer: (
-		cb: (offer: { workspaceId: string }) => void,
-	): Promise<UnlistenFn> =>
-		listen<{ workspaceId: string; fromHost?: string }>(
-			"container-skills-offer",
 			(e) => {
 				const p = e.payload;
 				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);

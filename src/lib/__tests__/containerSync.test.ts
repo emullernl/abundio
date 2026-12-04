@@ -9,7 +9,7 @@ const info = (phase: string, enabled = true) => ({
 	image: null,
 	newerImage: false,
 	message: null,
-	skillsOffered: false,
+	copySkills: true,
 	forwards: [],
 });
 

@@ -37,7 +37,7 @@ type Pending =
 /**
  * Workspace settings ▸ Container (ABIO-16): whether the Workspace is a
  * **Container workspace**, its container's state, **Reset container** and
- * Copy skills again. Turning it on or off with terminals running restarts
+ * Copy my skills (a switch, on by default) and Copy skills now. Turning it on or off with terminals running restarts
  * them, after asking; their Agents start afresh, since a session does not
  * cross into or out of a container.
  */
@@ -111,6 +111,11 @@ export function ContainerSettingsSection({
 		run(async () => {
 			await containersApi.copySkills(workspaceId);
 			setCopied(true);
+		});
+
+	const setCopySkills = (copy: boolean) =>
+		run(async () => {
+			takeContainerInfo(await containersApi.setCopySkills(workspaceId, copy));
 		});
 
 	const source = sourceLabel(info?.source ?? null);
@@ -215,6 +220,39 @@ export function ContainerSettingsSection({
 
 					{ready && <ContainerAgents workspaceId={workspaceId} info={info} />}
 
+					<div
+						data-copy-skills
+						className="flex items-center rounded-lg"
+						style={{
+							gap: 12,
+							padding: "10px 12px",
+							border: "1px solid var(--border)",
+							backgroundColor: "var(--bg-primary)",
+						}}
+					>
+						<Toggle
+							checked={info.copySkills}
+							onChange={(on) => void setCopySkills(on)}
+							ariaLabel="Copy my skills into the container"
+							disabled={busy}
+						/>
+						<div className="flex flex-col min-w-0" style={{ gap: 2 }}>
+							<span style={{ fontSize: 13, color: "var(--fg-primary)" }}>
+								Copy my skills into the container
+							</span>
+							<span
+								style={{
+									fontSize: 11,
+									lineHeight: 1.4,
+									color: "var(--fg-secondary)",
+								}}
+							>
+								Each time it starts, the skills in ~/.agents/skills and Claude
+								Code's skills folder are copied in, so updates here reach it.
+							</span>
+						</div>
+					</div>
+
 					{info.newerImage && (
 						<div
 							role="note"
@@ -257,7 +295,7 @@ export function ContainerSettingsSection({
 							className={`${secondaryButtonClass} rounded-md`}
 							style={{ padding: "6px 12px", fontSize: 12 }}
 						>
-							Copy skills again
+							Copy skills now
 						</button>
 						{copied && (
 							<span

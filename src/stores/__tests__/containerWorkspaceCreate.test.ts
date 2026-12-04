@@ -18,7 +18,7 @@ vi.mock("../../lib/ipc", () => ({
 				image: null,
 				newerImage: false,
 				message: null,
-				skillsOffered: false,
+				copySkills: true,
 				forwards: [],
 			});
 		}),

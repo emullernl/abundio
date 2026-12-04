@@ -96,7 +96,8 @@ pub struct ContainerInfo {
     pub image: Option<String>,
     pub newer_image: bool,
     pub message: Option<String>,
-    pub skills_offered: bool,
+    /// The user's own skills are copied in each time it starts.
+    pub copy_skills: bool,
     pub forwards: Vec<Forward>,
     /// **Update Agents** is running in the container.
     #[serde(default)]
@@ -658,7 +659,7 @@ impl Containers {
             image: row.image.clone(),
             newer_image: st.is_some_and(|s| s.newer_image),
             message: st.and_then(|s| s.message.clone()),
-            skills_offered: row.skills_offered,
+            copy_skills: row.copy_skills,
             forwards: st.map(|s| s.forwards.clone()).unwrap_or_default(),
             agents_updating: st.is_some_and(|s| s.agents_updating),
             agents_message: st.and_then(|s| s.agents_message.clone()),
@@ -1076,8 +1077,11 @@ impl Containers {
         self.start_port_watch(ws, &*docker, &name);
         self.log(ws, "Container ready.");
         self.set_phase(ws, Phase::Ready, None);
-        if !row.skills_offered {
-            self.inner.events.broadcast("container-skills-offer", serde_json::json!({ "workspaceId": ws }));
+        // The Host's skills as they are now, so an update there reaches it.
+        if row.copy_skills {
+            if let Err(e) = self.copy_skills(ws) {
+                self.log(ws, &format!("abundio: cannot copy your skills: {e}"));
+            }
         }
         Ok(())
     }
@@ -1810,7 +1814,6 @@ impl Containers {
         row.container = None;
         row.image = None;
         row.source = None;
-        row.skills_offered = false;
         self.db().put_container_row(&row)?;
         if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id) {
             st.newer_image = false;
@@ -1884,16 +1887,19 @@ impl Containers {
 
     // ── Skills ──
 
-    /// Answer the skill copy offer.
-    pub fn skills_answer(&self, workspace_id: &str, copy: bool) -> Result<(), AbundioError> {
+    /// Switch copying the user's skills in on each start (Workspace
+    /// settings ▸ Container). Switched on while it runs, they are copied now.
+    pub fn set_copy_skills(&self, workspace_id: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
         let mut row = self.row(workspace_id);
-        row.skills_offered = true;
-        self.db().put_container_row(&row)?;
-        if copy {
-            self.copy_skills(workspace_id)?;
+        if row.copy_skills != copy {
+            row.copy_skills = copy;
+            self.db().put_container_row(&row)?;
+            if copy && self.exec_target(workspace_id).ok().flatten().is_some() {
+                self.copy_skills(workspace_id)?;
+            }
+            self.changed(workspace_id);
         }
-        self.changed(workspace_id);
-        Ok(())
+        Ok(self.info(workspace_id))
     }
 
     /// Copy the user's Agent skills into the container: `~/.agents/skills`
@@ -2513,6 +2519,17 @@ mod tests {
     }
 
     #[test]
+    fn copying_skills_is_on_by_default_and_switched_per_workspace() {
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        assert!(c.info(&ws).copy_skills);
+        assert!(!c.set_copy_skills(&ws, false).unwrap().copy_skills);
+        assert!(!c.row(&ws).copy_skills);
+        // Switched back on while it is not running: nothing to copy into yet.
+        assert!(c.set_copy_skills(&ws, true).unwrap().copy_skills);
+    }
+
+    #[test]
     fn switching_on_what_is_on_leaves_a_running_container_alone() {
         let (c, ws) = manager(Arc::new(FakeDocker::default()));
         c.set_enabled(&ws, true).unwrap();
@@ -2600,14 +2617,14 @@ mod tests {
                 workspace_id: other.clone(),
                 enabled: false,
                 container: Some("abundio-kept".into()),
-                skills_offered: true,
+                copy_skills: false,
                 ..Default::default()
             })
             .unwrap();
         assert!(!c.inherit(&other, &ws, None).unwrap(), "the user's switch stays off");
         let row = c.row(&other);
         assert_eq!(row.container.as_deref(), Some("abundio-kept"));
-        assert!(row.skills_offered);
+        assert!(!row.copy_skills);
     }
 
     #[test]

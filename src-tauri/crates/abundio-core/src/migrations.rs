@@ -102,6 +102,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "027_workspace_containers",
         include_str!("../migrations/027_workspace_containers.sql"),
     ),
+    (
+        "028_container_copy_skills",
+        include_str!("../migrations/028_container_copy_skills.sql"),
+    ),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {

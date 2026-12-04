@@ -135,7 +135,7 @@ export const HOST_API_COMMANDS: ReadonlySet<string> = new Set([
 	"container_inherit",
 	"container_reset",
 	"container_copy_skills",
-	"container_skills_answer",
+	"container_set_copy_skills",
 	"container_log",
 	"container_dockerfiles",
 	"container_agent_versions",

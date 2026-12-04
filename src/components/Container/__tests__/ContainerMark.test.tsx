@@ -22,7 +22,7 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 	image: "img",
 	newerImage: false,
 	message: null,
-	skillsOffered: false,
+	copySkills: true,
 	forwards: [{ containerPort: 5173, localPort: 5173 }],
 	...over,
 });

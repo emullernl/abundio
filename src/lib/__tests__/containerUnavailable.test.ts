@@ -15,7 +15,7 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 	image: "img",
 	newerImage: false,
 	message: null,
-	skillsOffered: false,
+	copySkills: true,
 	forwards: [],
 	...over,
 });

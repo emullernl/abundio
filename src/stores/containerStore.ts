@@ -23,9 +23,6 @@ export interface ForwardNotice {
 interface ContainerState {
 	byWorkspace: Record<string, ContainerInfo>;
 	logs: Record<string, string[]>;
-	/** Workspaces whose container asks whether to copy the user's skills,
-	 *  oldest first; the dialog shows the first. */
-	skillsOffers: string[];
 	notices: ForwardNotice[];
 
 	/** Take a fresh `ContainerInfo`. A forward it did not have before is
@@ -35,8 +32,6 @@ interface ContainerState {
 	appendLog: (workspaceId: string, line: string) => void;
 	setLog: (workspaceId: string, lines: string[]) => void;
 	clearLog: (workspaceId: string) => void;
-	offerSkills: (workspaceId: string) => void;
-	answerSkills: (workspaceId: string) => void;
 	dismissNotice: (id: number) => void;
 	forget: (workspaceId: string) => void;
 }
@@ -52,7 +47,6 @@ function capped(lines: string[]): string[] {
 export const useContainerStore = create<ContainerState>((set, get) => ({
 	byWorkspace: {},
 	logs: {},
-	skillsOffers: [],
 	notices: [],
 
 	apply: (info) => {
@@ -92,18 +86,6 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 	clearLog: (workspaceId) =>
 		set((s) => ({ logs: { ...s.logs, [workspaceId]: [] } })),
 
-	offerSkills: (workspaceId) =>
-		set((s) =>
-			s.skillsOffers.includes(workspaceId)
-				? s
-				: { skillsOffers: [...s.skillsOffers, workspaceId] },
-		),
-
-	answerSkills: (workspaceId) =>
-		set((s) => ({
-			skillsOffers: s.skillsOffers.filter((id) => id !== workspaceId),
-		})),
-
 	dismissNotice: (id) =>
 		set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),
 
@@ -116,7 +98,6 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 			return {
 				byWorkspace,
 				logs,
-				skillsOffers: s.skillsOffers.filter((id) => id !== workspaceId),
 				notices: s.notices.filter((n) => n.workspaceId !== workspaceId),
 			};
 		}),

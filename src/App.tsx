@@ -4,7 +4,6 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ContainerPanel } from "./components/Container/ContainerPanel";
 import { ForwardNotices } from "./components/Container/ForwardNotices";
-import { SkillsOfferDialog } from "./components/Container/SkillsOfferDialog";
 import { DragPanePreview } from "./components/DragPanePreview";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileOpenDropOverlay } from "./components/FileOpenDropOverlay";
@@ -1609,7 +1608,6 @@ export function App() {
 			{/* Settings is now a dedicated OS-level window (label="settings"),
 			    not a modal here. See ADR-0007 + SettingsApp.tsx. */}
 			<TerminalPool />
-			<SkillsOfferDialog />
 			<ForwardNotices />
 			<FileOpenDropOverlay />
 			{closeTerminalTabDialogProps && (
