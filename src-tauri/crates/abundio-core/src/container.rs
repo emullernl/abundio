@@ -35,8 +35,6 @@ pub const SERVER_BIN: &str = "/opt/abundio/bin/abundio-server";
 pub const HOOK_HOST: &str = "host.docker.internal";
 /// Log lines kept per Workspace.
 const LOG_LINES: usize = 2000;
-/// How often Shared sign-in compares both sides while a container runs.
-const SIGN_IN_EVERY: Duration = Duration::from_secs(60);
 
 /// A Container workspace's state, as the Window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,7 +440,6 @@ struct WsState {
     agents_message: Option<String>,
     forwards: Vec<Forward>,
     port_watch: Option<crate::port_forward::PortWatch>,
-    sign_in: Option<crate::shared_signin::SignInSync>,
     /// The container user's home while it runs.
     home: Option<String>,
     /// What the last copy of MCP servers did (ADR-0075).
@@ -470,13 +467,13 @@ pub fn folder_moved(label: &str, root: &str) -> bool {
 
 /// What runs beside a ready container, taken out of its state so it is
 /// dropped (its thread joined) without the state lock held.
-type Runners = (Option<crate::port_forward::PortWatch>, Option<crate::shared_signin::SignInSync>);
+type Runners = Option<crate::port_forward::PortWatch>;
 
 fn take_runners(st: &mut WsState) -> Runners {
     st.generation += 1;
     st.target = None;
     st.forwards.clear();
-    (st.port_watch.take(), st.sign_in.take())
+    st.port_watch.take()
 }
 
 struct Inner {
@@ -487,8 +484,8 @@ struct Inner {
     hook_port: Mutex<Option<u16>>,
     bridge_port: Mutex<Option<u16>>,
     forwards: crate::port_forward::PortForwards,
-    /// Held while Abundio edits files in a container home (Shared sign-in,
-    /// Shared MCP servers), so two never overwrite each other's change.
+    /// Held while Abundio edits files in a container home (Shared MCP
+    /// servers), so two edits never overwrite each other's change.
     home_files: Mutex<()>,
 }
 
@@ -830,8 +827,6 @@ impl Containers {
         let st = states.get(workspace_id);
         match st.and_then(|s| s.target.clone()) {
             Some(t) => {
-                drop(states);
-                self.sync_sign_in_soon(workspace_id);
                 Ok(Some(t))
             }
             None => {
@@ -1090,7 +1085,6 @@ impl Containers {
             st.newer_image = newer;
             st.home = Some(home.clone());
         }
-        self.start_sign_in(ws, files.clone(), home.clone(), agents);
         self.start_port_watch(ws, &*docker, &name);
         self.log(ws, "Container ready.");
         self.set_phase(ws, Phase::Ready, None);
@@ -1640,36 +1634,6 @@ impl Containers {
         Ok(())
     }
 
-    // ── Shared sign-in (ADR-0073) ──
-
-    fn start_sign_in(&self, ws: &str, files: ExecFiles, home: String, agents: Vec<String>) {
-        let me = self.clone();
-        let ws_id = ws.to_string();
-        let tick = move || {
-            let _files = me.inner.home_files.lock().unwrap();
-            let host = crate::shared_signin::SystemLogins::for_user();
-            let outcomes = crate::shared_signin::sync_once(&agents, &host, &files, &home);
-            for o in outcomes {
-                if let Some(e) = o.error {
-                    me.log(&ws_id, &format!("abundio: Shared sign-in for {}: {e}", o.agent));
-                }
-            }
-        };
-        let sync = crate::shared_signin::SignInSync::start(SIGN_IN_EVERY, tick);
-        if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
-            st.sign_in = Some(sync);
-        }
-    }
-
-    /// Compare logins now (a pane is starting), off the spawn path.
-    fn sync_sign_in_soon(&self, ws: &str) {
-        if let Some(st) = self.inner.states.lock().unwrap().get(ws) {
-            if let Some(sync) = &st.sign_in {
-                sync.poke();
-            }
-        }
-    }
-
     // ── Port forwards ──
 
     fn start_port_watch(&self, ws: &str, docker: &dyn Docker, container: &str) {
@@ -1968,7 +1932,7 @@ impl Containers {
         let Some((files, probe, home, map)) = self.mcp_sides(ws) else { return };
         let _files = self.inner.home_files.lock().unwrap();
         if self.row(ws).copy_mcp {
-            let host = crate::shared_signin::SystemLogins::for_user();
+            let host = crate::container_files::HostHome::for_user();
             let report = crate::shared_mcp::copy_servers(&self.enabled_agents(), &host, &files, &probe, &home, &map);
             if !report.copied.is_empty() {
                 let n = report.copied.len();
@@ -2142,7 +2106,7 @@ fn host_ids() -> (u32, u32) {
 }
 
 /// Files in a container, read and written as its user through `docker exec`
-/// (Shared sign-in, provisioning).
+/// (provisioning, Shared MCP servers).
 #[derive(Clone)]
 pub struct ExecFiles {
     docker: Arc<dyn Docker>,
@@ -2173,11 +2137,6 @@ impl ExecFiles {
         if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
     }
 
-    fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
-        let out = self.docker.run(&s(&["exec", "-u", &self.user, &self.container, "stat", "-c", "%Y", path]), &[], None);
-        let secs: u64 = out.stdout.trim().parse().ok()?;
-        Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
-    }
 }
 
 /// Asks a running container what exists, in its user's login shell (the
@@ -2202,9 +2161,9 @@ impl crate::shared_mcp::Probe for ExecProbe {
     }
 }
 
-impl crate::shared_signin::ContainerFiles for ExecFiles {
-    fn read(&self, path: &str) -> Result<Option<crate::shared_signin::LoginBlob>, String> {
-        Ok(self.read_bytes(path)?.map(|bytes| crate::shared_signin::LoginBlob { bytes, modified: self.modified(path) }))
+impl crate::container_files::ContainerFiles for ExecFiles {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_bytes(path)
     }
     fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
         self.write_bytes(path, bytes, true)

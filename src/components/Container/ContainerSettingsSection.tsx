@@ -388,8 +388,8 @@ export function ContainerSettingsSection({
 					}}
 				>
 					The container reaches the internet and Abundio, but no other program
-					on this computer. Agents stay signed in: their login is kept the same
-					inside and out.
+					on this computer. Sign in to each Agent once inside: logins are never
+					copied in or out.
 				</span>
 			)}
 

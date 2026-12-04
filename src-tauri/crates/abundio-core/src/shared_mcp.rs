@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::container_paths::PathMap;
-use crate::shared_signin::{ContainerFiles, HostPath, SystemLogins};
+use crate::container_files::{ContainerFiles, HostHome, HostPath};
 
 /// Where the record of what Abundio copied lives, relative to the container
 /// home.
@@ -165,7 +165,7 @@ pub trait HostConfig {
     fn read_config(&self, file: &McpFile) -> Result<Option<Vec<u8>>, String>;
 }
 
-impl HostConfig for SystemLogins {
+impl HostConfig for HostHome {
     fn read_config(&self, file: &McpFile) -> Result<Option<Vec<u8>>, String> {
         for hp in std::iter::once(file.host).chain(file.host_alt) {
             if let Some(b) = read_file(&self.resolve(&hp))? {
@@ -243,8 +243,8 @@ fn record_path(home: &str) -> String {
 fn read_record(container: &dyn ContainerFiles, home: &str) -> Result<Record, String> {
     match container.read(&record_path(home))? {
         None => Ok(Record::new()),
-        Some(b) if trim(&b.bytes).is_empty() => Ok(Record::new()),
-        Some(b) => serde_json::from_slice(&b.bytes).map_err(|_| "Abundio's record of copied servers is not valid JSON".into()),
+        Some(b) if trim(&b).is_empty() => Ok(Record::new()),
+        Some(b) => serde_json::from_slice(&b).map_err(|_| "Abundio's record of copied servers is not valid JSON".into()),
     }
 }
 
@@ -363,7 +363,7 @@ fn copy_agent(
     let path = format!("{}/{}", home.trim_end_matches('/'), file.container_path);
     let raw = container.read(&path).map_err(|e| format!("cannot read the container's config: {e}"))?;
     let mut doc = match &raw {
-        Some(b) => Doc::parse(file.layout, &b.bytes).map_err(|e| format!("the container's config {e}"))?,
+        Some(b) => Doc::parse(file.layout, b).map_err(|e| format!("the container's config {e}"))?,
         None => Doc::empty(file.layout),
     };
     let original = doc.to_bytes();
@@ -416,7 +416,7 @@ pub fn remove_copied(container: &dyn ContainerFiles, home: &str, map: &PathMap) 
         let path = format!("{}/{}", home.trim_end_matches('/'), file.container_path);
         let result = (|| -> Result<(), String> {
             let Some(raw) = container.read(&path)? else { return Ok(()) };
-            let mut doc = Doc::parse(file.layout, &raw.bytes)?;
+            let mut doc = Doc::parse(file.layout, &raw)?;
             let v2 = doc.opencode_v2();
             for name in &copied.global {
                 doc.remove_server(file.layout, name, v2);
@@ -1026,7 +1026,6 @@ fn trim(b: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared_signin::LoginBlob;
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -1048,8 +1047,8 @@ mod tests {
         }
     }
     impl ContainerFiles for FakeContainer {
-        fn read(&self, path: &str) -> Result<Option<LoginBlob>, String> {
-            Ok(self.files.borrow().get(path).map(|b| LoginBlob { bytes: b.clone(), modified: None }))
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.files.borrow().get(path).cloned())
         }
         fn write(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
             self.files.borrow_mut().insert(path.to_string(), bytes.to_vec());

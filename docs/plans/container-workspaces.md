@@ -1,6 +1,6 @@
 # Container workspaces (ABIO-16)
 
-Decisions: ADR-0071 … ADR-0074 and the card's Decisions comment. Glossary: Container workspace, Docker context, Default image, Agent layer, Reset container, Shared sign-in, Network fence, Port forward.
+Decisions: ADR-0071 … ADR-0076 and the card's Decisions comment. Glossary: Container workspace, Docker context, Default image, Agent layer, Reset container, Container sign-in, Shared MCP servers, Network fence, Port forward.
 
 Verified on Colima (macOS, x86_64): `host.docker.internal` (192.168.5.2) reaches the Mac's loopback; a privileged `--network host` helper adding `DOCKER-USER` rules for a per-Workspace network's subnet lets one port through, blocks the Mac's other ports, and leaves the internet reachable.
 
@@ -18,7 +18,7 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_paths.rs` | Pure: Host path ↔ container path (same path on macOS/Linux, `/workspace/<name>` on Windows). |
 | `container_fence.rs` | Pure: the iptables script the helper runs (per-Workspace chain from `DOCKER-USER` and `INPUT`). |
 | `container.rs` | `Containers`: the per-Workspace state machine (off → preparing → ready / failed / docker-unavailable / stopped), build log, prepare / stop / reset / remove, the exec target a pane spawns with, provisioning inside (hooks, Abundio skill, skills copy), per-container hook tokens. |
-| `shared_signin.rs` | Shared sign-in: the per-Agent login table, Keychain (macOS `security`) access, newer-wins, sync through a `ContainerFiles` trait. |
+| `container_files.rs` | `HostPath` / `HostHome` (an Agent's config file on the Host, with its folder variables) and the `ContainerFiles` trait (`ExecFiles`). No logins are copied either way (ADR-0076: Agents sign in again inside). |
 | `port_forward.rs` | Port forwards: the `ports` watcher protocol, the local listeners, the stream opener (local: `docker exec -i … abundio-server forward <port>`; remote: a Host-link stream). |
 
 `abundio-server` gains `ports` (prints the container's listening TCP ports as JSON lines whenever they change) and `forward <port>` (pipes stdin/stdout to `127.0.0.1:<port>`). The matching static Linux binary is mounted read-only at `/opt/abundio/bin/abundio-server`.

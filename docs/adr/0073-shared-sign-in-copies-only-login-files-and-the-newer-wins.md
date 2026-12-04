@@ -1,5 +1,7 @@
 # Shared sign-in copies only login files, and the newer one wins
 
+**Superseded by ADR-0076**: no login crosses between a Host and a container any more.
+
 Agents in a container use the login of the Host they run on, so nobody signs in again per container. For each built-in Agent a table names where its login lives on the Host (a file, or for Claude Code on macOS the Keychain entry `Claude Code-credentials`) and where it lives in the container home. Only those logins are copied, never whole Agent config folders, so the container cannot change the Host's Agent settings or hooks. Both sides are compared when a container pane starts and about once a minute; the newer one is copied across, judged by the expiry inside the login where it has one, else by its change time. On a remote Host the Host's own logins are used; the desktop's tokens never leave the desktop.
 
 ## Considered Options

@@ -98,7 +98,8 @@ _Avoid_: Docker workspace, sandbox, remote workspace
 **Reset container**: Removing a **Container workspace**'s container and its home folder, so the next open builds them afresh. The Workspace folder is never touched.
 _Avoid_: Rebuild, wipe
 
-**Shared sign-in**: An Agent's login on a **Host**, kept the same as the login inside that Host's containers: whichever side is newer is copied to the other. Only the login itself is copied.
+**Container sign-in**: An Agent's login inside a **Container workspace**'s container, made there by the user and kept in the container's home until **Reset container**. A Host's logins are never copied into a container, nor a container's out (ADR-0076).
+_Avoid_: Shared sign-in (copying logins between Host and container, since dropped)
 
 **Shared MCP servers**: The MCP servers an Agent has on a **Host** (its own, and those it keeps for the **Workspace**'s folder), copied into that Workspace's container each time it starts, when the Workspace's switch for it is on. Only from the Host into the container; a server added inside stays there. Their sign-ins (OAuth logins) are never copied: the user signs in to them again inside. A server that cannot run in the container is left out, with the reason shown.
 _Avoid_: MCP sync, MCP sharing

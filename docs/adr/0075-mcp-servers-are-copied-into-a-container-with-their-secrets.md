@@ -10,7 +10,7 @@ The settings are merged key by key, never copied as files: most Agents keep MCP 
 - **Skip servers that hold secrets, or copy them without values.** Rejected: most remote servers need a key, so the feature would do little; ADR-0073 already accepts that a container holds working tokens.
 - **Copy every project's servers.** Rejected: it would put unrelated projects' servers and keys into this container.
 
-- **MCP logins kept the same both ways, newer wins** (as Shared sign-in does). Rejected: code in the container could write a login for a copied server, for example one of another account, and the Host's Agents would then use it; or a broken one that signs the Host out.
+- **MCP logins kept the same both ways, newer wins** (as Shared sign-in did, ADR-0073). Rejected: code in the container could write a login for a copied server, for example one of another account, and the Host's Agents would then use it; or a broken one that signs the Host out.
 - **MCP logins copied one way, without refresh tokens, renewed only on the Host.** Rejected: the container's copy dies within about an hour unless the Host renews it, which needs Abundio to drive each Agent's refresh (Claude Code's through its CLI, as its Keychain item cannot safely be written from outside); Gemini CLI and Qwen Code delete a login they cannot renew. Signing in again inside is simpler and keeps every login of the container its own.
 
 ## Consequences
