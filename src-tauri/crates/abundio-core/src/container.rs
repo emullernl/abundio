@@ -73,6 +73,11 @@ fn choose_resolver_port(mine: Option<u16>, taken: &[u16], dir: &str) -> Option<u
         .find(|p| !taken.contains(p))
 }
 
+/// Whether Docker network `net` exists with IPv6 on.
+fn network_has_ipv6(docker: &dyn Docker, net: &str) -> bool {
+    docker.run(&s(&["network", "inspect", "--format", "{{.EnableIPv6}}", net]), &[], None).stdout.trim() == "true"
+}
+
 /// FNV-1a: a stable hash, the same in every build.
 fn fnv64(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1594,9 +1599,17 @@ impl Containers {
 
         // Its network, then the container.
         let net = network_name(ws);
+        // IPv4 only: the fence is iptables, so an IPv6 route would pass it.
+        // An engine may turn IPv6 on for every new network (Docker's
+        // `default-network-opts`, Docker Desktop's setting), so it is turned
+        // off here, and a network made with it is made again.
+        if network_has_ipv6(docker, &net) {
+            self.log(ws, &format!("The network {net} has IPv6, which the network fence does not cover: making it again without…"));
+            let _ = docker.run(&s(&["network", "rm", &net]), &[], None);
+        }
         if !docker.run(&s(&["network", "inspect", &net]), &[], None).ok {
             let made = docker.run(
-                &s(&["network", "create", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
+                &s(&["network", "create", "--ipv6=false", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
                 &[],
                 None,
             );
@@ -1962,6 +1975,9 @@ impl Containers {
         host_ips.dedup();
         if host_ips.is_empty() {
             return Err(format!("{HOOK_HOST} does not resolve inside the container"));
+        }
+        if network_has_ipv6(docker, &net) {
+            return Err("the container's network has IPv6, which the network fence does not cover; Reset container to make it again without".into());
         }
         let firewall = self.firewall_of(ws).effective(&self.agents_in_order());
         let gw = docker
@@ -3009,7 +3025,8 @@ mod tests {
         assert!(c.update_agents(&ws).is_err(), "not running yet");
         ready(&c, &ws);
         assert!(c.update_agents(&ws).unwrap().agents_updating);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Generous: the whole suite runs in parallel.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while c.info(&ws).agents_updating {
             assert!(std::time::Instant::now() < deadline, "the update never finished");
             std::thread::sleep(Duration::from_millis(10));
@@ -3093,7 +3110,7 @@ mod tests {
     #[test]
     fn a_new_container_takes_the_next_free_name() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         // The Workspace is "w": `abundio-w` and `abundio-w-2` are other
         // containers' names (the fake answers ok by default); `-3` is free.
         d.answer(&["container", "inspect", "--format", "{{.Id}}", "abundio-w-3"], false, "");
@@ -3110,7 +3127,7 @@ mod tests {
     #[test]
     fn the_dockerfiles_used_are_recorded_and_the_layer_is_named_after_its_own() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
         d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
         d.answer(&["run", "--rm", "--privileged"], false, "stop here");
@@ -3149,7 +3166,7 @@ mod tests {
     #[test]
     fn a_failed_fence_stops_the_container() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
         // The helper image exists, the fence script fails.
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
@@ -3169,7 +3186,7 @@ mod tests {
     #[test]
     fn the_fence_holds_before_the_container_starts() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
@@ -3188,7 +3205,7 @@ mod tests {
     #[test]
     fn a_stop_while_preparing_cancels_it() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
@@ -3357,7 +3374,7 @@ mod tests {
             assert!(!mount_value_ok(bad), "{bad:?}");
         }
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["run", "--rm", "--entrypoint", "sh"], true, "/h,type=bind,source=/Users,target=/host");
         d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
         d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
@@ -3381,7 +3398,7 @@ mod tests {
         assert!(!folder_moved("<no value>", "/new"));
 
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", FOLDER_LABEL_FORMAT], true, "/somewhere/else\n");
         d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
         d.answer(&["run", "--rm", "--privileged"], false, "stop here");
@@ -3509,7 +3526,7 @@ mod tests {
     #[test]
     fn a_build_context_outside_the_workspace_is_refused() {
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{json .}}"], false, "");
         let (c, ws) = manager(d.clone());
         let root = c.facts(&ws).unwrap().root;
@@ -3576,6 +3593,29 @@ mod tests {
         assert!(!c.inherit(&off, &main, Some(&main)).unwrap());
     }
 
+    /// The fence is IPv4 only: a network with IPv6 is never fenced, and
+    /// making the container makes its network again without it.
+    #[test]
+    fn a_network_with_ipv6_is_made_again_and_never_fenced() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        let net = network_name(&ws);
+        d.answer(&["network", "inspect", "--format", "{{.EnableIPv6}}"], true, "true\n");
+        d.answer(&["network", "inspect", &net], false, "no such network");
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["network", "inspect"], true, "172.30.0.0/16");
+        c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
+        let err = c.fence(&*d, &ws, FenceCtx { native: false, hook_port: 4000, arch: "x86_64".into() }).unwrap_err();
+        assert!(err.contains("IPv6"), "{err}");
+        assert!(!d.called(&["run", "--rm", "--privileged"]), "no fence script ran");
+        let facts = c.facts(&ws).unwrap();
+        let mut row = c.row(&ws);
+        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        assert!(d.called(&["network", "rm", &net]));
+        assert!(d.calls().iter().any(|a| a.starts_with(&s(&["network", "create", "--ipv6=false"]))));
+    }
+
     #[test]
     fn each_install_has_its_own_resolver_and_port() {
         let base = crate::fence_resolver::RESOLVER_PORT;
@@ -3630,7 +3670,7 @@ mod tests {
     fn a_firewall_change_while_preparing_is_applied_once_ready() {
         use crate::container_firewall::{Firewall, HostException};
         let d = Arc::new(FakeDocker::default());
-        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
         d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");

@@ -559,11 +559,15 @@ pub fn choose_local_port(wanted: u16, is_free: impl FnOnce(u16) -> bool) -> u16 
 /// Listen on `127.0.0.1:port` only if nothing here answers there. On macOS
 /// (and other BSDs) a bind to 127.0.0.1 succeeds even while another program
 /// listens on the wildcard address (`*:5432`), and would then take its local
-/// connections: a forward must never hide the user's own server.
+/// connections: a forward must never hide the user's own server. A server
+/// on `[::1]` only (Node and Vite for `localhost`) counts too: a client that
+/// tries `127.0.0.1` first would reach the container instead.
 fn bind_if_unused(port: u16) -> io::Result<TcpListener> {
     if port != 0 {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        let taken = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().any(|ip| {
+            std::net::TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(200)).is_ok()
+        });
+        if taken {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, "another program listens there"));
         }
     }
@@ -1060,6 +1064,14 @@ mod tests {
         assert!(bind_if_unused(port).is_err());
         let l = bind_local(port).unwrap();
         assert_ne!(l.local_addr().unwrap().port(), port, "another port instead");
+    }
+
+    #[test]
+    fn a_server_on_ipv6_loopback_only_is_never_hidden() {
+        // Node and Vite listen on [::1] for `localhost`. No IPv6 here: skip.
+        let Ok(theirs) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else { return };
+        let port = theirs.local_addr().unwrap().port();
+        assert!(bind_if_unused(port).is_err());
     }
 
     #[test]

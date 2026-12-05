@@ -313,11 +313,9 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
     let event = query_value(query, "event").unwrap_or("").to_string();
     let agent = query_value(query, "agent").unwrap_or("").to_string();
     let pty = query_value(query, "pty").unwrap_or("").to_string();
-    if let Some(ws) = container_scope.as_deref() {
-        if !pty_in_workspace(app, &pty, ws) {
-            let _ = request.respond(tiny_http::Response::empty(403));
-            return;
-        }
+    if !container_may_reach(container_scope.as_deref(), pty_workspace(app, &pty).as_deref()) {
+        let _ = request.respond(tiny_http::Response::empty(403));
+        return;
     }
 
     let workspace = header_value(&request, "X-Abundio-Workspace")
@@ -402,10 +400,15 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
 /// buy is that a process *outside* an Abundio terminal cannot read anything.
 /// Whether a PTY was started in this Workspace: a container's token
 /// reaches no other (ADR-0072).
-fn pty_in_workspace(app: &Host, pty_id: &str, workspace_id: &str) -> bool {
-    app.ptys()
-        .and_then(|m| m.spawn_context(pty_id))
-        .is_some_and(|ctx| ctx.workspace_id == workspace_id)
+fn pty_workspace(app: &Host, pty_id: &str) -> Option<String> {
+    app.ptys().and_then(|m| m.spawn_context(pty_id)).map(|ctx| ctx.workspace_id)
+}
+
+/// Whether a request with a container's token (`scope`: its Workspace) may
+/// touch a PTY or Bundle of `target` (`None`: unknown). The shared token
+/// (`scope` `None`) may touch any.
+fn container_may_reach(scope: Option<&str>, target: Option<&str>) -> bool {
+    scope.is_none_or(|ws| target == Some(ws))
 }
 
 fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request, container_scope: Option<&str>) {
@@ -435,7 +438,7 @@ fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request, c
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
-    if container_scope.is_some_and(|ws| ws != ctx.workspace_id) {
+    if !container_may_reach(container_scope, Some(&ctx.workspace_id)) {
         eprintln!("[{ts}] [abundio:env] 403 — a container's token named another Workspace's pty");
         let _ = request.respond(tiny_http::Response::empty(403));
         return;
@@ -521,6 +524,17 @@ pub fn quote_dotenv_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-0072: a container's token touches only its own Workspace's PTYs
+    /// and Bundles; the shared token, any.
+    #[test]
+    fn a_container_token_reaches_only_its_own_workspace() {
+        assert!(container_may_reach(Some("w1"), Some("w1")));
+        assert!(!container_may_reach(Some("w1"), Some("w2")), "another Workspace's PTY or Bundle");
+        assert!(!container_may_reach(Some("w1"), None), "an unknown PTY");
+        assert!(container_may_reach(None, Some("w2")));
+        assert!(container_may_reach(None, None));
+    }
 
     #[test]
     fn slim_hook_payload_keeps_short_fields_and_shortens_tool_output() {

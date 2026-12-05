@@ -447,9 +447,14 @@ impl Resolver {
         }
         let until = |ttl: u32| Instant::now() + Duration::from_secs(u64::from(ttl)).max(MIN_OPEN);
         for (ip, ttl) in answer_ipv4s(&reply) {
-            if let Err(e) = self.opener.open(&rules.chain, ip) {
-                eprintln!("abundio dns: {e}");
-                continue;
+            // Already open: only its time and names change, with no iptables
+            // run while every other lookup waits on this lock.
+            let open = st.opened.get(&rules.chain).is_some_and(|ips| ips.contains_key(&ip));
+            if !open {
+                if let Err(e) = self.opener.open(&rules.chain, ip) {
+                    eprintln!("abundio dns: {e}");
+                    continue;
+                }
             }
             let o = st
                 .opened
@@ -799,6 +804,28 @@ mod tests {
         let reply = r.answer(from, &query("github.com"), &up).unwrap();
         assert_eq!(reply[3] & 0x0F, 3, "refused under the new rules");
         assert!(fake.0.lock().unwrap().iter().all(|c| !c.starts_with("open")), "{:?}", fake.0.lock().unwrap());
+    }
+
+    #[test]
+    fn an_address_already_open_is_not_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let fw = Firewall { mode: FirewallMode::Allow, allow: vec!["github.com".into()], ..Default::default() };
+        write_rules(dir.path(), fw, 1);
+        let r = Resolver::new(dir.path().into(), vec![], Box::new(fake.clone()));
+        let from = Ipv4Addr::new(172, 30, 0, 2);
+        let up = |q: &[u8]| Some(response(q, &[([140, 82, 112, 3], 30)]));
+        for _ in 0..3 {
+            r.answer(from, &query("github.com"), &up).unwrap();
+        }
+        r.answer(from, &query("api.github.com"), &up).unwrap();
+        let opens = fake.0.lock().unwrap().iter().filter(|c| c.starts_with("open")).count();
+        assert_eq!(opens, 1);
+        // Taking one name off keeps it open for the other.
+        let fw = Firewall { mode: FirewallMode::Allow, allow: vec!["=api.github.com".into()], ..Default::default() };
+        write_rules(dir.path(), fw, 2);
+        r.reload(false);
+        assert!(fake.0.lock().unwrap().iter().all(|c| !c.starts_with("close")));
     }
 
     #[test]
