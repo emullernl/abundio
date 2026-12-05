@@ -2,17 +2,47 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const osDialog = vi.fn(() => Promise.resolve("/home/dev/app"));
 vi.mock("../../lib/desktop", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../lib/desktop")>()),
-	openDialog: vi.fn(() => Promise.resolve("/home/dev/app")),
+	openDialog: (...a: unknown[]) => osDialog(...(a as [])),
 }));
+
+const dir = (path: string) => ({
+	name: path.slice(path.lastIndexOf("/") + 1),
+	path,
+	isDir: true,
+	isSymlink: false,
+	size: 0,
+	extension: null,
+});
+const tree: Record<string, string[]> = {
+	"/home/dev": ["/home/dev/app", "/home/dev/other"],
+	"/home/dev/app": [],
+	"/home/dev/other": [],
+};
+const listCalls: [string | null, string][] = [];
+const folderCheck = vi.fn((..._a: unknown[]) => new Promise(() => {}));
+
 vi.mock("../../lib/ipc", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../lib/ipc")>();
 	return {
 		...real,
 		workspaces: {
 			...real.workspaces,
-			folderCheck: vi.fn(() => new Promise(() => {})),
+			folderCheck: (...a: unknown[]) => folderCheck(...a),
+		},
+		folderBrowse: {
+			list: (hostId: string | null, path: string) => {
+				listCalls.push([hostId, path]);
+				const kids = tree[path];
+				return kids
+					? Promise.resolve(kids.map(dir))
+					: Promise.reject(new Error("No such file or directory"));
+			},
+			home: () => Promise.resolve("/home/dev"),
+			roots: () => Promise.resolve(["/"]),
+			create: () => Promise.resolve(),
 		},
 		containersApi: {
 			...real.containersApi,
@@ -23,6 +53,8 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 	};
 });
 
+import { useJoinedStore } from "../../stores/joinedStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { NewWorkspaceDialog } from "../NewWorkspaceDialog";
 
 (
@@ -36,51 +68,201 @@ beforeEach(() => {
 	container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
+	listCalls.length = 0;
+	osDialog.mockClear();
+	folderCheck.mockClear();
 });
 
 afterEach(() => {
 	act(() => root.unmount());
 	container.remove();
+	useWorkspaceStore.setState({ workspaces: [] });
+	useJoinedStore.setState({ entries: [], links: {} });
 });
 
-async function fillAndCreate(onSubmit: (args: unknown) => void, on: boolean) {
+const flush = () => act(async () => {});
+
+async function open(onSubmit: (args: unknown) => void = () => {}) {
 	await act(async () => {
 		root.render(
 			<NewWorkspaceDialog isOpen onClose={() => {}} onSubmit={onSubmit} />,
 		);
 	});
-	const choose = [...container.querySelectorAll("button")].find((b) =>
-		b.textContent?.includes("Choose folder"),
+	await flush();
+}
+
+const row = (path: string) =>
+	container.querySelector<HTMLElement>(`[data-path="${path}"]`);
+const nameInput = () => container.querySelector<HTMLInputElement>("#nw-name");
+const button = (text: string) =>
+	[...container.querySelectorAll("button")].find(
+		(b) => b.textContent?.trim() === text,
 	);
+
+async function click(el: HTMLElement | null | undefined) {
 	await act(async () => {
-		choose?.click();
-	});
-	const toggle = container.querySelector<HTMLButtonElement>(
-		'[role="switch"][aria-label="Run in container"]',
-	);
-	expect(toggle?.getAttribute("aria-checked")).toBe("false");
-	if (on) {
-		await act(async () => {
-			toggle?.click();
-		});
-		expect(toggle?.getAttribute("aria-checked")).toBe("true");
-		// This Host has no Docker (mocked): said before the Workspace is made.
-		expect(container.querySelector('[role="note"]')?.textContent).toContain(
-			"Docker isn't installed",
-		);
-	}
-	const create = [...container.querySelectorAll("button")].find(
-		(b) => b.textContent?.trim() === "Create",
-	);
-	await act(async () => {
-		create?.click();
+		el?.click();
 	});
 }
 
+function typeName(value: string) {
+	const input = nameInput();
+	if (!input) throw new Error("no Name");
+	const setter = Object.getOwnPropertyDescriptor(
+		HTMLInputElement.prototype,
+		"value",
+	)?.set;
+	act(() => {
+		setter?.call(input, value);
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+	});
+}
+
+describe("NewWorkspaceDialog (ABIO-29)", () => {
+	it("asks for the folder first, then the name, container and launch", async () => {
+		await open();
+		const text = container.textContent ?? "";
+		const at = (s: string) => text.indexOf(s);
+		expect(at("Folder")).toBeGreaterThan(-1);
+		expect(at("Folder")).toBeLessThan(at("Name"));
+		expect(at("Name")).toBeLessThan(at("Run in container"));
+		expect(at("Run in container")).toBeLessThan(at("Launch with"));
+		// No Joined profiles: no Location question.
+		expect(text).not.toContain("Location");
+	});
+
+	it("browses with its own picker, never the OS dialog", async () => {
+		await open();
+		expect(listCalls[0]).toEqual([null, "/home/dev"]);
+		expect(row("/home/dev/app")).not.toBeNull();
+		expect(osDialog).not.toHaveBeenCalled();
+	});
+
+	it("names the Workspace after each pick until the user types", async () => {
+		await open();
+		await click(row("/home/dev/app"));
+		expect(nameInput()?.value).toBe("app");
+		await click(row("/home/dev/other"));
+		expect(nameInput()?.value).toBe("other");
+		typeName("Mine");
+		await click(row("/home/dev/app"));
+		expect(nameInput()?.value).toBe("Mine");
+	});
+
+	it("checks the picked folder", async () => {
+		await open();
+		await click(row("/home/dev/app"));
+		expect(folderCheck).toHaveBeenLastCalledWith(
+			"/home/dev/app",
+			expect.anything(),
+			null,
+		);
+	});
+
+	it("marks folders that already hold a Workspace", async () => {
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "w1", name: "App work", rootFolder: "/home/dev/app" },
+			] as never,
+		});
+		await open();
+		expect(row("/home/dev/app")?.textContent).toContain("App work");
+		expect(row("/home/dev/other")?.textContent).not.toContain("App work");
+	});
+
+	it("creates with the picked folder, the chosen tile and the machine", async () => {
+		const onSubmit = vi.fn();
+		await open(onSubmit);
+		expect(button("Create")?.hasAttribute("disabled")).toBe(true);
+		await click(row("/home/dev/app"));
+		const tiles = container.querySelectorAll('[role="radio"]');
+		expect(tiles[0]?.getAttribute("aria-checked")).toBe("true");
+		expect(
+			container.querySelector('[data-testid="launch-command"]')?.textContent,
+		).toBe("$ shell");
+		await click(button("Create"));
+		expect(onSubmit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: "app",
+				folderPath: "/home/dev/app",
+				choice: { kind: "terminal" },
+				location: null,
+				container: false,
+				machine: "local",
+			}),
+		);
+	});
+});
+
+describe("NewWorkspaceDialog: Location", () => {
+	it("asks where first, and a new Location clears the folder", async () => {
+		useJoinedStore.setState({
+			entries: [
+				{
+					hostId: "host-1",
+					hostName: "devbox",
+					remoteProfileId: "rp",
+					remoteProfileName: "Work",
+					lastSeenMs: null,
+				},
+			],
+			links: { "host-1": { state: "online" } },
+		});
+		const onSubmit = vi.fn();
+		await open(onSubmit);
+		const text = container.textContent ?? "";
+		expect(text.indexOf("Location")).toBeGreaterThan(-1);
+		expect(text.indexOf("Location")).toBeLessThan(text.indexOf("Folder"));
+		await click(row("/home/dev/app"));
+		expect(nameInput()?.value).toBe("app");
+
+		const trigger = container.querySelector<HTMLElement>(
+			'[aria-label="Location"]',
+		);
+		await click(trigger);
+		const option = [
+			...document.body.querySelectorAll<HTMLElement>('[role="option"]'),
+		].find((o) => o.textContent?.includes("devbox"));
+		await click(option);
+		await flush();
+		expect(listCalls).toContainEqual(["host-1", "/home/dev"]);
+		expect(nameInput()?.value).toBe("");
+		expect(button("Create")?.hasAttribute("disabled")).toBe(true);
+
+		await click(row("/home/dev/other"));
+		await click(button("Create"));
+		expect(onSubmit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				folderPath: "/home/dev/other",
+				location: { hostId: "host-1", profileId: "rp" },
+				machine: "host-1",
+			}),
+		);
+	});
+});
+
 describe("NewWorkspaceDialog: Run in container (ABIO-16)", () => {
+	async function pickAndCreate(onSubmit: (a: unknown) => void, on: boolean) {
+		await open(onSubmit);
+		await click(row("/home/dev/app"));
+		const toggle = container.querySelector<HTMLButtonElement>(
+			'[role="switch"][aria-label="Run in container"]',
+		);
+		expect(toggle?.getAttribute("aria-checked")).toBe("false");
+		if (on) {
+			await click(toggle);
+			expect(toggle?.getAttribute("aria-checked")).toBe("true");
+			// This Host has no Docker (mocked): said before the Workspace is made.
+			expect(container.querySelector('[role="note"]')?.textContent).toContain(
+				"Docker isn't installed",
+			);
+		}
+		await click(button("Create"));
+	}
+
 	it("is off by default", async () => {
 		const onSubmit = vi.fn();
-		await fillAndCreate(onSubmit, false);
+		await pickAndCreate(onSubmit, false);
 		expect(onSubmit).toHaveBeenCalledWith(
 			expect.objectContaining({
 				folderPath: "/home/dev/app",
@@ -91,7 +273,7 @@ describe("NewWorkspaceDialog: Run in container (ABIO-16)", () => {
 
 	it("asks for a Container workspace when switched on", async () => {
 		const onSubmit = vi.fn();
-		await fillAndCreate(onSubmit, true);
+		await pickAndCreate(onSubmit, true);
 		expect(onSubmit).toHaveBeenCalledWith(
 			expect.objectContaining({ container: true }),
 		);

@@ -13,7 +13,6 @@ import { createPortal } from "react-dom";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
 import { useAgentPanes } from "../../hooks/useAgentPanes";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
-import { openDialog } from "../../lib/desktop";
 import type { OrchestratorFileTab } from "../../lib/ipc";
 import { orchestratorPane, pickerAgents } from "../../lib/orchestrator";
 import { closePeek } from "../../lib/orchestratorActions";
@@ -52,6 +51,7 @@ import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { FileSearchPalette } from "../FileSearchPalette";
 import { WorkspacePicker } from "../FleetConsole/WorkspacePicker";
+import { FolderPickerDialog } from "../FolderPicker";
 import {
 	primaryButtonClass,
 	secondaryButtonClass,
@@ -817,14 +817,9 @@ function BottomCard() {
 function MissingFolderCard() {
 	const folder = useOrchestratorStore((s) => s.missingFolder);
 	const error = useOrchestratorStore((s) => s.error);
-	const choose = async () => {
-		const picked = await openDialog({
-			directory: true,
-			multiple: false,
-			title: "Choose an empty folder for the Orchestrator",
-		});
-		if (typeof picked === "string") void chooseOrchestratorFolder(picked);
-	};
+	// The **Folder picker** is open (ADR-0081).
+	const [picking, setPicking] = useState(false);
+	const choose = () => setPicking(true);
 	return (
 		<div
 			className="flex flex-col items-center text-center"
@@ -849,7 +844,7 @@ function MissingFolderCard() {
 					type="button"
 					className={secondaryButtonClass}
 					style={{ height: 26, padding: "0 12px", fontSize: 12 }}
-					onClick={() => void choose()}
+					onClick={choose}
 				>
 					Choose folder…
 				</button>
@@ -862,6 +857,16 @@ function MissingFolderCard() {
 					Use default
 				</button>
 			</div>
+			{picking && (
+				<FolderPickerDialog
+					title="Choose an empty folder for the Orchestrator"
+					onChoose={(picked) => {
+						setPicking(false);
+						void chooseOrchestratorFolder(picked);
+					}}
+					onCancel={() => setPicking(false)}
+				/>
+			)}
 		</div>
 	);
 }
