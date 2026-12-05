@@ -212,9 +212,28 @@ describe("workspace add", () => {
 		expect(createWorkspace).not.toHaveBeenCalled();
 	});
 
+	it("checks a folder's name only against the caller's own Profile", async () => {
+		useWorkspaceStore.setState((st) => ({
+			workspaces: [
+				...st.workspaces,
+				{
+					...ws("joined-docs", term("j")),
+					name: "docs",
+					profileId: "remote-p",
+					joined: { hostId: "h1" },
+				} as unknown as WorkspaceWithTabs,
+			],
+		}));
+		await expect(
+			runRequest(caller, add("/src/docs"), undefined, home),
+		).resolves.toMatchObject({ workspace: "docs" });
+	});
+
 	it("passes a refusal from the Host on to the Agent", async () => {
 		createWorkspace.mockRejectedValueOnce(
-			new Error("E_FOLDER_TAKEN:ws-9: api already uses this folder"),
+			new Error(
+				"Invalid operation: E_FOLDER_TAKEN:ws-9: api already uses this folder",
+			),
 		);
 		await expect(
 			runRequest(caller, add("/src/api"), undefined, home),
@@ -223,6 +242,9 @@ describe("workspace add", () => {
 			message: expect.stringContaining("api already uses this folder"),
 		});
 		expect(ids()).toEqual(["home", "main", "wt", "idle"]);
+		expect(
+			addError(new Error("Invalid operation: E_FOLDER_TAKEN:x: y already")),
+		).toMatchObject({ code: "folder_taken" });
 	});
 
 	it("reads the Host's refusals by their codes", () => {
@@ -306,7 +328,7 @@ describe("workspace remove", () => {
 			runRequest(caller, remove(["main", "wt"], true)),
 		).rejects.toMatchObject({
 			code: "unsaved",
-			message: expect.stringContaining("notes.md"),
+			message: expect.stringContaining("wt: notes.md"),
 		});
 		expect(dirtyFileWindows).toHaveBeenCalledWith(["main", "wt"]);
 		expect(deleteWorkspace).not.toHaveBeenCalled();

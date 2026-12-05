@@ -175,7 +175,8 @@ does. It opens in the background: the user is not switched to it. It is
 named after the folder unless you give `--name`. The answer gives its name
 and folder; use that name with `--workspace`. A folder in a git repository
 with several worktrees is moved to its worktree's top folder, and the
-repository's other worktrees are listed too, closed (`worktrees`).
+repository's other worktrees are listed too, closed (`worktrees`), named
+after their folders.
 
 - It is refused for a folder that does not exist (`folder_missing`: create
   it first, if the user wants that), one another Workspace already has

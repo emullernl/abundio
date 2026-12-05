@@ -522,7 +522,14 @@ async function workspaceBlockers(
 
 	const blockers: CloseBlockers = noBlockers();
 	for (const d of dirtyWindows) {
-		blockers.unsaved.push(d.filePath.split(/[\\/]/).pop() || d.filePath);
+		const file = d.filePath.split(/[\\/]/).pop() || d.filePath;
+		// In a set, say whose window it is: the Workspace holding the file.
+		const owner = many
+			? list
+					.filter((w) => d.filePath.startsWith(`${w.rootFolder}/`))
+					.sort((a, b) => b.rootFolder.length - a.rootFolder.length)[0]
+			: undefined;
+		blockers.unsaved.push(owner ? `${owner.name}: ${file}` : file);
 	}
 	const { activities } = usePtyActivityStore.getState();
 	const { filePanes } = useExplorerStore.getState();
@@ -568,8 +575,13 @@ async function addWorkspaceFor(
 	const nameFor = (folder: string): string => {
 		if (request.name) return request.name;
 		const name = basename(folder) || folder;
+		// Only the caller's own Profile: a Joined profile's Workspaces share
+		// this store but not its names.
+		const sameProfile = (w: WorkspaceWithTabs) =>
+			w.profileId === home?.profileId &&
+			(w.joined?.hostId ?? null) === (home?.joined?.hostId ?? null);
 		const clash = workWorkspaces(useWorkspaceStore.getState().workspaces).find(
-			(w) => w.name.toLowerCase() === name.toLowerCase(),
+			(w) => sameProfile(w) && w.name.toLowerCase() === name.toLowerCase(),
 		);
 		if (clash) {
 			throw new ControlError(
@@ -614,7 +626,8 @@ export function addError(e: unknown): ControlError {
 	if (message.startsWith("Folder not found: ")) {
 		return new ControlError("folder_missing", message);
 	}
-	const taken = /^E_FOLDER_TAKEN:[^:]*: (.*)$/.exec(message);
+	// Rust's refusal arrives as `Invalid operation: E_FOLDER_TAKEN:<id>: …`.
+	const taken = /E_FOLDER_TAKEN:[^:]*: (.*)$/.exec(message);
 	if (taken) {
 		return new ControlError(
 			"folder_taken",
