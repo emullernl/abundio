@@ -104,9 +104,23 @@ _Avoid_: Shared sign-in (copying logins between Host and container, since droppe
 **Shared MCP servers**: The MCP servers an Agent has on a **Host** (its own, and those it keeps for the **Workspace**'s folder), copied into that Workspace's container each time it starts, when the Workspace's switch for it is on. Only from the Host into the container; a server added inside stays there. Their sign-ins (OAuth logins) are never copied: the user signs in to them again inside. A server that cannot run in the container is left out, with the reason shown.
 _Avoid_: MCP sync, MCP sharing
 
-**Network fence**: The rule that a **Container workspace**'s container reaches the internet and Abundio, but no other program on its **Host**. A container whose fence cannot be set does not start.
+**Network fence**: The rule that a **Container workspace**'s container reaches the internet and Abundio, but no other program on its **Host**, except the **Host exceptions** the user opened. Its internet side is shaped by the **Container firewall**. A container whose fence cannot be set does not start.
 
-**Port forward**: A port a program inside a container listens on, made reachable on `localhost` of the user's own computer, under the same number when it is free.
+**Container firewall**: The user's control over which internet sites a **Container workspace**'s container may reach. It has a **Firewall mode** and rules, either the **Host**'s default rules or the Workspace's own. Only the user changes it, never an Agent in the container; a change applies to a running container at once and cuts connections it no longer allows.
+_Avoid_: proxy, network policy
+
+**Firewall mode**: How the **Container firewall** treats the internet: **Open** (everything, the default), **Block list** (everything except the named sites: a convenience, since a program can still dodge it), or **Allow list** (only the named sites, the Agents' own sites and the preset groups the user ticked).
+_Avoid_: strict mode, sandbox level
+
+**Firewall rule**: A domain (which also covers its subdomains; `=name` for that name only) or an IP range that a **Container firewall** allows or blocks.
+
+**Blocked site**: A domain a container asked for and the **Container firewall** refused, listed for the user with a way to allow it.
+
+**Host exception**: A port on the **Host**, or an address and port on its local network, that the user opened to one **Container workspace** through its **Network fence**.
+
+**Port forward**: A port a program inside a container listens on, made reachable on `localhost` of the user's own computer, under the same number when it is free. Each port can be switched off, which also closes its open connections; the choice is the Workspace's, the same for every **Client**.
+
+**Port policy**: What a **Container workspace** does with a port it has not seen before: forward it (the default), ask the user, or never forward it.
 _Avoid_: unreachable workspace, offline workspace
 
 **Background workspace**: An Opened workspace that is not currently the Active workspace. Not a separate state — derived as `openedWorkspaceIds \ {activeWorkspaceId}`.

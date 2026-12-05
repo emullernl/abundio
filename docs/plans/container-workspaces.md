@@ -90,6 +90,15 @@ A pane spawn in a Container workspace that is not ready fails with `AbundioError
 - Containers carry `dev.abundio.install=<data folder>`; orphan cleanup touches only this install's.
 - Reset removes and marks Stopped; the Window prepares again when the Workspace is open.
 
+## Container firewall and Port forward choices (ADR-0077)
+
+- `container_firewall.rs`: the rules (modes, domains, ranges, presets, Agents' sites, Host exceptions) and their check. `fence_resolver.rs`: the resolver (`abundio-server dns`), one `abundio-dns` container per engine, reading `<data>/containers/dns/rules/<chain>.json` and writing `applied/` and `blocked/`.
+- Every container is made with `--dns <gateway>`; the fence DNATs port 53 from its subnet to the resolver. Allow list mode accepts only addresses in `ABUNDIOOK-<id>`, which the resolver fills from its answers; `ABUNDIOAC-<id>` marks accepted connections with the fence's generation, so a rules change cuts what the new rules refuse.
+- Rules live in `settings.container_firewall_default` (the Host default) and `workspace_containers.firewall` (NULL: the default). Port choices and policy in `workspace_containers.ports` (migration 031).
+- Commands: `container_set_firewall`, `container_default_firewall`, `container_set_default_firewall`, `container_blocked_sites`, `container_set_port` (`null`: Not now), `container_set_port_policy`. Events: `container-port-ask`, `container-port-answered`, `container-default-firewall-changed`.
+- A Port forward switched off closes its listener and its open connections.
+- Tests on a real engine: `real_docker_firewall` and `real_docker_end_to_end` (opt-in, `ABUNDIO_DOCKER_TEST`, `ABUNDIO_SERVER_LINUX`).
+
 ## Frontend
 
 - `stores/containerStore.ts`: `ContainerInfo` per Workspace, log lines, from the events.
