@@ -282,6 +282,13 @@ describe("workspace remove", () => {
 		expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("home");
 	});
 
+	it("moves the user to another Opened workspace when it removes the Active one", async () => {
+		useWorkspaceStore.setState({ activeWorkspaceId: "wt" });
+		setActivity("pty-sh", { detectionMode: "shell", state: "idle" });
+		await runRequest(caller, remove(["wt"]));
+		expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("home");
+	});
+
 	it("removes a main folder together with its worktree Workspaces", async () => {
 		const r = await runRequest(caller, remove(["main", "wt"]));
 		expect(r).toEqual({ removed: ["main", "wt"] });

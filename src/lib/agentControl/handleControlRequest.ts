@@ -524,9 +524,13 @@ async function workspaceBlockers(
 	for (const d of dirtyWindows) {
 		const file = d.filePath.split(/[\\/]/).pop() || d.filePath;
 		// In a set, say whose window it is: the Workspace holding the file.
+		// Either separator: Windows paths use `\\`.
+		const slash = (p: string) => p.replace(/\\/g, "/");
 		const owner = many
 			? list
-					.filter((w) => d.filePath.startsWith(`${w.rootFolder}/`))
+					.filter((w) =>
+						slash(d.filePath).startsWith(`${slash(w.rootFolder)}/`),
+					)
 					.sort((a, b) => b.rootFolder.length - a.rootFolder.length)[0]
 			: undefined;
 		blockers.unsaved.push(owner ? `${owner.name}: ${file}` : file);
@@ -676,6 +680,17 @@ async function removeWorkspacesFor(
 		"removing",
 	);
 	if (refusal) throw refusal;
+	// Never leave the user looking at nothing: if they are in one of these,
+	// they move to another Opened workspace first, as at Close.
+	const removing = new Set(set.map((w) => w.id));
+	const { activeWorkspaceId } = useWorkspaceStore.getState();
+	if (activeWorkspaceId && removing.has(activeWorkspaceId)) {
+		const { openedWorkspaceIds } = usePtyActivityStore.getState();
+		const next = workWorkspaces(useWorkspaceStore.getState().workspaces).find(
+			(w) => !removing.has(w.id) && openedWorkspaceIds.has(w.id),
+		);
+		if (next) useWorkspaceStore.getState().setActiveWorkspace(next.id);
+	}
 	// Unsaved edits were refused above, so the File windows close unasked.
 	const results = await Promise.allSettled(
 		set.map((w) => useWorkspaceStore.getState().deleteWorkspace(w.id)),

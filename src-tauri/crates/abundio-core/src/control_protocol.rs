@@ -1750,6 +1750,22 @@ pub fn folder_name(folder: &Path) -> String {
         .unwrap_or_else(|| folder.display().to_string())
 }
 
+/// The folder a new Workspace for `folder` gets: as New Workspace does
+/// (ADR-0017), the top of the worktree holding it when its repository has
+/// two or more existing worktrees, else `folder` itself.
+pub fn focal_folder(folder: &Path, worktrees: &[crate::git_libgit2::WorktreeEntry]) -> PathBuf {
+    use crate::workspace_folders::is_within;
+    let real: Vec<_> = worktrees.iter().filter(|e| e.exists).collect();
+    if real.len() < 2 {
+        return folder.to_path_buf();
+    }
+    real.iter()
+        .filter(|e| is_within(folder, Path::new(&e.path)))
+        .max_by_key(|e| e.path.len())
+        .map(|e| PathBuf::from(&e.path))
+        .unwrap_or_else(|| folder.to_path_buf())
+}
+
 /// What `workspace remove <target>` removes: the target first, then, when
 /// it is its repository's main folder, the Workspaces of its linked
 /// worktrees (`worktrees`, from git), as the sidebar's Remove does.
@@ -2757,6 +2773,17 @@ mod tests {
         // A linked worktree goes alone, as does a folder git knows nothing of.
         assert_eq!(ids(remove_set(&rows[1], &rows, &worktrees)), ["wt1"]);
         assert_eq!(ids(remove_set(&rows[2], &rows, &[])), ["other"]);
+    }
+
+    #[test]
+    fn workspace_add_names_a_folder_after_its_worktree_top() {
+        use crate::git_libgit2::WorktreeEntry;
+        let wt = |path: &str| WorktreeEntry { path: path.into(), branch: None, is_primary: false, exists: true };
+        let two = vec![wt("/r/app"), wt("/r/app-fix")];
+        assert_eq!(focal_folder(Path::new("/r/app/src"), &two), PathBuf::from("/r/app"));
+        assert_eq!(focal_folder(Path::new("/r/app-fix"), &two), PathBuf::from("/r/app-fix"));
+        // One worktree: the folder stays as given, as in New Workspace.
+        assert_eq!(focal_folder(Path::new("/r/app/src"), &two[..1]), PathBuf::from("/r/app/src"));
     }
 
     #[test]

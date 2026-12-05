@@ -181,7 +181,8 @@ after their folders.
 - It is refused for a folder that does not exist (`folder_missing`: create
   it first, if the user wants that), one another Workspace already has
   (`folder_taken`: work in that one instead), and a name already in use
-  (`name_taken`: pick another with `--name`).
+  (`name_taken`: pick another with `--name`), and the Orchestrator's own
+  folder (`orchestrator_folder`: choose another folder).
 
 `abundio workspace remove <name> [--force]` takes another Workspace off the
 list, as the user's Remove does: its terminals and agents stop, and no file

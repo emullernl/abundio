@@ -86,7 +86,12 @@ fn add_scope(
         None,
     )
     .map_err(|e| error_answer(500, "internal", &e.to_string()))?;
-    let wanted = name.clone().unwrap_or_else(|| folder_name(&path));
+    // Without --name it is named after the folder it gets, which worktree
+    // expansion may move to its worktree's top, as the Window will.
+    let wanted = name.clone().unwrap_or_else(|| {
+        let worktrees = crate::worktree_commands::list_repo_worktrees(shown.clone()).unwrap_or_default();
+        folder_name(&focal_folder(&path, &worktrees))
+    });
     if let Some(answer) = add_refusal(&path, &wanted, &check, &rows) {
         return Err(answer);
     }
@@ -109,8 +114,10 @@ fn remove_scope(
     name: &str,
     force: bool,
 ) -> Result<(Request, Scope), Answer> {
-    let target = workspace_in_profile(host.workspaces, caller, name)?;
     let (_, rows) = profile_rows(host, caller)?;
+    let target = pick_workspace(&rows, name)
+        .cloned()
+        .map_err(|(code, msg)| error_answer(409, code, &msg))?;
     // A Missing folder has no worktrees to list: no cascade, and no refusal.
     let worktrees = crate::worktree_commands::list_repo_worktrees(target.folder.clone()).unwrap_or_default();
     let set = remove_set(&target, &rows, &worktrees);
