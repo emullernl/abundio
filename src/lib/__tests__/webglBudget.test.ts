@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
 	MAX_WEBGL_CONTEXTS,
+	noteViewedTab,
+	panesToFreeFor,
 	pickWebglPanes,
 	type WebglBudgetInput,
 	webglLoadStep,
@@ -31,12 +33,13 @@ function pick(overrides: Partial<WebglBudgetInput> = {}) {
 	});
 }
 
-// Only what is on screen, plus the Tab just left — see ADR-0041.
+// The visible Tab, then recently viewed Tabs up to the cap — see ADR-0080.
 describe("pickWebglPanes", () => {
 	const two = [workspace("ws1", 3, 2), workspace("ws2", 2, 2)];
 	const opened = new Set(["ws1", "ws2"]);
+	const ref = (workspaceId: string, tabId: string) => ({ workspaceId, tabId });
 
-	it("gives contexts to the visible Tab only", () => {
+	it("gives contexts to the visible Tab", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
@@ -46,61 +49,64 @@ describe("pickWebglPanes", () => {
 		expect([...picked]).toEqual(["ws1-t1-p0", "ws1-t1-p1"]);
 	});
 
-	it("keeps the Tab just left warm, after the visible one", () => {
+	it("then recent Tabs in recency order, across Workspaces", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws2",
 			activeTabByWorkspace: { ws1: "ws1-t1", ws2: "ws2-t0" },
-			previousTab: { workspaceId: "ws1", tabId: "ws1-t1" },
+			recentTabs: [
+				ref("ws2", "ws2-t0"), // the visible one: not repeated
+				ref("ws1", "ws1-t2"),
+				ref("ws1", "ws1-t0"),
+			],
 		});
 		expect([...picked]).toEqual([
 			"ws2-t0-p0",
 			"ws2-t0-p1",
-			"ws1-t1-p0",
-			"ws1-t1-p1",
+			"ws1-t2-p0",
+			"ws1-t2-p1",
+			"ws1-t0-p0",
+			"ws1-t0-p1",
 		]);
 	});
 
-	it("drops every other Tab and Workspace", () => {
+	it("cuts at the cap, dropping the least recently viewed", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-			previousTab: { workspaceId: "ws1", tabId: "ws1-t2" },
+			recentTabs: [ref("ws2", "ws2-t1"), ref("ws1", "ws1-t2")],
+			cap: 5,
 		});
-		expect(picked.has("ws1-t1-p0")).toBe(false);
-		expect([...picked].some((id) => id.startsWith("ws2"))).toBe(false);
+		expect([...picked]).toEqual([
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws2-t1-p0",
+			"ws2-t1-p1",
+			"ws1-t2-p0",
+		]);
 	});
 
-	it("ignores a previous Tab that is the visible one, closed, or gone", () => {
-		const base = {
+	it("skips recent Tabs of closed Workspaces and Tabs that are gone", () => {
+		const picked = pick({
 			workspaces: two,
+			openedWorkspaceIds: new Set(["ws1"]),
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-		};
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: opened,
-				previousTab: { workspaceId: "ws1", tabId: "ws1-t0" },
-			}).size,
-		).toBe(2);
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: new Set(["ws1"]),
-				previousTab: { workspaceId: "ws2", tabId: "ws2-t0" },
-			}).size,
-		).toBe(2);
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: opened,
-				previousTab: { workspaceId: "ws1", tabId: "ws1-t9-gone" },
-			}).size,
-		).toBe(2);
+			recentTabs: [
+				ref("ws2", "ws2-t0"),
+				ref("ws1", "ws1-t9-gone"),
+				ref("ws1", "ws1-t1"),
+			],
+		});
+		expect([...picked]).toEqual([
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws1-t1-p0",
+			"ws1-t1-p1",
+		]);
 	});
 
 	it("falls back to the first Tab when the active tab id is stale", () => {
@@ -113,7 +119,7 @@ describe("pickWebglPanes", () => {
 		expect([...picked]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
 	});
 
-	it("gives nothing when no opened Workspace is on screen", () => {
+	it("gives nothing when no opened Workspace is on screen and none was viewed", () => {
 		expect(
 			pick({
 				workspaces: two,
@@ -139,20 +145,62 @@ describe("pickWebglPanes", () => {
 		expect(picked.size).toBe(MAX_WEBGL_CONTEXTS);
 	});
 
-	it("in the Fleet Console, only the spotlighted tile", () => {
-		const base = {
+	it("in the Fleet Console: the spotlight, then the Tab behind it, then recent Tabs, without tiles", () => {
+		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-			previousTab: { workspaceId: "ws2", tabId: "ws2-t0" },
-		};
-		expect([
-			...pick({ ...base, fleetConsole: { spotlightPaneId: "ws2-t1-p1" } }),
-		]).toEqual(["ws2-t1-p1"]);
-		expect(
-			pick({ ...base, fleetConsole: { spotlightPaneId: null } }).size,
-		).toBe(0);
+			recentTabs: [ref("ws2", "ws2-t0")],
+			fleetConsole: {
+				spotlightPaneId: "ws2-t1-p1",
+				tilePaneIds: new Set(["ws2-t1-p1", "ws1-t0-p1", "ws2-t0-p0"]),
+			},
+		});
+		expect([...picked]).toEqual(["ws2-t1-p1", "ws1-t0-p0", "ws2-t0-p1"]);
+	});
+
+	it("in the Fleet Console with no spotlight, no tile at all", () => {
+		const picked = pick({
+			workspaces: two,
+			openedWorkspaceIds: opened,
+			activeWorkspaceId: "ws1",
+			activeTabByWorkspace: { ws1: "ws1-t0" },
+			fleetConsole: {
+				spotlightPaneId: null,
+				tilePaneIds: new Set(["ws1-t0-p0"]),
+			},
+		});
+		expect([...picked]).toEqual(["ws1-t0-p1"]);
+	});
+
+	it("keeps no Tab warm when told not to (an unfocused Window)", () => {
+		const picked = pick({
+			workspaces: two,
+			openedWorkspaceIds: opened,
+			activeWorkspaceId: "ws1",
+			activeTabByWorkspace: { ws1: "ws1-t0" },
+			recentTabs: [ref("ws2", "ws2-t0")],
+			warm: false,
+		});
+		expect([...picked]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
+	});
+
+	it("in the Orchestrator view, the Peek first", () => {
+		const picked = pick({
+			workspaces: two,
+			openedWorkspaceIds: opened,
+			activeWorkspaceId: "ws1",
+			activeTabByWorkspace: { ws1: "ws1-t0" },
+			recentTabs: [ref("ws2", "ws2-t1")],
+			peekPaneId: "ws2-t1-p1",
+		});
+		expect([...picked]).toEqual([
+			"ws2-t1-p1",
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws2-t1-p0",
+		]);
 	});
 
 	it("tolerates a tab with no panes", () => {
@@ -162,6 +210,54 @@ describe("pickWebglPanes", () => {
 			activeWorkspaceId: "ws1",
 		});
 		expect(picked.size).toBe(0);
+	});
+});
+
+describe("noteViewedTab", () => {
+	const a = { workspaceId: "w", tabId: "a" };
+	const b = { workspaceId: "w", tabId: "b" };
+	const c = { workspaceId: "v", tabId: "c" };
+
+	it("moves the viewed Tab to the front", () => {
+		expect(noteViewedTab([a, b, c], c)).toEqual([c, a, b]);
+		expect(noteViewedTab([], a)).toEqual([a]);
+	});
+
+	it("returns the same list when the Tab is already first", () => {
+		const list = [a, b];
+		expect(noteViewedTab(list, { ...a })).toBe(list);
+	});
+
+	it("keeps a bounded list", () => {
+		expect(noteViewedTab([a, b], c, 2)).toEqual([c, a]);
+	});
+});
+
+describe("panesToFreeFor", () => {
+	it("frees the panes outside the budget when the cap is full", () => {
+		const loaded = new Set(["old1", "old2", "keep"]);
+		const budget = new Set(["new", "keep"]);
+		expect(panesToFreeFor("new", loaded, budget, 3)).toEqual(["old1", "old2"]);
+	});
+
+	it("frees nothing while there is room", () => {
+		expect(
+			panesToFreeFor("new", new Set(["old"]), new Set(["new"]), 3),
+		).toEqual([]);
+	});
+
+	it("frees nothing for a pane outside the budget, or already loaded", () => {
+		const loaded = new Set(["a", "b"]);
+		expect(panesToFreeFor("x", loaded, new Set(["a"]), 2)).toEqual([]);
+		expect(panesToFreeFor("a", loaded, new Set(["a"]), 2)).toEqual([]);
+	});
+
+	// The budget puts visible panes first, so at a full cap the panes it no
+	// longer covers are always ones nobody is looking at.
+	it("never frees a pane the budget covers", () => {
+		const loaded = new Set(["visible", "recent", "stale"]);
+		const budget = new Set(["visible", "new", "recent"]);
+		expect(panesToFreeFor("new", loaded, budget, 3)).toEqual(["stale"]);
 	});
 });
 
