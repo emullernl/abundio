@@ -29,8 +29,9 @@
 //!    resolver (UDP and TCP, on the network's gateway) accepted, and DNS
 //!    over TLS (853) refused; port 53 is sent to the resolver by a DNAT in
 //!    `nat PREROUTING`;
-//! 4. anything else to a Host address, or to a private, link-local or
-//!    carrier-grade NAT range: `REJECT` (TCP with a reset, so a blocked
+//! 4. anything else to a Host address, to any address of the engine's own
+//!    (`addrtype LOCAL`: a Linux Host's public one), or to a private,
+//!    link-local or carrier-grade NAT range: `REJECT` (TCP with a reset, so a blocked
 //!    connection fails at once instead of timing out);
 //! 5. the internet: Open, `RETURN`; Block list, its ranges refused, then
 //!    `RETURN`; Allow list, its ranges and the addresses the resolver opened
@@ -320,6 +321,10 @@ pub fn apply_script(spec: &FenceSpec) -> Result<String, String> {
         s.push_str(&format!("$IPT -A \"$CHAIN\" -d {dest} -p tcp -j REJECT --reject-with tcp-reset\n"));
         s.push_str(&format!("$IPT -A \"$CHAIN\" -d {dest} -j REJECT\n"));
     }
+    // Every other address of the engine's own: a Host's public address on
+    // native Linux is no private range, and its services would answer.
+    s.push_str("$IPT -A \"$CHAIN\" -m addrtype --dst-type LOCAL -p tcp -j REJECT --reject-with tcp-reset\n");
+    s.push_str("$IPT -A \"$CHAIN\" -m addrtype --dst-type LOCAL -j REJECT\n");
     match c.mode {
         FirewallMode::Open => s.push_str("$IPT -A \"$CHAIN\" -j RETURN\n"),
         FirewallMode::Block => {
@@ -448,6 +453,21 @@ mod tests {
             resolver_port: 0,
             bridge_gateway: "172.22.0.1".into(),
             generation: 7,
+        }
+    }
+
+    /// A Host's public address is no private range: the engine's own
+    /// addresses are refused in every mode, after what is allowed.
+    #[test]
+    fn the_engines_own_addresses_are_refused_in_every_mode() {
+        for sp in [spec(), allow_spec()] {
+            let s = apply_script(&sp).unwrap();
+            let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}\n{s}"));
+            let local = pos("-m addrtype --dst-type LOCAL -p tcp -j REJECT --reject-with tcp-reset");
+            assert!(pos("-m addrtype --dst-type LOCAL -j REJECT\n") > local);
+            assert!(pos("--dport 18765 -j \"$ACC\"") < local, "the listener is accepted first");
+            let last = s.rfind("-A \"$CHAIN\" -j RETURN").or_else(|| s.rfind("-A \"$CHAIN\" -j \"$OK\"")).unwrap();
+            assert!(local < last);
         }
     }
 
