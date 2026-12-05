@@ -125,6 +125,7 @@ export const HOST_ROUTES: Record<string, Route> = {
 	// Files and search
 	fs_list_dir: path("path"),
 	fs_home_dir: own,
+	fs_roots: own,
 	fs_list_files: path("rootPath"),
 	fs_index_workspace_files: path("rootPath"),
 	fs_read_file: path("path"),
