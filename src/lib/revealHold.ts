@@ -15,6 +15,13 @@
  *  never stuck blank. */
 export const REVEAL_TIMEOUT_MS = 200;
 
+/** A safety limit for a pane on screen hidden while it waits for its WebGL
+ *  context. The reconcile step that loads it normally ends the wait first (it
+ *  shows a pane it could not load at once), so this only fires when that step
+ *  never runs. It must outlast a slow switch: a timer that fires before the
+ *  step shows the DOM renderer first, which is the jump this prevents. */
+export const PENDING_LOAD_TIMEOUT_MS = 1000;
+
 export interface RevealHolds {
 	/** Hide until the returned release is called. Releasing twice is harmless. */
 	hold(): () => void;

@@ -86,6 +86,7 @@ import { resyncSnapshot } from "./ptyResync";
 import {
 	createRevealHolds,
 	holdUntilRendered,
+	PENDING_LOAD_TIMEOUT_MS,
 	type RevealHolds,
 } from "./revealHold";
 import { ShellIntegrationParser } from "./shellIntegration";
@@ -110,7 +111,7 @@ import {
 	MAX_WEBGL_CONTEXTS,
 	noteViewedTab,
 	panesToFreeFor,
-	pickWebglPanes,
+	pickWebglBudget,
 	type TabRef,
 	webglLoadStep,
 	webglReconcilePlan,
@@ -228,8 +229,42 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 		return;
 	}
 	// The renderer changed: hidden until WebGL has drawn, or the text would
-	// jump into place (ADR-0080).
+	// jump into place (ADR-0080). That hold takes over from the wait for the
+	// context.
 	holdUntilRendered(managed.reveal, managed.term);
+	releasePendingLoad(managed);
+}
+
+/**
+ * Hide every pane on screen that has no WebGL context yet, in the same update
+ * that put it on screen, so the browser never paints it with the DOM renderer
+ * first (ADR-0080). A pane already projected while its Workspace or Tab was
+ * hidden is shown again without a new projection, so projection's own hold
+ * does not cover it. Released when its context loads (the render hold takes
+ * over), when the reconcile cannot give it one, or, should the reconcile never
+ * run, after PENDING_LOAD_TIMEOUT_MS.
+ */
+function holdOnScreenWithoutWebgl(): void {
+	if (!webglEnabled) return;
+	for (const paneId of webglOnScreen) {
+		const managed = instances.get(paneId);
+		if (!managed || managed.webglAddon || managed.pendingLoad) continue;
+		const release = managed.reveal.hold();
+		const timer = setTimeout(
+			() => releasePendingLoad(managed),
+			PENDING_LOAD_TIMEOUT_MS,
+		);
+		managed.pendingLoad = () => {
+			clearTimeout(timer);
+			release();
+		};
+	}
+}
+
+function releasePendingLoad(managed: ManagedTerminal): void {
+	const release = managed.pendingLoad;
+	managed.pendingLoad = null;
+	release?.();
 }
 
 /** Pane ids the reconciler has decided may hold a WebGL context, newest
@@ -237,6 +272,9 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
  *  tryLoadWebgl is what actually bounds context creation, and this set only
  *  decides who is worth retrying after a loss. */
 let webglBudget: ReadonlySet<string> = new Set();
+
+/** The part of `webglBudget` on screen (`pickWebglBudget`). */
+let webglOnScreen: ReadonlySet<string> = new Set();
 
 /** Live WebGL contexts in this window, maintained by tryLoadWebgl/unloadWebgl
  *  rather than counted, so the reconcile loop stays linear and the number is
@@ -291,12 +329,19 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 			return managed !== undefined && !managed.webglAddon;
 		},
 		maxLoads,
+		webglEnabled ? webglOnScreen : new Set(),
 	);
 	let refused = false;
 	for (const paneId of now) {
 		const managed = instances.get(paneId) as ManagedTerminal;
 		tryLoadWebgl(managed);
 		if (!managed.webglAddon) refused = true;
+	}
+	// A pane on screen still waiting for a context it did not get (the cap,
+	// a refused canvas) is shown on the DOM renderer rather than kept blank.
+	for (const paneId of webglOnScreen) {
+		const managed = instances.get(paneId);
+		if (managed && !managed.webglAddon) releasePendingLoad(managed);
 	}
 	// More to load? Not after a refusal (the cap, or a canvas the browser
 	// won't give a context yet): stepping again would retry it every frame
@@ -448,6 +493,9 @@ export interface ManagedTerminal {
 	/** What keeps the terminal hidden for a moment: projection, and a
 	 *  renderer change until the new renderer has drawn (ADR-0080). */
 	reveal: RevealHolds;
+	/** Releases the hold taken while this pane is on screen waiting for its
+	 *  WebGL context (`holdOnScreenWithoutWebgl`). */
+	pendingLoad: (() => void) | null;
 	ptyId: string;
 	cleanup: (() => void) | null;
 	/** Scrollback data loaded from disk, waiting to be written. For new PTYs this
@@ -969,6 +1017,7 @@ setTimeout(() => {
 		// and a WebGL budget like any other.
 		void state;
 		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 		syncFocusFlags();
 
 		// Then WebGL, in its own pass. Panes that lost their place in the budget
@@ -1006,7 +1055,11 @@ setTimeout(() => {
 			syncFocusFlags();
 		}
 		// The Peek goes first in the budget (ADR-0080).
-		if (state.peekPaneId !== prev.peekPaneId) scheduleWebglReconcile();
+		if (state.peekPaneId !== prev.peekPaneId) {
+			webglBudget = computeWebglBudget();
+			holdOnScreenWithoutWebgl();
+			scheduleWebglReconcile();
+		}
 	});
 	// The Fleet Console and the Orchestrator view shape the budget while on
 	// screen: opening or closing either, Statistics covering them, and moving
@@ -1023,7 +1076,10 @@ setTimeout(() => {
 		// After the view change has painted, not inside it: disposing and
 		// creating contexts swaps renderers on every pane involved, and doing
 		// that in the click's own frame is what kept the Console from
-		// appearing at all until the swaps were done.
+		// appearing at all until the swaps were done. Panes now on screen
+		// without a context are hidden meanwhile.
+		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 		scheduleWebglReconcile();
 	});
 }, 0);
@@ -1162,7 +1218,7 @@ function computeWebglBudget(): Set<string> {
 		}
 		fleetConsole = { spotlightPaneId: ui.spotlightTileId, tilePaneIds };
 	}
-	return pickWebglPanes({
+	const budget = pickWebglBudget({
 		workspaces: state.workspaces.map((workspace) => ({
 			id: workspace.id,
 			tabs: workspace.tabs.map((tab) => {
@@ -1181,6 +1237,8 @@ function computeWebglBudget(): Set<string> {
 				? useOrchestratorStore.getState().peekPaneId
 				: null,
 	});
+	webglOnScreen = budget.onScreen;
+	return budget.panes;
 }
 
 /**
@@ -1441,6 +1499,7 @@ export async function createTerminal(
 			},
 			() => refocusOnReveal(paneId, term),
 		),
+		pendingLoad: null,
 		ptyId: initialPtyId,
 		cleanup: null,
 		restoreData: null,
@@ -2963,6 +3022,7 @@ function disposeInstance(paneId: string, snapshot: boolean): string | null {
 	// Through unloadWebgl, not term.dispose() alone, so the context leaves the
 	// live count — otherwise every closed pane holds a slot of the cap forever.
 	unloadWebgl(paneId, { hide: false });
+	releasePendingLoad(managed);
 	managed.term.dispose();
 	instances.delete(paneId);
 	bumpPaneRevision(paneId);

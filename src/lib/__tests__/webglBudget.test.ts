@@ -3,6 +3,7 @@ import {
 	MAX_WEBGL_CONTEXTS,
 	noteViewedTab,
 	panesToFreeFor,
+	pickWebglBudget,
 	pickWebglPanes,
 	type WebglBudgetInput,
 	webglLoadStep,
@@ -213,6 +214,42 @@ describe("pickWebglPanes", () => {
 	});
 });
 
+describe("pickWebglBudget onScreen", () => {
+	const two = [workspace("ws1", 2, 2), workspace("ws2", 1, 2)];
+	const opened = new Set(["ws1", "ws2"]);
+	const base = {
+		workspaces: two,
+		openedWorkspaceIds: opened,
+		activeWorkspaceId: "ws1",
+		activeTabByWorkspace: { ws1: "ws1-t0" },
+		recentTabs: [{ workspaceId: "ws2", tabId: "ws2-t0" }],
+	};
+
+	it("is the visible Tab, not the Warm Tabs", () => {
+		const { panes, onScreen } = pickWebglBudget(base);
+		expect([...onScreen]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
+		expect(panes.size).toBe(4);
+	});
+
+	it("is the Peek and the visible Tab in the Orchestrator view", () => {
+		const { onScreen } = pickWebglBudget({ ...base, peekPaneId: "ws2-t0-p1" });
+		expect([...onScreen]).toEqual(["ws2-t0-p1", "ws1-t0-p0", "ws1-t0-p1"]);
+	});
+
+	it("is only the spotlight in the Fleet Console", () => {
+		const { onScreen } = pickWebglBudget({
+			...base,
+			fleetConsole: { spotlightPaneId: "ws2-t0-p0", tilePaneIds: new Set() },
+		});
+		expect([...onScreen]).toEqual(["ws2-t0-p0"]);
+	});
+
+	it("is empty when no Workspace is on screen", () => {
+		const { onScreen } = pickWebglBudget({ ...base, activeWorkspaceId: null });
+		expect(onScreen.size).toBe(0);
+	});
+});
+
 describe("noteViewedTab", () => {
 	const a = { workspaceId: "w", tabId: "a" };
 	const b = { workspaceId: "w", tabId: "b" };
@@ -352,6 +389,15 @@ describe("webglLoadStep", () => {
 			now: [],
 			more: false,
 		});
+	});
+
+	it("loads every pane on screen at once, and limits only the rest", () => {
+		expect(
+			webglLoadStep(["t1", "t2", "t3"], canLoad, 1, new Set(["t1", "t2"])),
+		).toEqual({ now: ["t1", "t2", "t3"], more: false });
+		expect(
+			webglLoadStep(["t1", "t2", "t3"], canLoad, 0, new Set(["t3"])),
+		).toEqual({ now: ["t3"], more: true });
 	});
 
 	it("loads everything loadable with no limit", () => {

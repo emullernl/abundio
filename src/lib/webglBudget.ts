@@ -110,6 +110,21 @@ export function noteViewedTab(
  * browser — a WebGL context is exactly the thing jsdom cannot give us.
  */
 export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
+	return pickWebglBudget(input).panes;
+}
+
+export interface WebglBudget {
+	/** Every pane that should hold a context, best-first and capped. */
+	panes: Set<string>;
+	/** The part of `panes` on screen: the spotlighted tile or the Peek, and
+	 *  the visible Tab (not while the Fleet Console covers it). These are
+	 *  hidden at once when they lack a context, and loaded first and together,
+	 *  so they never show the DOM renderer before WebGL (ADR-0080). */
+	onScreen: Set<string>;
+}
+
+/** `pickWebglPanes`, also saying which of the panes are on screen. */
+export function pickWebglBudget(input: WebglBudgetInput): WebglBudget {
 	const {
 		workspaces,
 		openedWorkspaceIds,
@@ -129,8 +144,9 @@ export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
 		return true;
 	};
 
+	const onScreen = new Set<string>();
 	const first = fleetConsole ? fleetConsole.spotlightPaneId : peekPaneId;
-	if (first) add(first);
+	if (first && add(first)) onScreen.add(first);
 
 	const findTab = (workspaceId: string, tabId?: string): TabLike | null => {
 		if (!openedWorkspaceIds.has(workspaceId)) return null;
@@ -140,6 +156,7 @@ export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
 	};
 
 	const tabs: TabLike[] = [];
+	let visibleTabFirst = false;
 	if (activeWorkspaceId && openedWorkspaceIds.has(activeWorkspaceId)) {
 		const ws = workspaces.find((w) => w.id === activeWorkspaceId);
 		// activeTabByWorkspace is persisted and can name a closed tab: fall back
@@ -148,7 +165,10 @@ export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
 			findTab(activeWorkspaceId, activeTabByWorkspace[activeWorkspaceId]) ??
 			ws?.tabs[0] ??
 			null;
-		if (visible) tabs.push(visible);
+		if (visible) {
+			tabs.push(visible);
+			visibleTabFirst = true;
+		}
 	}
 	for (const ref of warm ? recentTabs : []) {
 		const tab = findTab(ref.workspaceId, ref.tabId);
@@ -156,13 +176,17 @@ export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
 	}
 
 	const tiles = fleetConsole?.tilePaneIds;
-	for (const tab of tabs) {
+	for (const [i, tab] of tabs.entries()) {
+		// The first is the visible Tab when there is one; behind the Fleet
+		// Console it is not on screen.
+		const shown = i === 0 && visibleTabFirst && !fleetConsole;
 		for (const paneId of tab.paneIds) {
 			if (tiles?.has(paneId)) continue;
-			if (!add(paneId)) return picked;
+			if (!add(paneId)) return { panes: picked, onScreen };
+			if (shown) onScreen.add(paneId);
 		}
 	}
-	return picked;
+	return { panes: picked, onScreen };
 }
 
 /**
@@ -172,7 +196,8 @@ export function pickWebglPanes(input: WebglBudgetInput): Set<string> {
  * recency order. In the Workspace view that is never a visible pane, since
  * visible panes come first in the budget; in the Fleet Console a grid tile is
  * on screen yet outside the budget, so it can be freed here (and is redrawn on
- * the DOM renderer, hidden until it has drawn). Empty when there is room, or when `paneId` does not qualify.
+ * the DOM renderer, hidden until it has drawn). Empty when there is room, or
+ * when `paneId` does not qualify.
  *
  * Projection asks for its pane's context at once; without this it was refused
  * whenever the panes being left still held the cap, because they give their
@@ -241,7 +266,8 @@ export interface WebglLoadStep {
 }
 
 /**
- * One step of a reconcile that creates at most `maxLoads` contexts. Only the
+ * One step of a reconcile that creates at most `maxLoads` contexts, besides
+ * those of the panes on screen, which all load in the first step. Only the
  * panes that can take a context right now count: the budget is built from
  * every pane id in a layout, so it also names File panes and terminals that
  * don't exist yet. If those counted toward the step, a step whose first entry
@@ -252,8 +278,13 @@ export function webglLoadStep(
 	toLoad: readonly string[],
 	canLoad: (paneId: string) => boolean,
 	maxLoads: number,
+	onScreen: ReadonlySet<string> = new Set(),
 ): WebglLoadStep {
 	const pending = toLoad.filter(canLoad);
-	const now = pending.slice(0, maxLoads);
-	return { now, more: pending.length > now.length };
+	// Panes on screen are hidden until they hold WebGL, so they all load now;
+	// `maxLoads` spreads only the rest over frames.
+	const urgent = pending.filter((id) => onScreen.has(id));
+	const rest = pending.filter((id) => !onScreen.has(id));
+	const now = [...urgent, ...rest.slice(0, maxLoads)];
+	return { now, more: rest.length > maxLoads };
 }
