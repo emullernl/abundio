@@ -107,6 +107,7 @@ import { modifiedNavKeySequence } from "./terminalWordJump";
 import { terminalThemeFor } from "./themeUtils";
 import { typedLine } from "./typedLine";
 import type { PaneNode } from "./types";
+import { createWarmWindowGate } from "./warmWindow";
 import {
 	MAX_WEBGL_CONTEXTS,
 	noteViewedTab,
@@ -207,6 +208,8 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 			webgl.dispose();
 			managed.webglAddon = null;
 			liveWebglContexts--;
+			// Now on the DOM renderer: hidden until it has drawn (ADR-0080).
+			holdUntilRendered(managed.reveal, managed.term);
 			// Only retry for a pane that is still supposed to hold a context.
 			// A loss usually means the browser evicted us to satisfy someone
 			// else's request, and retrying then just evicts them back — the two
@@ -226,8 +229,13 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 			"[abundio] WebGL renderer failed to load; xterm will fall back to DOM renderer (glyph metrics will look off).",
 			err,
 		);
+		// Not hidden again while waiting for a context that keeps failing
+		// (a GPU blocklist, no WebGL at all): it would blink on every store
+		// update. Cleared by the GPU setting and by the next projection.
+		managed.webglFailed = true;
 		return;
 	}
+	managed.webglFailed = false;
 	// The renderer changed: hidden until WebGL has drawn, or the text would
 	// jump into place (ADR-0080). That hold takes over from the wait for the
 	// context.
@@ -248,7 +256,14 @@ function holdOnScreenWithoutWebgl(): void {
 	if (!webglEnabled) return;
 	for (const paneId of webglOnScreen) {
 		const managed = instances.get(paneId);
-		if (!managed || managed.webglAddon || managed.pendingLoad) continue;
+		if (
+			!managed ||
+			managed.webglAddon ||
+			managed.webglFailed ||
+			managed.pendingLoad
+		) {
+			continue;
+		}
 		const release = managed.reveal.hold();
 		const timer = setTimeout(
 			() => releasePendingLoad(managed),
@@ -361,6 +376,7 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 export function setWebglEnabled(enabled: boolean): void {
 	if (webglEnabled === enabled) return;
 	webglEnabled = enabled;
+	for (const managed of instances.values()) managed.webglFailed = false;
 	reconcileWebgl();
 }
 
@@ -384,6 +400,8 @@ export function ensureWebglLoaded(paneId: string): void {
 	// is left to the reconcile, after the paint.
 	scheduleWebglReconcile();
 	if (!webglBudget.has(paneId)) return;
+	// A new projection tries again even after a failure.
+	managed.webglFailed = false;
 	// The panes being left still hold the cap until the deferred reconcile:
 	// free them now, or this visible pane is refused and drawn on the DOM
 	// renderer first (ADR-0080).
@@ -496,6 +514,9 @@ export interface ManagedTerminal {
 	/** Releases the hold taken while this pane is on screen waiting for its
 	 *  WebGL context (`holdOnScreenWithoutWebgl`). */
 	pendingLoad: (() => void) | null;
+	/** The last attempt to load WebGL threw; such a pane is not hidden while
+	 *  it waits for a context (`holdOnScreenWithoutWebgl`). */
+	webglFailed: boolean;
 	ptyId: string;
 	cleanup: (() => void) | null;
 	/** Scrollback data loaded from disk, waiting to be written. For new PTYs this
@@ -971,9 +992,12 @@ function altScreenBeforeChunk(managed: ManagedTerminal): boolean {
 // Only terminal panes are in `instances`, so file/preview/diff panes are
 // naturally skipped — we don't yank focus toward the terminal from a
 // non-terminal pane the user was actually editing in.
-// Only the focused Window keeps Warm Tabs (ADR-0080): the browser's context
-// limit may be shared by every Window.
-addWindowFocusListener(() => scheduleWebglReconcile());
+// Only a Window in use keeps Warm Tabs (ADR-0080): the browser's context
+// limit may be shared by every Window. A short trip away keeps them.
+const warmWindow = createWarmWindowGate(isAppWindowFocused(), () =>
+	scheduleWebglReconcile(),
+);
+addWindowFocusListener((focused) => warmWindow.focusChanged(focused));
 
 addWindowFocusListener((focused) => {
 	if (!focused) return;
@@ -1230,7 +1254,7 @@ function computeWebglBudget(): Set<string> {
 		activeWorkspaceId,
 		activeTabByWorkspace,
 		recentTabs,
-		warm: isAppWindowFocused(),
+		warm: warmWindow.warm(),
 		fleetConsole,
 		peekPaneId:
 			!fleetShowing && orchestratorViewShowing()
@@ -1500,6 +1524,7 @@ export async function createTerminal(
 			() => refocusOnReveal(paneId, term),
 		),
 		pendingLoad: null,
+		webglFailed: false,
 		ptyId: initialPtyId,
 		cleanup: null,
 		restoreData: null,

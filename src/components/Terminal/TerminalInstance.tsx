@@ -79,9 +79,10 @@ export const TerminalInstance = memo(function TerminalInstance({
 			const termEl = managed.term.element;
 			const projectStart = performance.now();
 
-			// Moving and hiding the element below drop keyboard focus (so did the
-			// retract before it); it is handed back on reveal (`projectionFocus.ts`,
-			// applied by the terminal manager whenever a terminal is revealed).
+			// Moving the element below drops keyboard focus (so did the retract
+			// before it); hiding it does not, since that uses opacity. Focus is
+			// handed back on reveal (`projectionFocus.ts`, applied by the
+			// terminal manager whenever a terminal is revealed).
 
 			// Hide terminal during projection to prevent flicker from
 			// fit/restore/resize. A renderer change meanwhile (WebGL loaded
