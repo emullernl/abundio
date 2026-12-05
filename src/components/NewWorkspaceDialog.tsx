@@ -17,10 +17,12 @@ import {
 import { useJoinedStore } from "../stores/joinedStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { DockerNote, useDockerCheck } from "./Container/DockerNote";
 import type { LaunchChoice } from "./LaunchPicker";
 import { secondaryButtonClass } from "./PromptActions/fieldStyles";
 import { Select } from "./PromptActions/Select";
 import { RemoteFolderPicker } from "./RemoteFolderPicker";
+import { Toggle } from "./Settings/primitives";
 
 interface NewWorkspaceDialogProps {
 	isOpen: boolean;
@@ -32,6 +34,8 @@ interface NewWorkspaceDialogProps {
 		/** A Joined profile to make it in, on its Host; `null`: this Window's
 		 *  own Profile (phase 10e). */
 		location: { hostId: string; profileId: string } | null;
+		/** A **Container workspace** from the start (ABIO-16). */
+		container: boolean;
 	}) => void;
 }
 
@@ -90,6 +94,13 @@ export function NewWorkspaceDialog({
 		};
 	}, [folderPath, location?.remoteProfileId, location?.hostId]);
 	const [selectedIndex, setSelectedIndex] = useState(0);
+	const [container, setContainer] = useState(false);
+	// Asked once the switch is on: whether this Host can run containers.
+	const docker = useDockerCheck(
+		location?.remoteProfileId ?? fallbackProfileId(),
+		location?.hostId ?? null,
+		container,
+	);
 	const nameDirtyRef = useRef(false);
 
 	const options: Option[] = useMemo(() => {
@@ -118,6 +129,7 @@ export function NewWorkspaceDialog({
 			setName("");
 			setFolderPath("");
 			setSelectedIndex(0);
+			setContainer(false);
 			nameDirtyRef.current = false;
 			requestAnimationFrame(() => nameInputRef.current?.focus());
 		}
@@ -140,6 +152,7 @@ export function NewWorkspaceDialog({
 			location: location
 				? { hostId: location.hostId, profileId: location.remoteProfileId }
 				: null,
+			container,
 		});
 		onClose();
 	};
@@ -397,6 +410,41 @@ export function NewWorkspaceDialog({
 									</div>
 								)}
 							</div>
+
+							{/* Where its terminals run (ABIO-16) */}
+							<div
+								className="flex items-center rounded-lg"
+								style={{
+									gap: 12,
+									padding: "10px 12px",
+									border: "1px solid var(--border)",
+									backgroundColor: "var(--bg-primary)",
+								}}
+							>
+								<Toggle
+									checked={container}
+									onChange={setContainer}
+									ariaLabel="Run in container"
+								/>
+								<div className="flex flex-col min-w-0" style={{ gap: 2 }}>
+									<span style={{ fontSize: 13, color: "var(--fg-primary)" }}>
+										Run in container
+									</span>
+									<span
+										style={{
+											fontSize: 11,
+											lineHeight: 1.4,
+											color: "var(--fg-secondary)",
+										}}
+									>
+										Terminals and agents run in a Docker container that sees
+										only this folder. Uses the project's dev container if it has
+										one.
+									</span>
+								</div>
+							</div>
+
+							{container && <DockerNote check={docker} />}
 
 							{/* Agent */}
 							<div className="flex flex-col" style={{ gap: 6 }}>

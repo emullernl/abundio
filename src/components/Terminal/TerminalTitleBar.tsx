@@ -29,6 +29,7 @@ import {
 	usePtyActivityStore,
 } from "../../stores/ptyActivityStore";
 import { AgentStatusIcon } from "../AgentStatusIcon";
+import { PaneContainerMark } from "../Container/ContainerMark";
 import { Terminal } from "../Icons";
 
 /** What a slot needs to know when it is a **Fleet tile** — the pane borrowed
@@ -368,6 +369,7 @@ export function TerminalTitleBar({
 					<Terminal size={12} />
 				)}
 			</span>
+			<PaneContainerMark paneId={paneId} />
 			{handle && <HandleChip handle={handle} />}
 			<span
 				className="truncate flex-1 min-w-0 select-none"

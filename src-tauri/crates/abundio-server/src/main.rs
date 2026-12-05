@@ -9,7 +9,11 @@
 //! one app's connection over SSH to it.
 //!
 //! Usage: `abundio-server run [--data-dir DIR]`, `abundio-server connect
-//! [--data-dir DIR]`, `abundio-server version`.
+//! [--data-dir DIR]`, `abundio-server version`. Inside a Container
+//! workspace's container (where the static Linux build is mounted at
+//! `/opt/abundio/bin/abundio-server`) also `abundio-server ports` and
+//! `abundio-server forward <port>`, the two ends of Port forwards
+//! (`abundio_core::port_forward`).
 
 use std::fs::File;
 use std::io::Write;
@@ -32,6 +36,12 @@ use abundio_core::{
 enum Command {
     Run { data_dir: Option<PathBuf> },
     Connect { data_dir: Option<PathBuf> },
+    /// In a container: print its listening TCP ports as JSON lines.
+    Ports,
+    /// In a container: carry stdin and stdout to `127.0.0.1:<port>`.
+    Forward { port: u16 },
+    /// Beside a Docker engine: the Container firewall's DNS resolver.
+    Dns { dir: PathBuf, port: u16 },
     Version,
     Help,
 }
@@ -40,6 +50,31 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some("version" | "--version" | "-V") => Ok(Command::Version),
+        Some("ports") if args.len() == 1 => Ok(Command::Ports),
+        Some("ports") => Err("ports takes no options".into()),
+        Some("forward") => match &args[1..] {
+            [port] => match port.parse::<u16>() {
+                Ok(p) if p != 0 => Ok(Command::Forward { port: p }),
+                _ => Err(format!("{port:?} is not a port")),
+            },
+            _ => Err("forward needs one port: abundio-server forward <port>".into()),
+        },
+        Some("dns") => {
+            let mut dir = None;
+            let mut port = abundio_core::fence_resolver::RESOLVER_PORT;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--dir" => dir = Some(PathBuf::from(rest.next().ok_or("--dir needs a folder")?)),
+                    "--port" => {
+                        let p = rest.next().ok_or("--port needs a port")?;
+                        port = p.parse::<u16>().ok().filter(|p| *p != 0).ok_or(format!("{p:?} is not a port"))?;
+                    }
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+            }
+            Ok(Command::Dns { dir: dir.ok_or("dns needs --dir DIR")?, port })
+        }
         Some(cmd @ ("run" | "connect")) => {
             let mut data_dir = None;
             let mut rest = args[1..].iter();
@@ -66,6 +101,9 @@ const HELP: &str = "abundio-server: Abundio on a Host with no window.
                                         Carry stdin and stdout to the running server: what the
                                         desktop app runs over `ssh <host>`.
   abundio-server version                Print the version.
+  abundio-server ports                  In a container: print the listening TCP ports as a JSON
+                                        line, {\"ports\":[3000]}, at start and on every change.
+  abundio-server forward <port>         In a container: carry stdin and stdout to 127.0.0.1:<port>.
 
 Logs go to stderr; set ABUNDIO_LOG=debug for more.";
 
@@ -212,6 +250,7 @@ struct ServerHost {
     skill_guard: abundio_core::agent_skills::SkillStartupGuard,
     pending: abundio_core::control_protocol::PendingRequests,
     waits: abundio_core::control_protocol::WaitGraph,
+    containers: abundio_core::container::Containers,
 }
 
 impl ServerHost {
@@ -228,6 +267,7 @@ impl ServerHost {
                 agents: &self.agents,
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
+                containers: &self.containers,
                 events: &self.events,
                 clients: &self.clients,
                 files: &self.files,
@@ -365,6 +405,23 @@ fn prepare_data_folder(data_dir: &Path) {
     }
 }
 
+/// The static Linux server to mount into a container of this CPU
+/// (`amd64` / `arm64`): this very binary on a Linux Host of that CPU, else
+/// one the app placed in the data folder.
+fn container_server_binary(cpu: &str) -> Option<PathBuf> {
+    let own = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => "",
+    };
+    if cfg!(target_os = "linux") && own == cpu {
+        return std::env::current_exe().ok();
+    }
+    let platform = if cpu == "arm64" { "linux-aarch64" } else { "linux-x86_64" };
+    let p = app_paths::versioned_root().join("containers").join("bin").join(format!("abundio-server-{platform}"));
+    p.is_file().then_some(p)
+}
+
 fn open_db() -> Result<rusqlite::Connection, String> {
     db_open::open_with_retries(
         5,
@@ -452,6 +509,28 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     });
     let hooks = HookServer::start(hook_host.clone())?;
     log::info!("hook server on 127.0.0.1:{}", hooks.port);
+    // Container workspaces (ADR-0071): this Host's own Docker. Port forwards
+    // are bound by the Client's computer, not here.
+    let containers = {
+        let (bridge_host, bridge_token) = (hook_host.clone(), hooks.token.clone());
+        abundio_core::container::Containers::new(
+            workspace_store::WorkspaceStore::new(open_db()?),
+            events.clone(),
+            abundio_core::container::ContainersConfig {
+                local_forwards: false,
+                server_binary: Box::new(container_server_binary),
+                bridge_listener: Box::new(move |ip| {
+                    HookServer::listen_extra(bridge_host.clone(), bridge_token.clone(), ip)
+                }),
+                docker: None,
+                agents_asked_file: None,
+                dns_dir: None,
+            },
+        )
+    };
+    containers.set_hook_port(hooks.port);
+    containers.remove_orphans();
+    connections.use_port_streams(Arc::new(containers.clone()));
     let host = Arc::new(ServerHost {
         workspaces: workspaces.clone(),
         profiles: abundio_core::profile_store::ProfileStore::new(open_db()?),
@@ -475,6 +554,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         skill_guard: Default::default(),
         pending: Default::default(),
         waits: Default::default(),
+        containers,
     });
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
@@ -488,7 +568,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             gone_host.ptys.sizes.forget_client(c.as_str());
             gone_host.clients.profiles.lock().unwrap().remove(c.as_str());
         });
-        serve::listen(&socket_path(&data_dir), connections, host.handler(), gone)?;
+        serve::listen(&socket_path(&data_dir), connections, host.clone().handler(), gone)?;
         log::info!("listening on {}", socket_path(&data_dir).display());
     }
     log::info!(
@@ -506,9 +586,34 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         std::thread::park();
     }
 
+    host.containers.stop_all();
     ptys.kill_all();
     log::info!("stopped");
     Ok(())
+}
+
+/// `ports` runs as long as whoever reads it: when its stdin is a pipe or a
+/// socket (`docker exec -i`), its end means the reader went away, which a
+/// stdout no one writes to would not show until the next change. A stdin
+/// that is not one (`/dev/null`, without `-i`) is ignored.
+fn exit_when_stdin_ends() {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileTypeExt;
+        let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else { return };
+        let Ok(kind) = std::fs::File::from(fd).metadata().map(|m| m.file_type()) else { return };
+        if !(kind.is_fifo() || kind.is_socket()) {
+            return;
+        }
+        std::thread::spawn(|| {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 256];
+            while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+            std::process::exit(0);
+        });
+    }
 }
 
 fn main() {
@@ -524,6 +629,29 @@ fn main() {
     match command {
         Command::Help => println!("{HELP}"),
         Command::Version => println!("abundio-server {}", env!("CARGO_PKG_VERSION")),
+        Command::Dns { dir, port } => {
+            if let Err(e) = abundio_core::fence_resolver::run(dir, port) {
+                eprintln!("abundio-server dns: {e}");
+                std::process::exit(1);
+            }
+        }
+        Command::Ports => {
+            exit_when_stdin_ends();
+            let mut out = std::io::stdout().lock();
+            // Returns only when stdout is gone.
+            let _ = abundio_core::port_forward::run_ports(
+                abundio_core::port_forward::read_listening_ports,
+                &mut out,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(10),
+            );
+        }
+        Command::Forward { port } => {
+            if let Err(e) = abundio_core::port_forward::forward_stdio(port, std::io::stdin(), std::io::stdout().lock()) {
+                eprintln!("abundio-server: {e}");
+                std::process::exit(5);
+            }
+        }
         Command::Connect { data_dir } => {
             let dir = data_dir.unwrap_or_else(|| {
                 default_data_dir(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default())
@@ -566,6 +694,11 @@ mod tests {
         assert_eq!(parse_args(&args(&[])), Ok(Command::Help));
         assert_eq!(parse_args(&args(&["version"])), Ok(Command::Version));
         assert_eq!(parse_args(&args(&["run"])), Ok(Command::Run { data_dir: None }));
+        assert_eq!(
+            parse_args(&args(&["dns", "--dir", "/d", "--port", "5353"])),
+            Ok(Command::Dns { dir: PathBuf::from("/d"), port: 5353 })
+        );
+        assert!(parse_args(&args(&["dns"])).is_err());
         assert_eq!(parse_args(&args(&["connect"])), Ok(Command::Connect { data_dir: None }));
         assert_eq!(
             parse_args(&args(&["connect", "--data-dir", "/d"])),
@@ -578,6 +711,12 @@ mod tests {
         assert!(parse_args(&args(&["run", "--data-dir"])).is_err());
         assert!(parse_args(&args(&["run", "--port", "1"])).is_err());
         assert!(parse_args(&args(&["serve"])).is_err());
+        assert_eq!(parse_args(&args(&["ports"])), Ok(Command::Ports));
+        assert!(parse_args(&args(&["ports", "x"])).is_err());
+        assert_eq!(parse_args(&args(&["forward", "5173"])), Ok(Command::Forward { port: 5173 }));
+        for bad in [&["forward"][..], &["forward", "0"], &["forward", "70000"], &["forward", "x"], &["forward", "1", "2"]] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

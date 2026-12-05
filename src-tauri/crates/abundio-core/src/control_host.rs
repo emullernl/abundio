@@ -41,6 +41,54 @@ fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, An
     close_scope_for(caller, &target, live)
 }
 
+fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
+    if !cfg!(windows) {
+        return path;
+    }
+    host.containers.host_path(workspace_id, &path).unwrap_or(path)
+}
+
+/// Refuse a call from a **Container workspace**'s pane that names any other
+/// Workspace than its own or one its Agents made (ADR-0072). `None`: allowed.
+fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<Answer> {
+    refusal_within(container_reach(host, caller).as_deref(), target)
+}
+
+/// Refused unless `target` is within `reach` (`None`: everything is).
+fn refusal_within(reach: Option<&[String]>, target: &str) -> Option<Answer> {
+    if reach.is_none_or(|reach| reach.iter().any(|w| w == target)) {
+        return None;
+    }
+    Some(container_scope_answer())
+}
+
+fn container_scope_answer() -> Answer {
+    error_answer(
+        403,
+        "container_scope",
+        "this pane runs in a container, so it reaches only its own Workspace and the worktrees it made",
+    )
+}
+
+/// The Workspaces a **Container workspace**'s pane reaches: its own and the
+/// ones its Agents made (ADR-0072). `None`: not a container pane, so its
+/// whole Profile.
+fn container_reach(host: &Host<'_>, caller: &Caller) -> Option<Vec<String>> {
+    reach_of(host.workspaces, &caller.workspace_id)
+}
+
+/// `container_reach` from the store. Fails closed: when the store cannot
+/// say whether the Workspace runs in a container, it counts as one, and when
+/// it cannot list the worktrees it made, it reaches only its own.
+fn reach_of(store: &crate::workspace_store::WorkspaceStore, workspace_id: &str) -> Option<Vec<String>> {
+    if let Ok(false) = store.container_enabled(workspace_id) {
+        return None;
+    }
+    let mut reach = store.containers_made_by(workspace_id).unwrap_or_default();
+    reach.push(workspace_id.to_string());
+    Some(reach)
+}
+
 /// Where a call naming `workspace` goes, for `caller`.
 fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> Result<Scope, Answer> {
     let Some(name) = workspace else {
@@ -88,11 +136,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
 fn workspace_list_answer(host: &Host<'_>, caller: &Caller) -> Answer {
     let store = host.workspaces;
     let is_open = |ws: &str| host.ptys.control_tokens().window_for_workspace(ws).is_some();
-    match workspace_listing(store, caller, &is_open) {
+    // A container pane is not told of Workspaces it cannot reach.
+    let reach = container_reach(host, caller);
+    let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
+    match crate::control_protocol::workspace_listing_within(store, caller, &is_open, &within) {
         Ok(mut v) => {
             // Then each Joined profile's Host's, by their `@host` names
             // (ADR-0065); never for a caller that is not this computer's.
-            if caller.label.is_none() {
+            if caller.label.is_none() && reach.is_none() {
                 if let (Some(f), Some(list)) = (FORWARD.get(), v.get_mut("workspaces").and_then(Value::as_array_mut)) {
                     list.extend(f.joined_workspaces(host, caller));
                 }
@@ -507,10 +558,17 @@ fn serve_inner(
         Err(e) => return (error_answer(400, "usage", &e), who),
     };
     let (cwd, argv) = split_cwd(argv);
+    // A container pane's folder, as the Host knows it (ADR-0071: the same
+    // path on macOS and Linux, translated on Windows).
+    let cwd = cwd.map(|c| host_path_of(host, &caller.workspace_id, c));
     // An Agent or Workspace of a Joined profile's Host (ADR-0065): carried
     // there by the desktop app. A server never forwards: a Host's Agents
     // never reach another computer.
     if let (Some(forward), Some((host_name, argv))) = (FORWARD.get(), remote_address(&argv)) {
+        // Never from inside a container (ADR-0072).
+        if container_reach(host, &caller).is_some() {
+            return (container_scope_answer(), format!("{who} op=forward refused"));
+        }
         if let Some(answer) = forward.forward(host, &caller, &host_name, argv, client_id.clone()) {
             let who = format!("caller={} ws={} op=forward host={host_name}", caller.pane_id, caller.workspace_id);
             return (answer, who);
@@ -657,6 +715,11 @@ fn run_call(
         Ok(s) => Scope { client_id, ..s },
         Err(answer) => return (answer, format!("{who} op={op} target=?")),
     };
+    // A pane inside a container reaches its own Workspace and the Container
+    // workspaces its Agents made, nothing else (ADR-0072).
+    if let Some(answer) = container_refusal(host, &caller, &scope.workspace_id) {
+        return (answer, format!("{who} op={op} target=refused"));
+    }
     // Nothing new starts or types in a Removing worktree, the caller's own
     // included: its folder is being deleted (ADR-0068). Reads still answer.
     if crate::control_protocol::is_mutating(&request) && host.removals.is_removing(&scope.workspace_id) {
@@ -1021,6 +1084,77 @@ mod tests {
         let mut one = Vec::new();
         owned_panes(&tree, &|by| by == "outside:window-1:p7", &mut one);
         assert_eq!(one, vec!["b"]);
+    }
+
+    fn store_with(names: &[&str]) -> (crate::workspace_store::WorkspaceStore, Vec<String>) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let store = crate::workspace_store::WorkspaceStore::new(conn);
+        let pid = "00000000-0000-0000-0000-000000000001";
+        let ids = names
+            .iter()
+            .map(|n| store.create(n, &format!("/tmp/abundio-reach-{n}"), pid).unwrap().workspace.id)
+            .collect();
+        (store, ids)
+    }
+
+    fn boxed(store: &crate::workspace_store::WorkspaceStore, ws: &str, made_by: Option<&str>) {
+        store
+            .put_container_row(&crate::container_store::ContainerRow {
+                workspace_id: ws.to_string(),
+                enabled: true,
+                made_by: made_by.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// ADR-0072: a container pane reaches its own Workspace and the Container
+    /// workspaces it made; an ordinary pane, its whole Profile.
+    #[test]
+    fn a_container_pane_reaches_only_its_own_and_what_it_made() {
+        let (store, ids) = store_with(&["main", "made", "other"]);
+        let (main, made, other) = (&ids[0], &ids[1], &ids[2]);
+        assert_eq!(reach_of(&store, main), None, "an ordinary pane");
+        boxed(&store, main, None);
+        boxed(&store, made, Some(main));
+        let reach = reach_of(&store, main).unwrap();
+        assert!(reach.contains(main) && reach.contains(made) && !reach.contains(other), "{reach:?}");
+        assert!(refusal_within(Some(&reach), main).is_none());
+        assert!(refusal_within(Some(&reach), made).is_none(), "a worktree it made");
+        let refused = refusal_within(Some(&reach), other).expect("another Workspace is refused");
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("container_scope"));
+        assert!(refusal_within(None, other).is_none(), "an ordinary pane reaches everything");
+        // The made worktree's pane does not reach its maker.
+        assert!(refusal_within(reach_of(&store, made).as_deref(), main).is_some());
+    }
+
+    /// When the store cannot answer, the pane counts as a container's.
+    #[test]
+    fn the_container_scope_fails_closed_on_a_store_error() {
+        let (store, ids) = store_with(&["main"]);
+        store.conn.lock().unwrap().execute_batch("DROP TABLE workspace_containers").unwrap();
+        assert_eq!(reach_of(&store, &ids[0]), Some(vec![ids[0].clone()]));
+    }
+
+    /// `workspace list` from a container pane names only what it reaches.
+    #[test]
+    fn a_container_panes_workspace_list_is_its_reach() {
+        let (store, ids) = store_with(&["main", "other"]);
+        boxed(&store, &ids[0], None);
+        let caller = Caller {
+            pty_id: "p".into(),
+            pane_id: "pane".into(),
+            workspace_id: ids[0].clone(),
+            window_label: "w".into(),
+            label: None,
+        };
+        let reach = reach_of(&store, &ids[0]);
+        let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
+        let v = crate::control_protocol::workspace_listing_within(&store, &caller, &|_| false, &within).unwrap();
+        let names: Vec<&str> = v["workspaces"].as_array().unwrap().iter().filter_map(|w| w["name"].as_str()).collect();
+        assert_eq!(names, vec!["main"]);
     }
 
     #[test]

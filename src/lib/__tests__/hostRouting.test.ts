@@ -78,6 +78,32 @@ describe("hostRouting", () => {
 		expect(hosts("prompt_actions_list", {})).toEqual(["local"]);
 	});
 
+	it("sends a joined Workspace's menu actions to its Host", () => {
+		joinOne();
+		// Rename, Remove Workspace, Workspace settings (worktree setup,
+		// Bundles, its container) and New task's issues and worktree.
+		const theirs = { id: "theirs", workspaceId: "theirs" };
+		for (const command of [
+			"workspace_update",
+			"workspace_delete",
+			"env_list",
+			"env_bundle_create",
+			"container_get",
+			"container_set_enabled",
+			"container_reset",
+			"container_dockerfiles",
+			"container_update_agents",
+		]) {
+			expect(hosts(command, theirs), command).toEqual(["box"]);
+		}
+		expect(hosts("git_list_branches", { cwd: "/home/dev/app" })).toEqual([
+			"box",
+		]);
+		expect(
+			hosts("worktree_add", { primaryCwd: "/home/dev/app", path: "/x" }),
+		).toEqual(["box"]);
+	});
+
 	it("splits a list across backends and joins the answers", () => {
 		joinOne();
 		const calls = routeCall("status_apply", {

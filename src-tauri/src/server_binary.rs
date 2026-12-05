@@ -50,6 +50,34 @@ pub fn locate(app: &tauri::AppHandle, platform: &str, host_has_gzip: bool) -> Re
     })
 }
 
+/// The static Linux server to mount into a Container workspace's container
+/// (ADR-0071: Port forwards), for its CPU (`amd64` / `arm64`), unpacked
+/// once into the data folder. `None` when this build carries none.
+pub fn for_container(app: &tauri::AppHandle, cpu: &str) -> Option<PathBuf> {
+    let platform = if cpu == "arm64" { "linux-aarch64" } else { "linux-x86_64" };
+    let dir = crate::app_paths::versioned_root().join("containers").join("bin");
+    let dest = dir.join(asset_name(platform));
+    let raw = match locate(app, platform, false) {
+        Ok(upload) => upload.upload,
+        Err(e) => {
+            log::info!("[container] no abundio-server for {platform}: {e}");
+            return None;
+        }
+    };
+    if std::fs::read(&dest).ok().as_deref() != Some(raw.as_slice()) {
+        std::fs::create_dir_all(&dir).ok()?;
+        let tmp = dest.with_extension("tmp");
+        std::fs::write(&tmp, &raw).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).ok()?;
+        }
+        std::fs::rename(&tmp, &dest).ok()?;
+    }
+    Some(dest)
+}
+
 /// The bundled server for `platform`, in this app's resources.
 fn bundled(app: &tauri::AppHandle, platform: &str) -> Result<PathBuf, String> {
     let dir = app.path().resource_dir().map_err(|e| e.to_string())?;

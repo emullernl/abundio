@@ -25,20 +25,27 @@ import type { PdfPosition } from "./pdfView";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
 	AgentHookEvent,
+	AgentVersion,
 	AppMetrics,
 	AvailableShell,
+	BlockedSite,
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
+	ContainerInfo,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerCheck,
+	DockerContext,
 	FetchOutcome,
 	FileContent,
 	FileEntry,
+	Firewall,
 	GitChangedFile,
 	GitFileDiff,
 	LaunchFile,
 	MarkdownView,
+	PortPolicy,
 	PrChange,
 	Profile,
 	ProfileUpdate,
@@ -54,6 +61,7 @@ import type {
 	Tab,
 	TabUpdate,
 	UpstreamState,
+	UsedDockerfile,
 	WorkspaceUpdate,
 	WorkspaceWithTabs,
 	WorktreeEntry,
@@ -772,6 +780,127 @@ export const workspaces = {
  *  followed by the folder's path. Matches `AbundioError::FolderMissing`. */
 export const FOLDER_MISSING_PREFIX = "Folder not found: ";
 
+/** How Rust words a pane spawn refused because the Workspace's container is
+ *  not ready (**Container workspace**, ABIO-16), followed by why. Matches
+ *  `AbundioError::ContainerUnavailable`. Nothing falls back to the Host. */
+export const CONTAINER_UNAVAILABLE_PREFIX = "Container not ready: ";
+
+/** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
+ *  host commands, run where the Workspace's PTYs run. */
+export const containersApi = {
+	get: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_get", { workspaceId }),
+	setEnabled: (workspaceId: string, enabled: boolean) =>
+		invoke<ContainerInfo>("container_set_enabled", { workspaceId, enabled }),
+	/** Build or start it; the work goes on in the background, reported by
+	 *  `container-changed` and `container-log`. */
+	prepare: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_prepare", { workspaceId }),
+	stop: (workspaceId: string) =>
+		invoke<void>("container_stop", { workspaceId }),
+	/** A new worktree's Workspace becomes a Container workspace when the one
+	 *  it was added from is; `true` when it did. `madeBy`: the Workspace whose
+	 *  Agent made it (`worktree new`). */
+	inherit: (
+		workspaceId: string,
+		fromWorkspaceId: string,
+		madeBy: string | null,
+	) =>
+		invoke<boolean>("container_inherit", {
+			workspaceId,
+			fromWorkspaceId,
+			madeBy,
+		}),
+	/** **Reset container**: remove it and its home folder. */
+	reset: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_reset", { workspaceId }),
+	/** **Copy now**: the user's skills, and the MCP servers while that
+	 *  switch is on. */
+	copyNow: (workspaceId: string) =>
+		invoke<void>("container_copy_now", { workspaceId }),
+	/** Copy the user's own skills in each time the container starts. */
+	setCopySkills: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_skills", { workspaceId, copy }),
+	/** Copy this computer's MCP servers in each time the container starts
+	 *  (**Shared MCP servers**, ADR-0075); off removes what was copied. */
+	setCopyMcp: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_mcp", { workspaceId, copy }),
+	/** Give the Workspace its own **Container firewall**, or (`null`) the
+	 *  Host's default again; a running container gets it at once. */
+	setFirewall: (workspaceId: string, firewall: Firewall | null) =>
+		invoke<ContainerInfo>("container_set_firewall", { workspaceId, firewall }),
+	/** The Host's default Container firewall. */
+	defaultFirewall: () => invoke<Firewall>("container_default_firewall"),
+	setDefaultFirewall: (firewall: Firewall) =>
+		invoke<Firewall>("container_set_default_firewall", { firewall }),
+	/** The sites the container asked for and the firewall refused. */
+	blockedSites: (workspaceId: string) =>
+		invoke<BlockedSite[]>("container_blocked_sites", { workspaceId }),
+	/** Switch a Port forward on or off; `null` forgets the choice (Not now). */
+	setPort: (workspaceId: string, port: number, forwarded: boolean | null) =>
+		invoke<ContainerInfo>("container_set_port", {
+			workspaceId,
+			port,
+			forwarded,
+		}),
+	setPortPolicy: (workspaceId: string, policy: PortPolicy) =>
+		invoke<ContainerInfo>("container_set_port_policy", { workspaceId, policy }),
+	/** A port appeared that the **Port policy** says to ask about. */
+	onPortAsk: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-ask",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	/** A port's question was answered (here or on another Client). */
+	onPortAnswered: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-answered",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	log: (workspaceId: string) =>
+		invoke<string[]>("container_log", { workspaceId }),
+	/** Each Agent turned on, with its version in the running container. */
+	agentVersions: (workspaceId: string) =>
+		invoke<AgentVersion[]>("container_agent_versions", { workspaceId }),
+	/** **Update Agents**: their newest releases, installed in the running
+	 *  container; `agentsUpdating` says when it is done. */
+	updateAgents: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_update_agents", { workspaceId }),
+	/** The Dockerfiles the container was built from, in build order. */
+	dockerfiles: (workspaceId: string) =>
+		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),
+	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	/** Whether the Profile's Host can run containers right now. `hostId`:
+	 *  in a Joined profile, on its Host. */
+	dockerCheck: (profileId: string, hostId: string | null = null) =>
+		onHost<DockerCheck>(hostId, "docker_check", { profileId }),
+	onChanged: (cb: (info: ContainerInfo) => void): Promise<UnlistenFn> =>
+		listen<ContainerInfo & { fromHost?: string }>("container-changed", (e) => {
+			const p = e.payload;
+			if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+		}),
+	onLog: (
+		cb: (entry: { workspaceId: string; line: string }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; line: string; fromHost?: string }>(
+			"container-log",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+};
+
 /** See `workspaces.restoreSet`. `opened` is in sidebar order. */
 export interface WorkspaceRestoreSet {
 	opened: string[];
@@ -1221,16 +1350,35 @@ export const worktrees = {
 
 	/** Create a worktree of the primary's repo, checking out `branch` (created
 	 *  from the primary's HEAD if it doesn't exist) at absolute `path`. */
-	add: (primaryCwd: string, branch: string, path: string) =>
-		invoke<WorktreeEntry>("worktree_add", { primaryCwd, branch, path }),
+	add: (
+		primaryCwd: string,
+		branch: string,
+		path: string,
+		/** In a Joined profile, on its Host. */
+		hostId: string | null = null,
+	) =>
+		onHost<WorktreeEntry>(hostId, "worktree_add", {
+			primaryCwd,
+			branch,
+			path,
+		}),
 
 	/** Remove the worktree whose folder is `worktreePath` (deletes the folder,
 	 *  prunes git's admin link, keeps the branch). With `workspaceId` it is a
 	 *  **Removing worktree** (ADR-0068): the Host lists it as removing while it
 	 *  runs and, on success, deletes the Workspace and kills its PTYs itself.
 	 *  Without, it only cleans up after a failed create. */
-	remove: (primaryCwd: string, worktreePath: string, workspaceId?: string) =>
-		invoke<void>("worktree_remove", { primaryCwd, worktreePath, workspaceId }),
+	remove: (
+		primaryCwd: string,
+		worktreePath: string,
+		workspaceId?: string,
+		hostId: string | null = null,
+	) =>
+		onHost<void>(hostId, "worktree_remove", {
+			primaryCwd,
+			worktreePath,
+			workspaceId,
+		}),
 
 	/** The Profile's Removing worktrees, for a Window that opens or reloads
 	 *  while one runs. */
@@ -1238,7 +1386,8 @@ export const worktrees = {
 		invoke<WorktreeRemoval[]>("worktree_removals_list", { profileId }),
 
 	/** True if the worktree at `cwd` has uncommitted/untracked changes. */
-	dirty: (cwd: string) => invoke<boolean>("worktree_dirty", { cwd }),
+	dirty: (cwd: string, hostId: string | null = null) =>
+		onHost<boolean>(hostId, "worktree_dirty", { cwd }),
 
 	/** Set this Window's desired set of watched repository common dirs. The
 	 *  Rust watcher emits `worktrees-changed` when a CLI add/remove touches one. */

@@ -73,6 +73,22 @@ impl HookServer {
     }
 }
 
+impl HookServer {
+    /// A second listener on `addr`, same token and routes: what containers
+    /// on a native Linux Docker reach through its bridge (ADR-0071). Its
+    /// port is chosen by the OS.
+    pub fn listen_extra(app: Host, token: String, addr: std::net::IpAddr) -> Result<u16, String> {
+        let server = tiny_http::Server::http(std::net::SocketAddr::new(addr, 0)).map_err(|e| e.to_string())?;
+        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("not an IP listener")?;
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = catch_unwind(AssertUnwindSafe(|| handle_request(&app, &token, request)));
+            }
+        });
+        Ok(port)
+    }
+}
+
 /// Outer supervisor for the hook server's accept loop. Each pass drains
 /// requests from a live `tiny_http::Server`; if its `incoming_requests`
 /// iterator terminates (the internal accept thread died), we log loudly and
@@ -268,11 +284,12 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
     }
 
     let token_bytes = token.as_bytes();
-    let authorized = request.headers().iter().any(|h| {
-        h.field.equiv("X-Abundio-Token")
-            && constant_time_eq(h.value.as_str().as_bytes(), token_bytes)
-    });
-    if !authorized {
+    let presented = header_value(&request, "X-Abundio-Token").unwrap_or("").to_string();
+    let shared = constant_time_eq(presented.as_bytes(), token_bytes);
+    // A container's own token (ADR-0072) reaches only its Workspace's PTYs;
+    // checked per route below.
+    let container_scope = if shared { None } else { crate::container::workspace_of_hook_token(&presented) };
+    if !shared && container_scope.is_none() {
         eprintln!(
             "[{}] [abundio:hook] 403 — rejected request with bad/missing token",
             chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z")
@@ -288,7 +305,7 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
     // the agent hook relay — same token, same origin restriction. Handled before
     // the hook parsing below because these routes have their own body shape.
     if path == "/env/print" || path == "/env/list" || path == "/env/raw" {
-        handle_env_request(app, path, request);
+        handle_env_request(app, path, request, container_scope.as_deref());
         return;
     }
 
@@ -296,6 +313,10 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
     let event = query_value(query, "event").unwrap_or("").to_string();
     let agent = query_value(query, "agent").unwrap_or("").to_string();
     let pty = query_value(query, "pty").unwrap_or("").to_string();
+    if !container_may_reach(container_scope.as_deref(), pty_workspace(app, &pty).as_deref()) {
+        let _ = request.respond(tiny_http::Response::empty(403));
+        return;
+    }
 
     let workspace = header_value(&request, "X-Abundio-Workspace")
         .unwrap_or("?")
@@ -377,7 +398,20 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
 /// property is "a process running as you can read any Workspace's on-demand
 /// bundles", which is inside the threat model in ADR-0024. What the token does
 /// buy is that a process *outside* an Abundio terminal cannot read anything.
-fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request) {
+/// Whether a PTY was started in this Workspace: a container's token
+/// reaches no other (ADR-0072).
+fn pty_workspace(app: &Host, pty_id: &str) -> Option<String> {
+    app.ptys().and_then(|m| m.spawn_context(pty_id)).map(|ctx| ctx.workspace_id)
+}
+
+/// Whether a request with a container's token (`scope`: its Workspace) may
+/// touch a PTY or Bundle of `target` (`None`: unknown). The shared token
+/// (`scope` `None`) may touch any.
+fn container_may_reach(scope: Option<&str>, target: Option<&str>) -> bool {
+    scope.is_none_or(|ws| target == Some(ws))
+}
+
+fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request, container_scope: Option<&str>) {
     // Bounded: an authenticated caller should not be able to make the server
     // buffer an arbitrary amount. These bodies are two short JSON fields.
     const MAX_ENV_REQUEST_BODY: u64 = 64 * 1024;
@@ -404,6 +438,11 @@ fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request) {
         let _ = request.respond(tiny_http::Response::empty(404));
         return;
     };
+    if !container_may_reach(container_scope, Some(&ctx.workspace_id)) {
+        eprintln!("[{ts}] [abundio:env] 403 — a container's token named another Workspace's pty");
+        let _ = request.respond(tiny_http::Response::empty(403));
+        return;
+    }
 
     let Some(store) = app.env_store() else {
         let _ = request.respond(tiny_http::Response::empty(503));
@@ -485,6 +524,17 @@ pub fn quote_dotenv_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-0072: a container's token touches only its own Workspace's PTYs
+    /// and Bundles; the shared token, any.
+    #[test]
+    fn a_container_token_reaches_only_its_own_workspace() {
+        assert!(container_may_reach(Some("w1"), Some("w1")));
+        assert!(!container_may_reach(Some("w1"), Some("w2")), "another Workspace's PTY or Bundle");
+        assert!(!container_may_reach(Some("w1"), None), "an unknown PTY");
+        assert!(container_may_reach(None, Some("w2")));
+        assert!(container_may_reach(None, None));
+    }
 
     #[test]
     fn slim_hook_payload_keeps_short_fields_and_shortens_tool_output() {

@@ -19,6 +19,9 @@ export interface HostSettings {
 	/** Built-in Agents answered *Never* in a **Watch offer**. Missing from
 	 *  an older Host's record. */
 	declinedAgents?: string[];
+	/** The **Docker context** for Container workspaces; `null`: the current
+	 *  one, if it is on this Host. Missing from an older Host's record. */
+	dockerContext?: string | null;
 }
 
 /** This computer's Host settings as the app kept them until now, in its own
@@ -30,6 +33,7 @@ export function hostSettingsFromApp(app: {
 	shellPath: string | null;
 	terminalScrollback: number;
 	declinedWatchOffers: string[];
+	dockerContext?: string | null;
 }): HostSettings {
 	const agentSwitches: Record<string, boolean> = {};
 	for (const a of app.agents) if (a.builtin) agentSwitches[a.id] = a.enabled;
@@ -41,5 +45,6 @@ export function hostSettingsFromApp(app: {
 		shellPath: app.shellPath,
 		scrollback: app.terminalScrollback,
 		declinedAgents: app.declinedWatchOffers,
+		dockerContext: app.dockerContext ?? null,
 	};
 }

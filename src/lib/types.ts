@@ -510,3 +510,149 @@ export interface PromptActionUpdate {
 	paramsJson?: string;
 	showInBar?: boolean;
 }
+
+/** Where a **Container workspace**'s container is (ABIO-16,
+ *  docs/plans/container-workspaces.md). `off`: never prepared since it was
+ *  turned on (or turned off); `stopped`: made but not running. */
+export type ContainerPhase =
+	| "off"
+	| "stopped"
+	| "preparing"
+	| "ready"
+	| "failed"
+	| "dockerUnavailable"
+	| "dockerMissing";
+
+/** Whether a Host can run containers right now (`docker_check`), for the
+ *  note beside the Run in container switch. */
+/** A Dockerfile a Workspace's container was built from (ABIO-16). */
+export interface UsedDockerfile {
+	/** What it builds: "Abundio's Default image", "Agent layer", …. */
+	title: string;
+	/** Where it came from, when it is the project's own file. */
+	origin: string | null;
+	/** The image it built, or the image pulled as it is. */
+	image: string;
+	/** Its text; empty for an image pulled as it is. */
+	text: string;
+}
+
+export interface DockerCheck {
+	installed: boolean;
+	running: boolean;
+	message: string | null;
+}
+
+/** A **Port forward**: a port a program in the container listens on, reached
+ *  at `localhost:<localPort>` on the user's own computer. */
+export interface PortForward {
+	containerPort: number;
+	localPort: number;
+}
+
+/** A Workspace's container, as its Host reports it (`container_get`,
+ *  `container-changed`). */
+/** What the last copy of MCP servers into a container did (ADR-0075). */
+export interface McpReport {
+	copied: { agent: string; name: string }[];
+	skipped: { agent: string; name: string; reason: string }[];
+	errors: string[];
+}
+
+export interface ContainerInfo {
+	workspaceId: string;
+	/** A **Container workspace**: its panes run in the container. */
+	enabled: boolean;
+	phase: ContainerPhase;
+	/** The container's name. */
+	container: string | null;
+	/** The project's own dev container setup, or the **Default image**. */
+	source: "project" | "default" | null;
+	/** The image the container runs. */
+	image: string | null;
+	/** A newer Default image exists; **Reset container** would use it. */
+	newerImage: boolean;
+	/** Why it failed or Docker is unavailable. */
+	message: string | null;
+	/** The user's own skills are copied in each time the container starts
+	 *  (Workspace settings ▸ Container; on by default). */
+	copySkills: boolean;
+	/** This computer's MCP servers are copied in each time it starts
+	 *  (**Shared MCP servers**). Absent from an older Host. */
+	copyMcp?: boolean;
+	/** What the last copy of MCP servers did. */
+	mcp?: McpReport | null;
+	forwards: PortForward[];
+	/** **Update Agents** is running in the container. Absent from an older
+	 *  Host. */
+	agentsUpdating?: boolean;
+	/** Why the last Update Agents failed. */
+	agentsMessage?: string | null;
+	/** The **Container firewall** in force (ADR-0077). Absent from an older
+	 *  Host. */
+	firewall?: Firewall;
+	/** Whether that firewall is the Workspace's own, not the Host's default. */
+	firewallOwn?: boolean;
+	/** The Host's Agents switched on, whose own sites an Allow list always
+	 *  lets in. Absent from an older Host. */
+	firewallAgents?: string[];
+	/** What happens to a port not seen before (**Port policy**). */
+	portPolicy?: PortPolicy;
+	/** Every port a program in the container listens on, with its switch. */
+	ports?: PortState[];
+}
+
+/** How the **Container firewall** treats the internet. */
+export type FirewallMode = "open" | "block" | "allow";
+
+/** A Host port (`address: "host"`) or a local network address and port
+ *  opened to the container (**Host exception**). */
+export interface HostException {
+	address: string;
+	port: number;
+}
+
+/** A **Container firewall** as the user set it. `allow` and `block` are both
+ *  kept, whichever mode is on. */
+export interface Firewall {
+	mode: FirewallMode;
+	allow: string[];
+	block: string[];
+	/** Preset groups ticked for Allow list mode. */
+	presets: string[];
+	exceptions: HostException[];
+}
+
+/** What a Container workspace does with a port it has not seen before. */
+export type PortPolicy = "forward" | "ask" | "never";
+
+/** One port a program in a container listens on. `forwarded: null`: the
+ *  user is still to be asked. */
+export interface PortState {
+	port: number;
+	forwarded: boolean | null;
+}
+
+/** A site a container asked for and the firewall refused (**Blocked
+ *  site**). `last` is in Unix seconds. */
+export interface BlockedSite {
+	name: string;
+	count: number;
+	last: number;
+}
+
+/** One Agent's version inside a container. */
+export interface AgentVersion {
+	/** The built-in Agent's id, which is also its command. */
+	agent: string;
+	/** The first line its `--version` printed; null when not installed. */
+	version: string | null;
+}
+
+/** A **Docker context** a Host could use. Only `local` ones qualify. */
+export interface DockerContext {
+	name: string;
+	endpoint: string;
+	local: boolean;
+	current: boolean;
+}

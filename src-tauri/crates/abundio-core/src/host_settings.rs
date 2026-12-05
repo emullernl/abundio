@@ -52,6 +52,10 @@ pub struct HostSettings {
     /// Built-in Agents the user answered *Never* for in a **Watch offer**.
     #[serde(default)]
     pub declined_agents: Vec<String>,
+    /// The **Docker context** this Host's Container workspaces use; `None`:
+    /// `docker`'s current one (refused when it is not on this Host).
+    #[serde(default)]
+    pub docker_context: Option<String>,
 }
 
 fn yes() -> bool {
@@ -69,6 +73,7 @@ impl HostSettings {
             shell_path: None,
             scrollback: None,
             declined_agents: Vec::new(),
+            docker_context: None,
         }
     }
 

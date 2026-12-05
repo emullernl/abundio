@@ -9,6 +9,7 @@ pub use abundio_core::agent_names;
 pub use abundio_core::agent_skills;
 pub mod host_commands;
 pub use abundio_core::agent_hooks;
+pub use abundio_core::container;
 pub mod app_badge;
 pub use abundio_core::app_paths;
 pub use abundio_core::askpass;
@@ -604,6 +605,10 @@ fn on_app_exit(app: &AppHandle<Wry>) {
         if let Err(e) = window_persistence::save(&windows_snapshot(app, &state)) {
             eprintln!("[abundio] failed to persist windows.json at exit: {e}");
         }
+    }
+    // Container workspaces stop with the app (ADR-0071).
+    if let Some(containers) = app.try_state::<container::Containers>() {
+        containers.stop_all();
     }
     // Apply a staged update (if any) AFTER persisting windows.json, so the
     // restoration snapshot is never lost to a stalled or failed install.
@@ -1253,16 +1258,45 @@ pub fn run() {
 
             // Initialize the agent hook server (loopback HTTP receiver for
             // Agent lifecycle hooks). Non-fatal if it fails to bind.
-            match hook_server::HookServer::start(std::sync::Arc::new(
+            let hook_started = hook_server::HookServer::start(std::sync::Arc::new(
                 agent_control::AppHookHost(app.handle().clone()),
-            )) {
+            ));
+            // Container workspaces (ADR-0071), with a database connection of
+            // their own: a build writes from its own thread.
+            let containers = {
+                let handle = app.handle().clone();
+                let bridge_handle = app.handle().clone();
+                let bridge_token = hook_started.as_ref().map(|s| s.token.clone()).unwrap_or_default();
+                container::Containers::new(
+                    workspace_store::WorkspaceStore::new(db_startup::open_db_or_quit()),
+                    app.state::<event_sink::Events>().inner().clone(),
+                    container::ContainersConfig {
+                        local_forwards: true,
+                        server_binary: Box::new(move |cpu| server_binary::for_container(&handle, cpu)),
+                        bridge_listener: Box::new(move |ip| {
+                            hook_server::HookServer::listen_extra(
+                                std::sync::Arc::new(agent_control::AppHookHost(bridge_handle.clone())),
+                                bridge_token.clone(),
+                                ip,
+                            )
+                        }),
+                        docker: None,
+                        agents_asked_file: None,
+                        dns_dir: None,
+                    },
+                )
+            };
+            match hook_started {
                 Ok(server) => {
+                    containers.set_hook_port(server.port);
                     app.manage(server);
                 }
                 Err(e) => {
                     eprintln!("[abundio] agent hook server failed to start: {e}");
                 }
             }
+            containers.remove_orphans();
+            app.manage(containers);
 
             // Always refresh the relay scripts on disk so they match this
             // binary's RELAY_SH/RELAY_PS1. Independent of the user's

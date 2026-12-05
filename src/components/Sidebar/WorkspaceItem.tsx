@@ -15,6 +15,7 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useIsRemovingWorkspace } from "../../stores/worktreeRemovalStore";
+import { ContainerMark } from "../Container/ContainerMark";
 import { DirtyEdge, DirtyRing } from "../DirtyMarker";
 import { ChevronRight, GitBranch, X } from "../Icons";
 import { IncomingChip } from "../IncomingChip";
@@ -295,52 +296,66 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 					/>
 				) : (
 					<div className="flex items-center justify-between gap-2 min-w-0">
-						<span
-							className="truncate font-medium flex-shrink-0 max-w-[50%]"
-							style={{
-								color: isLoaded ? "var(--fg-primary)" : "var(--fg-unopened)",
-								fontSize: 13,
-							}}
-							title={workspace.name}
+						{/* The name and its marks stay together on the left; the
+						    branch chip and Incoming commits keep the right edge. */}
+						<div
+							className="flex items-center min-w-0 flex-shrink-0 max-w-[50%]"
+							style={{ gap: 6 }}
 						>
-							{workspace.name}
-						</span>
-						{folderMissing && (
-							<MissingFolderMark rootFolder={workspace.rootFolder} />
-						)}
-						{gitInfo?.isGitRepo && gitInfo.currentBranch && (
-							<div
-								className="inline-flex items-center gap-1 rounded flex-shrink-0 min-w-0 max-w-[50%]"
+							<span
+								className="truncate font-medium min-w-0"
 								style={{
-									backgroundColor: isLoaded
-										? "color-mix(in srgb, var(--accent) 12%, transparent)"
-										: "color-mix(in srgb, var(--fg-secondary) 8%, transparent)",
-									border: isLoaded
-										? "1px solid color-mix(in srgb, var(--accent) 22%, transparent)"
-										: "1px solid color-mix(in srgb, var(--fg-secondary) 15%, transparent)",
-									color: isLoaded ? "var(--accent)" : "var(--fg-secondary)",
-									fontSize: 10,
-									lineHeight: 1,
-									paddingTop: 3,
-									paddingBottom: 3,
-									paddingLeft: 5,
-									paddingRight: 5,
-									fontFamily:
-										"var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+									color: isLoaded ? "var(--fg-primary)" : "var(--fg-unopened)",
+									fontSize: 13,
 								}}
-								title={gitInfo.currentBranch}
+								title={workspace.name}
 							>
-								<GitBranch
-									size={9}
-									strokeWidth={2.5}
-									style={{ flexShrink: 0 }}
-								/>
-								<span className="truncate">{gitInfo.currentBranch}</span>
-							</div>
-						)}
-						{isLoaded && gitInfo?.isGitRepo && (
-							<IncomingChip workspaceId={workspace.id} />
-						)}
+								{workspace.name}
+							</span>
+							{folderMissing && (
+								<MissingFolderMark rootFolder={workspace.rootFolder} />
+							)}
+							<ContainerMark workspaceId={workspace.id} />
+						</div>
+						{/* Inline: Tailwind margins are dead here (CLAUDE.md). */}
+						<div
+							className="flex items-center justify-end gap-1.5 min-w-0"
+							style={{ marginLeft: "auto" }}
+						>
+							{gitInfo?.isGitRepo && gitInfo.currentBranch && (
+								<div
+									className="inline-flex items-center gap-1 rounded min-w-0"
+									style={{
+										backgroundColor: isLoaded
+											? "color-mix(in srgb, var(--accent) 12%, transparent)"
+											: "color-mix(in srgb, var(--fg-secondary) 8%, transparent)",
+										border: isLoaded
+											? "1px solid color-mix(in srgb, var(--accent) 22%, transparent)"
+											: "1px solid color-mix(in srgb, var(--fg-secondary) 15%, transparent)",
+										color: isLoaded ? "var(--accent)" : "var(--fg-secondary)",
+										fontSize: 10,
+										lineHeight: 1,
+										paddingTop: 3,
+										paddingBottom: 3,
+										paddingLeft: 5,
+										paddingRight: 5,
+										fontFamily:
+											"var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+									}}
+									title={gitInfo.currentBranch}
+								>
+									<GitBranch
+										size={9}
+										strokeWidth={2.5}
+										style={{ flexShrink: 0 }}
+									/>
+									<span className="truncate">{gitInfo.currentBranch}</span>
+								</div>
+							)}
+							{isLoaded && gitInfo?.isGitRepo && (
+								<IncomingChip workspaceId={workspace.id} />
+							)}
+						</div>
 					</div>
 				)}
 				<div className="flex items-center justify-between gap-2 mt-0.5 min-w-0">

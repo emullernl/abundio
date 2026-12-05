@@ -691,6 +691,77 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return null;
 		case "clipboard_is_image_paste":
 			return false;
+		// ── Container workspaces (ABIO-16): one demo Workspace runs in a
+		// container. Nothing is built; turning one on makes it ready at once.
+		case "container_get":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_set_enabled": {
+			const id = String(args?.workspaceId);
+			const on = !!args?.enabled;
+			return {
+				...fixtures.containerInfo(id),
+				enabled: on,
+				phase: on ? "stopped" : "off",
+				container: on ? `abundio-${id.slice(0, 12)}` : null,
+				source: on ? "default" : null,
+			};
+		}
+		case "container_prepare": {
+			const id = String(args?.workspaceId);
+			return {
+				...fixtures.containerInfo(id),
+				enabled: true,
+				phase: "ready",
+				container: `abundio-${id.slice(0, 12)}`,
+				source: "default",
+				image: "abundio/default:demo",
+			};
+		}
+		case "container_reset":
+			return {
+				...fixtures.containerInfo(String(args?.workspaceId)),
+				enabled: true,
+				phase: "off",
+				forwards: [],
+			};
+		case "container_log":
+		case "container_dockerfiles":
+			return [];
+		case "container_agent_versions":
+			return [
+				{ agent: "claude", version: "2.1.0 (Claude Code)" },
+				{ agent: "codex", version: "codex-cli 0.9.1" },
+			];
+		case "container_update_agents":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_inherit":
+			return false;
+		case "container_set_copy_skills":
+		case "container_set_copy_mcp":
+		case "container_set_firewall":
+		case "container_set_port":
+		case "container_set_port_policy":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_default_firewall":
+			return {
+				mode: "open",
+				allow: [],
+				block: [],
+				presets: [],
+				exceptions: [],
+			};
+		case "container_set_default_firewall":
+			return args?.firewall;
+		case "container_blocked_sites":
+			return [];
+		case "container_stop":
+		case "container_copy_now":
+			return undefined;
+		case "docker_contexts":
+			return fixtures.dockerContexts;
+		case "docker_check":
+			return { installed: true, running: true, message: null };
+
 		// No remote Hosts in the demo. Unmocked, it answered undefined and
 		// Settings ▸ Agents crashed on `hosts.length`.
 		case "hosts_list":

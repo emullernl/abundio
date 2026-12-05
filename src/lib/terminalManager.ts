@@ -5,6 +5,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type ITerminalOptions, type ITheme, Terminal } from "@xterm/xterm";
+import { useContainerStore } from "../stores/containerStore";
 import { agentsForPane, hostOfWorkspace } from "../stores/hostAgentsStore";
 import { isNotConnectedError } from "../stores/hostLinkStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
@@ -40,6 +41,10 @@ import {
 } from "./agentTitleMap";
 import { currentWindowLabel } from "./appWindow";
 import { writeClipboardText } from "./clipboard";
+import {
+	containerSpawnBlock,
+	containerUnavailableReason,
+} from "./containerUnavailable";
 import { openExternal } from "./desktop";
 import { targetPaneId } from "./fleetFocus";
 import { outsideWorkspaceView } from "./hiddenAgentStart";
@@ -436,6 +441,10 @@ export interface ManagedTerminal {
 	 *  there is no PTY behind `ptyId`, so input is dropped instead of being
 	 *  written to an id Rust never spawned. Cleared by the next spawn. */
 	refused: boolean;
+	/** The refusal was a **Container workspace**'s container not being ready
+	 *  (ABIO-16): the Workspace and folder to retry in once it is. Cleared by
+	 *  the next spawn. */
+	containerRefusal: { workspaceId: string; cwd: string } | null;
 	/** A typed agent launch (after the startup flush) whose Agent has not
 	 *  started yet. The pane is already in agent mode, but until the Agent's
 	 *  `command_start` the output is still the shell's, so the reset filter keeps
@@ -1308,6 +1317,7 @@ export async function createTerminal(
 		shellIntegrationSeen: false,
 		awaitingTaskStart: false,
 		refused: false,
+		containerRefusal: null,
 		awaitingTypedAgentStart: false,
 		titleTrack: NO_TITLE_TRACK,
 		titleTurnEndTimer: null,
@@ -1621,6 +1631,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	// spawning so no shell output is lost in the gap between spawn and listen.
 	if (isNewPty) {
 		managed.refused = false;
+		managed.containerRefusal = null;
 		currentPtyId = crypto.randomUUID();
 		managed.ptyId = currentPtyId;
 		// Spawned below at the terminal's grid, so it starts out sized.
@@ -1678,6 +1689,21 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	// Nothing runs: the pane prints why and shows as exited, and Restart
 	// tries again (the pending agent, if any, is kept for that retry).
 	let refusedReason: string | null = null;
+	// A **Container workspace** whose container is known not to be ready
+	// (ABIO-16) is refused here, without asking Rust, which would refuse it
+	// the same way. Nothing falls back to the Host.
+	const owner = isNewPty
+		? useWorkspaceStore.getState().findWorkspaceForPane(paneId)
+		: undefined;
+	const containerBlock = owner
+		? containerSpawnBlock(useContainerStore.getState().byWorkspace[owner.id])
+		: null;
+	if (containerBlock && owner) {
+		refusedReason = containerBlock;
+		// Recorded now, not after the awaits below: the container may become
+		// ready meanwhile, and its retry must find this pane.
+		managed.containerRefusal = { workspaceId: owner.id, cwd };
+	}
 
 	// Register all event listeners and spawn PTY in parallel — each is an async
 	// IPC round-trip, so running them concurrently cuts init time significantly.
@@ -2101,7 +2127,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 			// Spawn PTY concurrently with listener registration — listeners use
 			// event names that include the ptyId, so they won't miss output even
 			// if spawn completes first (Tauri buffers events until listen resolves).
-			...(isNewPty
+			...(isNewPty && !containerBlock
 				? [
 						spawnNewPty(
 							{
@@ -2130,7 +2156,8 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 							pendingTask,
 							managed,
 						).catch((err) => {
-							const reason = folderMissingReason(err);
+							const reason =
+								folderMissingReason(err) ?? containerUnavailableReason(err);
 							if (!reason) throw err;
 							refusedReason = reason;
 							return currentPtyId;
@@ -2141,6 +2168,12 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 
 	if (refusedReason) {
 		managed.refused = true;
+		if (owner && containerUnavailableReason(refusedReason)) {
+			managed.containerRefusal = { workspaceId: owner.id, cwd };
+		}
+		// Kept for the retry, as a pending Agent is: a refused spawn never
+		// started the Task.
+		if (pendingTask) setPendingTask(paneId, pendingTask);
 		managed.startupBuffer = null;
 		managed.startupShellReady = true;
 		managed.awaitingTaskStart = false;
@@ -2255,6 +2288,22 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 
 	managed.ready = true;
 	bumpPaneRevision(paneId);
+
+	// Refused for a container that became ready while this ran: no event is
+	// coming to start it again, so start it now.
+	// Only for a refusal of our own: one Rust made while this Window thought
+	// the container ready waits for the Host's next word, or it would loop.
+	const refusal = managed.containerRefusal;
+	if (
+		containerBlock &&
+		managed.refused &&
+		refusal &&
+		!containerSpawnBlock(
+			useContainerStore.getState().byWorkspace[refusal.workspaceId],
+		)
+	) {
+		setTimeout(() => void retryContainerRefusedPanes(refusal.workspaceId), 0);
+	}
 }
 
 /** Try to flush the startup buffer. Only flushes once BOTH the terminal is
@@ -2632,10 +2681,13 @@ export async function restartPanePty(
 	const managed = instances.get(paneId);
 	if (!managed) return;
 
-	// Snapshot BEFORE anything tears down the terminal.
-	const snapshot = opts.preserveScrollback
-		? managed.serializeAddon.serialize()
-		: null;
+	// Snapshot BEFORE anything tears down the terminal. A refused spawn never
+	// showed its parked scrollback (only the refusal line), so that is kept.
+	const snapshot = !opts.preserveScrollback
+		? null
+		: managed.refused
+			? managed.restoreData
+			: managed.serializeAddon.serialize();
 
 	const oldPtyId = managed.ptyId;
 
@@ -2701,6 +2753,32 @@ export async function restartPanePty(
 	// painted, and clearing it would make the flush wait for the safety timeout.
 
 	await initPty(paneId, managed, opts.cwd);
+}
+
+/**
+ * Start again every pane of a Workspace whose spawn was refused because its
+ * container was not ready (ABIO-16), now that it is. Each keeps its parked
+ * scrollback and its pending Agent or Task. Sequential, as
+ * `restartWorkspacePtys` is.
+ */
+export async function retryContainerRefusedPanes(
+	workspaceId: string,
+): Promise<number> {
+	const waiting = [...instances.values()].filter(
+		(m) => m.refused && m.containerRefusal?.workspaceId === workspaceId,
+	);
+	for (const m of waiting) {
+		// Another retry may have started it meanwhile.
+		if (!m.refused || m.containerRefusal?.workspaceId !== workspaceId) continue;
+		if (instances.get(m.paneId) !== m) continue;
+		const cwd = m.containerRefusal?.cwd ?? ".";
+		try {
+			await restartPanePty(m.paneId, { cwd, preserveScrollback: true });
+		} catch (e) {
+			console.warn("[container] cannot start pane again", m.paneId, e);
+		}
+	}
+	return waiting.length;
 }
 
 /** Reset a terminal: kill the current PTY and spawn a fresh one, clearing the

@@ -1,0 +1,152 @@
+/**
+ * Keeps `containerStore` in step with the Host (**Container workspaces**,
+ * ABIO-16), and does what the Window does about a container:
+ *
+ * - reads each Workspace's `ContainerInfo` once it is listed;
+ * - prepares the container of a Container workspace when it is Opened here
+ *   (its panes are refused until it is ready, `containerSpawnBlock`);
+ * - starts the refused panes again once their container is ready, or once
+ *   the Workspace stops being a Container workspace.
+ *
+ * Stopping on close is `stopContainerOnClose`, called by `closeWorkspace`.
+ * Started once per Profile Window (`App.tsx`); returns a stop function.
+ */
+import { useContainerStore } from "../stores/containerStore";
+import { usePtyActivityStore } from "../stores/ptyActivityStore";
+import { useWorkspaceStore } from "../stores/workspaceStore";
+import { containerSpawnBlock } from "./containerUnavailable";
+import { containersApi } from "./ipc";
+import { retryContainerRefusedPanes } from "./terminalManager";
+import type { ContainerInfo } from "./types";
+import { isOrchestrator } from "./workspaceKind";
+
+/** Take a `ContainerInfo` and act on it: refused panes start again once
+ *  nothing blocks their spawn. */
+export function takeContainerInfo(info: ContainerInfo): void {
+	useContainerStore.getState().apply(info);
+	if (containerSpawnBlock(info) === null) {
+		void retryContainerRefusedPanes(info.workspaceId);
+	}
+}
+
+/** Phases from which opening a Workspace prepares its container. */
+const PREPARE_FROM = new Set<ContainerInfo["phase"]>([
+	"off",
+	"stopped",
+	"failed",
+	"dockerUnavailable",
+	"dockerMissing",
+]);
+
+/** Prepare a Container workspace's container, if it is not already
+ *  preparing or running. */
+export async function prepareIfNeeded(workspaceId: string): Promise<void> {
+	const info = useContainerStore.getState().byWorkspace[workspaceId];
+	if (!info?.enabled || !PREPARE_FROM.has(info.phase)) return;
+	await prepareContainer(workspaceId);
+}
+
+/** `container_prepare`, its answer taken; Retry in the Container panel. */
+export async function prepareContainer(workspaceId: string): Promise<void> {
+	useContainerStore.getState().clearLog(workspaceId);
+	try {
+		takeContainerInfo(await containersApi.prepare(workspaceId));
+	} catch (e) {
+		console.warn("[container] cannot prepare", workspaceId, e);
+	}
+}
+
+export function startContainerSync(): () => void {
+	const asked = new Set<string>();
+	let stopped = false;
+
+	const fetchInfo = async (workspaceId: string): Promise<void> => {
+		try {
+			const info = await containersApi.get(workspaceId);
+			if (stopped || !info) return;
+			takeContainerInfo(info);
+			if (info.phase === "preparing") {
+				const lines = await containersApi.log(workspaceId).catch(() => []);
+				if (Array.isArray(lines)) {
+					useContainerStore.getState().setLog(workspaceId, lines);
+				}
+			}
+		} catch (e) {
+			// A Host without containers (an older server): nothing to show.
+			asked.delete(workspaceId);
+			console.debug("[container] cannot read", workspaceId, e);
+		}
+	};
+
+	const syncWorkspaces = () => {
+		const { workspaces } = useWorkspaceStore.getState();
+		const ids = new Set<string>();
+		for (const w of workspaces) {
+			if (isOrchestrator(w)) continue;
+			ids.add(w.id);
+			if (asked.has(w.id)) continue;
+			asked.add(w.id);
+			void fetchInfo(w.id);
+		}
+		const store = useContainerStore.getState();
+		for (const id of Object.keys(store.byWorkspace)) {
+			if (!ids.has(id)) {
+				store.forget(id);
+				asked.delete(id);
+			}
+		}
+	};
+
+	const onOpened = async (workspaceId: string) => {
+		// A new Workspace is marked Opened before it reaches the store's
+		// list, so a Workspace not listed yet is still asked about: the Host's
+		// answer says whether it runs in a container at all.
+		const ws = useWorkspaceStore
+			.getState()
+			.workspaces.find((w) => w.id === workspaceId);
+		if (ws && isOrchestrator(ws)) return;
+		if (!useContainerStore.getState().byWorkspace[workspaceId]) {
+			asked.add(workspaceId);
+			await fetchInfo(workspaceId);
+		}
+		if (stopped) return;
+		await prepareIfNeeded(workspaceId);
+	};
+
+	const unlisteners = [
+		containersApi.onChanged((info) => takeContainerInfo(info)),
+		containersApi.onLog(({ workspaceId, line }) =>
+			useContainerStore.getState().appendLog(workspaceId, line),
+		),
+		containersApi.onPortAsk(({ workspaceId, port }) =>
+			useContainerStore.getState().addAsk({ workspaceId, port }),
+		),
+		containersApi.onPortAnswered(({ workspaceId, port }) =>
+			useContainerStore.getState().removeAsk({ workspaceId, port }),
+		),
+	];
+
+	syncWorkspaces();
+	const unsubWorkspaces = useWorkspaceStore.subscribe((s, prev) => {
+		if (s.workspaces !== prev.workspaces) syncWorkspaces();
+	});
+
+	for (const id of usePtyActivityStore.getState().openedWorkspaceIds) {
+		void onOpened(id);
+	}
+	const unsubOpened = usePtyActivityStore.subscribe((s, prev) => {
+		if (s.openedWorkspaceIds === prev.openedWorkspaceIds) return;
+		for (const id of s.openedWorkspaceIds) {
+			if (!prev.openedWorkspaceIds.has(id)) void onOpened(id);
+		}
+	});
+
+	return () => {
+		stopped = true;
+		unsubWorkspaces();
+		unsubOpened();
+		for (const u of unlisteners) {
+			u.then((fn) => fn()).catch(() => {});
+		}
+	};
+}

@@ -380,6 +380,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 							agent,
 							{
 								background: fromFleet,
+								primaryId: worktreePrimary.id,
 								task: {
 									argv,
 									agentId: agent.id,

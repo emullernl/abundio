@@ -52,9 +52,16 @@ export async function reconcileRepo(commonDir: string): Promise<void> {
 
 	// Eager add: every real worktree becomes a Workspace (addDiscoveredWorktree
 	// dedups by folder, so existing ones and our own in-app adds are no-ops).
+	// A new one takes its container setting from the repository's main
+	// worktree (ABIO-16).
+	const primary = probeOrder[0];
 	for (const entry of onDisk) {
 		if (entry.exists) {
-			await store.addDiscoveredWorktree(basename(entry.path), entry.path);
+			await store.addDiscoveredWorktree(
+				basename(entry.path),
+				entry.path,
+				primary?.id,
+			);
 		}
 	}
 

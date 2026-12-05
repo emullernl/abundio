@@ -113,14 +113,24 @@ export function collectLivePanes(workspaceId: string): LivePane[] {
  */
 export async function restartWorkspacePtys(
 	workspaceId: string,
+	opts: {
+		/** Agents start a fresh conversation instead of resuming theirs: a
+		 *  move into or out of a container, where the session is not
+		 *  (ABIO-16). */
+		fresh?: boolean;
+	} = {},
 ): Promise<{ restarted: number; failed: number }> {
 	const panes = collectLivePanes(workspaceId);
+	// Not only for this restart: a later relaunch must not resume either.
+	if (opts.fresh) useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 	let restarted = 0;
 	let failed = 0;
 
 	for (const pane of panes) {
 		try {
-			await restartLivePane(pane);
+			await restartLivePane(
+				opts.fresh ? { ...pane, agentSessionId: undefined } : pane,
+			);
 			restarted++;
 		} catch {
 			failed++;

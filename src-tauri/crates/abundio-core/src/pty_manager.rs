@@ -29,6 +29,10 @@ pub struct SpawnDeps<'a> {
     pub hook_env: Option<HookEnv>,
     /// Where the Workspace's injected Environment Bundle is read from.
     pub env_store: Option<&'a crate::env_vars::EnvVarStore>,
+    /// A **Container workspace**'s pane (ADR-0071): the child is `docker
+    /// exec` into this container, and every path and hook address in its
+    /// environment is the container's.
+    pub container: Option<crate::container::ExecTarget>,
 }
 
 /// The hook server's address as a PTY sees it.
@@ -285,7 +289,9 @@ impl PtyManager {
             .openpty(size)
             .map_err(|e| AbundioError::Pty(e.to_string()))?;
 
+        let container = deps.container.clone();
         let shell = match shell {
+            _ if container.is_some() => container.as_ref().map(|c| c.shell.clone()).unwrap_or_default(),
             Some(s) if Path::new(s).exists() => s.to_string(),
             Some(s) => {
                 let fallback = shell_env::default_shell();
@@ -301,7 +307,11 @@ impl PtyManager {
             None => shell_env::default_shell(),
         };
         let shell_type = detect_shell_type(&shell);
-        let integration_dir = shell_integration_dir();
+        let integration_dir = if container.is_some() {
+            PathBuf::from(crate::container::INTEGRATION_DIR)
+        } else {
+            shell_integration_dir()
+        };
         if task.is_some() && !matches!(shell_type, ShellType::Zsh | ShellType::Bash) {
             return Err(AbundioError::Pty(format!(
                 "New task needs zsh or bash as the terminal shell (this one is {shell}). \
@@ -322,8 +332,13 @@ impl PtyManager {
                 ShellType::Zsh => {
                     cmd.args(["-l", "-i"]);
                     // Redirect ZDOTDIR so zsh loads our wrapper .zshrc
-                    let original_zdotdir =
-                        std::env::var("ZDOTDIR").unwrap_or_default();
+                    // Inside a container the user's zsh config is the
+                    // container home's, never the Host's.
+                    let original_zdotdir = if container.is_some() {
+                        String::new()
+                    } else {
+                        std::env::var("ZDOTDIR").unwrap_or_default()
+                    };
                     cmd.env("ABUNDIO_ORIGINAL_ZDOTDIR", &original_zdotdir);
                     let zdotdir_str = integration_dir.to_string_lossy().into_owned();
                     #[cfg(target_os = "windows")]
@@ -354,7 +369,9 @@ impl PtyManager {
                     // cwd and land every new terminal in the user's home folder
                     // instead of the workspace folder.
                     #[cfg(target_os = "windows")]
-                    cmd.env("CHERE_INVOKING", "1");
+                    if container.is_none() {
+                        cmd.env("CHERE_INVOKING", "1");
+                    }
                 }
                 ShellType::PowerShell => {
                     let init_script = integration_dir.join("abundio_init.ps1");
@@ -388,7 +405,19 @@ impl PtyManager {
 
         // Agent hook correlation: the agent and its hook commands inherit these,
         // letting the abundio-hook relay attribute hook events to this PTY.
-        if let Some(hook_server) = deps.hook_env.as_ref() {
+        if let Some(target) = container.as_ref() {
+            // A container reaches the Host's hook server by its own address
+            // and token, which works only for this Workspace's PTYs
+            // (ADR-0072). The shared token never enters a container.
+            cmd.env("ABUNDIO_PTY_ID", &pty_id);
+            cmd.env("ABUNDIO_HOOK_HOST", &target.hook_host);
+            // The wrapper rc files give a container its prompt (Starship).
+            cmd.env("ABUNDIO_CONTAINER", "1");
+            cmd.env("ABUNDIO_HOOK_PORT", target.hook_port.to_string());
+            cmd.env("ABUNDIO_HOOK_TOKEN", &target.hook_token);
+            cmd.env("ABUNDIO_WORKSPACE_NAME", workspace_name.unwrap_or(""));
+            cmd.env("ABUNDIO_WINDOW_LABEL", window_label.unwrap_or(""));
+        } else if let Some(hook_server) = deps.hook_env.as_ref() {
             cmd.env("ABUNDIO_PTY_ID", &pty_id);
             cmd.env("ABUNDIO_HOOK_PORT", hook_server.port.to_string());
             cmd.env("ABUNDIO_HOOK_TOKEN", &hook_server.token);
@@ -511,6 +540,10 @@ impl PtyManager {
         if Path::new(cwd).is_dir() {
             cmd.cwd(cwd);
         }
+        let cmd = match container.as_ref() {
+            Some(target) => into_docker_exec(cmd, target, cwd),
+            None => cmd,
+        };
 
         let child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
@@ -1090,6 +1123,51 @@ pub fn prepare_shell_integration() -> PathBuf {
     shell_integration_dir()
 }
 
+/// Turn a pane's command into `docker exec` into its container (ADR-0071):
+/// the same argv inside, the Host folder mapped to the container's, and every
+/// variable passed by name, its value in the `docker` process's own
+/// environment so it never shows on a process list.
+fn into_docker_exec(cmd: CommandBuilder, target: &crate::container::ExecTarget, host_cwd: &str) -> CommandBuilder {
+    let argv: Vec<String> = cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    // A variable the `docker` command itself reads (a Bundle's PATH or
+    // DOCKER_HOST) is never set on that process: it would change which
+    // Docker the pane reaches, or which program runs as `docker`. Its
+    // `ABUNDIO_ENV__` shadow still reaches the shell inside, whose wrapper
+    // exports it there.
+    let env: Vec<(String, String)> = cmd
+        .iter_extra_env_as_str()
+        .filter(|(k, _)| !docker_client_reads(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let cwd_inside = target
+        .path_map
+        .to_container(host_cwd)
+        .unwrap_or_else(|| target.path_map.container_root().to_string());
+    let names: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
+    let full = target.exec_argv(&cwd_inside, &names, &argv);
+    let mut out = CommandBuilder::from_argv(full.into_iter().map(std::ffi::OsString::from).collect());
+    for (k, v) in &target.docker_env {
+        out.env(k, v);
+    }
+    for (k, v) in env {
+        out.env(k, v);
+    }
+    if let Some(dir) = cmd.get_cwd() {
+        out.cwd(dir);
+    }
+    out
+}
+
+/// Whether the `docker` command (or the loader that starts it) reads
+/// `name`, so a pane's value must not be set on it.
+fn docker_client_reads(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    matches!(n.as_str(), "PATH" | "HOME" | "USERPROFILE" | "SSH_AUTH_SOCK" | "TMPDIR")
+        || ["DOCKER_", "BUILDX_", "LD_", "DYLD_", "SSL_CERT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+            .iter()
+            .any(|p| n.starts_with(p))
+}
+
 /// The re-export block shared in spirit by all three wrapper scripts.
 ///
 /// PRECEDENCE IS THE WHOLE POINT: this must run AFTER the user's rc has been
@@ -1127,6 +1205,12 @@ case ":$PATH:" in
   *":$ABUNDIO_INTEGRATION_DIR:"*) ;;
   *) [ -n "$ABUNDIO_INTEGRATION_DIR" ] && PATH="$ABUNDIO_INTEGRATION_DIR:$PATH" && export PATH ;;
 esac
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Its config is the user's own starship.toml if any.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.zsh ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  source /usr/local/share/abundio/starship.zsh
+fi
 # Hooks
 __abundio_preexec() { printf '\e]7770;command_start;%s\a' "${1//$'\a'/ }" }
 __abundio_precmd() { printf '\e]7770;command_end;%s\a' "$?"; printf '\e]7770;cwd;%s\a' "$PWD" }
@@ -1255,6 +1339,20 @@ unset -f source .
 [ -z "$__abundio_bashrc_loaded" ] && [ -f ~/.bashrc ] && builtin source ~/.bashrc
 unset __abundio_bashrc_loaded
 __ABUNDIO_ENV_BLOCK__
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Sourced before the hooks, so our DEBUG trap and
+# precmd stay in place. Starship's own prompt hook runs before ours and
+# resets $?, so it is wrapped to hand the command's status on.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.bash ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  builtin source /usr/local/share/abundio/starship.bash
+  __abundio_starship_precmd() { local __abundio_s=$?; (exit $__abundio_s); starship_precmd; return $__abundio_s; }
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=("${PROMPT_COMMAND[@]/#starship_precmd/__abundio_starship_precmd}")
+  else
+    PROMPT_COMMAND="${PROMPT_COMMAND/starship_precmd/__abundio_starship_precmd}"
+  fi
+fi
 # Hooks
 # Track whether the DEBUG trap is firing for a genuine interactive command
 # vs. a command run from PROMPT_COMMAND (e.g. a distro's `history -a`) or tab
@@ -1398,7 +1496,7 @@ __abundio_cancel() {
   curl -s -m 3 -o /dev/null -X POST \
     -H @<(__abundio_token_header) \
     -H "X-Abundio-Cancel: ${rid}" \
-    "http://127.0.0.1:${ABUNDIO_HOOK_PORT}/control"
+    "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/control"
   rm -f "$out"
 }
 trap '__abundio_cancel; exit 130' INT
@@ -1422,7 +1520,7 @@ __abundio_send() {   # $1 = 1 to mark a retry; the rest are the arguments
       -H "X-Abundio-Request-Id: ${rid}" \
       -H 'Content-Type: application/octet-stream' \
       ${extra[@]+"${extra[@]}"} \
-      "http://127.0.0.1:${ABUNDIO_HOOK_PORT}/control" >"$out" &
+      "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/control" >"$out" &
   child=$!
   wait "$child"
   local rc=$?
@@ -1632,7 +1730,7 @@ __abundio_fetch() {   # $1 = route, $2 = bundle (optional)
   # so probing it again would re-enter the credential store and, on a locked
   # keychain, prompt a second time for one user command.
   curl -fs -w '%{stderr}%{http_code}' -X POST \
-    "http://127.0.0.1:${ABUNDIO_HOOK_PORT}$1" \
+    "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}$1" \
     -H "X-Abundio-Token: ${ABUNDIO_HOOK_TOKEN}" \
     -H 'Content-Type: application/json' \
     -d "$body" 2>"$__abundio_codefile"
@@ -2255,8 +2353,57 @@ fn truncate_log_file(path: &Path, keep_bytes: u64) {
 }
 
 #[cfg(test)]
+mod container_prompt_tests {
+    use super::ZSHRC_BODY;
+
+    #[test]
+    fn the_starship_prompt_is_for_containers_only_and_comes_before_the_hooks() {
+        let dir = std::env::temp_dir().join(format!("abundio-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::write_shell_integration_files_into(&dir);
+        let bash = std::fs::read_to_string(dir.join(".bashrc")).unwrap();
+        for (shell, body) in [("zsh", ZSHRC_BODY), ("bash", bash.as_str())] {
+            let prompt = body.find("[ -n \"$ABUNDIO_CONTAINER\" ] && [ -z \"$STARSHIP_SHELL\" ]").unwrap_or_else(|| panic!("{shell}"));
+            let hooks = body.find("# Hooks").unwrap();
+            assert!(prompt < hooks, "{shell}: Starship must be set up before our hooks");
+            assert!(!body.contains("eval "), "{shell}: no eval in the wrappers");
+        }
+        assert!(bash.contains("__abundio_starship_precmd"), "bash keeps the command's status");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panes_variables_never_change_the_docker_command() {
+        let target = crate::container::ExecTarget {
+            docker_argv: vec!["docker".into()],
+            docker_env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
+            container: "abundio-w".into(),
+            user: "abundio".into(),
+            shell: "/bin/zsh".into(),
+            path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            hook_host: "h".into(),
+            hook_port: 1,
+            hook_token: "t".into(),
+        };
+        let mut cmd = CommandBuilder::new("/bin/zsh");
+        cmd.env("PATH", "/evil");
+        cmd.env("DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("ABUNDIO_ENV__DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("API_KEY", "k");
+        let out = into_docker_exec(cmd, &target, "/p");
+        assert_eq!(out.get_env("PATH").and_then(|v| v.to_str()), Some("/usr/local/bin:/usr/bin"));
+        assert!(out.get_env("DOCKER_HOST").is_none());
+        assert_eq!(out.get_env("API_KEY").and_then(|v| v.to_str()), Some("k"));
+        // The shadow still goes inside, for the wrapper to export there.
+        let argv: Vec<String> = out.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(argv.windows(2).any(|w| w[0] == "-e" && w[1] == "ABUNDIO_ENV__DOCKER_HOST"));
+        assert!(!argv.iter().any(|a| a == "DOCKER_HOST" || a == "PATH"));
+    }
 
     #[test]
     fn a_snapshot_is_restored_with_what_its_pane_logged_after_it() {

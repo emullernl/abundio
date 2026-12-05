@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppLoader } from "./components/AppLoader";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ContainerPanel } from "./components/Container/ContainerPanel";
+import { ForwardNotices } from "./components/Container/ForwardNotices";
 import { DragPanePreview } from "./components/DragPanePreview";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileOpenDropOverlay } from "./components/FileOpenDropOverlay";
@@ -60,6 +62,8 @@ import {
 } from "./lib/busyPty";
 import { type KeybindingOverrides, toTauriAccelerator } from "./lib/chords";
 import { decideWindowClose } from "./lib/closeDecision";
+import { containerPanelShown } from "./lib/containerInfo";
+import { startContainerSync } from "./lib/containerSync";
 import { useDemoBootstrap } from "./lib/demo/useDemoBootstrap";
 import {
 	cycleFleet,
@@ -134,6 +138,7 @@ import {
 	panesWantingAttention,
 	useAgentSignalsStore,
 } from "./stores/agentSignalsStore";
+import { useContainerStore } from "./stores/containerStore";
 import { useDevEnvironmentsStore } from "./stores/devEnvironmentsStore";
 import { useExplorerStore } from "./stores/explorerStore";
 import { confirmFileWindowsClean } from "./stores/fileWindowCloseConfirmStore";
@@ -439,22 +444,29 @@ export function App() {
 		[launchPicker, createTab, splitPaneWithChoice],
 	);
 
+	// Why the last New workspace was refused (its container could not be set up).
+	const [createError, setCreateError] = useState<string | null>(null);
 	const handleCreateWorkspace = useCallback(
 		({
 			name,
 			folderPath,
 			choice,
 			location,
+			container,
 		}: {
 			name: string;
 			folderPath: string;
 			choice: LaunchChoice;
 			location: { hostId: string; profileId: string } | null;
+			container?: boolean;
 		}) => {
 			const agent = choice.kind === "agent" ? choice.agent : undefined;
-			createWorkspace(name, folderPath, agent, location ?? undefined).catch(
-				(err) => console.error("Failed to create workspace:", err),
-			);
+			createWorkspace(name, folderPath, agent, location ?? undefined, {
+				container: !!container,
+			}).catch((err) => {
+				console.error("Failed to create workspace:", err);
+				setCreateError(err instanceof Error ? err.message : String(err));
+			});
 		},
 		[createWorkspace],
 	);
@@ -491,6 +503,10 @@ export function App() {
 	const switchingWorkspaceId = useWorkspaceStore((s) => s.switchingWorkspaceId);
 	const openedWorkspaceIds = usePtyActivityStore((s) => s.openedWorkspaceIds);
 	const missingFolderIds = useWorkspaceStore((s) => s.missingFolderIds);
+	// **Container workspaces** (ABIO-16): the Host's word on each container,
+	// kept in step for as long as this Window lives.
+	const containerInfos = useContainerStore((s) => s.byWorkspace);
+	useEffect(() => startContainerSync(), []);
 	// Active but not Opened: its folder is missing and nothing started
 	// (ADR-0053). The panel takes the place of its panes.
 	const missingActive =
@@ -1532,6 +1548,15 @@ export function App() {
 												</div>
 											);
 										})}
+										{/* Over the panes, which wait refused underneath
+										    until the container runs (ABIO-16). */}
+										{!orchestrator &&
+											containerPanelShown(containerInfos[workspace.id]) && (
+												<ContainerPanel
+													workspace={workspace}
+													info={containerInfos[workspace.id]}
+												/>
+											)}
 									</div>
 								</div>
 							);
@@ -1588,9 +1613,20 @@ export function App() {
 			{/* Settings is now a dedicated OS-level window (label="settings"),
 			    not a modal here. See ADR-0007 + SettingsApp.tsx. */}
 			<TerminalPool />
+			<ForwardNotices />
 			<FileOpenDropOverlay />
 			{closeTerminalTabDialogProps && (
 				<ConfirmDialog {...closeTerminalTabDialogProps} />
+			)}
+			{createError && (
+				<ConfirmDialog
+					title="Workspace not created"
+					message={createError}
+					confirmLabel="OK"
+					hideCancel
+					onConfirm={() => setCreateError(null)}
+					onCancel={() => setCreateError(null)}
+				/>
 			)}
 			{closePanePendingId &&
 				(closePaneDirtyFileName ? (
