@@ -356,6 +356,27 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, copy: bool });
             json(host.containers.set_copy_mcp(&a.workspace_id, a.copy)?)?
         }
+        "container_set_firewall" => {
+            let a = a!(c, raw, { workspace_id: String, firewall: Option<crate::container_firewall::Firewall> });
+            json(host.containers.set_firewall(&a.workspace_id, a.firewall)?)?
+        }
+        "container_default_firewall" => json(host.containers.default_firewall()?)?,
+        "container_set_default_firewall" => {
+            let a = a!(c, raw, { firewall: crate::container_firewall::Firewall });
+            json(host.containers.set_default_firewall(a.firewall)?)?
+        }
+        "container_blocked_sites" => json(host.containers.blocked_sites(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_set_port" => {
+            let a = a!(c, raw, { workspace_id: String, port: u16, forwarded: Option<bool> });
+            json(match a.forwarded {
+                Some(on) => host.containers.set_port(&a.workspace_id, a.port, on)?,
+                None => host.containers.forget_port(&a.workspace_id, a.port)?,
+            })?
+        }
+        "container_set_port_policy" => {
+            let a = a!(c, raw, { workspace_id: String, policy: crate::container_store::PortPolicy });
+            json(host.containers.set_port_policy(&a.workspace_id, a.policy)?)?
+        }
         "container_log" => json(host.containers.log_lines(&a!(c, raw, { workspace_id: String }).workspace_id))?,
         "container_agent_versions" => json(host.containers.agent_versions(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
         "container_update_agents" => json(host.containers.update_agents(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,

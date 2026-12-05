@@ -592,13 +592,19 @@ struct PortListener {
     local: SocketAddr,
     stop: Arc<AtomicBool>,
     opener: Arc<Mutex<Arc<dyn StreamOpener>>>,
+    /// The connections it accepted, closed with it.
+    conns: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl PortListener {
-    /// Stop accepting; the listener closes once its thread sees it (at
-    /// once: it is woken by a connection of our own).
+    /// Stop accepting and close every connection it accepted (a port the
+    /// user switched off is unreachable at once); the listener closes once
+    /// its thread sees it (at once: it is woken by a connection of our own).
     fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        for c in self.conns.lock().unwrap().drain(..) {
+            let _ = c.shutdown(Shutdown::Both);
+        }
         let _ = TcpStream::connect_timeout(&self.local, Duration::from_millis(500));
     }
 }
@@ -674,8 +680,9 @@ impl PortForwards {
         let local = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let opener = Arc::new(Mutex::new(opener));
+        let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
         {
-            let (stop, opener, ws) = (stop.clone(), opener.clone(), workspace_id.to_string());
+            let (stop, opener, ws, conns) = (stop.clone(), opener.clone(), workspace_id.to_string(), conns.clone());
             std::thread::Builder::new().name(format!("forward-{port}")).spawn(move || {
                 for conn in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
@@ -683,6 +690,14 @@ impl PortForwards {
                     }
                     let Ok(conn) = conn else { continue };
                     let _ = conn.set_nodelay(true);
+                    {
+                        let mut open = conns.lock().unwrap();
+                        // Forget connections that have ended.
+                        open.retain(|c| c.peer_addr().is_ok());
+                        if let Ok(c) = conn.try_clone() {
+                            open.push(c);
+                        }
+                    }
                     let opener = opener.lock().unwrap().clone();
                     let ws = ws.clone();
                     std::thread::spawn(move || match opener.open(&ws, port) {
@@ -695,7 +710,7 @@ impl PortForwards {
                 }
             })?;
         }
-        Ok(PortListener { local, stop, opener })
+        Ok(PortListener { local, stop, opener, conns })
     }
 
     fn changed(&self, workspace_id: &str) {
@@ -1245,6 +1260,25 @@ mod tests {
         wait_until(|| TcpStream::connect((Ipv4Addr::LOCALHOST, moved.local_port)).is_err());
         assert_eq!(heard.lock().unwrap().last().unwrap(), &("ws".to_string(), vec![]));
         drop(taken);
+    }
+
+    #[test]
+    fn switching_a_port_off_closes_its_open_connections() {
+        let echo = echo_server();
+        let opener = Arc::new(TcpOpener { port: echo, opened: Mutex::default() });
+        let forwards = PortForwards::new();
+        let port = free_port();
+        forwards.set_ports("ws", vec![port], opener.clone());
+        let local = forwards.forwards("ws")[0].local_port;
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, local)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"hi").unwrap();
+        let mut two = [0u8; 2];
+        c.read_exact(&mut two).unwrap();
+        forwards.set_ports("ws", vec![], opener);
+        // The open connection ends too, not only the listener.
+        let mut rest = Vec::new();
+        assert!(c.read_to_end(&mut rest).map(|n| n == 0).unwrap_or(true));
     }
 
     #[test]

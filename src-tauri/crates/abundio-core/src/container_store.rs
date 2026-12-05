@@ -35,6 +35,47 @@ impl Source {
     }
 }
 
+/// What a Container workspace does with a port it has not seen before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortPolicy {
+    /// Forward it (the default).
+    #[default]
+    Forward,
+    /// Ask the user first.
+    Ask,
+    /// Never forward it unless switched on.
+    Never,
+}
+
+/// A Container workspace's Port forward choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortSettings {
+    #[serde(default)]
+    pub policy: PortPolicy,
+    /// Container port → forwarded or not, as the user chose.
+    #[serde(default)]
+    pub choices: std::collections::BTreeMap<u16, bool>,
+}
+
+impl PortSettings {
+    /// Whether `port` is forwarded; `None`: the user is still to be asked.
+    pub fn forwarded(&self, port: u16) -> Option<bool> {
+        match self.choices.get(&port) {
+            Some(on) => Some(*on),
+            None => match self.policy {
+                PortPolicy::Forward => Some(true),
+                PortPolicy::Never => Some(false),
+                PortPolicy::Ask => None,
+            },
+        }
+    }
+}
+
+/// The `settings` key of the Host's default Container firewall.
+pub const DEFAULT_FIREWALL_KEY: &str = "container_firewall_default";
+
 /// One Workspace's container record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerRow {
@@ -133,6 +174,65 @@ impl WorkspaceStore {
             let mut stmt = conn.prepare("SELECT path FROM container_writable_dirs")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// A Workspace's own Container firewall; `None`: the Host's default.
+    pub fn container_firewall(&self, workspace_id: &str) -> Result<Option<crate::container_firewall::Firewall>, AbundioError> {
+        let text: Option<String> = with_conn(self, |conn| {
+            conn.query_row("SELECT firewall FROM workspace_containers WHERE workspace_id = ?1", [workspace_id], |r| r.get(0))
+                .optional()
+                .map(Option::flatten)
+        })?;
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
+    /// Give a Workspace its own Container firewall, or (`None`) the Host's
+    /// default again.
+    pub fn set_container_firewall(
+        &self,
+        workspace_id: &str,
+        firewall: Option<&crate::container_firewall::Firewall>,
+    ) -> Result<(), AbundioError> {
+        let text = firewall.map(|f| serde_json::to_string(f).expect("serialisable"));
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO workspace_containers (workspace_id, firewall) VALUES (?1, ?2)
+                 ON CONFLICT(workspace_id) DO UPDATE SET firewall = excluded.firewall, updated_at = unixepoch()",
+                rusqlite::params![workspace_id, text],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The Host's default Container firewall (Open when never set).
+    pub fn default_firewall(&self) -> Result<crate::container_firewall::Firewall, AbundioError> {
+        Ok(self.get_setting(DEFAULT_FIREWALL_KEY)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    }
+
+    pub fn set_default_firewall(&self, firewall: &crate::container_firewall::Firewall) -> Result<(), AbundioError> {
+        self.set_setting(DEFAULT_FIREWALL_KEY, &serde_json::to_string(firewall).expect("serialisable"))
+    }
+
+    /// A Workspace's Port forward choices.
+    pub fn container_ports(&self, workspace_id: &str) -> Result<PortSettings, AbundioError> {
+        let text: Option<String> = with_conn(self, |conn| {
+            conn.query_row("SELECT ports FROM workspace_containers WHERE workspace_id = ?1", [workspace_id], |r| r.get(0))
+                .optional()
+                .map(Option::flatten)
+        })?;
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    }
+
+    pub fn set_container_ports(&self, workspace_id: &str, ports: &PortSettings) -> Result<(), AbundioError> {
+        let text = serde_json::to_string(ports).expect("serialisable");
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO workspace_containers (workspace_id, ports) VALUES (?1, ?2)
+                 ON CONFLICT(workspace_id) DO UPDATE SET ports = excluded.ports, updated_at = unixepoch()",
+                rusqlite::params![workspace_id, text],
+            )?;
+            Ok(())
         })
     }
 

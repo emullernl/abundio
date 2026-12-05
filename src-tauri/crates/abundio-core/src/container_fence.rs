@@ -18,13 +18,22 @@
 //!
 //! The chain, in order:
 //!
-//! 1. replies on connections already allowed: `RETURN` (the caller chain
-//!    decides, as it would without the fence);
-//! 2. TCP to each Host address on each allowed port: `ACCEPT`;
-//! 3. anything else to a Host address, or to a private, link-local or
+//! 1. packets of a connection accepted under the fence's current
+//!    generation (its connmark): `RETURN`. A rules change bumps the
+//!    generation, so every open connection is checked again and the ones the
+//!    new rules refuse are cut (ADR-0077);
+//! 2. TCP to each Host address on each allowed port, and each **Host
+//!    exception**: accept (`ABUNDIOAC-<id>`, which marks the connection);
+//! 3. with the **Container firewall** in Block or Allow list mode: the fence
+//!    resolver (UDP and TCP, on the network's gateway) accepted, and DNS
+//!    over TLS (853) refused; port 53 is sent to the resolver by a DNAT in
+//!    `nat PREROUTING`;
+//! 4. anything else to a Host address, or to a private, link-local or
 //!    carrier-grade NAT range: `REJECT` (TCP with a reset, so a blocked
 //!    connection fails at once instead of timing out);
-//! 4. everything else (the internet): `RETURN`.
+//! 5. the internet: Open, `RETURN`; Block list, its ranges refused, then
+//!    `RETURN`; Allow list, its ranges and the addresses the resolver opened
+//!    (`ABUNDIOOK-<id>`) accepted, anything else refused.
 //!
 //! The chain is rebuilt behind a leading catch-all `REJECT` that is removed
 //! last, so a rebuild never lets traffic through half-done (it fails
@@ -69,7 +78,18 @@ pub struct FenceSpec {
     pub host_ips: Vec<String>,
     /// The Host ports the container may reach (Abundio's listener).
     pub allowed_ports: Vec<u16>,
+    /// The Container firewall in force.
+    pub firewall: crate::container_firewall::Effective,
+    /// The network's gateway, where the fence resolver answers; needed in
+    /// Block and Allow list modes.
+    pub gateway: Option<String>,
+    pub resolver_port: u16,
+    /// 1 to 255; a new one cuts every connection the rules no longer allow.
+    pub generation: u8,
 }
+
+/// The connmark bits the fence's generation lives in.
+const MARK_MASK: &str = "0x00ff0000";
 
 /// The chain name for a Workspace: `ABUNDIO-` and the first 12 letters and
 /// digits of its id (a hash of the id when it has none).
@@ -89,9 +109,20 @@ pub fn chain_name(workspace_id: &str) -> String {
 /// The fence's inputs, each checked and rewritten from its parsed form.
 struct Checked {
     chain: String,
+    ok: String,
+    accept: String,
     subnet: String,
     host_ips: Vec<String>,
     ports: Vec<u16>,
+    /// LAN exceptions: address, port.
+    lan: Vec<(String, u16)>,
+    /// Host exception ports.
+    host_ports: Vec<u16>,
+    gateway: Option<String>,
+    resolver_port: u16,
+    mode: crate::container_firewall::FirewallMode,
+    ranges: Vec<String>,
+    mark: String,
 }
 
 fn invalid(what: &str) -> String {
@@ -150,7 +181,71 @@ fn check(spec: &FenceSpec) -> Result<Checked, String> {
             ports.push(port);
         }
     }
-    Ok(Checked { chain, subnet, host_ips, ports })
+    use crate::container_firewall::FirewallMode;
+    let fw = &spec.firewall;
+    let mut lan = Vec::new();
+    let mut host_ports = Vec::new();
+    for e in &fw.exceptions {
+        if e.port == 0 {
+            return Err(invalid("a Host exception needs a port"));
+        }
+        if e.address == "host" {
+            host_ports.push(e.port);
+        } else {
+            let ip = check_ipv4(&e.address)?;
+            lan.push((ip.to_string(), e.port));
+        }
+    }
+    // Open mode sends DNS to the resolver too when the container asks its
+    // gateway (one made with `--dns`), so a later mode needs no new container.
+    let gateway = match (fw.mode, &spec.gateway) {
+        (_, Some(g)) => Some(check_ipv4(g)?.to_string()),
+        (FirewallMode::Open, None) => None,
+        (_, None) => return Err(invalid("the resolver's address is missing")),
+    };
+    if gateway.is_some() && spec.resolver_port == 0 {
+        return Err(invalid("the resolver's port is missing"));
+    }
+    let ranges = match fw.mode {
+        FirewallMode::Open => Vec::new(),
+        FirewallMode::Block => fw.block_ranges.clone(),
+        FirewallMode::Allow => fw.allow_ranges.clone(),
+    };
+    let ranges = ranges.iter().map(|r| check_range(r)).collect::<Result<Vec<_>, _>>()?;
+    if spec.generation == 0 {
+        return Err(invalid("the generation must be 1 to 255"));
+    }
+    let id = &chain[CHAIN_PREFIX.len()..];
+    Ok(Checked {
+        ok: format!("ABUNDIOOK-{id}"),
+        accept: format!("ABUNDIOAC-{id}"),
+        chain,
+        subnet,
+        host_ips,
+        ports,
+        lan,
+        host_ports,
+        gateway,
+        resolver_port: spec.resolver_port,
+        mode: fw.mode,
+        ranges,
+        mark: format!("0x{:08x}/{MARK_MASK}", u32::from(spec.generation) << 16),
+    })
+}
+
+/// An IPv4 range `a.b.c.d/n` (1 to 32), written back as its network.
+fn check_range(text: &str) -> Result<String, String> {
+    let (addr, prefix) = text.split_once('/').ok_or_else(|| invalid("a range must be a.b.c.d/n"))?;
+    let addr = check_ipv4(addr)?;
+    if prefix.is_empty() || prefix.len() > 2 || !prefix.chars().all(|c| c.is_ascii_digit()) {
+        return Err(invalid("a range's prefix must be a number"));
+    }
+    let prefix: u32 = prefix.parse().map_err(|_| invalid("a range's prefix must be a number"))?;
+    if !(1..=32).contains(&prefix) {
+        return Err(invalid("a range's prefix must be 1 to 32"));
+    }
+    let mask = if prefix == 32 { u32::MAX } else { u32::MAX << (32 - prefix) };
+    Ok(format!("{}/{prefix}", Ipv4Addr::from(u32::from(addr) & mask)))
 }
 
 /// Picks the iptables backend the engine's Docker uses, or exits with
@@ -169,32 +264,80 @@ fi
 /// gives the same rules. Prints `fenced` last on success; exits 3 when no
 /// iptables backend has `DOCKER-USER`, and non-zero on any other failure.
 pub fn apply_script(spec: &FenceSpec) -> Result<String, String> {
+    use crate::container_firewall::FirewallMode;
     let c = check(spec)?;
     let (chain, subnet) = (&c.chain, &c.subnet);
     let mut s = String::from("set -eu\n");
     s.push_str(PICK_BACKEND);
-    s.push_str(&format!("CHAIN={chain}\nSUBNET={subnet}\n"));
+    s.push_str(&format!("CHAIN={chain}\nOK={}\nACC={}\nSUBNET={subnet}\n", c.ok, c.accept));
     // (Re)make the chain, closed while it is rebuilt.
     s.push_str("$IPT -N \"$CHAIN\" 2>/dev/null || true\n");
     s.push_str("$IPT -F \"$CHAIN\"\n");
     s.push_str("$IPT -A \"$CHAIN\" -j REJECT\n");
-    s.push_str("$IPT -A \"$CHAIN\" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n");
+    // Accepting marks the connection with this generation.
+    s.push_str("$IPT -N \"$ACC\" 2>/dev/null || true\n");
+    s.push_str("$IPT -F \"$ACC\"\n");
+    s.push_str(&format!("$IPT -A \"$ACC\" -j CONNMARK --set-xmark {}\n", c.mark));
+    s.push_str("$IPT -A \"$ACC\" -j ACCEPT\n");
+    // The resolver's opened addresses: kept, never flushed here.
+    s.push_str("$IPT -N \"$OK\" 2>/dev/null || true\n");
+    s.push_str(&format!(
+        "$IPT -A \"$CHAIN\" -m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark {} -j RETURN\n",
+        c.mark
+    ));
     for ip in &c.host_ips {
-        for port in &c.ports {
-            s.push_str(&format!("$IPT -A \"$CHAIN\" -d {ip} -p tcp --dport {port} -j ACCEPT\n"));
+        for port in c.ports.iter().chain(&c.host_ports) {
+            s.push_str(&format!("$IPT -A \"$CHAIN\" -d {ip} -p tcp --dport {port} -j \"$ACC\"\n"));
         }
+    }
+    for (ip, port) in &c.lan {
+        s.push_str(&format!("$IPT -A \"$CHAIN\" -d {ip} -p tcp --dport {port} -j \"$ACC\"\n"));
+    }
+    if let Some(gw) = &c.gateway {
+        for proto in ["udp", "tcp"] {
+            s.push_str(&format!("$IPT -A \"$CHAIN\" -d {gw} -p {proto} --dport {} -j \"$ACC\"\n", c.resolver_port));
+        }
+        s.push_str("$IPT -A \"$CHAIN\" -p tcp --dport 853 -j REJECT --reject-with tcp-reset\n");
+        s.push_str("$IPT -A \"$CHAIN\" -p udp --dport 853 -j REJECT\n");
     }
     let blocked = c.host_ips.iter().map(String::as_str).chain(BLOCKED_RANGES.iter().copied());
     for dest in blocked {
         s.push_str(&format!("$IPT -A \"$CHAIN\" -d {dest} -p tcp -j REJECT --reject-with tcp-reset\n"));
         s.push_str(&format!("$IPT -A \"$CHAIN\" -d {dest} -j REJECT\n"));
     }
-    s.push_str("$IPT -A \"$CHAIN\" -j RETURN\n");
+    match c.mode {
+        FirewallMode::Open => s.push_str("$IPT -A \"$CHAIN\" -j RETURN\n"),
+        FirewallMode::Block => {
+            for r in &c.ranges {
+                s.push_str(&format!("$IPT -A \"$CHAIN\" -d {r} -p tcp -j REJECT --reject-with tcp-reset\n"));
+                s.push_str(&format!("$IPT -A \"$CHAIN\" -d {r} -j REJECT\n"));
+            }
+            s.push_str("$IPT -A \"$CHAIN\" -j RETURN\n");
+        }
+        FirewallMode::Allow => {
+            for r in &c.ranges {
+                s.push_str(&format!("$IPT -A \"$CHAIN\" -d {r} -j \"$ACC\"\n"));
+            }
+            s.push_str("$IPT -A \"$CHAIN\" -j \"$OK\"\n");
+            s.push_str("$IPT -A \"$CHAIN\" -p tcp -j REJECT --reject-with tcp-reset\n");
+            s.push_str("$IPT -A \"$CHAIN\" -j REJECT\n");
+        }
+    }
     // Jump to it once from each place.
     for from in ["DOCKER-USER", "INPUT"] {
         s.push_str(&format!(
             "$IPT -C {from} -s \"$SUBNET\" -j \"$CHAIN\" 2>/dev/null || $IPT -I {from} 1 -s \"$SUBNET\" -j \"$CHAIN\"\n"
         ));
+    }
+    // DNS to the resolver, in Block and Allow list modes only.
+    s.push_str(DROP_DNAT);
+    if let Some(gw) = &c.gateway {
+        for proto in ["udp", "tcp"] {
+            s.push_str(&format!(
+                "$IPT -t nat -I PREROUTING 1 -s \"$SUBNET\" -p {proto} --dport 53 -j DNAT --to-destination {gw}:{}\n",
+                c.resolver_port
+            ));
+        }
     }
     // Open: drop the catch-all at the top.
     s.push_str("$IPT -D \"$CHAIN\" 1\n");
@@ -206,13 +349,15 @@ pub fn apply_script(spec: &FenceSpec) -> Result<String, String> {
 /// its chain, then the chain, under the backend Docker uses. Anything
 /// already gone is skipped; it exits 0. A `chain` that is not one of
 /// `chain_name`'s gives a script that removes nothing and exits 1.
-pub fn remove_script(chain: &str) -> String {
+pub fn remove_script(chain: &str, subnet: Option<&str>) -> String {
     let chain = match check_chain(chain) {
         Ok(chain) => chain,
         Err(e) => return format!("echo 'abundio: {}' >&2\nexit 1\n", e.replace('\'', "")),
     };
+    let subnet = subnet.and_then(|s| check_subnet(s).ok());
+    let id = &chain[CHAIN_PREFIX.len()..];
     let mut s = String::from("set -u\n");
-    s.push_str(&format!("CHAIN={chain}\n"));
+    s.push_str(&format!("CHAIN={chain}\nOK=ABUNDIOOK-{id}\nACC=ABUNDIOAC-{id}\n"));
     // Only the backend Docker uses is touched: listing a chain with the
     // other one would make the kernel create that backend's tables.
     s.push_str(
@@ -231,11 +376,25 @@ for FROM in DOCKER-USER INPUT; do
 done
 $IPT -F "$CHAIN" 2>/dev/null || true
 $IPT -X "$CHAIN" 2>/dev/null || true
-echo removed
+$IPT -F "$OK" 2>/dev/null || true
+$IPT -X "$OK" 2>/dev/null || true
+$IPT -F "$ACC" 2>/dev/null || true
+$IPT -X "$ACC" 2>/dev/null || true
 "#,
     );
+    if let Some(subnet) = subnet {
+        s.push_str(&format!("SUBNET={subnet}\n"));
+        s.push_str(DROP_DNAT);
+    }
+    s.push_str("echo removed\n");
     s
 }
+
+/// Delete every DNS redirect of `$SUBNET` (`nat PREROUTING`).
+const DROP_DNAT: &str = r#"$IPT -t nat -S PREROUTING 2>/dev/null | grep -e "-s $SUBNET " | grep -e "--dport 53 " | grep -e "-j DNAT" | sed 's/^-A /-D /' | while read -r RULE; do
+  $IPT -t nat $RULE || true
+done
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -247,7 +406,64 @@ mod tests {
             subnet: "172.22.0.0/16".into(),
             host_ips: vec!["192.168.5.2".into()],
             allowed_ports: vec![18765],
+            firewall: Default::default(),
+            gateway: None,
+            resolver_port: 0,
+            generation: 7,
         }
+    }
+
+    fn allow_spec() -> FenceSpec {
+        use crate::container_firewall::{Firewall, FirewallMode, HostException};
+        let fw = Firewall {
+            mode: FirewallMode::Allow,
+            allow: vec!["github.com".into(), "140.82.112.0/20".into()],
+            exceptions: vec![
+                HostException { address: "host".into(), port: 5432 },
+                HostException { address: "192.168.1.20".into(), port: 6379 },
+            ],
+            ..Default::default()
+        };
+        FenceSpec { firewall: fw.effective(&[]), gateway: Some("172.22.0.1".into()), resolver_port: 53853, ..spec() }
+    }
+
+    #[test]
+    fn allow_list_mode_sends_dns_to_the_resolver_and_accepts_only_what_it_opened() {
+        let s = apply_script(&allow_spec()).unwrap();
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}\n{s}"));
+        let est = pos("--ctstate ESTABLISHED,RELATED -m connmark --mark 0x00070000/0x00ff0000 -j RETURN");
+        let pg = pos("-d 192.168.5.2 -p tcp --dport 5432 -j \"$ACC\"");
+        let lan = pos("-d 192.168.1.20 -p tcp --dport 6379 -j \"$ACC\"");
+        let dns = pos("-d 172.22.0.1 -p udp --dport 53853 -j \"$ACC\"");
+        let dot = pos("--dport 853 -j REJECT --reject-with tcp-reset");
+        let private = pos("-d 192.168.0.0/16 -j REJECT");
+        let range = pos("-d 140.82.112.0/20 -j \"$ACC\"");
+        let ok = pos("-A \"$CHAIN\" -j \"$OK\"");
+        let last = pos("-A \"$CHAIN\" -j REJECT\n$IPT -C");
+        assert!(est < pg && pg < lan && lan < dns && dns < dot && dot < private && private < range && range < ok && ok < last);
+        assert!(s.contains("-j CONNMARK --set-xmark 0x00070000/0x00ff0000"));
+        assert!(s.contains("-t nat -I PREROUTING 1 -s \"$SUBNET\" -p udp --dport 53 -j DNAT --to-destination 172.22.0.1:53853"));
+        assert!(!s.contains("$IPT -F \"$OK\""), "opened addresses survive a rebuild");
+        assert!(!s.contains("-j RETURN\n$IPT -C"), "nothing else reaches the internet");
+    }
+
+    #[test]
+    fn open_mode_needs_no_resolver_and_drops_any_redirect() {
+        let s = apply_script(&spec()).unwrap();
+        assert!(!s.contains("DNAT --to-destination"));
+        assert!(s.contains("grep -e \"-j DNAT\""), "an earlier redirect is removed");
+        let mut sp = spec();
+        sp.gateway = Some("172.22.0.1".into());
+        sp.resolver_port = 53853;
+        let s = apply_script(&sp).unwrap();
+        assert!(s.contains("DNAT --to-destination 172.22.0.1:53853"), "a container asking its gateway still gets answers");
+        assert!(s.contains("-A \"$CHAIN\" -j RETURN"), "and reaches everything");
+        let mut sp = allow_spec();
+        sp.gateway = None;
+        assert!(apply_script(&sp).is_err(), "Allow list mode without a resolver is refused");
+        let mut sp = spec();
+        sp.generation = 0;
+        assert!(apply_script(&sp).is_err());
     }
 
     #[test]
@@ -266,8 +482,8 @@ mod tests {
         let s = apply_script(&spec()).unwrap();
         let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}\n{s}"));
         let closed = pos("-A \"$CHAIN\" -j REJECT\n");
-        let established = pos("--ctstate ESTABLISHED,RELATED -j RETURN");
-        let allow = pos("-d 192.168.5.2 -p tcp --dport 18765 -j ACCEPT");
+        let established = pos("--ctstate ESTABLISHED,RELATED -m connmark");
+        let allow = pos("-d 192.168.5.2 -p tcp --dport 18765 -j \"$ACC\"");
         let reject_host = pos("-d 192.168.5.2 -j REJECT");
         let reject_172 = pos("-d 172.16.0.0/12 -j REJECT");
         let ret = pos("-A \"$CHAIN\" -j RETURN");
@@ -314,7 +530,7 @@ mod tests {
         sp.host_ips = vec!["172.17.0.1".into(), "192.168.5.2".into(), "172.17.0.1".into()];
         sp.allowed_ports = vec![1, 2, 2];
         let s = apply_script(&sp).unwrap();
-        assert_eq!(s.matches("-j ACCEPT").count(), 4);
+        assert_eq!(s.matches("-j \"$ACC\"").count(), 4);
         assert_eq!(s.matches("-d 172.17.0.1 -j REJECT").count(), 1);
     }
 
@@ -323,7 +539,7 @@ mod tests {
         let mut sp = spec();
         sp.host_ips.clear();
         let s = apply_script(&sp).unwrap();
-        assert!(!s.contains("ACCEPT"));
+        assert!(!s.contains("-j \"$ACC\""));
         assert!(s.contains("-d 10.0.0.0/8 -j REJECT"));
     }
 
@@ -361,7 +577,7 @@ mod tests {
             let mut sp = spec();
             sp.chain = chain.into();
             assert!(apply_script(&sp).is_err(), "{chain:?}");
-            let rm = remove_script(chain);
+            let rm = remove_script(chain, None);
             assert!(rm.ends_with("exit 1\n") && !rm.contains("CHAIN="), "{chain:?}");
         }
         let mut sp = spec();
@@ -378,7 +594,7 @@ mod tests {
 
     #[test]
     fn remove_deletes_jumps_and_chain() {
-        let s = remove_script("ABUNDIO-3f2a9c1e77b0");
+        let s = remove_script("ABUNDIO-3f2a9c1e77b0", None);
         assert!(s.contains("CHAIN=ABUNDIO-3f2a9c1e77b0\n"));
         assert!(s.contains("IPT=iptables\n") && s.contains("IPT=iptables-legacy\n"));
         assert!(s.contains("for FROM in DOCKER-USER INPUT"));
@@ -391,7 +607,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn scripts_are_valid_sh() {
-        for script in [apply_script(&spec()).unwrap(), remove_script("ABUNDIO-abc"), remove_script("bad;chain")] {
+        for script in [apply_script(&spec()).unwrap(), apply_script(&allow_spec()).unwrap(), remove_script("ABUNDIO-abc", Some("172.22.0.0/16")), remove_script("bad;chain", None)] {
             let out = std::process::Command::new("sh").arg("-n").arg("-c").arg(&script).output().unwrap();
             assert!(out.status.success(), "{}\n{script}", String::from_utf8_lossy(&out.stderr));
         }

@@ -33,6 +33,8 @@ pub const RELAY_SH: &str = "/opt/abundio/hooks/abundio-hook.sh";
 pub const SERVER_BIN: &str = "/opt/abundio/bin/abundio-server";
 /// The name helpers inside use for the Host (`ABUNDIO_HOOK_HOST`).
 pub const HOOK_HOST: &str = "host.docker.internal";
+/// The fence resolver's container, one per Docker engine (ADR-0077).
+pub const RESOLVER_NAME: &str = "abundio-dns";
 /// Log lines kept per Workspace.
 const LOG_LINES: usize = 2000;
 
@@ -109,6 +111,27 @@ pub struct ContainerInfo {
     /// Why the last Update Agents failed.
     #[serde(default)]
     pub agents_message: Option<String>,
+    /// The **Container firewall** in force (ADR-0077).
+    #[serde(default)]
+    pub firewall: crate::container_firewall::Firewall,
+    /// Whether that firewall is the Workspace's own (else the Host's default).
+    #[serde(default)]
+    pub firewall_own: bool,
+    /// What happens to a port not seen before.
+    #[serde(default)]
+    pub port_policy: crate::container_store::PortPolicy,
+    /// Every port a program in the container listens on, with its switch.
+    #[serde(default)]
+    pub ports: Vec<PortState>,
+}
+
+/// One port a program in a container listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortState {
+    pub port: u16,
+    /// `None`: the user is still to be asked (Port policy Ask).
+    pub forwarded: Option<bool>,
 }
 
 /// One Agent's version inside a container (`container_agent_versions`).
@@ -410,6 +433,9 @@ pub struct ContainersConfig {
     pub docker: Option<Arc<dyn Docker>>,
     /// Tests: this file instead of `<data>/v3/containers/agents-updated`.
     pub agents_asked_file: Option<PathBuf>,
+    /// Tests: this folder instead of `<data>/v3/containers/dns`, the fence
+    /// resolver's rules and lists.
+    pub dns_dir: Option<PathBuf>,
 }
 
 impl Default for ContainersConfig {
@@ -420,6 +446,7 @@ impl Default for ContainersConfig {
             bridge_listener: Box::new(|_| Err("no bridge listener".into())),
             docker: None,
             agents_asked_file: None,
+            dns_dir: None,
         }
     }
 }
@@ -444,6 +471,14 @@ struct WsState {
     home: Option<String>,
     /// What the last copy of MCP servers did (ADR-0075).
     mcp: Option<crate::shared_mcp::McpReport>,
+    /// The ports programs in the container listen on now.
+    ports_seen: Vec<u16>,
+    /// How to reach them, for the forwards made from `ports_seen`.
+    port_opener: Option<Arc<dyn crate::port_forward::StreamOpener>>,
+    /// What the fence needs to be set again while it runs.
+    fence_ctx: Option<FenceCtx>,
+    /// The fence's generation, 1 to 255 (`FenceSpec::generation`).
+    fence_gen: u8,
     /// Bumped by every stop, Reset and removal: a prepare that began under
     /// an older one is cancelled and publishes nothing.
     generation: u64,
@@ -469,10 +504,21 @@ pub fn folder_moved(label: &str, root: &str) -> bool {
 /// dropped (its thread joined) without the state lock held.
 type Runners = Option<crate::port_forward::PortWatch>;
 
+/// What a running container's fence was set with.
+#[derive(Debug, Clone)]
+struct FenceCtx {
+    native: bool,
+    hook_port: u16,
+    arch: String,
+}
+
 fn take_runners(st: &mut WsState) -> Runners {
     st.generation += 1;
     st.target = None;
     st.forwards.clear();
+    st.ports_seen.clear();
+    st.port_opener = None;
+    st.fence_ctx = None;
     st.port_watch.take()
 }
 
@@ -487,6 +533,8 @@ struct Inner {
     /// Held while Abundio edits files in a container home (Shared MCP
     /// servers), so two edits never overwrite each other's change.
     home_files: Mutex<()>,
+    /// Held while a running container's fence is set again: one at a time.
+    refence: Mutex<()>,
 }
 
 /// Every Container workspace of this Host. Cheap to clone.
@@ -516,6 +564,7 @@ impl Containers {
                 bridge_port: Mutex::new(None),
                 forwards,
                 home_files: Mutex::new(()),
+                refence: Mutex::new(()),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -688,6 +737,8 @@ impl Containers {
 
     pub fn info(&self, workspace_id: &str) -> ContainerInfo {
         let row = self.row(workspace_id);
+        let own = self.db().container_firewall(workspace_id).ok().flatten();
+        let ports = self.db().container_ports(workspace_id).unwrap_or_default();
         let states = self.inner.states.lock().unwrap();
         let st = states.get(workspace_id);
         let phase = if !row.enabled {
@@ -710,6 +761,12 @@ impl Containers {
             forwards: st.map(|s| s.forwards.clone()).unwrap_or_default(),
             agents_updating: st.is_some_and(|s| s.agents_updating),
             agents_message: st.and_then(|s| s.agents_message.clone()),
+            firewall: own.clone().unwrap_or_else(|| self.db().default_firewall().unwrap_or_default()),
+            firewall_own: own.is_some(),
+            port_policy: ports.policy,
+            ports: st
+                .map(|s| s.ports_seen.iter().map(|p| PortState { port: *p, forwarded: ports.forwarded(*p) }).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -755,6 +812,148 @@ impl Containers {
             states.entry(workspace_id.to_string()).or_default().forwards = forwards;
         }
         self.changed(workspace_id);
+    }
+
+    /// The ports programs in `ws`'s container listen on now.
+    fn ports_seen(&self, ws: &str, mut ports: Vec<u16>, opener: Arc<dyn crate::port_forward::StreamOpener>) {
+        ports.sort_unstable();
+        ports.dedup();
+        let asked: Vec<u16> = {
+            let settings = self.db().container_ports(ws).unwrap_or_default();
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(ws.to_string()).or_default();
+            let new: Vec<u16> = ports.iter().copied().filter(|p| !st.ports_seen.contains(p)).collect();
+            st.ports_seen = ports;
+            st.port_opener = Some(opener);
+            new.into_iter().filter(|p| settings.forwarded(*p).is_none()).collect()
+        };
+        for port in asked {
+            self.inner.events.broadcast("container-port-ask", serde_json::json!({ "workspaceId": ws, "port": port }));
+        }
+        self.apply_ports(ws);
+    }
+
+    /// Forward the ports seen that are switched on; close the others, with
+    /// their open connections.
+    fn apply_ports(&self, ws: &str) {
+        let settings = self.db().container_ports(ws).unwrap_or_default();
+        let (on, opener) = {
+            let states = self.inner.states.lock().unwrap();
+            let Some(st) = states.get(ws) else { return };
+            let on: Vec<u16> = st.ports_seen.iter().copied().filter(|p| settings.forwarded(*p) == Some(true)).collect();
+            (on, st.port_opener.clone())
+        };
+        if self.inner.cfg.local_forwards {
+            match opener {
+                Some(opener) => self.inner.forwards.set_ports(ws, on, opener),
+                None => self.inner.forwards.stop(ws),
+            }
+            // A switch alone changes no listener: say so anyway.
+            self.changed(ws);
+        } else {
+            self.set_forwards(ws, on.into_iter().map(|p| Forward { container_port: p, local_port: 0 }).collect());
+        }
+    }
+
+    /// Switch one Port forward on or off (the user's choice, remembered).
+    pub fn set_port(&self, ws: &str, port: u16, forwarded: bool) -> Result<ContainerInfo, AbundioError> {
+        if port == 0 {
+            return Err(AbundioError::InvalidOperation("port 0 is not a port".into()));
+        }
+        let mut settings = self.db().container_ports(ws)?;
+        settings.choices.insert(port, forwarded);
+        self.db().set_container_ports(ws, &settings)?;
+        self.inner.events.broadcast("container-port-answered", serde_json::json!({ "workspaceId": ws, "port": port }));
+        self.apply_ports(ws);
+        Ok(self.info(ws))
+    }
+
+    /// Forget a port's switch: the Port policy decides again (Not now).
+    pub fn forget_port(&self, ws: &str, port: u16) -> Result<ContainerInfo, AbundioError> {
+        let mut settings = self.db().container_ports(ws)?;
+        settings.choices.remove(&port);
+        self.db().set_container_ports(ws, &settings)?;
+        self.inner.events.broadcast("container-port-answered", serde_json::json!({ "workspaceId": ws, "port": port }));
+        self.apply_ports(ws);
+        Ok(self.info(ws))
+    }
+
+    /// What `ws` does with a port it has not seen before.
+    pub fn set_port_policy(&self, ws: &str, policy: crate::container_store::PortPolicy) -> Result<ContainerInfo, AbundioError> {
+        let mut settings = self.db().container_ports(ws)?;
+        settings.policy = policy;
+        self.db().set_container_ports(ws, &settings)?;
+        self.apply_ports(ws);
+        Ok(self.info(ws))
+    }
+
+    /// Give `ws` its own **Container firewall**, or (`None`) the Host's
+    /// default again. A running container gets it at once.
+    pub fn set_firewall(
+        &self,
+        ws: &str,
+        firewall: Option<crate::container_firewall::Firewall>,
+    ) -> Result<ContainerInfo, AbundioError> {
+        let firewall = firewall.map(|f| f.normalized()).transpose().map_err(AbundioError::InvalidOperation)?;
+        self.db().set_container_firewall(ws, firewall.as_ref())?;
+        self.refence_soon(ws);
+        let info = self.info(ws);
+        self.changed(ws);
+        Ok(info)
+    }
+
+    /// The Host's default Container firewall.
+    pub fn default_firewall(&self) -> Result<crate::container_firewall::Firewall, AbundioError> {
+        self.db().default_firewall()
+    }
+
+    /// Change the Host's default; every running container that uses it
+    /// gets it at once.
+    pub fn set_default_firewall(
+        &self,
+        firewall: crate::container_firewall::Firewall,
+    ) -> Result<crate::container_firewall::Firewall, AbundioError> {
+        let firewall = firewall.normalized().map_err(AbundioError::InvalidOperation)?;
+        self.db().set_default_firewall(&firewall)?;
+        for row in self.db().container_rows().unwrap_or_default() {
+            if row.enabled && self.db().container_firewall(&row.workspace_id).ok().flatten().is_none() {
+                self.refence_soon(&row.workspace_id);
+                self.changed(&row.workspace_id);
+            }
+        }
+        self.inner.events.broadcast("container-default-firewall-changed", &firewall);
+        Ok(firewall)
+    }
+
+    /// Set a running container's fence again, off the caller's thread. If
+    /// it cannot be set, the fence is left closed (its script fails before
+    /// opening) and the container is stopped.
+    fn refence_soon(&self, ws: &str) {
+        let me = self.clone();
+        let ws = ws.to_string();
+        let _ = std::thread::Builder::new().name("container-refence".into()).spawn(move || {
+            let (ctx, generation) = {
+                let states = me.inner.states.lock().unwrap();
+                match states.get(&ws) {
+                    Some(st) if st.phase == Some(Phase::Ready) => (st.fence_ctx.clone(), st.generation),
+                    _ => return,
+                }
+            };
+            let Some(ctx) = ctx else { return };
+            let Ok(docker) = me.docker() else { return };
+            let _guard = me.inner.refence.lock().unwrap();
+            if me.inner.states.lock().unwrap().get(&ws).is_none_or(|st| st.generation != generation) {
+                return;
+            }
+            match me.fence(&*docker, &ws, ctx) {
+                Ok(()) => me.changed(&ws),
+                Err(e) => {
+                    me.log(&ws, &format!("abundio: the firewall could not be changed, so the container was stopped: {e}"));
+                    me.stop(&ws);
+                    me.set_phase(&ws, Phase::Failed, Some(format!("The firewall could not be changed: {e}")));
+                }
+            }
+        });
     }
 
     // ── Switching ──
@@ -1039,7 +1238,7 @@ impl Containers {
             return Err(Fail::Cancelled);
         }
         let (hook_port, _) = self.hook_endpoint(&*docker, native)?;
-        if let Err(m) = self.fence(&*docker, ws, native, hook_port) {
+        if let Err(m) = self.fence(&*docker, ws, FenceCtx { native, hook_port, arch: arch.clone() }) {
             let _ = docker.run(&s(&["stop", "-t", "1", &name]), &[], None);
             return Err(Fail::Build(format!("the network fence could not be set, so the container was not started: {m}")));
         }
@@ -1302,6 +1501,14 @@ impl Containers {
                 return Err(Fail::Build(format!("cannot make network {net}: {}", first_line(&made.stderr))));
             }
         }
+        // Its DNS goes to the network's gateway, where the firewall's
+        // resolver answers (ADR-0077). Docker's own DNS would otherwise ask
+        // the engine's nameservers from the engine's network, past the fence.
+        let gateway = docker
+            .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Gateway}}"]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
         let path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
         // The name is set per try below (index 3).
         let mut args = s(&["create", "--init", "--name", "", "--hostname", &hostname_for(&facts.name)]);
@@ -1318,6 +1525,9 @@ impl Containers {
             args.push(label);
         }
         args.extend(s(&["--network", &net]));
+        if gateway.parse::<std::net::Ipv4Addr>().is_ok() {
+            args.extend(s(&["--dns", &gateway]));
+        }
         if native {
             args.extend(s(&["--add-host", "host.docker.internal:host-gateway"]));
         }
@@ -1456,11 +1666,9 @@ impl Containers {
         Ok((port, Some(gw)))
     }
 
-    /// Set the **Network fence** for a container's network (ADR-0074).
-    fn fence(&self, docker: &dyn Docker, ws: &str, native: bool, hook_port: u16) -> Result<(), String> {
-        use crate::container_fence as f;
-        let version = env!("CARGO_PKG_VERSION");
-        let helper = crate::container_image::helper_image_tag(version);
+    /// Build the fence helper image if this version's is missing.
+    fn ensure_helper(&self, docker: &dyn Docker, ws: &str) -> Result<String, String> {
+        let helper = crate::container_image::helper_image_tag(env!("CARGO_PKG_VERSION"));
         if !docker.run(&s(&["image", "inspect", &helper]), &[], None).ok {
             self.log(ws, "Building the network fence helper…");
             let dir = crate::app_paths::versioned_root().join("containers").join("helper");
@@ -1472,6 +1680,133 @@ impl Containers {
             args.push(dir.to_string_lossy().into_owned());
             self.stream(docker, ws, &args).map_err(|e| e.message())?;
         }
+        Ok(helper)
+    }
+
+    /// The fence resolver's folder (rules in, blocked lists out).
+    fn dns_dir(&self) -> PathBuf {
+        self.inner
+            .cfg
+            .dns_dir
+            .clone()
+            .unwrap_or_else(|| crate::app_paths::versioned_root().join("containers").join("dns"))
+    }
+
+    /// The **Container firewall** in force for `ws`: its own, else the
+    /// Host's default.
+    pub fn firewall_of(&self, ws: &str) -> crate::container_firewall::Firewall {
+        match self.db().container_firewall(ws) {
+            Ok(Some(fw)) => fw,
+            _ => self.db().default_firewall().unwrap_or_default(),
+        }
+    }
+
+    /// Start the fence resolver beside the engine (ADR-0077), or keep the
+    /// one running for this version of Abundio.
+    fn ensure_resolver(&self, docker: &dyn Docker, ws: &str, helper: &str, arch: &str) -> Result<(), String> {
+        let version = env!("CARGO_PKG_VERSION");
+        let dir = self.dns_dir();
+        let dir_text = dir.to_string_lossy().into_owned();
+        // A resolver of another version, or reading another folder (another
+        // data epoch), is replaced.
+        let state = docker
+            .run(
+                &s(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}} {{index .Config.Labels \"dev.abundio.version\"}} {{index .Config.Labels \"dev.abundio.dns-dir\"}}",
+                    RESOLVER_NAME,
+                ]),
+                &[],
+                None,
+            )
+            .stdout;
+        if state.trim() == format!("true {version} {dir_text}") {
+            return Ok(());
+        }
+        let cpu = if crate::container_image::Arch::from_docker(arch) == crate::container_image::Arch::Arm64 { "arm64" } else { "amd64" };
+        let bin = (self.inner.cfg.server_binary)(cpu)
+            .ok_or("this build has no abundio-server for the Docker engine's CPU, which the firewall's resolver needs")?;
+        let bin = bin.to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dir = dir_text;
+        if !mount_value_ok(&bin) || !mount_value_ok(&dir) {
+            return Err("Abundio's folder has a comma, quote or line break, so it cannot be mounted".into());
+        }
+        self.log(ws, "Starting the firewall's resolver…");
+        let _ = docker.run(&s(&["rm", "-f", RESOLVER_NAME]), &[], None);
+        let port = crate::fence_resolver::RESOLVER_PORT.to_string();
+        let mut args = s(&["run", "-d", "--name", RESOLVER_NAME, "--restart", "unless-stopped", "--privileged", "--network", "host"]);
+        args.extend(s(&["--label", &format!("dev.abundio.version={version}")]));
+        args.extend(s(&["--label", &format!("dev.abundio.dns-dir={dir}")]));
+        args.extend(s(&["--mount", &format!("type=bind,source={bin},target={SERVER_BIN},readonly")]));
+        args.extend(s(&["--mount", &format!("type=bind,source={dir},target=/var/lib/abundio-dns")]));
+        args.extend(s(&[helper, SERVER_BIN, "dns", "--dir", "/var/lib/abundio-dns", "--port", &port]));
+        let out = docker.run(&args, &[], None);
+        if !out.ok {
+            return Err(format!("the firewall's resolver did not start: {}", first_line(&out.stderr)));
+        }
+        // Listening, or why not.
+        for _ in 0..50 {
+            let logs = docker.run(&s(&["logs", RESOLVER_NAME]), &[], None);
+            let text = format!("{}{}", logs.stdout, logs.stderr);
+            if text.contains("listening on") {
+                return Ok(());
+            }
+            let running = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", RESOLVER_NAME]), &[], None);
+            if running.stdout.trim() == "false" {
+                return Err(format!("the firewall's resolver stopped: {}", first_line(text.trim())));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("the firewall's resolver did not start in time".into())
+    }
+
+    /// Give the fence resolver `ws`'s rules and wait until it applied them
+    /// (it has closed what they no longer allow).
+    fn send_resolver_rules(&self, ws: &str, subnet: &str, firewall: crate::container_firewall::Effective) -> Result<(), String> {
+        use crate::fence_resolver as r;
+        let dir = self.dns_dir();
+        let chain = crate::container_fence::chain_name(ws);
+        let version = chrono::Utc::now().timestamp_millis() as u64;
+        let rules = r::ResolverRules { chain: chain.clone(), subnet: subnet.to_string(), version, firewall };
+        std::fs::create_dir_all(dir.join("rules")).map_err(|e| e.to_string())?;
+        let path = r::rules_path(&dir, &chain);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        for _ in 0..50 {
+            let applied = std::fs::read_to_string(r::applied_path(&dir, &chain))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| v.get("version").and_then(|v| v.as_u64()));
+            if applied.is_some_and(|v| v >= version) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("the firewall's resolver did not take the new rules".into())
+    }
+
+    /// Take `ws`'s rules from the fence resolver (Open mode, or removed).
+    fn drop_resolver_rules(&self, ws: &str) {
+        let _ = std::fs::remove_file(crate::fence_resolver::rules_path(&self.dns_dir(), &crate::container_fence::chain_name(ws)));
+    }
+
+    /// The sites `ws`'s container asked for and the firewall refused, newest
+    /// first (**Blocked sites**).
+    pub fn blocked_sites(&self, ws: &str) -> Vec<crate::fence_resolver::BlockedSite> {
+        let path = crate::fence_resolver::blocked_path(&self.dns_dir(), &crate::container_fence::chain_name(ws));
+        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Set the **Network fence** for a container's network (ADR-0074), with
+    /// its **Container firewall** (ADR-0077).
+    fn fence(&self, docker: &dyn Docker, ws: &str, ctx: FenceCtx) -> Result<(), String> {
+        use crate::container_fence as f;
+        let helper = self.ensure_helper(docker, ws)?;
+        let (native, hook_port) = (ctx.native, ctx.hook_port);
         let net = network_name(ws);
         let subnet = docker
             .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
@@ -1493,11 +1828,60 @@ impl Containers {
         if host_ips.is_empty() {
             return Err(format!("{HOOK_HOST} does not resolve inside the container"));
         }
-        let spec = f::FenceSpec { chain: f::chain_name(ws), subnet, host_ips, allowed_ports: vec![hook_port] };
+        let firewall = self.firewall_of(ws).effective(&self.agents_in_order());
+        let gw = docker
+            .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Gateway}}"]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        // Whether the container asks its gateway for names (made with
+        // `--dns`, as every container is since the firewall came).
+        let asks_gateway = self.row(ws).container.is_some_and(|name| {
+            docker
+                .run(&s(&["container", "inspect", "--format", "{{json .HostConfig.Dns}}", &name]), &[], None)
+                .stdout
+                .contains(&format!("\"{gw}\""))
+        });
+        let gateway = if asks_gateway {
+            // Every mode: Open forwards each question, the others filter.
+            self.ensure_resolver(docker, ws, &helper, &ctx.arch)?;
+            self.send_resolver_rules(ws, &subnet, firewall.clone())?;
+            Some(gw)
+        } else if firewall.needs_resolver() {
+            return Err("this container was made before its firewall could filter sites; Reset container to use the firewall".into());
+        } else {
+            self.drop_resolver_rules(ws);
+            None
+        };
+        let generation = {
+            let mut states = self.inner.states.lock().unwrap();
+            let st = states.entry(ws.to_string()).or_default();
+            st.fence_gen = st.fence_gen.checked_add(1).unwrap_or(1);
+            st.fence_gen
+        };
+        let mode = firewall.mode;
+        let spec = f::FenceSpec {
+            chain: f::chain_name(ws),
+            subnet,
+            host_ips,
+            allowed_ports: vec![hook_port],
+            firewall,
+            gateway,
+            resolver_port: crate::fence_resolver::RESOLVER_PORT,
+            generation,
+        };
         let script = f::apply_script(&spec)?;
         let out = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         if out.ok && out.stdout.contains("fenced") {
-            self.log(ws, "Network fence set.");
+            let what = match mode {
+                crate::container_firewall::FirewallMode::Open => "",
+                crate::container_firewall::FirewallMode::Block => " (firewall: block list)",
+                crate::container_firewall::FirewallMode::Allow => " (firewall: allow list)",
+            };
+            self.log(ws, &format!("Network fence set{what}."));
+            if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
+                st.fence_ctx = Some(ctx);
+            }
             Ok(())
         } else {
             Err(first_line(if out.stderr.trim().is_empty() { &out.stdout } else { &out.stderr }))
@@ -1689,12 +2073,9 @@ impl Containers {
         let opener_argv = docker.argv(&s(&["exec", "-i", container, SERVER_BIN, "forward"]));
         let env = docker.base_env();
         let watch = crate::port_forward::watch_ports(argv, env.clone(), move |ports: Vec<u16>| {
-            if me.inner.cfg.local_forwards {
-                let opener = Arc::new(crate::port_forward::DockerExecOpener::new(opener_argv.clone(), env.clone()));
-                me.inner.forwards.set_ports(&ws_id, ports, opener);
-            } else {
-                me.set_forwards(&ws_id, ports.into_iter().map(|p| Forward { container_port: p, local_port: 0 }).collect());
-            }
+            let opener: Arc<dyn crate::port_forward::StreamOpener> =
+                Arc::new(crate::port_forward::DockerExecOpener::new(opener_argv.clone(), env.clone()));
+            me.ports_seen(&ws_id, ports, opener);
         });
         let mut states = self.inner.states.lock().unwrap();
         match states.get_mut(ws) {
@@ -1867,8 +2248,21 @@ impl Containers {
         let _ = docker.run(&s(&["volume", "rm", "-f", &home_volume(workspace_id)]), &[], None);
         let chain = crate::container_fence::chain_name(workspace_id);
         let helper = crate::container_image::helper_image_tag(env!("CARGO_PKG_VERSION"));
+        let subnet = docker
+            .run(&s(&["network", "inspect", &network_name(workspace_id), "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+        let dns = self.dns_dir();
+        for path in [
+            crate::fence_resolver::rules_path(&dns, &chain),
+            crate::fence_resolver::blocked_path(&dns, &chain),
+            crate::fence_resolver::applied_path(&dns, &chain),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
         if docker.run(&s(&["image", "inspect", &helper]), &[], None).ok {
-            let script = crate::container_fence::remove_script(&chain);
+            let script = crate::container_fence::remove_script(&chain, Some(&subnet).filter(|s| !s.is_empty()).map(|s| s.as_str()));
             let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         }
         let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
@@ -2728,6 +3122,81 @@ mod tests {
         assert!(c.set_copy_mcp(&ws, true).unwrap().copy_mcp);
     }
 
+    struct NoOpen;
+    impl crate::port_forward::StreamOpener for NoOpen {
+        fn open(&self, _: &str, _: u16) -> Result<Box<dyn crate::port_forward::Duplex>, String> {
+            Err("no container here".into())
+        }
+    }
+
+    fn port_states(c: &Containers, ws: &str) -> Vec<(u16, Option<bool>)> {
+        c.info(ws).ports.iter().map(|p| (p.port, p.forwarded)).collect()
+    }
+
+    #[test]
+    fn ports_follow_the_policy_until_switched_and_off_closes_them() {
+        use crate::container_store::PortPolicy;
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        // Forward automatically, the default.
+        c.ports_seen(&ws, vec![5173, 3000, 5173], Arc::new(NoOpen));
+        assert_eq!(port_states(&c, &ws), vec![(3000, Some(true)), (5173, Some(true))]);
+        let forwarded = |c: &Containers| {
+            let mut p: Vec<u16> = c.info(&ws).forwards.iter().map(|f| f.container_port).collect();
+            p.sort_unstable();
+            p
+        };
+        assert_eq!(forwarded(&c), vec![3000, 5173]);
+        // Switched off: no longer forwarded, and remembered.
+        c.set_port(&ws, 5173, false).unwrap();
+        assert_eq!(forwarded(&c), vec![3000]);
+        assert_eq!(port_states(&c, &ws), vec![(3000, Some(true)), (5173, Some(false))]);
+        // Ask me: a new port waits for an answer; switched ones keep theirs.
+        c.set_port_policy(&ws, PortPolicy::Ask).unwrap();
+        c.ports_seen(&ws, vec![3000, 5173, 8080], Arc::new(NoOpen));
+        assert!(port_states(&c, &ws).contains(&(8080, None)));
+        assert!(!forwarded(&c).contains(&8080));
+        c.set_port(&ws, 8080, true).unwrap();
+        assert!(forwarded(&c).contains(&8080));
+        // Not now forgets the choice: the policy decides again.
+        c.forget_port(&ws, 5173).unwrap();
+        assert!(port_states(&c, &ws).contains(&(5173, None)));
+        // Never: closed until switched on.
+        c.set_port_policy(&ws, PortPolicy::Never).unwrap();
+        assert!(port_states(&c, &ws).contains(&(5173, Some(false))));
+        assert!(c.set_port(&ws, 0, true).is_err());
+        c.inner.forwards.stop_all();
+    }
+
+    #[test]
+    fn a_workspace_follows_the_default_firewall_until_it_has_its_own() {
+        use crate::container_firewall::{Firewall, FirewallMode};
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.set_enabled(&ws, true).unwrap();
+        let info = c.info(&ws);
+        assert_eq!((info.firewall.mode, info.firewall_own), (FirewallMode::Open, false));
+        c.set_default_firewall(Firewall { mode: FirewallMode::Block, block: vec!["x.com".into()], ..Default::default() })
+            .unwrap();
+        assert_eq!(c.info(&ws).firewall.mode, FirewallMode::Block, "the default is followed");
+        let own = c
+            .set_firewall(
+                &ws,
+                Some(Firewall {
+                    mode: FirewallMode::Allow,
+                    allow: vec!["https://GitHub.com/x".into()],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(own.firewall_own);
+        assert_eq!(own.firewall.allow, vec!["github.com".to_string()], "stored in its canonical form");
+        let bad = Firewall { mode: FirewallMode::Allow, allow: vec!["not a site".into()], ..Default::default() };
+        assert!(c.set_firewall(&ws, Some(bad)).is_err());
+        assert_eq!(c.info(&ws).firewall.mode, FirewallMode::Allow, "a refused change keeps the rules");
+        let back = c.set_firewall(&ws, None).unwrap();
+        assert_eq!((back.firewall.mode, back.firewall_own), (FirewallMode::Block, false));
+    }
+
     #[test]
     fn switching_on_what_is_on_leaves_a_running_container_alone() {
         let (c, ws) = manager(Arc::new(FakeDocker::default()));
@@ -3001,9 +3470,96 @@ mod tests {
         assert!(c.row(&ws).image.is_none());
     }
 
+    /// The **Container firewall** on a real Docker (opt-in):
+    /// `ABUNDIO_DOCKER_TEST=<context> ABUNDIO_SERVER_LINUX=<abundio-server
+    /// for the engine's CPU> cargo test -p abundio-core real_docker_firewall
+    /// -- --ignored --nocapture`. Allow list mode lets a listed site resolve
+    /// and connect, refuses another and lists it as blocked, and Open applied
+    /// to the running container lets it through.
+    #[test]
+    #[ignore]
+    fn real_docker_firewall() {
+        use crate::container_firewall::{Firewall, FirewallMode};
+        let Ok(context) = std::env::var("ABUNDIO_DOCKER_TEST") else { return };
+        let server = PathBuf::from(std::env::var("ABUNDIO_SERVER_LINUX").expect("ABUNDIO_SERVER_LINUX"));
+        let bin = crate::docker::find_docker().expect("docker");
+        let docker: Arc<dyn Docker> = Arc::new(DockerCli { bin, context });
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let db = WorkspaceStore::new(conn);
+        let dir = dirs::home_dir().unwrap().join(format!(".abundio-fw-{}", short_id(&uuid::Uuid::new_v4().to_string())));
+        std::fs::create_dir_all(dir.join(".devcontainer")).unwrap();
+        std::fs::write(dir.join(".devcontainer/devcontainer.json"), r#"{ "image": "debian:bookworm-slim" }"#).unwrap();
+        let ws = db.create("fw", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        let c = Containers::new(
+            db,
+            sink,
+            ContainersConfig {
+                docker: Some(docker.clone()),
+                agents_asked_file: Some(dir.join("agents-updated")),
+                dns_dir: Some(dir.join("dns")),
+                server_binary: Box::new(move |_| Some(server.clone())),
+                ..Default::default()
+            },
+        );
+        let hooks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        c.set_hook_port(hooks.local_addr().unwrap().port());
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &[]);
+        c.set_firewall(
+            &ws,
+            Some(Firewall { mode: FirewallMode::Allow, allow: vec!["example.com".into()], ..Default::default() }),
+        )
+        .unwrap();
+
+        let result = c.prepare_now(&ws, 0);
+        for line in c.log_lines(&ws) {
+            eprintln!("  | {line}");
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(result.is_ok(), "prepare failed: {}", match result { Err(f) => f.message(), _ => String::new() });
+            let target = c.exec_target(&ws).unwrap().expect("a ready target");
+            let run = |cmd: &str| docker.run(&s(&["exec", "-u", &target.user, &target.container, "sh", "-c", cmd]), &[], None);
+            let connect = |host: &str| {
+                run(&format!("timeout 6 bash -c 'exec 3<>/dev/tcp/{host}/443'")).ok
+            };
+            assert!(run("getent hosts example.com").ok, "a listed site resolves");
+            assert!(connect("example.com"), "and its address is opened");
+            assert!(!run("getent hosts github.com").ok, "an unlisted site does not resolve");
+            assert!(!connect("1.1.1.1"), "an address nothing resolved stays closed");
+            // Written on the resolver's next tick.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !c.blocked_sites(&ws).iter().any(|b| b.name == "github.com") {
+                assert!(std::time::Instant::now() < deadline, "listed as blocked: {:?}", c.blocked_sites(&ws));
+                std::thread::sleep(Duration::from_millis(200));
+            }
+
+            // Open, applied to the running container.
+            c.set_firewall(&ws, Some(Firewall::default())).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !connect("1.1.1.1") {
+                assert!(std::time::Instant::now() < deadline, "Open never reached the running container");
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            assert!(run("getent hosts github.com").ok, "Open resolves everything");
+        }));
+        if outcome.is_err() && std::env::var("ABUNDIO_KEEP").is_ok() {
+            eprintln!("kept {} and {}", dir.display(), ws);
+        } else {
+            c.remove(&ws);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        if let Err(p) = outcome {
+            std::panic::resume_unwind(p);
+        }
+    }
+
     /// The whole way through on a real Docker (opt-in, like the signed
-    /// server test): `ABUNDIO_DOCKER_TEST=<context> cargo test -p abundio-core
-    /// real_docker -- --ignored --nocapture`. Builds a small project image,
+    /// server test): `ABUNDIO_DOCKER_TEST=<context> ABUNDIO_SERVER_LINUX=<abundio-server
+    /// for the engine's CPU> cargo test -p abundio-core real_docker_end --
+    /// --ignored --nocapture`. Builds a small project image,
     /// makes the container, sets the fence, then checks the pane target, the
     /// user, the fence and the cleanup.
     #[test]
@@ -3036,6 +3592,9 @@ mod tests {
             ContainersConfig {
                 docker: Some(docker.clone()),
                 agents_asked_file: Some(dir.join("agents-updated")),
+                dns_dir: Some(dir.join("dns")),
+                // The firewall's resolver answers every container's DNS.
+                server_binary: Box::new(|_| std::env::var("ABUNDIO_SERVER_LINUX").ok().map(PathBuf::from)),
                 ..Default::default()
             },
         );

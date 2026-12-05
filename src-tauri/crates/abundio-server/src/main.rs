@@ -40,6 +40,8 @@ enum Command {
     Ports,
     /// In a container: carry stdin and stdout to `127.0.0.1:<port>`.
     Forward { port: u16 },
+    /// Beside a Docker engine: the Container firewall's DNS resolver.
+    Dns { dir: PathBuf, port: u16 },
     Version,
     Help,
 }
@@ -57,6 +59,22 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             },
             _ => Err("forward needs one port: abundio-server forward <port>".into()),
         },
+        Some("dns") => {
+            let mut dir = None;
+            let mut port = abundio_core::fence_resolver::RESOLVER_PORT;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--dir" => dir = Some(PathBuf::from(rest.next().ok_or("--dir needs a folder")?)),
+                    "--port" => {
+                        let p = rest.next().ok_or("--port needs a port")?;
+                        port = p.parse::<u16>().ok().filter(|p| *p != 0).ok_or(format!("{p:?} is not a port"))?;
+                    }
+                    other => return Err(format!("unknown option {other:?}")),
+                }
+            }
+            Ok(Command::Dns { dir: dir.ok_or("dns needs --dir DIR")?, port })
+        }
         Some(cmd @ ("run" | "connect")) => {
             let mut data_dir = None;
             let mut rest = args[1..].iter();
@@ -506,6 +524,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
                 }),
                 docker: None,
                 agents_asked_file: None,
+                dns_dir: None,
             },
         )
     };
@@ -610,6 +629,12 @@ fn main() {
     match command {
         Command::Help => println!("{HELP}"),
         Command::Version => println!("abundio-server {}", env!("CARGO_PKG_VERSION")),
+        Command::Dns { dir, port } => {
+            if let Err(e) = abundio_core::fence_resolver::run(dir, port) {
+                eprintln!("abundio-server dns: {e}");
+                std::process::exit(1);
+            }
+        }
         Command::Ports => {
             exit_when_stdin_ends();
             let mut out = std::io::stdout().lock();
@@ -669,6 +694,11 @@ mod tests {
         assert_eq!(parse_args(&args(&[])), Ok(Command::Help));
         assert_eq!(parse_args(&args(&["version"])), Ok(Command::Version));
         assert_eq!(parse_args(&args(&["run"])), Ok(Command::Run { data_dir: None }));
+        assert_eq!(
+            parse_args(&args(&["dns", "--dir", "/d", "--port", "5353"])),
+            Ok(Command::Dns { dir: PathBuf::from("/d"), port: 5353 })
+        );
+        assert!(parse_args(&args(&["dns"])).is_err());
         assert_eq!(parse_args(&args(&["connect"])), Ok(Command::Connect { data_dir: None }));
         assert_eq!(
             parse_args(&args(&["connect", "--data-dir", "/d"])),

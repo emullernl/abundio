@@ -15,6 +15,8 @@ pub mod change_hub;
 pub mod config;
 pub mod container;
 pub mod container_fence;
+pub mod container_firewall;
+pub mod fence_resolver;
 pub mod container_image;
 pub mod container_paths;
 pub mod container_files;

@@ -1282,6 +1282,7 @@ pub fn run() {
                         }),
                         docker: None,
                         agents_asked_file: None,
+                        dns_dir: None,
                     },
                 )
             };
