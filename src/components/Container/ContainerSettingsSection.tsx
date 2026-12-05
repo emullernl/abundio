@@ -45,6 +45,8 @@ export async function applyContainerSwitch(
 	restart: boolean,
 ): Promise<void> {
 	takeContainerInfo(await containersApi.setEnabled(workspaceId, on));
+	// Its Agents' sessions stay on the side they were made on.
+	useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 	if (restart) await restartWorkspacePtys(workspaceId, { fresh: true });
 	const opened = usePtyActivityStore
 		.getState()
@@ -122,6 +124,8 @@ export function ContainerSettingsSection({
 	const reset = () =>
 		run(async () => {
 			takeContainerInfo(await containersApi.reset(workspaceId));
+			// The sessions were in the home folder just removed.
+			useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 			if (!opened) return;
 			// Its terminals ran in the container just removed.
 			if (collectLivePanes(workspaceId).length > 0) {

@@ -121,6 +121,8 @@ export async function restartWorkspacePtys(
 	} = {},
 ): Promise<{ restarted: number; failed: number }> {
 	const panes = collectLivePanes(workspaceId);
+	// Not only for this restart: a later relaunch must not resume either.
+	if (opts.fresh) useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 	let restarted = 0;
 	let failed = 0;
 

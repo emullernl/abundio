@@ -31,6 +31,7 @@ import {
 } from "../lib/layoutSync";
 import { isOrchestratorPane } from "../lib/orchestrator";
 import {
+	clearAgentSessions,
 	collectPaneIds,
 	collectTerminalIds,
 	containsPane,
@@ -282,6 +283,9 @@ interface WorkspaceState {
 	addDiscoveredWorktree: (
 		name: string,
 		rootFolder: string,
+		/** The repository's Workspace it takes its container setting from:
+		 *  a Container workspace's worktree is one too (ABIO-16). */
+		inheritFrom?: string,
 	) => Promise<WorkspaceWithTabs | null>;
 	/** Remove a Linked worktree in the background (ADR-0068): it becomes a
 	 *  **Removing worktree** at once and this Window leaves it for the set's
@@ -337,6 +341,10 @@ interface WorkspaceState {
 	stampAgentOnPane: (paneId: string, agentId: string | undefined) => void;
 	/** Remember an **Agent session id** on a pane running `agentId`. No write
 	 *  when it is already the pane's id, or the pane runs no such Agent. */
+	/** Forget every pane's **Agent session id** in a Workspace: its Agents
+	 *  start fresh on their next launch (a move into or out of a container,
+	 *  where the sessions are not; ABIO-16). */
+	forgetAgentSessions: (workspaceId: string) => void;
 	stampAgentSessionOnPane: (
 		paneId: string,
 		agentId: string,
@@ -934,7 +942,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 		// Add sibling worktrees as unopened Workspaces (deduped against existing).
 		for (const e of siblings) {
-			await get().addDiscoveredWorktree(basename(e.path), e.path);
+			await get().addDiscoveredWorktree(
+				basename(e.path),
+				e.path,
+				workspaceWithTabs.id,
+			);
 		}
 
 		return workspaceWithTabs;
@@ -1006,9 +1018,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				.getState()
 				.openedWorkspaceIds.has(existing.id);
 			// Asked when already open too if an Agent made it: a task it
-			// starts there must not run on the Host.
+			// starts there must not run on the Host. An open Workspace running
+			// on the Host is refused instead of turned into a container under
+			// its live terminals; an open Container workspace is started.
+			if (alreadyOpen && opts?.madeBy)
+				await refuseOpenHostWorkspace(existing.id, opts);
 			if (!alreadyOpen || opts?.madeBy)
 				await inheritContainer(existing.id, opts);
+			if (alreadyOpen && opts?.madeBy) void startOpenContainer(existing.id);
 			if (alreadyOpen && opts?.task && agent) {
 				// Its focal pane already has a PTY, so a seed would never be
 				// consumed and the task would vanish without a word. Start the
@@ -1083,13 +1100,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		return ws;
 	},
 
-	addDiscoveredWorktree: async (name, rootFolder) => {
+	addDiscoveredWorktree: async (name, rootFolder, inheritFrom) => {
 		// Dedup by folder — never create a second entry for the same worktree.
 		if (get().workspaces.some((w) => w.rootFolder === rootFolder)) {
 			return null;
 		}
 		const profileId = fallbackProfileId();
 		const ws = await workspacesApi.create(name, rootFolder, profileId);
+		// A worktree an Agent added inside a container is the container's
+		// too: never kept as a Host Workspace.
+		try {
+			await inheritContainer(ws.id, { inheritFrom });
+		} catch (e) {
+			console.warn("[container] discovered worktree not added", rootFolder, e);
+			await discardNewWorkspace(ws.id);
+			return null;
+		}
 		// Unopened: not marked opened, not activated, no PTY, no agent. We still
 		// record the active tab so switching to it later renders the first tab —
 		// mirrors loadWorkspaces' default. Without this, activeTabByWorkspace[id]
@@ -1654,6 +1680,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				.catch(() => {});
 	},
 
+	forgetAgentSessions: (workspaceId) => {
+		const ws = get().workspaces.find((w) => w.id === workspaceId);
+		for (const tab of ws?.tabs ?? []) {
+			const layout = parseTabLayout(tab.layoutJson);
+			if (!layout) continue;
+			const cleared = clearAgentSessions(layout);
+			if (cleared === layout) continue;
+			const layoutJson = JSON.stringify(cleared);
+			set((s) => ({
+				workspaces: updateTabInWorkspaces(s.workspaces, tab.id, layoutJson),
+			}));
+			saveLayout(tab.id, layoutJson).catch(() => {});
+		}
+	},
+
 	stampAgentSessionOnPane: (paneId, agentId, sessionId) => {
 		const result = findMutatedTabLayout(get().workspaces, (layout) =>
 			setAgentSessionId(layout, paneId, agentId, sessionId),
@@ -2083,9 +2124,11 @@ export interface WorktreeContainerOpts {
  * A worktree of a **Container workspace** is one too, with a container of
  * its own (`container_inherit`). Asked before the new Workspace is opened,
  * so its first pane waits for that container; opening it prepares it
- * (`containerSync`). A failure does not block a worktree the user made;
- * one an Agent made (`madeBy`) is refused instead, so a container's Agent
- * never starts on the Host (the Host refuses a Workspace switched off).
+ * (`containerSync`). A failure throws when the worktree must be a
+ * container: one an Agent made (`madeBy`), or one of a Container workspace
+ * (or when that cannot be told), so nothing of a container's ever runs on
+ * the Host (the Host also refuses a Workspace switched off). Any other
+ * worktree stays an ordinary one.
  */
 async function inheritContainer(
 	workspaceId: string,
@@ -2103,9 +2146,52 @@ async function inheritContainer(
 	} catch (e) {
 		// Never fall back to the Host: a worktree of a Container workspace
 		// would otherwise run its Agents unsandboxed.
+		let primaryBoxed = true;
+		try {
+			primaryBoxed =
+				(await containersApi.get(opts.inheritFrom))?.enabled ?? true;
+		} catch {
+			// Unknown: counted as one.
+		}
+		if (!opts.madeBy && !primaryBoxed) {
+			console.warn("[container] cannot check the worktree's container", e);
+			return;
+		}
 		throw new Error(
 			`The worktree's workspace could not be made a container (${String(e)}).`,
 		);
+	}
+}
+
+/** Throws when `workspaceId` is open on the Host but `inheritContainer`
+ *  would make it a Container workspace: its terminals run on the Host. */
+async function refuseOpenHostWorkspace(
+	workspaceId: string,
+	opts: WorktreeContainerOpts,
+): Promise<void> {
+	if (!opts.inheritFrom) return;
+	const enabled = async (id: string | null | undefined) =>
+		id ? ((await containersApi.get(id))?.enabled ?? false) : false;
+	if (await enabled(workspaceId)) return;
+	if ((await enabled(opts.madeBy)) || (await enabled(opts.inheritFrom))) {
+		throw new Error(
+			"That worktree's workspace is open and runs on this computer, so an Agent in a container cannot start there.",
+		);
+	}
+}
+
+/** Prepare an open Container workspace's container unless it is already
+ *  preparing or ready; refused panes start once it is (`container-changed`). */
+async function startOpenContainer(workspaceId: string): Promise<void> {
+	const info = useContainerStore.getState().byWorkspace[workspaceId];
+	if (!info?.enabled || info.phase === "ready" || info.phase === "preparing")
+		return;
+	try {
+		useContainerStore
+			.getState()
+			.apply(await containersApi.prepare(workspaceId));
+	} catch (e) {
+		console.warn("[container] cannot prepare", workspaceId, e);
 	}
 }
 

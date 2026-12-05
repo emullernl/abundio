@@ -280,6 +280,8 @@ const HOST_EVENTS: &[&str] = &[
     "agent-hook-applied",
     "container-changed",
     "container-log",
+    "container-port-answered",
+    "container-port-ask",
     "env-vars-unavailable",
     "fs-change",
     "git-change",
@@ -882,7 +884,7 @@ mod tests {
     /// A Host may send only a server's own events (ADR-0065).
     #[test]
     fn a_host_may_send_only_a_servers_events() {
-        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
+        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
             assert!(host_event_allowed(ok), "{ok}");
         }
         for bad in ["settings-store-changed", "ssh-prompt", "update-available", "whats-new", "save-all-before-quit",
