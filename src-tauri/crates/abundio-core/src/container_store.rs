@@ -35,11 +35,14 @@ impl Source {
     }
 }
 
-/// What a Container workspace does with a port it has not seen before.
+/// What a Container workspace does with a port it has not seen before. A
+/// Workspace switched to a container from now on starts on `Ask`
+/// (`Containers::set_enabled`); one with nothing stored, from before, keeps
+/// `Forward`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PortPolicy {
-    /// Forward it (the default).
+    /// Forward it (what a Workspace with nothing stored does).
     #[default]
     Forward,
     /// Ask the user first.
@@ -222,6 +225,16 @@ impl WorkspaceStore {
                 .map(Option::flatten)
         })?;
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    }
+
+    /// Whether a Workspace has Port forward choices stored at all.
+    pub fn container_ports_stored(&self, workspace_id: &str) -> Result<bool, AbundioError> {
+        with_conn(self, |conn| {
+            Ok(conn
+                .query_row("SELECT ports IS NOT NULL FROM workspace_containers WHERE workspace_id = ?1", [workspace_id], |r| r.get(0))
+                .optional()?
+                .unwrap_or(false))
+        })
     }
 
     pub fn set_container_ports(&self, workspace_id: &str, ports: &PortSettings) -> Result<(), AbundioError> {

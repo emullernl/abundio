@@ -36,6 +36,11 @@
 //!    `RETURN`; Allow list, its ranges and the addresses the resolver opened
 //!    (`ABUNDIOOK-<id>`) accepted, anything else refused.
 //!
+//! Before both jumps, a packet that comes in from the network's bridge with
+//! a source outside its subnet is dropped: the jumps match by source, so a
+//! forged one (from anything holding `NET_RAW`, such as an image build's
+//! `RUN` step) would otherwise pass every rule.
+//!
 //! The chain is rebuilt behind a leading catch-all `REJECT` that is removed
 //! last, so a rebuild never lets traffic through half-done (it fails
 //! closed). Docker's embedded DNS server answers inside the container's own
@@ -85,6 +90,9 @@ pub struct FenceSpec {
     /// Block and Allow list modes.
     pub gateway: Option<String>,
     pub resolver_port: u16,
+    /// The network's gateway address, which finds its bridge for the
+    /// forged-source rule.
+    pub bridge_gateway: String,
     /// 1 to 255; a new one cuts every connection the rules no longer allow.
     pub generation: u8,
 }
@@ -121,6 +129,7 @@ struct Checked {
     host_ports: Vec<u16>,
     gateway: Option<String>,
     resolver_port: u16,
+    bridge_gateway: String,
     mode: crate::container_firewall::FirewallMode,
     ranges: Vec<String>,
     mark: String,
@@ -228,6 +237,7 @@ fn check(spec: &FenceSpec) -> Result<Checked, String> {
         host_ports,
         gateway,
         resolver_port: spec.resolver_port,
+        bridge_gateway: check_ipv4(&spec.bridge_gateway)?.to_string(),
         mode: fw.mode,
         ranges,
         mark: format!("0x{:08x}/{MARK_MASK}", u32::from(spec.generation) << 16),
@@ -328,10 +338,16 @@ pub fn apply_script(spec: &FenceSpec) -> Result<String, String> {
             s.push_str("$IPT -A \"$CHAIN\" -j REJECT\n");
         }
     }
-    // Jump to it once from each place.
+    // Jump to it once from each place, and drop forged sources from the
+    // network's bridge (the interface holding its gateway address).
+    s.push_str(&format!("BRGW={}\n", c.bridge_gateway));
+    s.push_str(FIND_BRIDGE);
     for from in ["DOCKER-USER", "INPUT"] {
         s.push_str(&format!(
             "$IPT -C {from} -s \"$SUBNET\" -j \"$CHAIN\" 2>/dev/null || $IPT -I {from} 1 -s \"$SUBNET\" -j \"$CHAIN\"\n"
+        ));
+        s.push_str(&format!(
+            "$IPT -C {from} -i \"$BR\" ! -s \"$SUBNET\" -j DROP 2>/dev/null || $IPT -I {from} 1 -i \"$BR\" ! -s \"$SUBNET\" -j DROP\n"
         ));
     }
     // DNS to the resolver, in Block and Allow list modes only.
@@ -390,10 +406,26 @@ $IPT -X "$ACC" 2>/dev/null || true
     if let Some(subnet) = subnet {
         s.push_str(&format!("SUBNET={subnet}\n"));
         s.push_str(DROP_DNAT);
+        s.push_str(DROP_SPOOF);
     }
     s.push_str("echo removed\n");
     s
 }
+
+/// Finds `$BR`, the interface holding `$BRGW`, or fails.
+const FIND_BRIDGE: &str = r#"BR=$(ip -o -4 addr show 2>/dev/null | awk -v a="inet $BRGW/" 'index($0, a) { print $2; exit }')
+case "$BR" in
+  ""|*[!A-Za-z0-9_.-]*) echo "abundio: cannot find the bridge of the network with gateway $BRGW" >&2; exit 1 ;;
+esac
+"#;
+
+/// Delete every forged-source drop of `$SUBNET`.
+const DROP_SPOOF: &str = r#"for FROM in DOCKER-USER INPUT; do
+  $IPT -S "$FROM" 2>/dev/null | grep -e "! -s $SUBNET " | grep -e "-j DROP\$" | sed 's/^-A /-D /' | while read -r RULE; do
+    $IPT $RULE || true
+  done
+done
+"#;
 
 /// Delete every DNS redirect of `$SUBNET` (`nat PREROUTING`).
 const DROP_DNAT: &str = r#"$IPT -t nat -S PREROUTING 2>/dev/null | grep -e "-s $SUBNET " | grep -e "--dport 53 " | grep -e "-j DNAT" | sed 's/^-A /-D /' | while read -r RULE; do
@@ -414,8 +446,43 @@ mod tests {
             firewall: Default::default(),
             gateway: None,
             resolver_port: 0,
+            bridge_gateway: "172.22.0.1".into(),
             generation: 7,
         }
+    }
+
+    #[test]
+    fn a_forged_source_from_the_networks_bridge_is_dropped() {
+        let s = apply_script(&spec()).unwrap();
+        let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}\n{s}"));
+        let find = pos("BRGW=172.22.0.1\n");
+        for from in ["DOCKER-USER", "INPUT"] {
+            let drop = pos(&format!("$IPT -I {from} 1 -i \"$BR\" ! -s \"$SUBNET\" -j DROP"));
+            assert!(find < drop && drop < pos("echo fenced"));
+        }
+        assert!(s.contains("cannot find the bridge"), "no bridge found: it fails closed");
+        let mut sp = spec();
+        sp.bridge_gateway = "172.22.0.1; reboot".into();
+        assert!(apply_script(&sp).is_err());
+        let r = remove_script(&spec().chain, Some("172.22.0.0/16"));
+        assert!(r.contains("grep -e \"! -s $SUBNET \""), "{r}");
+    }
+
+    /// The bridge lookup, run in a real `sh`.
+    #[test]
+    #[cfg(unix)]
+    fn the_bridge_is_the_interface_holding_the_gateway() {
+        let addrs = "1: lo    inet 127.0.0.1/8 scope host lo\n7: br-0a1b2c3d4e5f    inet 172.22.0.1/16 brd 172.22.255.255 scope global br-0a1b2c3d4e5f\n9: br-ffff    inet 172.22.0.10/16 scope global br-ffff\n";
+        let run = |gw: &str, listing: &str| {
+            let script = format!("ip() {{ printf '%s' '{listing}'; }}\nBRGW={gw}\n{FIND_BRIDGE}echo \"$BR\"\n");
+            std::process::Command::new("sh").arg("-c").arg(script).output().unwrap()
+        };
+        let out = run("172.22.0.1", addrs);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "br-0a1b2c3d4e5f");
+        let out = run("172.22.0.2", addrs);
+        assert!(!out.status.success(), "no interface holds it");
+        let out = run("172.22.0.1", "7: br;x    inet 172.22.0.1/16 scope global br;x\n");
+        assert!(!out.status.success(), "an odd name is refused");
     }
 
     fn allow_spec() -> FenceSpec {
@@ -446,12 +513,12 @@ mod tests {
         let private = pos("-d 192.168.0.0/16 -j REJECT");
         let range = pos("-d 140.82.112.0/20 -j \"$ACC\"");
         let ok = pos("-A \"$CHAIN\" -j \"$OK\"");
-        let last = pos("-A \"$CHAIN\" -j REJECT\n$IPT -C");
+        let last = pos("-A \"$CHAIN\" -j REJECT\nBRGW=");
         assert!(est < pg && pg < lan && lan < dns && dns < dot && dot < private && private < range && range < ok && ok < last);
         assert!(s.contains("-j CONNMARK --set-xmark 0x00070000/0x00ff0000"));
         assert!(s.contains("-t nat -I PREROUTING 1 -s \"$SUBNET\" -p udp --dport 53 -j DNAT --to-destination 172.22.0.1:53853"));
         assert!(!s.contains("$IPT -F \"$OK\""), "opened addresses survive a rebuild");
-        assert!(!s.contains("-j RETURN\n$IPT -C"), "nothing else reaches the internet");
+        assert!(!s.contains("-j RETURN\nBRGW="), "nothing else reaches the internet");
     }
 
     #[test]
@@ -525,7 +592,8 @@ mod tests {
         // Each jump is checked before it is inserted.
         for from in ["DOCKER-USER", "INPUT"] {
             assert!(s.contains(&format!("$IPT -C {from} -s \"$SUBNET\" -j \"$CHAIN\" 2>/dev/null || $IPT -I {from} 1")));
-            assert_eq!(s.matches(&format!("-I {from} ")).count(), 1);
+            assert!(s.contains(&format!("$IPT -C {from} -i \"$BR\" ! -s \"$SUBNET\" -j DROP 2>/dev/null || $IPT -I {from} 1")));
+            assert_eq!(s.matches(&format!("-I {from} ")).count(), 2, "one jump, one forged-source drop");
         }
         // Same inputs, same script.
         assert_eq!(s, apply_script(&spec()).unwrap());

@@ -103,8 +103,8 @@ pub trait Docker: Send + Sync {
     /// (`exec -e NAME` reads values from there, so they never sit on argv).
     fn run(&self, args: &[String], env: &[(String, String)], stdin: Option<&[u8]>) -> Output;
     /// Run one call, handing each line of its output (stdout and stderr) to
-    /// `line` as it comes: image builds.
-    fn stream(&self, args: &[String], line: &mut dyn FnMut(&str)) -> Output;
+    /// `line` as it comes: image builds. `env` as for `run`.
+    fn stream(&self, args: &[String], env: &[(String, String)], line: &mut dyn FnMut(&str)) -> Output;
     /// The argv that starts `docker` with these arguments, for a PTY child
     /// or a long-lived pipe.
     fn argv(&self, args: &[String]) -> Vec<String>;
@@ -204,8 +204,8 @@ impl Docker for DockerCli {
         }
     }
 
-    fn stream(&self, args: &[String], line: &mut dyn FnMut(&str)) -> Output {
-        let mut cmd = self.command(args, &[]);
+    fn stream(&self, args: &[String], env: &[(String, String)], line: &mut dyn FnMut(&str)) -> Output {
+        let mut cmd = self.command(args, env);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -261,6 +261,9 @@ pub fn s(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }
 
+/// A streamed call's arguments and environment (`FakeDocker`).
+pub type StreamedCall = (Vec<String>, Vec<(String, String)>);
+
 /// A Docker for tests: answers each call from a script, and records every
 /// call it was given.
 #[derive(Default)]
@@ -268,6 +271,8 @@ pub struct FakeDocker {
     pub calls: std::sync::Mutex<Vec<Vec<String>>>,
     /// `(argv prefix, answer)`: the first whose prefix matches answers.
     pub answers: std::sync::Mutex<Vec<(Vec<String>, Output)>>,
+    /// Each streamed call with the environment it was given.
+    pub streamed: std::sync::Mutex<Vec<StreamedCall>>,
 }
 
 impl FakeDocker {
@@ -300,7 +305,8 @@ impl Docker for FakeDocker {
     fn run(&self, args: &[String], _env: &[(String, String)], _stdin: Option<&[u8]>) -> Output {
         self.respond(args)
     }
-    fn stream(&self, args: &[String], line: &mut dyn FnMut(&str)) -> Output {
+    fn stream(&self, args: &[String], env: &[(String, String)], line: &mut dyn FnMut(&str)) -> Output {
+        self.streamed.lock().unwrap().push((args.to_vec(), env.to_vec()));
         let out = self.respond(args);
         for l in out.stdout.lines() {
             line(l);

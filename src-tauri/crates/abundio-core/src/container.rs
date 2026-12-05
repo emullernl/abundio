@@ -351,6 +351,68 @@ pub fn container_names_for(workspace_name: &str) -> impl Iterator<Item = String>
     let base = format!("abundio-{}", hostname_for(workspace_name));
     std::iter::once(base.clone()).chain((2..100).map(move |n| format!("{base}-{n}")))
 }
+/// A network's gateway address, from `network inspect --format`.
+const GATEWAY_FORMAT: &str = "{{(index .IPAM.Config 0).Gateway}}";
+
+/// The BuildKit image of every **Fenced builder**: the one buildx itself
+/// uses for a builder container.
+const BUILDKIT_IMAGE: &str = "moby/buildkit:buildx-stable-1";
+
+/// The name the Agent layer's `FROM` gives the project's own image when
+/// both are built together in BuildKit (a bake's named context); with the
+/// Workspace's short id, so the layer's tag never stands for two bases.
+const BAKE_BASE: &str = "abundio-project-base";
+
+fn bake_base(workspace_id: &str) -> String {
+    format!("{BAKE_BASE}-{}", short_id(workspace_id))
+}
+
+/// A Workspace's **Fenced builder**: its BuildKit container and the buildx
+/// builder of the same name.
+pub fn builder_name(workspace_id: &str) -> String {
+    format!("abundio-build-{}", short_id(workspace_id))
+}
+
+/// Where a project's image is built (ADR-0078).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FencedBuilder {
+    /// A BuildKit builder container on the Workspace network.
+    Kit(String),
+    /// Docker's classic builder, `--network` the Workspace network.
+    Classic,
+}
+
+/// A project Dockerfile to build.
+#[derive(Debug, Clone)]
+struct ProjectBuild {
+    tag: String,
+    dockerfile: PathBuf,
+    context: PathBuf,
+    /// The Workspace folder, real path: all the build may read.
+    root: PathBuf,
+    args: std::collections::BTreeMap<String, String>,
+}
+
+/// The bake file that builds the project's image and the Agent layer on it.
+fn bake_file(p: &ProjectBuild, base: &str, layer: &str, build_dir: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "target": {
+            "project": {
+                "context": p.context.to_string_lossy(),
+                "dockerfile": p.dockerfile.to_string_lossy(),
+                "tags": [p.tag],
+                "args": p.args,
+            },
+            "layer": {
+                "context": build_dir.to_string_lossy(),
+                "dockerfile": "Dockerfile.layer",
+                "tags": [layer],
+                "contexts": { base: "target:project" },
+            },
+        }
+    })
+}
+
 pub fn network_name(workspace_id: &str) -> String {
     format!("abundio-net-{}", short_id(workspace_id))
 }
@@ -1051,6 +1113,12 @@ impl Containers {
         }
         row.enabled = enabled;
         self.db().put_container_row(&row)?;
+        // Untrusted code gets no port on this computer's localhost unasked:
+        // a Workspace switched to a container starts on Ask me.
+        if enabled && !self.db().container_ports_stored(workspace_id)? {
+            let ports = crate::container_store::PortSettings { policy: crate::container_store::PortPolicy::Ask, ..Default::default() };
+            self.db().set_container_ports(workspace_id, &ports)?;
+        }
         if !enabled {
             self.stop(workspace_id);
         } else {
@@ -1487,6 +1555,10 @@ impl Containers {
             self.log(ws, &format!("abundio: {note}"));
         }
         let default_tag = img::default_image_tag(version);
+
+        // What the base is; a project's own is built below, with the Agent
+        // layer.
+        let mut project_build: Option<ProjectBuild> = None;
         let (base, source) = match &choice {
             crate::devcontainer::ImageSource::Project { .. } => {
                 let dc = dc.clone().expect("a project source has a parsed file");
@@ -1513,15 +1585,7 @@ impl Containers {
                         text: std::fs::read_to_string(&dockerfile).unwrap_or_default(),
                     });
                     save_used(&used)?;
-                    self.log(ws, &format!("Building the project's image from {}…", dockerfile.display()));
-                    let mut args = s(&["build", "-t", &tag, "-f"]);
-                    args.push(dockerfile.to_string_lossy().into_owned());
-                    for (k, v) in &build.args {
-                        args.push("--build-arg".into());
-                        args.push(format!("{k}={v}"));
-                    }
-                    args.push(context.to_string_lossy().into_owned());
-                    self.stream(docker, ws, &args)?;
+                    project_build = Some(ProjectBuild { tag: tag.clone(), dockerfile, context, root, args: build.args.clone() });
                     (tag, Source::Project)
                 } else {
                     let image = dc.image.clone().unwrap_or_default();
@@ -1532,10 +1596,6 @@ impl Containers {
                         text: String::new(),
                     });
                     save_used(&used)?;
-                    self.log(ws, &format!("Pulling the project's image {image}…"));
-                    if !docker.run(&s(&["image", "inspect", &image]), &[], None).ok {
-                        self.stream(docker, ws, &s(&["pull", &image]))?;
-                    }
                     (image, Source::Project)
                 }
             }
@@ -1561,10 +1621,59 @@ impl Containers {
             }
         };
 
+        // Its network first: a project's own image is built on it, behind
+        // the fence (ADR-0078).
+        let net = network_name(ws);
+        // IPv4 only: the fence is iptables, so an IPv6 route would pass it.
+        // An engine may turn IPv6 on for every new network (Docker's
+        // `default-network-opts`, Docker Desktop's setting), so it is turned
+        // off here, and a network made with it is made again.
+        if network_has_ipv6(docker, &net) {
+            self.log(ws, &format!("The network {net} has IPv6, which the network fence does not cover: making it again without…"));
+            let _ = docker.run(&s(&["network", "rm", &net]), &[], None);
+        }
+        if !docker.run(&s(&["network", "inspect", &net]), &[], None).ok {
+            let made = docker.run(
+                &s(&["network", "create", "--ipv6=false", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
+                &[],
+                None,
+            );
+            if !made.ok {
+                return Err(Fail::Build(format!("cannot make network {net}: {}", first_line(&made.stderr))));
+            }
+        }
+        let gateway = docker
+            .run(&s(&["network", "inspect", "--format", GATEWAY_FORMAT, &net]), &[], None)
+            .stdout
+            .trim()
+            .to_string();
+
+        // Anything built from the project's image runs its code: fenced.
+        let builder = match &choice {
+            crate::devcontainer::ImageSource::Project { .. } => {
+                let (hook_port, _) = self.hook_endpoint(docker, native)?;
+                let fenced = {
+                    let _one_at_a_time = self.inner.refence.lock().unwrap();
+                    self.fence(docker, ws, FenceCtx { native, hook_port, arch: arch.to_string() })
+                };
+                if let Err(m) = fenced {
+                    return Err(Fail::Build(format!("the network fence could not be set, so the project's image was not built: {m}")));
+                }
+                Some(self.fenced_builder(docker, ws, &net, &gateway))
+            }
+            crate::devcontainer::ImageSource::Default { .. } => None,
+        };
+
         // The Agent layer on top: the user, sudo, and the Agents turned on.
+        // In BuildKit it is built with the project's own image, which it
+        // names by a stand-in: a builder of its own has no engine images.
         let (uid, gid) = host_ids();
+        let layer_from = match (&builder, &project_build) {
+            (Some(FencedBuilder::Kit(_)), Some(_)) => bake_base(ws),
+            _ => base.clone(),
+        };
         let plan = img::agent_layer_dockerfile(&img::LayerSpec {
-            base_image: base.clone(),
+            base_image: layer_from,
             uid,
             gid,
             user: dc.as_ref().and_then(|d| d.remote_user.clone()),
@@ -1591,40 +1700,30 @@ impl Containers {
         save_used(&used)?;
         let file = build_dir.join("Dockerfile.layer");
         std::fs::write(&file, &plan.dockerfile).map_err(|e| Fail::Build(e.to_string()))?;
-        self.log(ws, "Adding the Agent layer…");
-        let mut args = s(&["build", "-t", &layer, "-f"]);
-        args.push(file.to_string_lossy().into_owned());
-        args.push(build_dir.to_string_lossy().into_owned());
-        self.stream(docker, ws, &args)?;
-
-        // Its network, then the container.
-        let net = network_name(ws);
-        // IPv4 only: the fence is iptables, so an IPv6 route would pass it.
-        // An engine may turn IPv6 on for every new network (Docker's
-        // `default-network-opts`, Docker Desktop's setting), so it is turned
-        // off here, and a network made with it is made again.
-        if network_has_ipv6(docker, &net) {
-            self.log(ws, &format!("The network {net} has IPv6, which the network fence does not cover: making it again without…"));
-            let _ = docker.run(&s(&["network", "rm", &net]), &[], None);
-        }
-        if !docker.run(&s(&["network", "inspect", &net]), &[], None).ok {
-            let made = docker.run(
-                &s(&["network", "create", "--ipv6=false", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
-                &[],
-                None,
-            );
-            if !made.ok {
-                return Err(Fail::Build(format!("cannot make network {net}: {}", first_line(&made.stderr))));
+        match &builder {
+            None => {
+                self.log(ws, "Adding the Agent layer…");
+                let mut args = s(&["build", "-t", &layer, "-f"]);
+                args.push(file.to_string_lossy().into_owned());
+                args.push(build_dir.to_string_lossy().into_owned());
+                self.stream(docker, ws, &args)?;
+            }
+            Some(b) => {
+                let built = self.build_fenced(docker, ws, b, &net, project_build.as_ref(), &base, &layer, &build_dir);
+                if let FencedBuilder::Kit(name) = b {
+                    let _ = docker.run(&s(&["stop", "-t", "1", name]), &[], None);
+                }
+                if built.is_err() && self.firewall_of(ws).mode != crate::container_firewall::FirewallMode::Open {
+                    self.log(ws, "abundio: the build runs behind this Workspace's firewall. Sites it refused are under Recently blocked in Workspace settings ▸ Container.");
+                }
+                built?;
             }
         }
-        // Its DNS goes to the network's gateway, where the firewall's
-        // resolver answers (ADR-0077). Docker's own DNS would otherwise ask
-        // the engine's nameservers from the engine's network, past the fence.
-        let gateway = docker
-            .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Gateway}}"]), &[], None)
-            .stdout
-            .trim()
-            .to_string();
+
+        // Its DNS goes to the network's gateway (`gateway`, above), where the
+        // firewall's resolver answers (ADR-0077). Docker's own DNS would
+        // otherwise ask the engine's nameservers from the engine's network,
+        // past the fence.
         let path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
         // The name is set per try below (index 3).
         let mut args = s(&["create", "--init", "--name", "", "--hostname", &hostname_for(&facts.name)]);
@@ -1748,8 +1847,142 @@ impl Containers {
         Ok(dc.and_then(|d| d.post_create_command))
     }
 
+    /// The **Fenced builder** for a Workspace's project image (ADR-0078):
+    /// its own BuildKit container on the Workspace network, made once and
+    /// kept for its cache, else Docker's classic builder on that network.
+    fn fenced_builder(&self, docker: &dyn Docker, ws: &str, net: &str, gateway: &str) -> FencedBuilder {
+        let classic = |why: &str| {
+            self.log(ws, &format!("abundio: {why}, so the project's image is built with Docker's classic builder, on the fenced network."));
+            FencedBuilder::Classic
+        };
+        if !docker.run(&s(&["buildx", "version"]), &[], None).ok {
+            return classic("Docker's buildx is not installed");
+        }
+        let name = builder_name(ws);
+        let net_id = docker.run(&s(&["network", "inspect", "--format", "{{.Id}}", net]), &[], None).stdout.trim().to_string();
+        let found = docker.run(
+            &s(&["container", "inspect", "--format", "{{.State.Running}} {{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}", &name]),
+            &[],
+            None,
+        );
+        let mut words = found.stdout.split_whitespace();
+        let running = words.next() == Some("true");
+        let networks: Vec<&str> = words.collect();
+        // Only ever on this Workspace's network as it is now.
+        let usable = found.ok && !net_id.is_empty() && networks == [net_id.as_str()];
+        if found.ok && !usable {
+            let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+        }
+        if !usable {
+            self.log(ws, &format!("Making the fenced builder {name}…"));
+            let mut args = s(&["run", "-d", "--name", &name]);
+            for label in [format!("dev.abundio.workspace={ws}"), format!("dev.abundio.install={}", install_id()), "dev.abundio.role=builder".into()] {
+                args.push("--label".into());
+                args.push(label);
+            }
+            // BuildKit needs it for its own sandbox; the build's steps run
+            // unprivileged inside, in its network namespace.
+            args.extend(s(&["--privileged", "--network", net]));
+            if gateway.parse::<std::net::Ipv4Addr>().is_ok() {
+                args.extend(s(&["--dns", gateway]));
+            }
+            args.push(BUILDKIT_IMAGE.into());
+            let made = docker.run(&args, &[], None);
+            if !made.ok {
+                let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+                return classic(&format!("the fenced builder could not be made ({})", first_line(&made.stderr)));
+            }
+        } else if !running {
+            let started = docker.run(&s(&["start", &name]), &[], None);
+            if !started.ok {
+                return classic(&format!("the fenced builder could not start ({})", first_line(&started.stderr)));
+            }
+        }
+        if !docker.run(&s(&["buildx", "inspect", &name]), &[], None).ok {
+            let made = docker.run(
+                &s(&["buildx", "create", "--name", &name, "--driver", "remote", &format!("docker-container://{name}")]),
+                &[],
+                None,
+            );
+            if !made.ok {
+                let _ = docker.run(&s(&["stop", "-t", "1", &name]), &[], None);
+                return classic(&format!("the fenced builder could not be registered ({})", first_line(&made.stderr)));
+            }
+        }
+        FencedBuilder::Kit(name)
+    }
+
+    /// Builds the project's image (when it has a Dockerfile) and the Agent
+    /// layer on it, in the fenced builder.
+    #[allow(clippy::too_many_arguments)]
+    fn build_fenced(
+        &self,
+        docker: &dyn Docker,
+        ws: &str,
+        builder: &FencedBuilder,
+        net: &str,
+        project: Option<&ProjectBuild>,
+        base: &str,
+        layer: &str,
+        build_dir: &Path,
+    ) -> Result<(), Fail> {
+        let dir = build_dir.to_string_lossy().into_owned();
+        match builder {
+            FencedBuilder::Kit(name) => {
+                let mut args = s(&["buildx"]);
+                match project {
+                    Some(p) => {
+                        self.log(ws, &format!("Building the project's image from {}, with the Agent layer, in the fenced builder…", p.dockerfile.display()));
+                        let bake = bake_file(p, &bake_base(ws), layer, build_dir);
+                        let file = build_dir.join("bake.json");
+                        std::fs::write(&file, bake.to_string()).map_err(|e| Fail::Build(e.to_string()))?;
+                        args.extend(s(&["bake", "--builder", name, "--progress", "plain", "--load"]));
+                        for read in [p.root.to_string_lossy().into_owned(), dir.clone()] {
+                            args.push("--allow".into());
+                            args.push(format!("fs.read={read}"));
+                        }
+                        args.push("-f".into());
+                        args.push(file.to_string_lossy().into_owned());
+                        args.extend(s(&["project", "layer"]));
+                    }
+                    None => {
+                        self.log(ws, &format!("Adding the Agent layer to {base}, in the fenced builder…"));
+                        args.extend(s(&["build", "--builder", name, "--progress", "plain", "--load", "-t", layer, "-f"]));
+                        args.push(build_dir.join("Dockerfile.layer").to_string_lossy().into_owned());
+                        args.push(dir);
+                    }
+                }
+                self.stream(docker, ws, &args)
+            }
+            FencedBuilder::Classic => {
+                let env = [("DOCKER_BUILDKIT".to_string(), "0".to_string())];
+                if let Some(p) = project {
+                    self.log(ws, &format!("Building the project's image from {}, on the fenced network…", p.dockerfile.display()));
+                    let mut args = s(&["build", "--network", net, "-t", &p.tag, "-f"]);
+                    args.push(p.dockerfile.to_string_lossy().into_owned());
+                    for (k, v) in &p.args {
+                        args.push("--build-arg".into());
+                        args.push(format!("{k}={v}"));
+                    }
+                    args.push(p.context.to_string_lossy().into_owned());
+                    self.stream_env(docker, ws, &args, &env)?;
+                } else {
+                    self.log(ws, &format!("Adding the Agent layer to {base}, on the fenced network…"));
+                }
+                let mut args = s(&["build", "--network", net, "-t", layer, "-f"]);
+                args.push(build_dir.join("Dockerfile.layer").to_string_lossy().into_owned());
+                args.push(dir);
+                self.stream_env(docker, ws, &args, &env)
+            }
+        }
+    }
+
     fn stream(&self, docker: &dyn Docker, ws: &str, args: &[String]) -> Result<(), Fail> {
-        let out = docker.stream(args, &mut |line| self.log(ws, line));
+        self.stream_env(docker, ws, args, &[])
+    }
+
+    fn stream_env(&self, docker: &dyn Docker, ws: &str, args: &[String], env: &[(String, String)]) -> Result<(), Fail> {
+        let out = docker.stream(args, env, &mut |line| self.log(ws, line));
         if out.ok {
             Ok(())
         } else {
@@ -1981,23 +2214,25 @@ impl Containers {
         }
         let firewall = self.firewall_of(ws).effective(&self.agents_in_order());
         let gw = docker
-            .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Gateway}}"]), &[], None)
+            .run(&s(&["network", "inspect", "--format", GATEWAY_FORMAT, &net]), &[], None)
             .stdout
             .trim()
             .to_string();
         // Whether the container asks its gateway for names (made with
         // `--dns`, as every container is since the firewall came).
-        let asks_gateway = self.row(ws).container.is_some_and(|name| {
-            docker
-                .run(&s(&["container", "inspect", "--format", "{{json .HostConfig.Dns}}", &name]), &[], None)
-                .stdout
-                .contains(&format!("\"{gw}\""))
-        });
+        // None made yet (a fenced build comes first): what is made now does.
+        let asks_gateway = match self.row(ws).container {
+            None => true,
+            Some(name) => {
+                let dns = docker.run(&s(&["container", "inspect", "--format", "{{json .HostConfig.Dns}}", &name]), &[], None);
+                !dns.ok || dns.stdout.contains(&format!("\"{gw}\""))
+            }
+        };
         let gateway = if asks_gateway {
             // Every mode: Open forwards each question, the others filter.
             let port = self.ensure_resolver(docker, ws, &helper, &ctx.arch)?;
             self.send_resolver_rules(ws, &subnet, firewall.clone())?;
-            Some((gw, port))
+            Some((gw.clone(), port))
         } else if firewall.needs_resolver() {
             return Err("this container was made before its firewall could filter sites; Reset container to use the firewall".into());
         } else {
@@ -2019,6 +2254,7 @@ impl Containers {
             firewall,
             gateway: gateway.as_ref().map(|(gw, _)| gw.clone()),
             resolver_port: gateway.map(|(_, port)| port).unwrap_or(0),
+            bridge_gateway: gw,
             generation,
         };
         let script = f::apply_script(&spec)?;
@@ -2158,7 +2394,7 @@ impl Containers {
         ] {
             let Some(script) = script else { continue };
             let args = s(&["exec", "-u", user, &target.container, "sh", "-c", &script]);
-            let out = docker.stream(&args, &mut |line| self.log(ws, line));
+            let out = docker.stream(&args, &[], &mut |line| self.log(ws, line));
             if !out.ok {
                 return Err(format!("the update stopped: {}", first_line(&out.stderr)));
             }
@@ -2392,6 +2628,9 @@ impl Containers {
         let mut names: Vec<String> = labelled.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
         names.extend(row.container.clone());
         names.push(container_name(workspace_id));
+        // Its Fenced builder, cache and all; buildx's record of it first.
+        names.push(builder_name(workspace_id));
+        let _ = docker.run(&s(&["buildx", "rm", &builder_name(workspace_id)]), &[], None);
         names.sort();
         names.dedup();
         for name in &names {
@@ -2893,6 +3132,25 @@ mod tests {
     }
 
     fn manager_with(docker: Arc<dyn Docker>) -> (Containers, String) {
+        manager_cfg(docker, |_| {})
+    }
+
+    /// One that has an `abundio-server` for the firewall's resolver.
+    fn fenced_manager(docker: Arc<FakeDocker>) -> (Containers, String) {
+        let dir = std::env::temp_dir().join(format!("abundio-ct-dns-{}", uuid::Uuid::new_v4()));
+        let dns = dir.clone();
+        let (c, ws) = manager_cfg(docker, |cfg| {
+            cfg.dns_dir = Some(dns.clone());
+            cfg.server_binary = Box::new(move |_| Some(dns.join("abundio-server")));
+        });
+        // The resolver has taken any rules it is sent.
+        let applied = crate::fence_resolver::applied_path(&dir, &crate::container_fence::chain_name(&ws));
+        std::fs::create_dir_all(applied.parent().unwrap()).unwrap();
+        std::fs::write(applied, format!("{{\"version\":{}}}", u64::MAX)).unwrap();
+        (c, ws)
+    }
+
+    fn manager_cfg(docker: Arc<dyn Docker>, tweak: impl FnOnce(&mut ContainersConfig)) -> (Containers, String) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
@@ -2901,11 +3159,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = db.create("w", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
         let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
-        let c = Containers::new(
-            db,
-            sink,
-            ContainersConfig { docker: Some(docker), agents_asked_file: Some(dir.join("agents-updated")), ..Default::default() },
-        );
+        let mut cfg = ContainersConfig { docker: Some(docker), agents_asked_file: Some(dir.join("agents-updated")), ..Default::default() };
+        tweak(&mut cfg);
+        let c = Containers::new(db, sink, cfg);
         c.set_hook_port(4000);
         (c, ws)
     }
@@ -3191,6 +3447,7 @@ mod tests {
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
         d.answer(&["image", "inspect"], true, "[]");
+        d.answer(&["network", "inspect", "--format", GATEWAY_FORMAT], true, "172.30.0.1");
         d.answer(&["network", "inspect"], true, "172.30.0.0/16");
         let (c, ws) = manager(d.clone());
         c.set_enabled(&ws, true).unwrap();
@@ -3295,7 +3552,10 @@ mod tests {
         use crate::container_store::PortPolicy;
         let (c, ws) = manager(Arc::new(FakeDocker::default()));
         c.set_enabled(&ws, true).unwrap();
-        // Forward automatically, the default.
+        // A Workspace switched to a container starts on Ask me.
+        assert_eq!(c.info(&ws).port_policy, PortPolicy::Ask);
+        // Forward automatically.
+        c.set_port_policy(&ws, PortPolicy::Forward).unwrap();
         c.ports_seen(&ws, vec![5173, 3000, 5173], Arc::new(NoOpen));
         assert_eq!(port_states(&c, &ws), vec![(3000, Some(true)), (5173, Some(true))]);
         let forwarded = |c: &Containers| {
@@ -3603,6 +3863,7 @@ mod tests {
         d.answer(&["network", "inspect", "--format", "{{.EnableIPv6}}"], true, "true\n");
         d.answer(&["network", "inspect", &net], false, "no such network");
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["network", "inspect", "--format", GATEWAY_FORMAT], true, "172.30.0.1");
         d.answer(&["network", "inspect"], true, "172.30.0.0/16");
         c.set_enabled(&ws, true).unwrap();
         already_made(&c, &ws);
@@ -3614,6 +3875,142 @@ mod tests {
         let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
         assert!(d.called(&["network", "rm", &net]));
         assert!(d.calls().iter().any(|a| a.starts_with(&s(&["network", "create", "--ipv6=false"]))));
+    }
+
+    /// A Docker engine as a fenced build sees it.
+    fn fenced_build_docker() -> Arc<FakeDocker> {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
+        d.answer(&["network", "inspect", "--format", GATEWAY_FORMAT], true, "172.30.0.1");
+        d.answer(&["network", "inspect", "--format", "{{.Id}}"], true, "net123\n");
+        d.answer(&["network", "inspect"], true, "172.30.0.0/16");
+        d.answer(&["image", "inspect"], true, "[]");
+        d.answer(&["container", "inspect", "--format", "{{.State.Running}}"], true, "true\n");
+        d.answer(&["logs"], true, "abundio dns: listening on 53853\n");
+        d
+    }
+
+    fn with_devcontainer(c: &Containers, ws: &str, json: &str) {
+        let root = c.facts(ws).unwrap().root;
+        std::fs::create_dir_all(Path::new(&root).join(".devcontainer")).unwrap();
+        std::fs::write(Path::new(&root).join(".devcontainer/Dockerfile"), "FROM debian\nRUN make\n").unwrap();
+        std::fs::write(Path::new(&root).join(".devcontainer/devcontainer.json"), json).unwrap();
+    }
+
+    fn position(calls: &[Vec<String>], prefix: &[&str]) -> usize {
+        calls.iter().position(|a| a.starts_with(&s(prefix))).unwrap_or_else(|| panic!("no {prefix:?} in {calls:?}"))
+    }
+
+    /// ADR-0078: a project's Dockerfile and the Agent layer on it are built
+    /// in the Workspace's BuildKit container, on its network, after the
+    /// fence holds; then the builder stops.
+    #[test]
+    fn a_project_dockerfile_is_built_in_the_fenced_builder() {
+        let d = fenced_build_docker();
+        let (c, ws) = fenced_manager(d.clone());
+        with_devcontainer(&c, &ws, r#"{ "build": { "dockerfile": "Dockerfile", "args": { "V": "1" } } }"#);
+        c.set_enabled(&ws, true).unwrap();
+        let facts = c.facts(&ws).unwrap();
+        let mut row = c.row(&ws);
+        // The builds come first; the fake has no free container name after.
+        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let calls = d.calls();
+        let net = network_name(&ws);
+        let name = builder_name(&ws);
+        let fence = position(&calls, &["run", "--rm", "--privileged"]);
+        let made = position(&calls, &["run", "-d", "--name", &name]);
+        let bake = position(&calls, &["buildx", "bake", "--builder", &name]);
+        let stopped = position(&calls, &["stop", "-t", "1", &name]);
+        assert!(fence < made && made < bake && bake < stopped, "{calls:?}");
+        let run = &calls[made];
+        assert!(run.windows(2).any(|w| w == ["--network", net.as_str()]), "{run:?}");
+        assert!(run.windows(2).any(|w| w == ["--dns", "172.30.0.1"]), "{run:?}");
+        assert!(run.contains(&BUILDKIT_IMAGE.to_string()));
+        let root = std::fs::canonicalize(&facts.root).unwrap();
+        assert!(calls[bake].contains(&format!("fs.read={}", root.display())), "{:?}", calls[bake]);
+        assert!(!d.called(&["build"]), "nothing is built outside the fence");
+        let bake_file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(build_dir_of(&ws).join("bake.json")).unwrap()).unwrap();
+        assert_eq!(bake_file["target"]["layer"]["contexts"][bake_base(&ws)], "target:project");
+        assert_eq!(bake_file["target"]["project"]["args"]["V"], "1");
+        let layer = std::fs::read_to_string(build_dir_of(&ws).join("Dockerfile.layer")).unwrap();
+        assert!(layer.starts_with(&format!("FROM {}\n", bake_base(&ws))), "{layer}");
+        remove_build_dir(&ws);
+    }
+
+    #[test]
+    fn a_project_image_gets_its_agent_layer_in_the_fenced_builder() {
+        let d = fenced_build_docker();
+        let (c, ws) = fenced_manager(d.clone());
+        with_devcontainer(&c, &ws, r#"{ "image": "mcr.microsoft.com/devcontainers/base:debian" }"#);
+        c.set_enabled(&ws, true).unwrap();
+        let facts = c.facts(&ws).unwrap();
+        let mut row = c.row(&ws);
+        // The builds come first; the fake has no free container name after.
+        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let calls = d.calls();
+        let name = builder_name(&ws);
+        assert!(position(&calls, &["run", "--rm", "--privileged"]) < position(&calls, &["buildx", "build", "--builder", &name]));
+        assert!(!d.called(&["pull"]) && !d.called(&["build"]), "{calls:?}");
+        let layer = std::fs::read_to_string(build_dir_of(&ws).join("Dockerfile.layer")).unwrap();
+        assert!(layer.starts_with("FROM mcr.microsoft.com/devcontainers/base:debian\n"), "{layer}");
+        remove_build_dir(&ws);
+    }
+
+    #[test]
+    fn without_buildx_the_classic_builder_builds_on_the_fenced_network() {
+        let d = fenced_build_docker();
+        d.answers.lock().unwrap().insert(0, (s(&["buildx"]), crate::docker::Output { ok: false, stdout: String::new(), stderr: "unknown command".into() }));
+        let (c, ws) = fenced_manager(d.clone());
+        with_devcontainer(&c, &ws, r#"{ "build": { "dockerfile": "Dockerfile" } }"#);
+        c.set_enabled(&ws, true).unwrap();
+        let facts = c.facts(&ws).unwrap();
+        let mut row = c.row(&ws);
+        // The builds come first; the fake has no free container name after.
+        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let net = network_name(&ws);
+        let builds: Vec<_> = d.streamed.lock().unwrap().iter().filter(|(a, _)| a[0] == "build").cloned().collect();
+        assert_eq!(builds.len(), 2, "the project's image, then the Agent layer: {builds:?}");
+        for (args, env) in &builds {
+            assert!(args.windows(2).any(|w| w == ["--network", net.as_str()]), "{args:?}");
+            assert!(env.contains(&("DOCKER_BUILDKIT".into(), "0".into())), "{env:?}");
+        }
+        assert!(!d.called(&["run", "-d", "--name", &builder_name(&ws)]), "no builder container");
+        let calls = d.calls();
+        assert!(position(&calls, &["run", "--rm", "--privileged"]) < position(&calls, &["build"]));
+        remove_build_dir(&ws);
+    }
+
+    /// Abundio's own Default image and its Agent layer build as before.
+    #[test]
+    fn the_default_image_builds_without_the_fenced_builder() {
+        let d = fenced_build_docker();
+        let (c, ws) = fenced_manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        let facts = c.facts(&ws).unwrap();
+        let mut row = c.row(&ws);
+        // The builds come first; the fake has no free container name after.
+        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        assert!(!d.called(&["buildx"]) && !d.called(&["run", "--rm", "--privileged"]), "{:?}", d.calls());
+        assert!(d.called(&["build", "-t"]));
+        remove_build_dir(&ws);
+    }
+
+    /// A builder left on an older network is made again on this one.
+    #[test]
+    fn a_builder_on_another_network_is_made_again() {
+        let d = fenced_build_docker();
+        let (c, ws) = manager(d.clone());
+        let name = builder_name(&ws);
+        d.answers.lock().unwrap().insert(0, (s(&["container", "inspect", "--format"]), crate::docker::Output { ok: true, stdout: "false oldnet\n".into(), stderr: String::new() }));
+        assert_eq!(c.fenced_builder(&*d, &ws, &network_name(&ws), "172.30.0.1"), FencedBuilder::Kit(name.clone()));
+        let calls = d.calls();
+        assert!(position(&calls, &["rm", "-f", &name]) < position(&calls, &["run", "-d", "--name", &name]));
+        let d = fenced_build_docker();
+        d.answers.lock().unwrap().insert(0, (s(&["container", "inspect", "--format"]), crate::docker::Output { ok: true, stdout: "false net123\n".into(), stderr: String::new() }));
+        assert_eq!(c.fenced_builder(&*d, &ws, &network_name(&ws), "172.30.0.1"), FencedBuilder::Kit(name.clone()));
+        assert!(d.called(&["start", &name]) && !d.called(&["run", "-d"]), "kept, with its cache");
     }
 
     #[test]
@@ -3653,8 +4050,8 @@ mod tests {
             }
             self.inner.run(args, env, stdin)
         }
-        fn stream(&self, args: &[String], line: &mut dyn FnMut(&str)) -> crate::docker::Output {
-            self.inner.stream(args, line)
+        fn stream(&self, args: &[String], env: &[(String, String)], line: &mut dyn FnMut(&str)) -> crate::docker::Output {
+            self.inner.stream(args, env, line)
         }
         fn argv(&self, args: &[String]) -> Vec<String> {
             self.inner.argv(args)
@@ -3675,6 +4072,7 @@ mod tests {
         d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
         d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
         d.answer(&["image", "inspect"], true, "[]");
+        d.answer(&["network", "inspect", "--format", GATEWAY_FORMAT], true, "172.30.0.1");
         d.answer(&["network", "inspect"], true, "172.30.0.0/16");
         let hooked = Arc::new(Hooked { inner: d.clone(), hook: Mutex::new(None) });
         let (c, ws) = manager_with(hooked.clone());
@@ -3739,6 +4137,7 @@ mod tests {
         assert!(d.called(&["rm", "-f", &container_name(&ws)]));
         assert!(d.called(&["volume", "rm", "-f", &home_volume(&ws)]));
         assert!(d.called(&["network", "rm", &network_name(&ws)]));
+        assert!(d.called(&["buildx", "rm", &builder_name(&ws)]) && d.called(&["rm", "-f", &builder_name(&ws)]), "its Fenced builder too");
         // Not forced: another Workspace's container may use the same layer.
         assert!(d.called(&["image", "rm", "abundio-workspace-w:0123456789ab"]));
         assert!(d.called(&["image", "rm", &crate::container_image::legacy_layer_tag(&short_id(&ws))]));
@@ -3777,7 +4176,15 @@ mod tests {
         let db = WorkspaceStore::new(conn);
         let dir = dirs::home_dir().unwrap().join(format!(".abundio-fw-{}", short_id(&uuid::Uuid::new_v4().to_string())));
         std::fs::create_dir_all(dir.join(".devcontainer")).unwrap();
-        std::fs::write(dir.join(".devcontainer/devcontainer.json"), r#"{ "image": "debian:bookworm-slim" }"#).unwrap();
+        // Its build reaches out too: fenced and filtered like the container.
+        std::fs::write(
+            dir.join(".devcontainer/Dockerfile"),
+            "FROM debian:bookworm-slim\n\
+             RUN (timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' && echo open || echo closed) > /build-net; \
+             (getent hosts github.com || echo refused) > /build-dns\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".devcontainer/devcontainer.json"), r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
         let ws = db.create("fw", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
         let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
         let c = Containers::new(
@@ -3797,7 +4204,13 @@ mod tests {
         turn_on_agents(&c, &[]);
         c.set_firewall(
             &ws,
-            Some(Firewall { mode: FirewallMode::Allow, allow: vec!["example.com".into()], ..Default::default() }),
+            Some(Firewall {
+                mode: FirewallMode::Allow,
+                allow: vec!["example.com".into()],
+                // The build's own base image and packages.
+                presets: vec!["docker".into(), "apt".into()],
+                ..Default::default()
+            }),
         )
         .unwrap();
 
@@ -3812,6 +4225,9 @@ mod tests {
             let connect = |host: &str| {
                 run(&format!("timeout 6 bash -c 'exec 3<>/dev/tcp/{host}/443'")).ok
             };
+            assert_eq!(run("cat /build-net").stdout.trim(), "closed", "the build's steps are fenced");
+            assert_eq!(run("cat /build-dns").stdout.trim(), "refused", "and filtered");
+            assert!(c.blocked_sites(&ws).iter().any(|b| b.name == "github.com"), "the build's refusal is listed");
             assert!(run("getent hosts example.com").ok, "a listed site resolves");
             assert!(connect("example.com"), "and its address is opened");
             assert!(!run("getent hosts github.com").ok, "an unlisted site does not resolve");

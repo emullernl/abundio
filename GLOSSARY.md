@@ -106,6 +106,8 @@ _Avoid_: MCP sync, MCP sharing
 
 **Network fence**: The rule that a **Container workspace**'s container reaches the internet and Abundio, but no other program on its **Host**, except the **Host exceptions** the user opened. Its internet side is shaped by the **Container firewall**. A container whose fence cannot be set does not start.
 
+**Fenced builder**: Where a **Container workspace**'s image is built when the build runs the project's code: behind the Workspace's **Network fence** and **Container firewall**, like the container itself. Abundio's own Default image does not need one.
+
 **Container firewall**: The user's control over which internet sites a **Container workspace**'s container may reach. It has a **Firewall mode** and rules, either the **Host**'s default rules or the Workspace's own. Only the user changes it, never an Agent in the container; a change applies to a running container at once and cuts connections it no longer allows.
 _Avoid_: proxy, network policy
 
@@ -120,7 +122,7 @@ _Avoid_: strict mode, sandbox level
 
 **Port forward**: A port a program inside a container listens on, made reachable on `localhost` of the user's own computer, under the same number when it is free. Each port can be switched off, which also closes its open connections; the choice is the Workspace's, the same for every **Client**.
 
-**Port policy**: What a **Container workspace** does with a port it has not seen before: forward it (the default), ask the user, or never forward it.
+**Port policy**: What a **Container workspace** does with a port it has not seen before: ask the user (where a new one starts), forward it, or never forward it.
 _Avoid_: unreachable workspace, offline workspace
 
 **Background workspace**: An Opened workspace that is not currently the Active workspace. Not a separate state — derived as `openedWorkspaceIds \ {activeWorkspaceId}`.
