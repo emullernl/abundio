@@ -407,6 +407,10 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Filesystem (reads) ──
 		case "fs_list_dir":
 			return fixtures.listDir(String(args.path ?? ""));
+		case "fs_home_dir":
+			return fixtures.DEMO_HOME;
+		case "fs_roots":
+			return ["/"];
 		case "fs_list_files":
 			return fixtures.fileEntries(String(args.rootPath ?? ""));
 		case "fs_index_workspace_files":
@@ -420,9 +424,11 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { files: [], totalMatches: 0, truncated: false };
 
 		// ── Filesystem (mutations / side effects) — inert ──
+		case "fs_create_folder":
+			fixtures.addDemoFolder(String(args.path ?? ""));
+			return undefined;
 		case "fs_write_file":
 		case "fs_create_file":
-		case "fs_create_folder":
 		case "fs_rename":
 		case "fs_delete":
 		case "fs_reveal_in_folder":
