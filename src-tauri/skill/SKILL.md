@@ -167,6 +167,36 @@ anyway, so use it only when the user asks. It is always refused while that
 Workspace has unsaved edits. Close a Workspace you made with `worktree new`
 once its helper's work is done, or one the user names; leave the rest open.
 
+### Add and remove Workspaces
+
+`abundio workspace add <folder> [--name <name>]` adds a Workspace for a
+folder (absolute, or relative to your folder), as the user's New Workspace
+does. It opens in the background: the user is not switched to it. It is
+named after the folder unless you give `--name`. The answer gives its name
+and folder; use that name with `--workspace`. A folder in a git repository
+with several worktrees is moved to its worktree's top folder, and the
+repository's other worktrees are listed too, closed (`worktrees`), named
+after their folders.
+
+- It is refused for a folder that does not exist (`folder_missing`: create
+  it first, if the user wants that), one another Workspace already has
+  (`folder_taken`: work in that one instead), and a name already in use
+  (`name_taken`: pick another with `--name`), and the Orchestrator's own
+  folder (`orchestrator_folder`: choose another folder).
+
+`abundio workspace remove <name> [--force]` takes another Workspace off the
+list, as the user's Remove does: its terminals and agents stop, and no file
+or folder is ever deleted. Removing a repository's main folder also removes
+its worktree Workspaces. It is refused like `close`: never your own
+Workspace (nor a main folder one of whose worktrees is yours), always over
+unsaved edits, and over live work unless `--force`.
+
+- Remove only Workspaces you added, or ones the user asked you to remove.
+  Use `--force` only when the user asks.
+- Removing a Workspace that runs in a container also deletes its container
+  and that container's home folder (`containersRemoved`); the project's own
+  files stay.
+
 ## Show the user a file
 
 `abundio file open <path>` puts a file of your Workspace on the user's

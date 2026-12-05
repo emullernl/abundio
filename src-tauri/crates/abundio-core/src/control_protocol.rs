@@ -7,7 +7,7 @@
 //! phase 6).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -39,6 +39,14 @@ pub struct Caller {
 /// listings name it from here. In memory: those panes end with the server.
 static OUTSIDE_NAMES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
+
+impl Caller {
+    /// An Agent on a Client's computer (ADR-0065), not one of this Host's
+    /// panes: its `workspace_id` is only a stand-in, never its own.
+    pub fn is_outside(&self) -> bool {
+        self.label.is_some()
+    }
+}
 
 pub fn note_outside_name(id: &str, label: &str) {
     OUTSIDE_NAMES.lock().unwrap().insert(id.to_string(), label.to_string());
@@ -337,6 +345,34 @@ pub enum Request {
     /// over unsaved edits.
     #[serde(rename = "workspace.close", rename_all = "camelCase")]
     WorkspaceClose { name: String, force: bool },
+    /// Add a Workspace for a folder of the caller's Profile, as New
+    /// Workspace does but opened in the background (ADR-0079). Rust checks
+    /// before the Window sees it: `folder` is then absolute and real, `name`
+    /// the name to give it (the argument, else `None`: the folder's), and
+    /// `other_profiles` the Profiles that also have a Workspace there.
+    #[serde(rename = "workspace.add", rename_all = "camelCase")]
+    WorkspaceAdd {
+        folder: String,
+        name: Option<String>,
+        #[serde(default)]
+        other_profiles: Vec<String>,
+    },
+    /// Remove a Workspace of the caller's Profile, as the sidebar's Remove
+    /// does: its row goes, no file or folder does (ADR-0079). A main folder
+    /// takes its linked worktree Workspaces with it. Rust fills `ids` (the
+    /// target first) before the Window sees it. `force` removes over Busy
+    /// PTYs and Waiting Agents, never over unsaved edits.
+    #[serde(rename = "workspace.remove", rename_all = "camelCase")]
+    WorkspaceRemove {
+        name: String,
+        force: bool,
+        #[serde(default)]
+        ids: Vec<String>,
+        /// Those of `ids` that are **Container workspaces**: their container
+        /// and its home volume go with them.
+        #[serde(default)]
+        container_ids: Vec<String>,
+    },
     /// Show the user a file of a Workspace (ADR-0058): in a **File window**
     /// (`window`), or in a Tab of the file's Workspace, or, from the
     /// Orchestrator, in an **Orchestrator tab**. Rust resolves `path` (the
@@ -656,6 +692,40 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             Ok(Parsed::Request(Request::WorkspaceClose {
                 name: name.to_string(),
                 force: a.flags.contains_key("--force"),
+            }))
+        }
+        (Some("workspace"), Some("add")) => {
+            let usage = "abundio workspace add <folder> [--name <name>]";
+            let a = split_args(rest, &["--name"], &[])?;
+            expect_positionals(&a, 1, 1, usage)?;
+            let folder = a.positional[0].trim();
+            if folder.is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            let name = match a.flags.get("--name").copied().flatten() {
+                Some(n) if n.trim().is_empty() => return Err("--name needs a name".into()),
+                Some(n) => Some(n.trim().to_string()),
+                None => None,
+            };
+            Ok(Parsed::Request(Request::WorkspaceAdd {
+                folder: folder.to_string(),
+                name,
+                other_profiles: Vec::new(),
+            }))
+        }
+        (Some("workspace"), Some("remove")) => {
+            let usage = "abundio workspace remove <name> [--force]";
+            let a = split_args(rest, &[], &["--force"])?;
+            expect_positionals(&a, 1, 1, usage)?;
+            let name = a.positional[0].trim();
+            if name.is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            Ok(Parsed::Request(Request::WorkspaceRemove {
+                name: name.to_string(),
+                force: a.flags.contains_key("--force"),
+                ids: Vec::new(),
+                container_ids: Vec::new(),
             }))
         }
         (Some("workspace"), Some(c)) => Err(format!(
@@ -1316,6 +1386,18 @@ Workspaces:
                                           files stay. Refused while an Agent is working
                                           or waiting, or a command runs, unless --force;
                                           always refused over unsaved edits
+  abundio workspace add <folder> [--name <name>]
+                                          add a Workspace for a folder (relative to
+                                          your folder), as New Workspace does, opened
+                                          in the background; named after the folder
+                                          unless --name is given
+  abundio workspace remove <name> [--force]
+                                          take another Workspace off the list, as the
+                                          sidebar's Remove does: its terminals stop, no
+                                          file or folder is deleted; a main folder takes
+                                          its worktree Workspaces with it. Refused like
+                                          close; only remove Workspaces you added or
+                                          the user asked you to remove
   abundio worktree new <branch> [--agent <kind> [--prompt <text>] [--handle <h>]
                       [--agent-arg <arg>]...] [--focus]
                                           a git worktree of your repository as a new
@@ -1579,8 +1661,167 @@ pub fn refuse_workspace_flag(request: &Request, workspace: Option<&str>) -> Opti
             "usage",
             "name the Workspace to close as the argument: abundio workspace close <name>",
         )),
+        (Request::WorkspaceRemove { .. }, Some(_)) => Some(error_answer(
+            400,
+            "usage",
+            "name the Workspace to remove as the argument: abundio workspace remove <name>",
+        )),
+        (Request::WorkspaceAdd { .. }, Some(_)) => Some(error_answer(
+            400,
+            "usage",
+            "a new Workspace always joins your own Profile: abundio workspace add <folder>",
+        )),
         _ => None,
     }
+}
+
+/// The folder `workspace add` names, absolute: as given, or relative to
+/// `cwd` (the caller's folder). An outside caller has none, so it must name
+/// an absolute folder of this Host (ADR-0079). Not yet checked to exist.
+pub fn add_folder_path(given: &str, cwd: Option<&str>, outside: bool) -> Result<PathBuf, Answer> {
+    use crate::workspace_folders::clean;
+    let given = Path::new(given);
+    if given.is_absolute() {
+        return Ok(clean(given));
+    }
+    match cwd {
+        Some(cwd) if !outside => Ok(clean(&Path::new(cwd).join(given))),
+        _ => Err(error_answer(
+            400,
+            "usage",
+            "name the folder by its absolute path on this computer",
+        )),
+    }
+}
+
+/// What refuses adding a Workspace for `folder` named `name` (ADR-0079):
+/// a missing folder, one its Profile already has, an Orchestrator folder,
+/// or a name another Workspace of the Profile already has (`rows`).
+pub fn add_refusal(
+    folder: &Path,
+    name: &str,
+    check: &crate::workspace_folders::FolderCheck,
+    rows: &[WorkspaceRow],
+) -> Option<Answer> {
+    if !folder.is_dir() {
+        return Some(error_answer(
+            409,
+            "folder_missing",
+            &format!("there is no folder {}; create it first", folder.display()),
+        ));
+    }
+    if check.orchestrator {
+        return Some(error_answer(
+            409,
+            "orchestrator_folder",
+            "that is the Orchestrator's folder; choose another",
+        ));
+    }
+    if let Some(t) = &check.taken_by {
+        return Some(error_answer(
+            409,
+            "folder_taken",
+            &format!(
+                "the Workspace {:?} already uses this folder; work there with --workspace {:?}",
+                t.name, t.name
+            ),
+        ));
+    }
+    let wanted = name.to_lowercase();
+    if let Some(r) = rows.iter().find(|r| r.name.to_lowercase() == wanted) {
+        return Some(error_answer(
+            409,
+            "name_taken",
+            &format!(
+                "a Workspace is already called {:?} (in {}); pick another name with --name",
+                r.name, r.folder
+            ),
+        ));
+    }
+    None
+}
+
+/// The name a new Workspace gets when none is given: its folder's.
+pub fn folder_name(folder: &Path) -> String {
+    folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| folder.display().to_string())
+}
+
+/// The folder a new Workspace for `folder` gets: as New Workspace does
+/// (ADR-0017), the top of the worktree holding it when its repository has
+/// two or more existing worktrees, else `folder` itself.
+pub fn focal_folder(folder: &Path, worktrees: &[crate::git_libgit2::WorktreeEntry]) -> PathBuf {
+    use crate::workspace_folders::is_within;
+    let real: Vec<_> = worktrees.iter().filter(|e| e.exists).collect();
+    if real.len() < 2 {
+        return folder.to_path_buf();
+    }
+    real.iter()
+        .filter(|e| is_within(folder, Path::new(&e.path)))
+        .max_by_key(|e| e.path.len())
+        .map(|e| PathBuf::from(&e.path))
+        .unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// What `workspace remove <target>` removes: the target first, then, when
+/// it is its repository's main folder, the Workspaces of its linked
+/// worktrees (`worktrees`, from git), as the sidebar's Remove does.
+pub fn remove_set(
+    target: &WorkspaceRow,
+    rows: &[WorkspaceRow],
+    worktrees: &[crate::git_libgit2::WorktreeEntry],
+) -> Vec<WorkspaceRow> {
+    use crate::workspace_folders::folder_key;
+    let mut out = vec![target.clone()];
+    let key = |p: &str| folder_key(Path::new(p));
+    let is_main = worktrees
+        .iter()
+        .any(|e| e.is_primary && key(&e.path) == key(&target.folder));
+    if !is_main {
+        return out;
+    }
+    for e in worktrees.iter().filter(|e| !e.is_primary) {
+        let k = key(&e.path);
+        for r in rows {
+            if r.id != target.id && key(&r.folder) == k && !out.iter().any(|o| o.id == r.id) {
+                out.push(r.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Where `workspace remove` goes, and the refusal of a set that holds the
+/// caller's own Workspace (when it sits in one of the main folder's
+/// worktrees, say). Like [`close_scope_for`], never opened for the call.
+pub fn remove_scope_for(
+    caller: &Caller,
+    set: &[WorkspaceRow],
+    live_window: Option<String>,
+) -> Result<Scope, Answer> {
+    let target = &set[0];
+    if !caller.is_outside() {
+        if let Some(own) = set.iter().find(|r| r.id == caller.workspace_id) {
+            let why = if own.id == target.id {
+                "you cannot remove your own Workspace; that would stop you too".to_string()
+            } else {
+                format!(
+                    "removing {:?} also removes its worktree Workspace {:?}, which is your own; that would stop you too",
+                    target.name, own.name
+                )
+            };
+            return Err(error_answer(409, "own_workspace", &why));
+        }
+    }
+    Ok(Scope {
+        workspace_id: target.id.clone(),
+        open: false,
+        window_label: live_window.unwrap_or_else(|| caller.window_label.clone()),
+        client_id: None,
+    })
 }
 
 /// The pure half of [`close_scope`].
@@ -1589,7 +1830,8 @@ pub fn close_scope_for(
     target: &WorkspaceRow,
     live_window: Option<String>,
 ) -> Result<Scope, Answer> {
-    if target.id == caller.workspace_id {
+    // An outside caller's "own" Workspace is a stand-in (ADR-0079).
+    if target.id == caller.workspace_id && !caller.is_outside() {
         return Err(error_answer(
             409,
             "own_workspace",
@@ -2441,6 +2683,124 @@ mod tests {
         // No live PTY: the caller's Window answers (it holds it if Opened at all).
         let idle = close_scope_for(&me, &row("api"), None).unwrap();
         assert_eq!((idle.open, idle.window_label.as_str()), (false, "main"));
+    }
+
+    #[test]
+    fn workspace_add_and_remove_parse_and_mutate() {
+        let add = |folder: &str, name: Option<&str>| Request::WorkspaceAdd {
+            folder: folder.into(),
+            name: name.map(str::to_string),
+            other_profiles: vec![],
+        };
+        assert_eq!(req(&["workspace", "add", "../api"]), add("../api", None));
+        assert_eq!(req(&["workspace", "add", "/src/api", "--name", " API "]), add("/src/api", Some("API")));
+        assert!(is_mutating(&add("/x", None)));
+        assert!(usage_err(&["workspace", "add"]).contains("usage"));
+        assert!(usage_err(&["workspace", "add", "a", "b"]).contains("usage"));
+        assert!(usage_err(&["workspace", "add", "a", "--name", " "]).contains("--name"));
+        assert!(usage_err(&["workspace", "add", "a", "--force"]).contains("unknown option"));
+
+        let remove = |name: &str, force: bool| Request::WorkspaceRemove {
+            name: name.into(),
+            force,
+            ids: vec![],
+            container_ids: vec![],
+        };
+        assert_eq!(req(&["workspace", "remove", "api"]), remove("api", false));
+        assert_eq!(req(&["workspace", "remove", "--force", " api "]), remove("api", true));
+        assert!(is_mutating(&remove("api", false)));
+        assert!(usage_err(&["workspace", "remove"]).contains("usage"));
+        assert!(usage_err(&["workspace", "remove", "  "]).contains("usage"));
+        assert_eq!(
+            serde_json::to_value(remove("api", true)).unwrap(),
+            json!({ "op": "workspace.remove", "name": "api", "force": true, "ids": [], "containerIds": [] })
+        );
+        let h = help(Some("workspace"));
+        assert!(h.contains("workspace add <folder>") && h.contains("workspace remove <name>"));
+    }
+
+    #[test]
+    fn workspace_add_and_remove_refuse_the_workspace_flag() {
+        for cmd in [&["workspace", "add", "/x"][..], &["workspace", "remove", "api"][..]] {
+            let mut v = cmd.to_vec();
+            v.extend(["--workspace", "docs"]);
+            let (workspace, rest) = split_workspace(&argv(&v)).unwrap();
+            let Ok(Parsed::Request(request)) = parse_args(&rest) else { panic!("parses") };
+            let answer = refuse_workspace_flag(&request, workspace.as_deref()).unwrap();
+            assert_eq!(answer.status, 400);
+        }
+    }
+
+    #[test]
+    fn workspace_add_reads_its_folder_from_the_callers() {
+        let cwd = Some("/src/api");
+        assert_eq!(add_folder_path("../web/", cwd, false).unwrap(), PathBuf::from("/src/web"));
+        assert_eq!(add_folder_path("/src/./docs", cwd, false).unwrap(), PathBuf::from("/src/docs"));
+        // No folder to start from: an outside caller, or an old script.
+        assert_eq!(add_folder_path("web", cwd, true).unwrap_err().status, 400);
+        assert_eq!(add_folder_path("web", None, false).unwrap_err().status, 400);
+        assert_eq!(add_folder_path("/src/web", None, true).unwrap(), PathBuf::from("/src/web"));
+        assert_eq!(folder_name(Path::new("/src/web")), "web");
+    }
+
+    #[test]
+    fn workspace_add_refuses_what_new_workspace_would() {
+        use crate::workspace_folders::{FolderCheck, TakenBy};
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![WorkspaceRow { id: "1".into(), name: "API".into(), folder: "/src/api".into() }];
+        let code = |a: Option<Answer>| a.map(|a| a.body).unwrap_or_default();
+        let ok = FolderCheck::default();
+        assert!(add_refusal(dir.path(), "web", &ok, &rows).is_none());
+        assert!(code(add_refusal(&dir.path().join("gone"), "web", &ok, &rows)).contains("folder_missing"));
+        let orch = FolderCheck { orchestrator: true, ..Default::default() };
+        assert!(code(add_refusal(dir.path(), "web", &orch, &rows)).contains("orchestrator_folder"));
+        let taken = FolderCheck { taken_by: Some(TakenBy { id: "1".into(), name: "API".into() }), ..Default::default() };
+        let body = code(add_refusal(dir.path(), "web", &taken, &rows));
+        assert!(body.contains("folder_taken") && body.contains("API"), "{body}");
+        // Names are matched as `--workspace` matches them: ignoring case.
+        assert!(code(add_refusal(dir.path(), "api", &ok, &rows)).contains("name_taken"));
+    }
+
+    #[test]
+    fn workspace_remove_takes_a_main_folders_worktrees_along() {
+        use crate::git_libgit2::WorktreeEntry;
+        let row = |id: &str, folder: &str| WorkspaceRow { id: id.into(), name: id.into(), folder: folder.into() };
+        let rows = vec![row("main", "/r/main"), row("wt1", "/r/wt1"), row("other", "/x"), row("wt2", "/r/wt2")];
+        let wt = |path: &str, primary: bool| WorktreeEntry { path: path.into(), branch: None, is_primary: primary, exists: true };
+        let worktrees = vec![wt("/r/main", true), wt("/r/wt1", false), wt("/r/wt2", false), wt("/r/wt3", false)];
+        let ids = |set: Vec<WorkspaceRow>| set.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(remove_set(&rows[0], &rows, &worktrees)), ["main", "wt1", "wt2"]);
+        // A linked worktree goes alone, as does a folder git knows nothing of.
+        assert_eq!(ids(remove_set(&rows[1], &rows, &worktrees)), ["wt1"]);
+        assert_eq!(ids(remove_set(&rows[2], &rows, &[])), ["other"]);
+    }
+
+    #[test]
+    fn workspace_add_names_a_folder_after_its_worktree_top() {
+        use crate::git_libgit2::WorktreeEntry;
+        let wt = |path: &str| WorktreeEntry { path: path.into(), branch: None, is_primary: false, exists: true };
+        let two = vec![wt("/r/app"), wt("/r/app-fix")];
+        assert_eq!(focal_folder(Path::new("/r/app/src"), &two), PathBuf::from("/r/app"));
+        assert_eq!(focal_folder(Path::new("/r/app-fix"), &two), PathBuf::from("/r/app-fix"));
+        // One worktree: the folder stays as given, as in New Workspace.
+        assert_eq!(focal_folder(Path::new("/r/app/src"), &two[..1]), PathBuf::from("/r/app/src"));
+    }
+
+    #[test]
+    fn workspace_remove_never_takes_the_callers_own_workspace() {
+        let row = |id: &str| WorkspaceRow { id: id.into(), name: id.into(), folder: "/x".into() };
+        let me = caller("a"); // in "ws"
+        let own = remove_scope_for(&me, &[row("ws")], None).err().unwrap();
+        assert!(own.body.contains("own_workspace"));
+        // Sitting in one of the main folder's worktrees.
+        let along = remove_scope_for(&me, &[row("main"), row("ws")], None).err().unwrap();
+        assert!(along.body.contains("own_workspace") && along.body.contains("main"), "{}", along.body);
+        let there = remove_scope_for(&me, &[row("api")], Some("window-2".into())).unwrap();
+        assert_eq!((there.workspace_id.as_str(), there.open, there.window_label.as_str()), ("api", false, "window-2"));
+        // An outside caller's "own" Workspace is only a stand-in (ADR-0079).
+        let outside = Caller { label: Some("Agent One@laptop".into()), ..caller("a") };
+        assert!(remove_scope_for(&outside, &[row("ws")], None).is_ok());
+        assert!(close_scope_for(&outside, &row("ws"), None).is_ok());
     }
 
     #[test]

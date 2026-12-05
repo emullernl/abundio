@@ -293,6 +293,10 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_list" => json(host.workspaces.list(&a!(c, raw, { profile_id: String }).profile_id)?)?,
         "workspace_create" => {
             let a = a!(c, raw, { name: String, root_folder: String, profile_id: String });
+            // A Workspace is made only for a folder that is there (ADR-0079).
+            if !std::path::Path::new(&a.root_folder).is_dir() {
+                return Err(AbundioError::FolderMissing(a.root_folder));
+            }
             // One folder per Profile, never an Orchestrator folder (GLOSSARY.md).
             crate::workspace_folders::enforce(&folder_check(host, &a.root_folder, &a.profile_id, None)?)?;
             let made = host.workspaces.create(&a.name, &a.root_folder, &a.profile_id)?;
@@ -1213,6 +1217,68 @@ mod tests {
         // This Host's switch governs its panes whoever calls.
         w.workspaces.set_setting(crate::control_protocol::SETTING_KEY, "0").unwrap();
         assert_eq!(run("w1", &["workspace", "list"]).0, 403);
+    }
+
+    /// ADR-0079: a Workspace is made only for a folder that is there.
+    #[test]
+    fn workspace_create_refuses_a_missing_folder() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("not-made-yet").to_string_lossy().to_string();
+        let err = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "Gone", "rootFolder": gone, "profileId": PID }))
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Folder not found: "), "{err}");
+        let all = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 0);
+    }
+
+    /// ADR-0079: `workspace add` is refused before any Window sees it, with
+    /// the reason an Agent can act on.
+    #[test]
+    fn workspace_add_refusals_reach_the_caller() {
+        let w = world();
+        let run = |argv: &[&str]| {
+            let v = call(
+                &w,
+                "w1",
+                "control_call",
+                serde_json::json!({ "argv": argv, "label": "Agent One@laptop", "owner": "pane-1" }),
+            )
+            .unwrap();
+            (v["status"].as_u64().unwrap(), v["body"].as_str().unwrap().to_string())
+        };
+        let app = tempfile::tempdir().unwrap();
+        let app_folder = app.path().to_string_lossy().to_string();
+        call(&w, "w1", "workspace_create", serde_json::json!({ "name": "App", "rootFolder": app_folder, "profileId": PID })).unwrap();
+
+        // An outside caller has no folder of its own to start from.
+        let (status, body) = run(&["workspace", "add", "some/folder"]);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("absolute path"), "{body}");
+
+        let missing = app.path().join("nope").to_string_lossy().to_string();
+        let (status, body) = run(&["workspace", "add", &missing]);
+        assert_eq!(status, 409);
+        assert!(body.contains("folder_missing"), "{body}");
+
+        let (status, body) = run(&["workspace", "add", &app_folder]);
+        assert_eq!(status, 409);
+        assert!(body.contains("folder_taken") && body.contains("App"), "{body}");
+
+        let other = tempfile::tempdir().unwrap();
+        let other_folder = other.path().to_string_lossy().to_string();
+        let (status, body) = run(&["workspace", "add", &other_folder, "--name", "app"]);
+        assert_eq!(status, 409);
+        assert!(body.contains("name_taken"), "{body}");
+
+        let orch = tempfile::tempdir().unwrap();
+        std::fs::write(orch.path().join(crate::workspace_folders::MARKER), PID).unwrap();
+        let (status, body) = run(&["workspace", "add", &orch.path().to_string_lossy()]);
+        assert_eq!(status, 409);
+        assert!(body.contains("orchestrator_folder"), "{body}");
+
+        let (status, _) = run(&["--workspace", "App", "workspace", "add", &other_folder]);
+        assert_eq!(status, 400);
     }
 
     /// ADR-0072: a Container workspace's caller is told only of its own

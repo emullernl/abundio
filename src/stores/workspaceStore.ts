@@ -240,8 +240,16 @@ interface WorkspaceState {
 		agent?: CodingAgent,
 		/** In a Joined profile, on its Host (phase 10e). */
 		joined?: { hostId: string; profileId: string },
-		/** `container`: a **Container workspace** from the start (ABIO-16). */
-		opts?: { container?: boolean },
+		/** `container`: a **Container workspace** from the start (ABIO-16).
+		 *  `background`: opened, but the Active workspace stays (Agent
+		 *  control's `workspace add`, ADR-0079). `nameFor`: the name, from the
+		 *  folder the Workspace gets after worktree expansion; it may throw to
+		 *  refuse before anything is made. */
+		opts?: {
+			container?: boolean;
+			background?: boolean;
+			nameFor?: (folder: string) => string;
+		},
 	) => Promise<WorkspaceWithTabs>;
 	/** Create + activate a Workspace for a freshly created worktree, seeding its
 	 *  focal terminal with the primary's setup commands then the chosen agent. */
@@ -894,7 +902,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			}
 
 		const created = await workspacesApi.create(
-			name,
+			opts?.nameFor ? opts.nameFor(focalFolder) : name,
 			focalFolder,
 			profileId,
 			joined?.hostId ?? null,
@@ -924,16 +932,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		const { firstTabId, firstPaneId } = seedFocalPane(workspaceWithTabs, {
 			agent,
 		});
+		const background = opts?.background ?? false;
 		set((state) => ({
 			workspaces: [...state.workspaces, workspaceWithTabs],
-			activeWorkspaceId: workspaceWithTabs.id,
+			activeWorkspaceId: background
+				? state.activeWorkspaceId
+				: workspaceWithTabs.id,
 			activeTabByWorkspace: firstTabId
 				? {
 						...state.activeTabByWorkspace,
 						[workspaceWithTabs.id]: firstTabId,
 					}
 				: state.activeTabByWorkspace,
-			focusedPaneId: firstPaneId ?? state.focusedPaneId,
+			focusedPaneId: background
+				? state.focusedPaneId
+				: (firstPaneId ?? state.focusedPaneId),
 		}));
 		useWorkspaceGitStore
 			.getState()
