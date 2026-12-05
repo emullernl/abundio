@@ -21,10 +21,47 @@ beforeEach(() => {
 		byWorkspace: {},
 		logs: {},
 		notices: [],
+		asks: [],
 	});
 });
 
 describe("containerStore", () => {
+	it("drops a port ask once nothing waits for its answer", () => {
+		const s = useContainerStore.getState();
+		const waiting = info({
+			portPolicy: "ask",
+			ports: [
+				{ port: 8080, forwarded: null },
+				{ port: 9000, forwarded: null },
+			],
+		});
+		s.apply(waiting);
+		s.addAsk({ workspaceId: "w", port: 8080 });
+		s.addAsk({ workspaceId: "w", port: 9000 });
+		s.addAsk({ workspaceId: "other", port: 8080 });
+		s.apply(
+			info({
+				portPolicy: "ask",
+				ports: [{ port: 8080, forwarded: null }],
+			}),
+		);
+		expect(useContainerStore.getState().asks).toEqual([
+			{ workspaceId: "w", port: 8080 },
+			{ workspaceId: "other", port: 8080 },
+		]);
+		s.apply(
+			info({ portPolicy: "forward", ports: [{ port: 8080, forwarded: true }] }),
+		);
+		expect(useContainerStore.getState().asks).toEqual([
+			{ workspaceId: "other", port: 8080 },
+		]);
+		s.addAsk({ workspaceId: "w", port: 8080 });
+		s.apply({ ...waiting, phase: "stopped" });
+		expect(useContainerStore.getState().asks).toEqual([
+			{ workspaceId: "other", port: 8080 },
+		]);
+	});
+
 	it("keeps the latest info per Workspace", () => {
 		const s = useContainerStore.getState();
 		s.apply(info({ phase: "preparing" }));

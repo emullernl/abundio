@@ -66,6 +66,17 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 		const added = prev ? newForwards(prev.forwards, info.forwards) : [];
 		set((s) => ({
 			byWorkspace: { ...s.byWorkspace, [info.workspaceId]: info },
+			// An ask whose port is no longer waiting for an answer (gone, the
+			// container stopped, or answered elsewhere) is dropped.
+			asks: s.asks.filter(
+				(a) =>
+					a.workspaceId !== info.workspaceId ||
+					(info.phase === "ready" &&
+						info.portPolicy === "ask" &&
+						(info.ports ?? []).some(
+							(p) => p.port === a.port && p.forwarded === null,
+						)),
+			),
 			notices: added.length
 				? [
 						...s.notices,

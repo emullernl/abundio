@@ -593,6 +593,9 @@ export interface ContainerInfo {
 	firewall?: Firewall;
 	/** Whether that firewall is the Workspace's own, not the Host's default. */
 	firewallOwn?: boolean;
+	/** The Host's Agents switched on, whose own sites an Allow list always
+	 *  lets in. Absent from an older Host. */
+	firewallAgents?: string[];
 	/** What happens to a port not seen before (**Port policy**). */
 	portPolicy?: PortPolicy;
 	/** Every port a program in the container listens on, with its switch. */

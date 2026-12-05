@@ -19,10 +19,15 @@ import { Select } from "../PromptActions/Select";
 import { Toggle } from "../Settings/primitives";
 import { FirewallEditor } from "./FirewallEditor";
 
-/** The built-in Agents switched on here, for the sites they always reach. */
-function useEnabledAgents(): string[] {
+/** The built-in Agents switched on, for the sites they always reach: the
+ *  container's Host's, which a remote Host sends with the container (an
+ *  older one does not: then this Window's). */
+function useEnabledAgents(info: ContainerInfo): string[] {
 	const agents = useSettingsStore((s) => s.agents);
-	return agents.filter((a) => a.builtin && a.enabled).map((a) => a.id);
+	return (
+		info.firewallAgents ??
+		agents.filter((a) => a.builtin && a.enabled).map((a) => a.id)
+	);
 }
 
 /**
@@ -32,7 +37,7 @@ function useEnabledAgents(): string[] {
  * container too.
  */
 export function ContainerFirewall({ info }: { info: ContainerInfo }) {
-	const agents = useEnabledAgents();
+	const agents = useEnabledAgents(info);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const firewall = withDefaults(info.firewall);

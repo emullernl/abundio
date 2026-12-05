@@ -121,6 +121,28 @@ describe("Container firewall (ADR-0077)", () => {
 		});
 	});
 
+	it("lists the always-allowed sites of the Host's Agents", async () => {
+		await act(async () =>
+			root.render(
+				<ContainerFirewall
+					info={info({
+						firewall: { ...allow, allow: [] },
+						firewallAgents: ["claude"],
+					})}
+				/>,
+			),
+		);
+		expect(container.textContent).toContain("anthropic.com");
+		await act(async () =>
+			root.render(
+				<ContainerFirewall
+					info={info({ firewall: { ...allow, allow: [] }, firewallAgents: [] })}
+				/>,
+			),
+		);
+		expect(container.textContent).not.toContain("anthropic.com");
+	});
+
 	it("follows the default without an editor, and is not changed from here", async () => {
 		await act(async () =>
 			root.render(<ContainerFirewall info={info({ firewallOwn: false })} />),
