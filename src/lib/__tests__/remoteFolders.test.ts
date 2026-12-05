@@ -158,4 +158,13 @@ describe("typed paths", () => {
 		);
 		expect(isAbsolutePath("C:")).toBe(false);
 	});
+	it("refuses a drive-relative path and roots a \\path at the drive", () => {
+		expect(resolveTypedPath("C:foo", "D:\\work", null)).toBeNull();
+		expect(resolveTypedPath("C:", "D:\\work", null)).toBeNull();
+		expect(resolveTypedPath("\\foo", "C:\\Users\\dev", null)).toBe("C:\\foo");
+		expect(resolveTypedPath("/foo", "C:\\Users\\dev", null)).toBe("C:\\foo");
+		expect(resolveTypedPath("\\foo", "\\\\srv\\share\\x", null)).toBe(
+			"\\\\srv\\share\\foo",
+		);
+	});
 });

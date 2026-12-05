@@ -253,6 +253,33 @@ describe("Folder picker", () => {
 	});
 });
 
+describe("Folder picker pop-up: Enter on a button", () => {
+	it("lets a focused Cancel cancel instead of choosing", async () => {
+		const onChoose = vi.fn();
+		const onCancel = vi.fn();
+		await act(async () => {
+			root.render(
+				<FolderPickerDialog
+					title="Pick"
+					onChoose={onChoose}
+					onCancel={onCancel}
+				/>,
+			);
+		});
+		await flush();
+		await fire(row("/home/dev/app"), "click");
+		const cancel = [...document.body.querySelectorAll("button")].find(
+			(b) => b.textContent === "Cancel",
+		);
+		cancel?.focus();
+		await key(cancel ?? null, "Enter");
+		expect(onChoose).not.toHaveBeenCalled();
+		// The list itself still chooses on Enter.
+		await key(document.body.querySelector('[role="listbox"]'), "Enter");
+		expect(onChoose).toHaveBeenCalledWith("/home/dev/app");
+	});
+});
+
 describe("Folder picker pop-up", () => {
 	it("chooses the pick, and Escape cancels", async () => {
 		const onChoose = vi.fn();

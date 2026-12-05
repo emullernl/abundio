@@ -183,6 +183,13 @@ export function resolveTypedPath(
 			? normalizePath(t === "~" ? home : joinPath(home, t.slice(2)))
 			: null;
 	}
+	// On Windows `\foo` (or `/foo`) starts at the viewed folder's drive.
+	if (viewing && isWindowsPath(viewing) && /^[\\/](?![\\/])/.test(t)) {
+		return normalizePath(joinPath(rootOf(viewing), t.slice(1)));
+	}
 	if (isAbsolutePath(t)) return normalizePath(t);
-	return viewing ? normalizePath(joinPath(viewing, t)) : null;
+	// `C:foo` (relative to drive C's own current folder) means nothing here.
+	if (/^[A-Za-z]:(?![\\/])/.test(t)) return null;
+	if (!viewing) return null;
+	return normalizePath(joinPath(viewing, t));
 }

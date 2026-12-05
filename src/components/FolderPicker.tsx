@@ -719,6 +719,8 @@ export function FolderPickerDialog({
 				onClick={(e) => e.stopPropagation()}
 				onKeyDown={(e) => {
 					e.stopPropagation();
+					// A focused button (Cancel, Up, a chip…) does its own thing.
+					if ((e.target as HTMLElement).tagName === "BUTTON") return;
 					if (e.key === "Enter" && picked) {
 						e.preventDefault();
 						choose();

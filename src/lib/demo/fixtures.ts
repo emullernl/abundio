@@ -1336,8 +1336,6 @@ const dirEntries: Record<string, DirEntry[]> = {
 	[`${ACME_ROOT}/src/lib`]: [file("money.ts", `${ACME_ROOT}/src/lib`, 512)],
 };
 
-/** Explicit tree where defined, otherwise a small generated one so the
- *  explorer is never empty for any workspace the user opens. */
 /** The demo's home folder, for the **Folder picker**. */
 export const DEMO_HOME = "/Users/demo";
 
@@ -1349,11 +1347,6 @@ export function addDemoFolder(path: string): void {
 
 /** Folders above and beside the Workspaces, so the picker has a tree. */
 function pickerTree(path: string): DirEntry[] | null {
-	const made = demoNewFolders
-		.filter(
-			(p) => p.slice(0, p.lastIndexOf("/")) === (path === "/" ? "" : path),
-		)
-		.map((p) => dir(p.slice(p.lastIndexOf("/") + 1), path === "/" ? "" : path));
 	const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/"));
 	const kids: Record<string, string[]> = {
 		"/": ["Users"],
@@ -1369,16 +1362,22 @@ function pickerTree(path: string): DirEntry[] | null {
 		],
 	};
 	const names = kids[path];
-	if (!names && made.length === 0) return null;
+	if (!names) return null;
 	const base = path === "/" ? "" : path;
-	return [...(names ?? []).map((n) => dir(n, base)), ...made].sort((a, b) =>
-		a.name.localeCompare(b.name),
-	);
+	return names.map((n) => dir(n, base));
 }
 
-export function listDir(path: string): DirEntry[] {
-	const tree = pickerTree(path);
-	if (tree) return tree;
+/** The folders New folder made directly inside `path`. */
+function madeIn(path: string): DirEntry[] {
+	const base = path === "/" ? "" : path;
+	return demoNewFolders
+		.filter((p) => p.slice(0, p.lastIndexOf("/")) === base)
+		.map((p) => dir(p.slice(p.lastIndexOf("/") + 1), base));
+}
+
+/** Explicit tree where defined, otherwise a small generated one so the
+ *  explorer is never empty for any workspace the user opens. */
+function baseListing(path: string): DirEntry[] {
 	const explicit = dirEntries[path];
 	if (explicit) return explicit;
 	if (allRoots.includes(path)) {
@@ -1392,6 +1391,16 @@ export function listDir(path: string): DirEntry[] {
 		return [file("index.ts", path, 640), file("utils.ts", path, 420)];
 	}
 	return [];
+}
+
+export function listDir(path: string): DirEntry[] {
+	const base = pickerTree(path) ?? baseListing(path);
+	const made = madeIn(path);
+	if (made.length === 0) return base;
+	// Folders first, then by name, like the real listing.
+	return [...base, ...made].sort(
+		(a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
+	);
 }
 
 /** Flat file list for quick-open (relative to each workspace root). */
