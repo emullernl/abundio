@@ -155,6 +155,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `lib/fileWindowBuffer.ts` — Pure buffer transitions for a text File window (its own save echoing back vs. someone else's write).
 - `lib/renderedFind.ts` — Find over rendered markdown, painted with the CSS Custom Highlight API.
 - `lib/attentionCount.ts` — This Window's share of the **Attention count** (Waiting + Ready + Error PTYs), reported to Rust for the App icon badge.
+- `lib/webglBudget.ts` — Which panes hold a WebGL context (ADR-0080): the spotlight or Peek, the visible Tab, then the **Warm Tabs** by recency, cut at 12; Fleet tiles stay on the DOM renderer. `lib/revealHold.ts` — a terminal stays hidden while projection fits it and, after a renderer change, until the new renderer has drawn (200 ms at most), so text never jumps. It hides with opacity, which keeps keyboard focus; every reveal re-applies the projection focus rule.
 - `lib/osc52.ts` — Parses OSC 52 clipboard payloads (write-only; reads are refused). See the clipboard convention below.
 - `lib/mouseReporting.ts` — The DEC private modes that turn mouse reporting on, and the pure decisions around refusing them (swallow or not, badge state, sweep or replay). See ADR-0031.
 - `lib/dotenvParse.ts` — Tolerant `.env` parser for the Bundle import dialog.
