@@ -201,9 +201,18 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { opened: [], active: null };
 		case "workspace_missing_folders":
 			return [];
-		// Demo folders never clash.
-		case "workspace_folder_check":
-			return { takenBy: null, orchestrator: false, otherProfiles: [] };
+		// A demo folder clashes only with a demo Workspace already there.
+		case "workspace_folder_check": {
+			const path = String(args.rootFolder ?? "").replace(/\/+$/, "");
+			const taken = fixtures.workspaces.find(
+				(w) => w.rootFolder === path && w.profileId === args.profileId,
+			);
+			return {
+				takenBy: taken ? { id: taken.id, name: taken.name } : null,
+				orchestrator: false,
+				otherProfiles: [],
+			};
+		}
 		// The demo has no Orchestrator Agent until the user picks one.
 		case "orchestrator_ensure":
 			return fixtures.orchestratorWorkspace;

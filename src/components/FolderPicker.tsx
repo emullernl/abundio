@@ -365,7 +365,10 @@ export function FolderBrowser({
 
 			{making && viewing && (
 				<NewFolderRow
-					onCancel={() => setMaking(false)}
+					onCancel={() => {
+						setMaking(false);
+						listRef.current?.focus({ preventScroll: true });
+					}}
 					onCreate={async (name) => {
 						const path = joinPath(viewing, name.trim());
 						try {
@@ -378,6 +381,8 @@ export function FolderBrowser({
 						}
 						setMaking(false);
 						await go(viewing, name.trim());
+						// Back to the list, so Enter goes on to the dialog's Create.
+						listRef.current?.focus({ preventScroll: true });
 						return null;
 					}}
 				/>
@@ -434,6 +439,7 @@ export function FolderBrowser({
 							style={{
 								gap: 8,
 								height: 28,
+								flexShrink: 0,
 								padding: "0 10px",
 								margin: "0 4px",
 								borderRadius: 5,
@@ -471,7 +477,7 @@ export function FolderBrowser({
 										flexShrink: 0,
 									}}
 								>
-									{usedBy}
+									{usedBy === f.name ? "Workspace" : usedBy}
 								</span>
 							)}
 						</div>
