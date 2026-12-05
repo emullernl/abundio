@@ -1,5 +1,5 @@
-// `abundio workspace close <name>`: the Agent's way to the Left sidebar's
-// Close Workspace. The user is never asked (ADR-0054), so what the UI would
+// `abundio workspace close <name>` and `workspace remove <name>`: the Agent's
+// way to the Left sidebar's Close Workspace and Remove Workspace (ADR-0079). The user is never asked (ADR-0054), so what the UI would
 // ask about is refused instead: live work unless `--force`, unsaved edits
 // always, since nobody can answer Save or Don't Save for the Agent.
 
@@ -50,6 +50,8 @@ export function closeWorkspaceRefusal(
 	name: string,
 	b: CloseBlockers,
 	force: boolean,
+	/** What the call does, as the busy refusal says it. */
+	doing: "closing" | "removing" = "closing",
 ): ControlError | null {
 	if (b.unsaved.length > 0) {
 		return new ControlError(
@@ -66,6 +68,6 @@ export function closeWorkspaceRefusal(
 	if (parts.length === 0) return null;
 	return new ControlError(
 		"busy",
-		`the Workspace ${JSON.stringify(name)} has live work (${parts.join("; ")}); closing stops it. Add --force only if the user asked`,
+		`the Workspace ${JSON.stringify(name)} has live work (${parts.join("; ")}); ${doing} stops it. Add --force only if the user asked`,
 	);
 }

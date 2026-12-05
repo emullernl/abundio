@@ -51,6 +51,7 @@ import {
 	startPtyUnlessShown,
 } from "../terminalManager";
 import type { CodingAgent, WorkspaceWithTabs } from "../types";
+import { workWorkspaces } from "../workspaceKind";
 import { addWorktreeTargetId } from "../worktreeGrouping";
 import { basename, resolvePath } from "../worktreePath";
 import {
@@ -326,6 +327,14 @@ export async function runRequest(
 	if (request.op === "workspace.close") {
 		return closeWorkspaceFor(caller, request.force, target);
 	}
+	// Neither opens anything first: a removed Workspace is never started,
+	// and an added one opens in the background (ADR-0079).
+	if (request.op === "workspace.remove") {
+		return removeWorkspacesFor(caller, request);
+	}
+	if (request.op === "workspace.add") {
+		return addWorkspaceFor(caller, request);
+	}
 	// Not through loadScope either: an Orchestrator tab shows a file of a
 	// Workspace without opening it (ADR-0058). A Tab or window opens it.
 	if (request.op === "file.open") {
@@ -453,7 +462,8 @@ async function closeWorkspaceFor(
 ): Promise<unknown> {
 	const workspaceId = target?.workspaceId;
 	// Rust refuses this first; kept so the Window never closes the caller.
-	if (!workspaceId || workspaceId === caller.workspaceId) {
+	// An outside caller's own Workspace is only a stand-in (ADR-0079).
+	if (!workspaceId || (workspaceId === caller.workspaceId && !caller.label)) {
 		throw new ControlError(
 			"own_workspace",
 			"you cannot close your own Workspace; that would stop you too",
@@ -471,21 +481,38 @@ async function closeWorkspaceFor(
 	if (!usePtyActivityStore.getState().openedWorkspaceIds.has(ws.id)) {
 		return { workspace: ws.name, closed: true, alreadyClosed: true };
 	}
+	const blockers = await workspaceBlockers([ws]);
+	const refusal = closeWorkspaceRefusal(ws.name, blockers, force);
+	if (refusal) throw refusal;
+	await useWorkspaceStore.getState().closeWorkspace(ws.id);
+	return { workspace: ws.name, closed: true };
+}
 
-	// Every await comes first. From the snapshot below to the close there is
-	// none, so an Agent starting a turn or an edit made meanwhile is seen.
-	const panes = workspacePanes(ws.tabs);
-	const numbers = new Map(
-		await agentControl.paneNumbers(
-			ws.id,
-			panes.map((p) => p.node.id),
-		),
+/** What stands in the way of closing or removing `list`: live work in its
+ *  PTYs and unsaved edits in its File panes and File windows. Every await
+ *  comes first; the snapshot after them is taken in one go, so an Agent
+ *  starting a turn or an edit made meanwhile is seen. */
+async function workspaceBlockers(
+	list: WorkspaceWithTabs[],
+): Promise<CloseBlockers> {
+	const many = list.length > 1;
+	const paneSets = await Promise.all(
+		list.map(async (ws) => {
+			const panes = workspacePanes(ws.tabs);
+			const numbers = new Map(
+				await agentControl.paneNumbers(
+					ws.id,
+					panes.map((p) => p.node.id),
+				),
+			);
+			return { ws, panes, numbers };
+		}),
 	);
 	// Edits in its File windows live in other webviews; Rust knows them. Not
-	// knowing is no licence to close: nobody could be asked.
+	// knowing is no licence to go on: nobody could be asked.
 	let dirtyWindows: Awaited<ReturnType<typeof fileWindows.dirty>>;
 	try {
-		dirtyWindows = await fileWindows.dirty([ws.id]);
+		dirtyWindows = await fileWindows.dirty(list.map((w) => w.id));
 	} catch {
 		throw new ControlError(
 			"state_unknown",
@@ -498,26 +525,175 @@ async function closeWorkspaceFor(
 		blockers.unsaved.push(d.filePath.split(/[\\/]/).pop() || d.filePath);
 	}
 	const { activities } = usePtyActivityStore.getState();
-	for (const p of panes) {
-		const ptyId = ptyIdOf(p);
-		if (!ptyId) continue;
-		const n = paneLabel(numbers.get(p.node.id) ?? 0);
-		const label = p.node.agentHandle ? `${n} ${p.node.agentHandle}` : n;
-		addPtyBlocker(blockers, label, activities[ptyId]);
-	}
 	const { filePanes } = useExplorerStore.getState();
-	for (const tab of ws.tabs) {
-		const layout = parseTabLayout(tab.layoutJson);
-		if (!layout) continue;
-		for (const id of collectPaneIds(layout)) {
-			const file = filePanes[id];
-			if (file?.isDirty) blockers.unsaved.push(file.fileName);
+	for (const { ws, panes, numbers } of paneSets) {
+		// In a set, say whose pane it is.
+		const where = many ? `${ws.name}: ` : "";
+		for (const p of panes) {
+			const ptyId = ptyIdOf(p);
+			if (!ptyId) continue;
+			const n = paneLabel(numbers.get(p.node.id) ?? 0);
+			const label = p.node.agentHandle ? `${n} ${p.node.agentHandle}` : n;
+			addPtyBlocker(blockers, `${where}${label}`, activities[ptyId]);
+		}
+		for (const tab of ws.tabs) {
+			const layout = parseTabLayout(tab.layoutJson);
+			if (!layout) continue;
+			for (const id of collectPaneIds(layout)) {
+				const file = filePanes[id];
+				if (file?.isDirty) blockers.unsaved.push(`${where}${file.fileName}`);
+			}
 		}
 	}
-	const refusal = closeWorkspaceRefusal(ws.name, blockers, force);
+	return blockers;
+}
+
+type WorkspaceAdd = Extract<ControlRequest, { op: "workspace.add" }>;
+type WorkspaceRemove = Extract<ControlRequest, { op: "workspace.remove" }>;
+
+/** `workspace add`: New Workspace, opened in the background so the user
+ *  stays where they are (ADR-0079). Rust checked the folder and the name;
+ *  worktree expansion can move the folder to its worktree's top, so a name
+ *  taken from the folder is checked again here. */
+async function addWorkspaceFor(
+	caller: ControlCaller,
+	request: WorkspaceAdd,
+): Promise<unknown> {
+	const store = useWorkspaceStore.getState();
+	const home = store.workspaces.find((w) => w.id === caller.workspaceId);
+	const joined = home?.joined
+		? { hostId: home.joined.hostId, profileId: home.profileId }
+		: undefined;
+	const before = new Set(store.workspaces.map((w) => w.id));
+	const nameFor = (folder: string): string => {
+		if (request.name) return request.name;
+		const name = basename(folder) || folder;
+		const clash = workWorkspaces(useWorkspaceStore.getState().workspaces).find(
+			(w) => w.name.toLowerCase() === name.toLowerCase(),
+		);
+		if (clash) {
+			throw new ControlError(
+				"name_taken",
+				`a Workspace is already called ${JSON.stringify(clash.name)} (in ${clash.rootFolder}); pick another name with --name`,
+			);
+		}
+		return name;
+	};
+	let ws: WorkspaceWithTabs;
+	try {
+		ws = await store.createWorkspace(
+			request.name ?? basename(request.folder),
+			request.folder,
+			undefined,
+			joined,
+			{ background: true, nameFor },
+		);
+	} catch (e) {
+		throw addError(e);
+	}
+	const worktrees = useWorkspaceStore
+		.getState()
+		.workspaces.filter((w) => !before.has(w.id) && w.id !== ws.id)
+		.map((w) => w.name);
+	return {
+		workspace: ws.name,
+		folder: ws.rootFolder,
+		...(request.otherProfiles.length > 0
+			? { otherProfiles: request.otherProfiles }
+			: {}),
+		...(worktrees.length > 0 ? { worktrees } : {}),
+	};
+}
+
+/** A failed create as the Agent should see it. Rust's checks ran before
+ *  this Window saw the call, so these meet only a folder that changed since,
+ *  or one worktree expansion moved to. */
+export function addError(e: unknown): ControlError {
+	if (e instanceof ControlError) return e;
+	const message = e instanceof Error ? e.message : String(e);
+	if (message.startsWith("Folder not found: ")) {
+		return new ControlError("folder_missing", message);
+	}
+	const taken = /^E_FOLDER_TAKEN:[^:]*: (.*)$/.exec(message);
+	if (taken) {
+		return new ControlError(
+			"folder_taken",
+			`${taken[1]}; work there with --workspace`,
+		);
+	}
+	if (message.includes("Orchestrator's folder")) {
+		return new ControlError("orchestrator_folder", message);
+	}
+	return new ControlError("internal", message);
+}
+
+/** `workspace remove`: the Left sidebar's Remove Workspace, without its
+ *  confirmation (ADR-0079). Takes each Workspace of the set off the list
+ *  and stops its terminals; never a file or folder. What the user would be
+ *  asked about is refused instead, across the whole set. */
+async function removeWorkspacesFor(
+	caller: ControlCaller,
+	request: WorkspaceRemove,
+): Promise<unknown> {
+	// Rust refuses this first; kept so the Window never removes the caller.
+	if (
+		request.ids.length === 0 ||
+		(!caller.label && request.ids.includes(caller.workspaceId))
+	) {
+		throw new ControlError(
+			"own_workspace",
+			"you cannot remove your own Workspace; that would stop you too",
+		);
+	}
+	const all = useWorkspaceStore.getState().workspaces;
+	const set = request.ids
+		.map((id) => all.find((w) => w.id === id))
+		.filter((w): w is WorkspaceWithTabs => w !== undefined);
+	if (set[0]?.id !== request.ids[0]) {
+		throw new ControlError(
+			"not_found",
+			"that Workspace is not loaded in this Window",
+		);
+	}
+	const blockers = await workspaceBlockers(set);
+	const refusal = closeWorkspaceRefusal(
+		request.name,
+		blockers,
+		request.force,
+		"removing",
+	);
 	if (refusal) throw refusal;
-	await useWorkspaceStore.getState().closeWorkspace(ws.id);
-	return { workspace: ws.name, closed: true };
+	// Unsaved edits were refused above, so the File windows close unasked.
+	const results = await Promise.allSettled(
+		set.map((w) => useWorkspaceStore.getState().deleteWorkspace(w.id)),
+	);
+	const removed = set
+		.filter((_, i) => results[i].status === "fulfilled")
+		.map((w) => w.name);
+	const failed = results.find(
+		(r): r is PromiseRejectedResult => r.status === "rejected",
+	);
+	if (removed.length === 0 && failed) {
+		throw new ControlError("internal", String(failed.reason));
+	}
+	const containers = set
+		.filter(
+			(w, i) =>
+				request.containerIds.includes(w.id) &&
+				results[i].status === "fulfilled",
+		)
+		.map((w) => w.name);
+	return {
+		removed,
+		...(containers.length > 0 ? { containersRemoved: containers } : {}),
+		...(failed
+			? {
+					failed: set
+						.filter((_, i) => results[i].status === "rejected")
+						.map((w) => w.name),
+				}
+			: {}),
+	};
 }
 
 /** `pane watch`: the first line of output from now on that matches. Ends
