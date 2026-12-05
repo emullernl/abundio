@@ -453,20 +453,29 @@ export function App() {
 			choice,
 			location,
 			container,
+			machine,
 		}: {
 			name: string;
 			folderPath: string;
 			choice: LaunchChoice;
 			location: { hostId: string; profileId: string } | null;
 			container?: boolean;
+			machine?: string;
 		}) => {
 			const agent = choice.kind === "agent" ? choice.agent : undefined;
 			createWorkspace(name, folderPath, agent, location ?? undefined, {
 				container: !!container,
-			}).catch((err) => {
-				console.error("Failed to create workspace:", err);
-				setCreateError(err instanceof Error ? err.message : String(err));
-			});
+			})
+				.then(() => {
+					// **Recent folders**: only a Workspace actually made counts.
+					if (machine) {
+						useSettingsStore.getState().noteRecentFolder(machine, folderPath);
+					}
+				})
+				.catch((err) => {
+					console.error("Failed to create workspace:", err);
+					setCreateError(err instanceof Error ? err.message : String(err));
+				});
 		},
 		[createWorkspace],
 	);

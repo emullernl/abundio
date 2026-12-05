@@ -1478,10 +1478,41 @@ export const pr = {
 		),
 };
 
+/**
+ * What the **Folder picker** browses with (ADR-0081): the Window's own
+ * backend (`hostId` null: this computer, or a Remote profile's Host), or a
+ * Joined profile's Host.
+ */
+export const folderBrowse = {
+	list: (hostId: string | null, path: string) =>
+		onMachine<DirEntry[]>(hostId, "fs_list_dir", { path }),
+	home: (hostId: string | null) => onMachine<string>(hostId, "fs_home_dir", {}),
+	roots: (hostId: string | null) => onMachine<string[]>(hostId, "fs_roots", {}),
+	create: (hostId: string | null, path: string) =>
+		onMachine<void>(hostId, "fs_create_folder", { path }),
+};
+
+/**
+ * A host command on exactly one machine: `hostId`'s, or the Window's own
+ * backend. Unlike `invoke` it never routes by path: a folder being browsed
+ * may share its path with a Joined profile's Workspace on another machine.
+ */
+function onMachine<T>(
+	hostId: string | null,
+	command: string,
+	args: Record<string, unknown>,
+): Promise<T> {
+	if (hostId) return joinedApi.callOn<T>(hostId, command, args);
+	if (isDemoMode()) return mockInvoke<T>(command, args);
+	return realInvoke<T>("host_call", { command, args });
+}
+
 export const fs = {
 	listDir: (path: string) => invoke<DirEntry[]>("fs_list_dir", { path }),
 	/** The home folder where the Window's backend runs (a Host's, remotely). */
 	homeDir: () => invoke<string>("fs_home_dir"),
+	/** The tops of the folder tree there: each drive on Windows, `/` else. */
+	roots: () => invoke<string[]>("fs_roots"),
 
 	listFiles: (rootPath: string, maxFiles?: number) =>
 		invoke<FileEntry[]>("fs_list_files", { rootPath, maxFiles }),

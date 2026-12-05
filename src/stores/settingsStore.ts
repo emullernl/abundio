@@ -15,6 +15,7 @@ import { agentHooks, agentSkill, pr, updates } from "../lib/ipc";
 import { SYSTEM_UI_FONT } from "../lib/nerdFonts";
 import type { PreviewColorMode } from "../lib/previewColorMode";
 import { nextPreviewColorMode } from "../lib/previewColorMode";
+import { RECENT_FOLDERS_MAX, withRecentFolder } from "../lib/remoteFolders";
 import {
 	DEFAULT_ISSUE_TEMPLATE,
 	DEFAULT_TASK_TEMPLATE,
@@ -103,6 +104,12 @@ interface SettingsState {
 	declinedWatchOffers: string[];
 	/** *Never* for one Agent's **Watch offer**. */
 	declineWatchOffer: (agentId: string) => void;
+	/** **Recent folders** (ADR-0081): per machine (`local` or a Host id),
+	 *  the parent folders of the last Workspaces New Workspace made there,
+	 *  newest first. This computer's view state. */
+	recentFolders: Record<string, string[]>;
+	/** Note a Workspace made in `folder` on `machine`. */
+	noteRecentFolder: (machine: string, folder: string) => void;
 	/** **Workspace restore** (ADR-0052): a Profile reopens the Workspaces it
 	 *  had Opened, and its Active one, whenever it opens in a Window. */
 	reopenWorkspacesOnOpen: boolean;
@@ -245,6 +252,19 @@ interface SettingsState {
  *  picked. Defaults to New worktree. */
 export type TaskDestinationPreference = "restart" | "newTab" | "worktree";
 
+/** A stored Recent folders map, with anything malformed dropped. */
+function sanitizeRecentFolders(value: unknown): Record<string, string[]> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const out: Record<string, string[]> = {};
+	for (const [machine, list] of Object.entries(value)) {
+		if (!Array.isArray(list)) continue;
+		out[machine] = list
+			.filter((p): p is string => typeof p === "string" && p.length > 0)
+			.slice(0, RECENT_FOLDERS_MAX);
+	}
+	return out;
+}
+
 /**
  * Every key `persist` writes to localStorage — the single source of truth for
  * `partialize`.
@@ -302,6 +322,7 @@ export const PERSISTED_KEYS = [
 	"issueTemplate",
 	"taskDestination",
 	"keybindingOverrides",
+	"recentFolders",
 ] as const satisfies readonly (keyof SettingsState)[];
 
 export type PersistedSettingKey = (typeof PERSISTED_KEYS)[number];
@@ -355,6 +376,7 @@ const PERSISTED_DEFAULTS: {
 	appIconBadgeEnabled: boolean;
 	resumeAgentSessions: boolean;
 	declinedWatchOffers: string[];
+	recentFolders: Record<string, string[]>;
 	reopenWorkspacesOnOpen: boolean;
 	showActionBar: boolean;
 	agentsListGrouped: boolean;
@@ -402,6 +424,7 @@ const PERSISTED_DEFAULTS: {
 		appIconBadgeEnabled: true,
 		resumeAgentSessions: true,
 		declinedWatchOffers: [],
+		recentFolders: {} as Record<string, string[]>,
 		reopenWorkspacesOnOpen: true,
 		showActionBar: true,
 		agentsListGrouped: true,
@@ -558,6 +581,7 @@ const PERSISTED_DEFAULTS: {
 						(id: unknown): id is string => typeof id === "string",
 					)
 				: defaults.declinedWatchOffers,
+			recentFolders: sanitizeRecentFolders(s.recentFolders),
 			reopenWorkspacesOnOpen:
 				typeof s.reopenWorkspacesOnOpen === "boolean"
 					? s.reopenWorkspacesOnOpen
@@ -768,6 +792,7 @@ export const useSettingsStore = create<SettingsState>()(
 			appIconBadgeEnabled: PERSISTED_DEFAULTS.appIconBadgeEnabled,
 			resumeAgentSessions: PERSISTED_DEFAULTS.resumeAgentSessions,
 			declinedWatchOffers: PERSISTED_DEFAULTS.declinedWatchOffers,
+			recentFolders: PERSISTED_DEFAULTS.recentFolders,
 			reopenWorkspacesOnOpen: PERSISTED_DEFAULTS.reopenWorkspacesOnOpen,
 			showActionBar: PERSISTED_DEFAULTS.showActionBar,
 			agentsListGrouped: PERSISTED_DEFAULTS.agentsListGrouped,
@@ -986,6 +1011,10 @@ export const useSettingsStore = create<SettingsState>()(
 						? s
 						: { declinedWatchOffers: [...s.declinedWatchOffers, agentId] },
 				),
+			noteRecentFolder: (machine, folder) =>
+				set((s) => ({
+					recentFolders: withRecentFolder(s.recentFolders, machine, folder),
+				})),
 			setReopenWorkspacesOnOpen: (reopenWorkspacesOnOpen) =>
 				set({ reopenWorkspacesOnOpen }),
 			setShowActionBar: (showActionBar) => set({ showActionBar }),

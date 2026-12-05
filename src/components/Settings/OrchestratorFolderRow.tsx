@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { homeDir, openDialog } from "../../lib/desktop";
+import { homeDir } from "../../lib/desktop";
 import {
 	fs as fsApi,
 	type OrchestratorFolder,
 	orchestrator as orchestratorApi,
 } from "../../lib/ipc";
 import { tildePath } from "../../lib/orchestratorFolder";
+import { parentPath } from "../../lib/remoteFolders";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { FolderPickerDialog } from "../FolderPicker";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 
 const buttonStyle = { fontSize: 11, padding: "3px 8px", borderRadius: 5 };
@@ -37,17 +39,17 @@ export function OrchestratorFolderRow({ profileId }: { profileId: string }) {
 		};
 	}, [profileId]);
 
-	async function choose() {
+	// The **Folder picker** is open (ADR-0081).
+	const [picking, setPicking] = useState(false);
+
+	function choose() {
 		setError(null);
-		const picked = await openDialog({
-			directory: true,
-			multiple: false,
-			defaultPath: folder?.path,
-			title: "Choose an empty folder for the Orchestrator",
-		});
-		if (typeof picked === "string" && picked !== folder?.path) {
-			setPending({ path: picked });
-		}
+		setPicking(true);
+	}
+
+	function chosen(picked: string) {
+		setPicking(false);
+		if (picked !== folder?.path) setPending({ path: picked });
 	}
 
 	function apply(path: string | null) {
@@ -92,7 +94,7 @@ export function OrchestratorFolderRow({ profileId }: { profileId: string }) {
 					type="button"
 					className={secondaryButtonClass}
 					style={buttonStyle}
-					onClick={() => void choose()}
+					onClick={choose}
 				>
 					Choose…
 				</button>
@@ -119,6 +121,14 @@ export function OrchestratorFolderRow({ profileId }: { profileId: string }) {
 				<span role="alert" style={{ fontSize: 11, color: "var(--error)" }}>
 					{error.replace(/^Error:\s*/, "")}
 				</span>
+			)}
+			{picking && (
+				<FolderPickerDialog
+					title="Choose an empty folder for the Orchestrator"
+					startPath={parentPath(folder.path)}
+					onChoose={chosen}
+					onCancel={() => setPicking(false)}
+				/>
 			)}
 			{pending && (
 				<ConfirmDialog
