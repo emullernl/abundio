@@ -588,6 +588,54 @@ export interface ContainerInfo {
 	agentsUpdating?: boolean;
 	/** Why the last Update Agents failed. */
 	agentsMessage?: string | null;
+	/** The **Container firewall** in force (ADR-0077). Absent from an older
+	 *  Host. */
+	firewall?: Firewall;
+	/** Whether that firewall is the Workspace's own, not the Host's default. */
+	firewallOwn?: boolean;
+	/** What happens to a port not seen before (**Port policy**). */
+	portPolicy?: PortPolicy;
+	/** Every port a program in the container listens on, with its switch. */
+	ports?: PortState[];
+}
+
+/** How the **Container firewall** treats the internet. */
+export type FirewallMode = "open" | "block" | "allow";
+
+/** A Host port (`address: "host"`) or a local network address and port
+ *  opened to the container (**Host exception**). */
+export interface HostException {
+	address: string;
+	port: number;
+}
+
+/** A **Container firewall** as the user set it. `allow` and `block` are both
+ *  kept, whichever mode is on. */
+export interface Firewall {
+	mode: FirewallMode;
+	allow: string[];
+	block: string[];
+	/** Preset groups ticked for Allow list mode. */
+	presets: string[];
+	exceptions: HostException[];
+}
+
+/** What a Container workspace does with a port it has not seen before. */
+export type PortPolicy = "forward" | "ask" | "never";
+
+/** One port a program in a container listens on. `forwarded: null`: the
+ *  user is still to be asked. */
+export interface PortState {
+	port: number;
+	forwarded: boolean | null;
+}
+
+/** A site a container asked for and the firewall refused (**Blocked
+ *  site**). `last` is in Unix seconds. */
+export interface BlockedSite {
+	name: string;
+	count: number;
+	last: number;
 }
 
 /** One Agent's version inside a container. */

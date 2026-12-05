@@ -28,6 +28,7 @@ import type {
 	AgentVersion,
 	AppMetrics,
 	AvailableShell,
+	BlockedSite,
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
@@ -39,10 +40,12 @@ import type {
 	FetchOutcome,
 	FileContent,
 	FileEntry,
+	Firewall,
 	GitChangedFile,
 	GitFileDiff,
 	LaunchFile,
 	MarkdownView,
+	PortPolicy,
 	PrChange,
 	Profile,
 	ProfileUpdate,
@@ -822,6 +825,48 @@ export const containersApi = {
 	 *  (**Shared MCP servers**, ADR-0075); off removes what was copied. */
 	setCopyMcp: (workspaceId: string, copy: boolean) =>
 		invoke<ContainerInfo>("container_set_copy_mcp", { workspaceId, copy }),
+	/** Give the Workspace its own **Container firewall**, or (`null`) the
+	 *  Host's default again; a running container gets it at once. */
+	setFirewall: (workspaceId: string, firewall: Firewall | null) =>
+		invoke<ContainerInfo>("container_set_firewall", { workspaceId, firewall }),
+	/** The Host's default Container firewall. */
+	defaultFirewall: () => invoke<Firewall>("container_default_firewall"),
+	setDefaultFirewall: (firewall: Firewall) =>
+		invoke<Firewall>("container_set_default_firewall", { firewall }),
+	/** The sites the container asked for and the firewall refused. */
+	blockedSites: (workspaceId: string) =>
+		invoke<BlockedSite[]>("container_blocked_sites", { workspaceId }),
+	/** Switch a Port forward on or off; `null` forgets the choice (Not now). */
+	setPort: (workspaceId: string, port: number, forwarded: boolean | null) =>
+		invoke<ContainerInfo>("container_set_port", {
+			workspaceId,
+			port,
+			forwarded,
+		}),
+	setPortPolicy: (workspaceId: string, policy: PortPolicy) =>
+		invoke<ContainerInfo>("container_set_port_policy", { workspaceId, policy }),
+	/** A port appeared that the **Port policy** says to ask about. */
+	onPortAsk: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-ask",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	/** A port's question was answered (here or on another Client). */
+	onPortAnswered: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-answered",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
 	log: (workspaceId: string) =>
 		invoke<string[]>("container_log", { workspaceId }),
 	/** Each Agent turned on, with its version in the running container. */

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import {
 	dockerProblem,
-	forwardLabel,
 	phaseLabel,
 	sourceLabel,
 } from "../../lib/containerInfo";
@@ -16,6 +15,7 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 import { Toggle } from "../Settings/primitives";
 import { agentName, ContainerAgents } from "./ContainerAgents";
+import { ContainerFirewall, ContainerPorts } from "./ContainerNetwork";
 import { DockerfilesLink } from "./DockerfilesDialog";
 import { DockerNote, useDockerCheck } from "./DockerNote";
 
@@ -241,14 +241,12 @@ export function ContainerSettingsSection({
 								<DockerfilesLink workspaceId={workspaceId} />
 							</Row>
 						)}
-						{info.forwards.length > 0 && (
-							<Row label="Ports" mono>
-								{info.forwards.map(forwardLabel).join(", ")}
-							</Row>
-						)}
 					</dl>
 
 					{ready && <ContainerAgents workspaceId={workspaceId} info={info} />}
+
+					<ContainerFirewall info={info} />
+					<ContainerPorts info={info} />
 
 					<div
 						data-copy-skills
@@ -387,9 +385,9 @@ export function ContainerSettingsSection({
 						color: "var(--fg-secondary)",
 					}}
 				>
-					The container reaches the internet and Abundio, but no other program
-					on this computer. Sign in to each Agent once inside: logins are never
-					copied in or out.
+					Besides what its firewall allows, the container reaches Abundio and no
+					other program on this computer. Sign in to each Agent once inside:
+					logins are never copied in or out.
 				</span>
 			)}
 

@@ -118,6 +118,12 @@ export function startContainerSync(): () => void {
 		containersApi.onLog(({ workspaceId, line }) =>
 			useContainerStore.getState().appendLog(workspaceId, line),
 		),
+		containersApi.onPortAsk(({ workspaceId, port }) =>
+			useContainerStore.getState().addAsk({ workspaceId, port }),
+		),
+		containersApi.onPortAnswered(({ workspaceId, port }) =>
+			useContainerStore.getState().removeAsk({ workspaceId, port }),
+		),
 	];
 
 	syncWorkspaces();

@@ -13,6 +13,12 @@ export interface ForwardNotice {
 	forward: PortForward;
 }
 
+/** A new port the **Port policy** says to ask about (Ask me). */
+export interface PortAsk {
+	workspaceId: string;
+	port: number;
+}
+
 /**
  * **Container workspaces** (ABIO-16) as this Window knows them: each
  * Workspace's `ContainerInfo` (from `container_get` and `container-changed`),
@@ -24,6 +30,8 @@ interface ContainerState {
 	byWorkspace: Record<string, ContainerInfo>;
 	logs: Record<string, string[]>;
 	notices: ForwardNotice[];
+	/** Ports waiting for Forward / Not now / Never, oldest first. */
+	asks: PortAsk[];
 
 	/** Take a fresh `ContainerInfo`. A forward it did not have before is
 	 *  queued as a notice (not on the first sight of a Workspace, whose
@@ -33,6 +41,9 @@ interface ContainerState {
 	setLog: (workspaceId: string, lines: string[]) => void;
 	clearLog: (workspaceId: string) => void;
 	dismissNotice: (id: number) => void;
+	addAsk: (ask: PortAsk) => void;
+	/** The port was answered, here or on another Client. */
+	removeAsk: (ask: PortAsk) => void;
 	forget: (workspaceId: string) => void;
 }
 
@@ -48,6 +59,7 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 	byWorkspace: {},
 	logs: {},
 	notices: [],
+	asks: [],
 
 	apply: (info) => {
 		const prev = get().byWorkspace[info.workspaceId];
@@ -89,6 +101,22 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 	dismissNotice: (id) =>
 		set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),
 
+	addAsk: (ask) =>
+		set((s) =>
+			s.asks.some(
+				(a) => a.workspaceId === ask.workspaceId && a.port === ask.port,
+			)
+				? s
+				: { asks: [...s.asks, ask] },
+		),
+
+	removeAsk: (ask) =>
+		set((s) => ({
+			asks: s.asks.filter(
+				(a) => !(a.workspaceId === ask.workspaceId && a.port === ask.port),
+			),
+		})),
+
 	forget: (workspaceId) =>
 		set((s) => {
 			const byWorkspace = { ...s.byWorkspace };
@@ -99,6 +127,7 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 				byWorkspace,
 				logs,
 				notices: s.notices.filter((n) => n.workspaceId !== workspaceId),
+				asks: s.asks.filter((a) => a.workspaceId !== workspaceId),
 			};
 		}),
 }));

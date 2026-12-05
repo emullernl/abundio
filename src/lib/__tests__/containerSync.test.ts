@@ -22,6 +22,8 @@ vi.mock("../ipc", () => ({
 		prepare: (...a: unknown[]) => prepare(...(a as [])),
 		onChanged: () => Promise.resolve(() => {}),
 		onLog: () => Promise.resolve(() => {}),
+		onPortAsk: () => Promise.resolve(() => {}),
+		onPortAnswered: () => Promise.resolve(() => {}),
 		onSkillsOffer: () => Promise.resolve(() => {}),
 	},
 }));

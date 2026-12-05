@@ -738,7 +738,22 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return false;
 		case "container_set_copy_skills":
 		case "container_set_copy_mcp":
+		case "container_set_firewall":
+		case "container_set_port":
+		case "container_set_port_policy":
 			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_default_firewall":
+			return {
+				mode: "open",
+				allow: [],
+				block: [],
+				presets: [],
+				exceptions: [],
+			};
+		case "container_set_default_firewall":
+			return args?.firewall;
+		case "container_blocked_sites":
+			return [];
 		case "container_stop":
 		case "container_copy_now":
 			return undefined;
