@@ -116,6 +116,26 @@ impl WorkspaceStore {
         })
     }
 
+    /// Record that a container of `workspace_id` has `path` mounted writable.
+    pub fn record_container_writable(&self, workspace_id: &str, path: &str) -> Result<(), AbundioError> {
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO container_writable_dirs (path, workspace_id) VALUES (?1, ?2)",
+                rusqlite::params![path, workspace_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every folder a container has ever had mounted writable.
+    pub fn container_writable_dirs(&self) -> Result<Vec<String>, AbundioError> {
+        with_conn(self, |conn| {
+            let mut stmt = conn.prepare("SELECT path FROM container_writable_dirs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// Whether a Workspace's panes run in a container.
     pub fn container_enabled(&self, workspace_id: &str) -> Result<bool, AbundioError> {
         Ok(self.container_row(workspace_id)?.is_some_and(|r| r.enabled))

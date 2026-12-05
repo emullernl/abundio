@@ -86,7 +86,7 @@ A pane spawn in a Container workspace that is not ready fails with `AbundioError
 - A dev container `build.context` / `dockerfile` must resolve inside the Workspace folder.
 - A linked worktree's main `.git` is mounted only when it is a real repository whose `worktrees/<name>/gitdir` points back at the Workspace folder.
 - Containers see a copy of the shell integration scripts only (`containers/shell-integration`), never the Host panes' `ZDOTDIR`, where zsh may keep history.
-- The Host never runs the `git` command line (fetch, pull) in a folder a container has had mounted: the container could have written its config and hooks. libgit2 reads stay.
+- The Host never runs the `git` command line (fetch, pull) in a folder a container has had mounted: the container could have written its config and hooks. libgit2 reads stay. Those folders are recorded in the database when they are mounted (`container_writable_dirs`, kept after the Workspace is gone) and never worked out again from the worktree's `.git` file, which the container can rewrite.
 - Containers carry `dev.abundio.install=<data folder>`; orphan cleanup touches only this install's.
 - Reset removes and marks Stopped; the Window prepares again when the Workspace is open.
 

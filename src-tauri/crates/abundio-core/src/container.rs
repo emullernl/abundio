@@ -528,22 +528,56 @@ impl Containers {
                 );
             }
         }));
-        // Folders a container had mounted before this start.
+        // Folders a container had mounted before this start: as recorded
+        // when they were mounted, never worked out again from files the
+        // container can write (its worktree's `.git` file).
+        for path in c.db().container_writable_dirs().unwrap_or_default() {
+            mark_container_writable(Path::new(&path));
+        }
+        // Containers made before that record was kept.
         for row in c.db().container_rows().unwrap_or_default() {
             if row.enabled || row.container.is_some() {
                 if let Ok(f) = c.facts(&row.workspace_id) {
-                    c.remember_writable(&f.root);
+                    c.remember_writable(&row.workspace_id, &f.root);
                 }
             }
         }
         c
     }
 
-    fn remember_writable(&self, root: &str) {
+    /// Mark `path` writable by `ws`'s container, here and in the database.
+    fn mark_writable(&self, ws: &str, path: &Path) {
+        mark_container_writable(path);
+        let real = real_path(path).to_string_lossy().into_owned();
+        if let Err(e) = self.db().record_container_writable(ws, &real) {
+            log::warn!("[container] cannot record {real} as container-writable: {e}");
+        }
+    }
+
+    fn remember_writable(&self, ws: &str, root: &str) {
         let root = Path::new(root);
-        mark_container_writable(root);
+        self.mark_writable(ws, root);
         if let Ok(Some(main)) = checked_main_git_dir(root) {
-            mark_container_writable(&main);
+            self.mark_writable(ws, &main);
+        }
+    }
+
+    /// Every folder an existing container has bind-mounted writable, as
+    /// Docker reports it: covers a mount made before it was recorded.
+    fn remember_mounts(&self, ws: &str, docker: &dyn Docker, name: &str) {
+        let out = docker.run(&s(&["container", "inspect", "--format", "{{json .Mounts}}", name]), &[], None);
+        if !out.ok {
+            return;
+        }
+        let Ok(serde_json::Value::Array(mounts)) = serde_json::from_str::<serde_json::Value>(out.stdout.trim()) else {
+            return;
+        };
+        for m in mounts {
+            let bind = m.get("Type").and_then(|v| v.as_str()) == Some("bind");
+            let rw = m.get("RW").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let (true, true, Some(src)) = (bind, rw, m.get("Source").and_then(|v| v.as_str())) {
+                self.mark_writable(ws, Path::new(src));
+            }
         }
     }
 
@@ -968,7 +1002,7 @@ impl Containers {
         if facts.root.contains(',') {
             return Err(Fail::Build("a Workspace folder whose path has a comma cannot be mounted into a container".into()));
         }
-        self.remember_writable(&facts.root);
+        self.remember_writable(ws, &facts.root);
         // This version's wrapper scripts, for a container made by an older one.
         container_integration_dir().map_err(Fail::Build)?;
         let mut row = self.row(ws);
@@ -993,6 +1027,7 @@ impl Containers {
                     self.db().put_container_row(&row).map_err(|e| Fail::Build(e.to_string()))?;
                     None
                 } else {
+                    self.remember_mounts(ws, &*docker, &name);
                     Some(name)
                 }
             }
@@ -2821,8 +2856,45 @@ mod tests {
         let root = c.facts(&ws).unwrap().root;
         let inside = Path::new(&root).join(".git");
         assert!(!is_container_writable(&inside));
-        c.remember_writable(&root);
+        c.remember_writable(&ws, &root);
         assert!(is_container_writable(&inside));
+    }
+
+    /// A container can rewrite its worktree's `.git` file: the main `.git`
+    /// it had mounted stays marked, from the record, after a restart.
+    #[test]
+    fn a_main_git_folder_stays_marked_after_its_worktrees_git_file_is_rewritten() {
+        let dir = std::env::temp_dir().join(format!("abundio-taint-{}", uuid::Uuid::new_v4()));
+        let main = dir.join("repo/.git");
+        let wt = dir.join("wt");
+        for n in ["HEAD", "objects", "refs", "worktrees/wt"] {
+            std::fs::create_dir_all(main.join(n)).unwrap();
+        }
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/worktrees/wt\n", main.display())).unwrap();
+        std::fs::write(main.join("worktrees/wt/gitdir"), format!("{}/.git\n", wt.display())).unwrap();
+        let (c, ws) = manager(Arc::new(FakeDocker::default()));
+        c.remember_writable(&ws, &wt.to_string_lossy());
+        // Tampered with from inside.
+        std::fs::write(wt.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let real_main = std::fs::canonicalize(&main).unwrap().to_string_lossy().into_owned();
+        assert!(c.db().container_writable_dirs().unwrap().contains(&real_main));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_containers_writable_mounts_are_recorded() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        d.answer(
+            &["container", "inspect", "--format", "{{json .Mounts}}"],
+            true,
+            r#"[{"Type":"bind","Source":"/srv/repo/.git","RW":true},{"Type":"bind","Source":"/opt/x","RW":false},{"Type":"volume","Source":"/var/v","RW":true}]"#,
+        );
+        c.remember_mounts(&ws, &*d, "abundio-w");
+        let dirs = c.db().container_writable_dirs().unwrap();
+        assert!(dirs.iter().any(|p| p.ends_with("/srv/repo/.git")));
+        assert!(!dirs.iter().any(|p| p.ends_with("/opt/x") || p.ends_with("/var/v")));
     }
 
     #[test]

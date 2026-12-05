@@ -187,7 +187,12 @@ fn quiet_git(cwd: &Path) -> Command {
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
         // English messages: Pull's refusal parsing reads git's stderr.
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        // A remote URL in a repository's config may not run a command
+        // (`ext::`), whatever that config says.
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.ext.allow")
+        .env("GIT_CONFIG_VALUE_0", "never");
     // Respect a user's own ssh command; otherwise make ssh fail instead of
     // asking for a passphrase or a host key confirmation.
     if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
