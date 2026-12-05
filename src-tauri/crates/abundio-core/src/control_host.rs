@@ -41,6 +41,112 @@ fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, An
     close_scope_for(caller, &target, live)
 }
 
+/// Every Workspace of the caller's Profile, as resolution needs them, and
+/// the Profile's id.
+fn profile_rows(host: &Host<'_>, caller: &Caller) -> Result<(String, Vec<WorkspaceRow>), Answer> {
+    let store = host.workspaces;
+    let profile = store
+        .profile_of(&caller.workspace_id)
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?
+        .ok_or_else(|| error_answer(409, "not_found", "your Workspace no longer exists"))?;
+    let rows = store
+        .list_work(&profile)
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?
+        .into_iter()
+        .map(|w| WorkspaceRow {
+            id: w.workspace.id,
+            name: w.workspace.name,
+            folder: w.workspace.root_folder,
+        })
+        .collect();
+    Ok((profile, rows))
+}
+
+/// `workspace add`, checked (ADR-0079): carried out by the caller's own
+/// Window, with the folder made absolute and every refusal already made.
+fn add_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    cwd: Option<&str>,
+    folder: &str,
+    name: Option<String>,
+) -> Result<(Request, Scope), Answer> {
+    // A container pane reaches only what its Agents made (ADR-0072).
+    if container_reach(host, caller).is_some() {
+        return Err(container_scope_answer());
+    }
+    let path = add_folder_path(folder, cwd, caller.is_outside())?;
+    let (profile, rows) = profile_rows(host, caller)?;
+    let shown = path.to_string_lossy().into_owned();
+    let check = crate::workspace_folders::check(
+        host.workspaces,
+        &crate::app_paths::shared_root(),
+        &shown,
+        &profile,
+        None,
+    )
+    .map_err(|e| error_answer(500, "internal", &e.to_string()))?;
+    let wanted = name.clone().unwrap_or_else(|| folder_name(&path));
+    if let Some(answer) = add_refusal(&path, &wanted, &check, &rows) {
+        return Err(answer);
+    }
+    Ok((
+        Request::WorkspaceAdd {
+            folder: shown,
+            name,
+            other_profiles: check.other_profiles,
+        },
+        Scope::home(caller),
+    ))
+}
+
+/// `workspace remove`, checked (ADR-0079): the set it removes, found with
+/// git, none of it the caller's own, out of a container's reach, or being
+/// removed as a worktree.
+fn remove_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    name: &str,
+    force: bool,
+) -> Result<(Request, Scope), Answer> {
+    let target = workspace_in_profile(host.workspaces, caller, name)?;
+    let (_, rows) = profile_rows(host, caller)?;
+    // A Missing folder has no worktrees to list: no cascade, and no refusal.
+    let worktrees = crate::worktree_commands::list_repo_worktrees(target.folder.clone()).unwrap_or_default();
+    let set = remove_set(&target, &rows, &worktrees);
+    let reach = container_reach(host, caller);
+    for row in &set {
+        if let Some(answer) = refusal_within(reach.as_deref(), &row.id) {
+            return Err(answer);
+        }
+        if host.removals.is_removing(&row.id) {
+            return Err(error_answer(
+                409,
+                "workspace_removing",
+                &format!("the Workspace {:?} is being removed", row.name),
+            ));
+        }
+    }
+    let live = set
+        .iter()
+        .find_map(|r| host.ptys.control_tokens().window_for_workspace(&r.id));
+    let scope = remove_scope_for(caller, &set, live)?;
+    let container_ids = set
+        .iter()
+        .filter(|r| host.workspaces.container_enabled(&r.id).unwrap_or(false))
+        .map(|r| r.id.clone())
+        .collect();
+    Ok((
+        Request::WorkspaceRemove {
+            name: target.name.clone(),
+            force,
+            ids: set.into_iter().map(|r| r.id).collect(),
+            container_ids,
+        },
+        scope,
+    ))
+}
+
 fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
     if !cfg!(windows) {
         return path;
@@ -707,12 +813,21 @@ fn run_call(
     if let Some(answer) = refuse_workspace_flag(&request, workspace.as_deref()) {
         return (answer, format!("{who} op=usage-error"));
     }
-    let scope = match &request {
-        Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),
-        _ => resolve_scope(host, &caller, workspace.as_deref()),
+    let prepared = match request {
+        Request::WorkspaceAdd { folder, name, .. } => {
+            add_scope(host, &caller, cwd.as_deref(), &folder, name)
+        }
+        Request::WorkspaceRemove { name, force, .. } => remove_scope(host, &caller, &name, force),
+        other => {
+            let scope = match &other {
+                Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),
+                _ => resolve_scope(host, &caller, workspace.as_deref()),
+            };
+            scope.map(|s| (other, s))
+        }
     };
-    let scope = match scope {
-        Ok(s) => Scope { client_id, ..s },
+    let (request, scope) = match prepared {
+        Ok((r, s)) => (r, Scope { client_id, ..s }),
         Err(answer) => return (answer, format!("{who} op={op} target=?")),
     };
     // A pane inside a container reaches its own Workspace and the Container
