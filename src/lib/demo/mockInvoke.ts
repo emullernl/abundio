@@ -161,8 +161,35 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Workspaces / tabs / notes ──
 		case "workspace_list":
 			return fixtures.workspaces;
-		case "workspace_create":
-			return fixtures.workspaces[0];
+		// A new Workspace of its own, so New Workspace and Agent control's
+		// `workspace add` show what they made.
+		case "workspace_create": {
+			const id = `demo-ws-${crypto.randomUUID()}`;
+			return {
+				...fixtures.workspaces[0],
+				id,
+				name: String(args.name ?? "Workspace"),
+				rootFolder: String(args.rootFolder ?? "/Users/demo"),
+				baseBranch: null,
+				lastBranch: null,
+				position: 1000,
+				tabs: [
+					{
+						id: `${id}-tab-0`,
+						workspaceId: id,
+						name: "Main",
+						layoutJson: JSON.stringify({
+							type: "terminal",
+							id: `${id}-pane-0`,
+							ptyId: "",
+						}),
+						position: 0,
+						createdAt: 0,
+						updatedAt: 0,
+					},
+				],
+			};
+		}
 		case "workspace_update":
 		case "workspace_delete":
 		case "workspace_reorder":
