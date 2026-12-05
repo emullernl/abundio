@@ -1,6 +1,7 @@
-//! The **Container firewall**'s DNS resolver (ADR-0077): one per Docker
-//! engine, run by `abundio-server dns` in a privileged container on the
-//! engine's host network (`Containers::ensure_resolver`).
+//! The **Container firewall**'s DNS resolver (ADR-0077): one per install
+//! of Abundio on each Docker engine, run by `abundio-server dns` in a
+//! privileged container on the engine's host network
+//! (`Containers::ensure_resolver`).
 //!
 //! Every lookup a fenced container makes is sent here (the fence's DNAT of
 //! port 53). The container's network tells which Workspace asks; its rules
@@ -32,7 +33,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::container_firewall::{Effective, FirewallMode, Verdict};
 
-/// The port the resolver listens on, on the engine's addresses.
+/// The first port resolvers listen on, on the engine's addresses; each
+/// install sharing an engine takes its own from here on.
 pub const RESOLVER_PORT: u16 = 53853;
 /// The least time an opened address stays open.
 pub const MIN_OPEN: Duration = Duration::from_secs(300);
@@ -307,10 +309,11 @@ pub fn upstreams_from(resolv_conf: &str) -> Vec<SocketAddr> {
 }
 
 impl Resolver {
+    /// `dir`'s `rules/`, `blocked/` and `applied/` folders are made by
+    /// Abundio, never here: the resolver runs as root, and on a Linux Host
+    /// a folder it made would be root's, so Abundio could not write its
+    /// rules there.
     pub fn new(dir: PathBuf, upstreams: Vec<SocketAddr>, opener: Box<dyn Opener>) -> Arc<Resolver> {
-        for sub in ["rules", "blocked", "applied"] {
-            let _ = std::fs::create_dir_all(dir.join(sub));
-        }
         let r = Arc::new(Resolver { dir, upstreams, opener, state: Mutex::new(State::default()) });
         // Anything opened before this start is unknown: close it.
         r.reload(true);
@@ -425,50 +428,136 @@ impl Resolver {
             return refuse(query);
         }
         let reply = forward(query)?;
-        if rules.firewall.mode == FirewallMode::Allow {
-            let until = |ttl: u32| Instant::now() + Duration::from_secs(u64::from(ttl)).max(MIN_OPEN);
-            for (ip, ttl) in answer_ipv4s(&reply) {
-                if let Err(e) = self.opener.open(&rules.chain, ip) {
-                    eprintln!("abundio dns: {e}");
-                    continue;
-                }
-                let mut st = self.state.lock().unwrap();
-                let o = st
-                    .opened
-                    .entry(rules.chain.clone())
-                    .or_default()
-                    .entry(ip)
-                    .or_insert_with(|| Opened { until: Instant::now(), names: BTreeSet::new() });
-                o.until = o.until.max(until(ttl));
-                o.names.insert(q.name.clone());
+        if rules.firewall.mode != FirewallMode::Allow {
+            return Some(reply);
+        }
+        // The rules may have changed while the name was looked up: decide
+        // again under the lock `reload` takes, so nothing is opened under
+        // rules no longer in force, and a reload after this closes what this
+        // opened if the new rules refuse it.
+        let mut st = self.state.lock().unwrap();
+        let now = st.rules.get(&rules.chain).filter(|r| subnet_contains(&r.subnet, from)).cloned()?;
+        if now.firewall.verdict(&q.name) == Verdict::Refuse {
+            drop(st);
+            self.note_blocked(&rules.chain, &q.name);
+            return refuse(query);
+        }
+        if now.firewall.mode != FirewallMode::Allow {
+            return Some(reply);
+        }
+        let until = |ttl: u32| Instant::now() + Duration::from_secs(u64::from(ttl)).max(MIN_OPEN);
+        for (ip, ttl) in answer_ipv4s(&reply) {
+            if let Err(e) = self.opener.open(&rules.chain, ip) {
+                eprintln!("abundio dns: {e}");
+                continue;
             }
+            let o = st
+                .opened
+                .entry(rules.chain.clone())
+                .or_default()
+                .entry(ip)
+                .or_insert_with(|| Opened { until: Instant::now(), names: BTreeSet::new() });
+            o.until = o.until.max(until(ttl));
+            o.names.insert(q.name.clone());
         }
         Some(reply)
     }
 
     /// Look `query` up with the upstream nameservers, over UDP (TCP when the
-    /// answer is cut short).
+    /// answer is cut short). Only a reply from the nameserver asked, to this
+    /// query (its id and question), counts: anything else that reaches the
+    /// socket, such as a reply a container forged, is dropped.
     pub fn forward(&self, query: &[u8]) -> Option<Vec<u8>> {
         for up in &self.upstreams {
             let bind: SocketAddr = if up.is_ipv4() { "0.0.0.0:0".parse().ok()? } else { "[::]:0".parse().ok()? };
             let Ok(sock) = UdpSocket::bind(bind) else { continue };
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-            if sock.send_to(query, up).is_err() {
+            // A connected socket takes datagrams from `up` only.
+            if sock.connect(up).is_err() || sock.send(query).is_err() {
                 continue;
             }
+            let deadline = Instant::now() + Duration::from_secs(3);
             let mut buf = vec![0u8; 4096];
-            let Ok((n, _)) = sock.recv_from(&mut buf) else { continue };
-            buf.truncate(n);
-            if buf.len() > 2 && buf[2] & 0x02 != 0 {
+            let reply = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || sock.set_read_timeout(Some(left)).is_err() {
+                    break None;
+                }
+                let Ok(n) = sock.recv(&mut buf) else { break None };
+                if is_reply_to(query, &buf[..n]) {
+                    break Some(buf[..n].to_vec());
+                }
+            };
+            let Some(reply) = reply else { continue };
+            if reply[2] & 0x02 != 0 {
                 if let Some(full) = forward_tcp(query, *up) {
                     return Some(full);
                 }
             }
-            return Some(buf);
+            return Some(reply);
         }
         None
     }
 }
+
+/// Whether `reply` answers `query`: a response with its id and question.
+pub fn is_reply_to(query: &[u8], reply: &[u8]) -> bool {
+    let (Some(q), Some(flags)) = (parse_query(query), u16_at(reply, 2)) else { return false };
+    if reply.get(..2) != query.get(..2) || flags & 0x8000 == 0 || u16_at(reply, 4) != Some(1) {
+        return false;
+    }
+    let Some((name, end)) = read_name(reply, 12) else { return false };
+    name == q.name && u16_at(reply, end) == Some(q.qtype) && u16_at(reply, end + 2).is_some()
+}
+
+/// Bounds the lookups in flight, overall and per container address, so a
+/// container flooding the resolver slows only itself.
+pub struct InFlight {
+    max_total: usize,
+    max_each: usize,
+    now: Mutex<(usize, HashMap<Ipv4Addr, usize>)>,
+}
+
+/// A lookup's place in `InFlight`, given back when dropped.
+pub struct Slot {
+    of: Arc<InFlight>,
+    from: Ipv4Addr,
+}
+
+impl InFlight {
+    pub fn new(max_total: usize, max_each: usize) -> InFlight {
+        InFlight { max_total, max_each, now: Mutex::new((0, HashMap::new())) }
+    }
+
+    /// A place for one more lookup from `from`, or `None` when full.
+    pub fn take(self: &Arc<Self>, from: Ipv4Addr) -> Option<Slot> {
+        let mut g = self.now.lock().unwrap();
+        let mine = g.1.get(&from).copied().unwrap_or(0);
+        if g.0 >= self.max_total || mine >= self.max_each {
+            return None;
+        }
+        g.0 += 1;
+        g.1.insert(from, mine + 1);
+        Some(Slot { of: self.clone(), from })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut g = self.of.now.lock().unwrap();
+        g.0 = g.0.saturating_sub(1);
+        if let Some(n) = g.1.get_mut(&self.from) {
+            *n -= 1;
+            if *n == 0 {
+                g.1.remove(&self.from);
+            }
+        }
+    }
+}
+
+/// Lookups in flight at once, over all containers.
+const MAX_IN_FLIGHT: usize = 256;
+/// Lookups in flight at once from one container address.
+const MAX_IN_FLIGHT_EACH: usize = 32;
 
 fn read_framed(s: &mut TcpStream) -> Option<Vec<u8>> {
     let mut len = [0u8; 2];
@@ -487,7 +576,7 @@ fn forward_tcp(query: &[u8], up: SocketAddr) -> Option<Vec<u8>> {
     let mut s = TcpStream::connect_timeout(&up, Duration::from_secs(3)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     write_framed(&mut s, query).then_some(())?;
-    read_framed(&mut s)
+    read_framed(&mut s).filter(|r| is_reply_to(query, r))
 }
 
 /// Run the resolver on `port` with the rules in `dir` until the process
@@ -498,7 +587,13 @@ pub fn run(dir: PathBuf, port: u16) -> Result<(), String> {
     if upstreams.is_empty() {
         return Err("no nameserver in /etc/resolv.conf".into());
     }
+    for sub in ["rules", "blocked", "applied"] {
+        if !dir.join(sub).is_dir() {
+            return Err(format!("{} is missing (Abundio makes it)", dir.join(sub).display()));
+        }
+    }
     let r = Resolver::new(dir, upstreams, Box::new(opener));
+    let busy = Arc::new(InFlight::new(MAX_IN_FLIGHT, MAX_IN_FLIGHT_EACH));
     let udp = Arc::new(UdpSocket::bind(("0.0.0.0", port)).map_err(|e| format!("cannot listen on UDP {port}: {e}"))?);
     let tcp = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("cannot listen on TCP {port}: {e}"))?;
     eprintln!("abundio dns: listening on {port}");
@@ -511,13 +606,16 @@ pub fn run(dir: PathBuf, port: u16) -> Result<(), String> {
         });
     }
     {
-        let r = r.clone();
+        let (r, busy) = (r.clone(), busy.clone());
         std::thread::spawn(move || {
             for conn in tcp.incoming().flatten() {
                 let r = r.clone();
+                let Ok(SocketAddr::V4(from)) = conn.peer_addr() else { continue };
+                // Full: the connection is closed at once.
+                let Some(slot) = busy.take(*from.ip()) else { continue };
                 std::thread::spawn(move || {
+                    let _slot = slot;
                     let mut conn = conn;
-                    let Ok(SocketAddr::V4(from)) = conn.peer_addr() else { return };
                     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
                     while let Some(q) = read_framed(&mut conn) {
                         let Some(reply) = r.answer(*from.ip(), &q, &|q| r.forward(q)) else { return };
@@ -533,9 +631,12 @@ pub fn run(dir: PathBuf, port: u16) -> Result<(), String> {
     loop {
         let Ok((n, from)) = udp.recv_from(&mut buf) else { continue };
         let SocketAddr::V4(from4) = from else { continue };
+        // Full: the query is dropped, and the container asks again.
+        let Some(slot) = busy.take(*from4.ip()) else { continue };
         let query = buf[..n].to_vec();
         let (r, udp) = (r.clone(), udp.clone());
         std::thread::spawn(move || {
+            let _slot = slot;
             if let Some(reply) = r.answer(*from4.ip(), &query, &|q| r.forward(q)) {
                 let _ = udp.send_to(&reply, from);
             }
@@ -597,7 +698,9 @@ mod tests {
             version,
             firewall: fw.effective(&[]),
         };
-        std::fs::create_dir_all(dir.join("rules")).unwrap();
+        for sub in ["rules", "blocked", "applied"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
         std::fs::write(rules_path(dir, "ABUNDIO-abc"), serde_json::to_string(&rules).unwrap()).unwrap();
     }
 
@@ -673,6 +776,75 @@ mod tests {
         assert_eq!(r.answer(from, &query("www.tiktok.com"), &up).unwrap()[3] & 0x0F, 3);
         assert_eq!(answer_ipv4s(&r.answer(from, &query("github.com"), &up).unwrap()).len(), 1);
         assert!(fake.0.lock().unwrap().iter().all(|c| !c.starts_with("open")));
+    }
+
+    #[test]
+    fn a_rules_change_during_a_lookup_opens_nothing_the_new_rules_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let allow = |names: &[&str]| Firewall {
+            mode: FirewallMode::Allow,
+            allow: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        write_rules(dir.path(), allow(&["github.com"]), 1);
+        let r = Resolver::new(dir.path().into(), vec![], Box::new(fake.clone()));
+        let from = Ipv4Addr::new(172, 30, 0, 2);
+        // github.com is taken off while its lookup is on the way.
+        let up = |q: &[u8]| {
+            write_rules(dir.path(), allow(&["example.org"]), 2);
+            r.reload(false);
+            Some(response(q, &[([140, 82, 112, 3], 30)]))
+        };
+        let reply = r.answer(from, &query("github.com"), &up).unwrap();
+        assert_eq!(reply[3] & 0x0F, 3, "refused under the new rules");
+        assert!(fake.0.lock().unwrap().iter().all(|c| !c.starts_with("open")), "{:?}", fake.0.lock().unwrap());
+    }
+
+    #[test]
+    fn only_a_reply_to_the_query_counts() {
+        let q = query("github.com");
+        let good = response(&q, &[([1, 2, 3, 4], 30)]);
+        assert!(is_reply_to(&q, &good));
+        let mut other_id = good.clone();
+        other_id[1] ^= 1;
+        assert!(!is_reply_to(&q, &other_id));
+        assert!(!is_reply_to(&q, &response(&query("evil.io"), &[([1, 2, 3, 4], 30)])), "another question");
+        assert!(!is_reply_to(&q, &q), "a query is no reply");
+    }
+
+    #[test]
+    fn forward_takes_no_reply_from_anyone_but_the_nameserver() {
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r = Resolver::new(tempfile::tempdir().unwrap().path().into(), vec![up.local_addr().unwrap()], Box::new(Arc::new(Fake::default())));
+        let q = query("github.com");
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = up.recv_from(&mut buf).unwrap();
+            // A stranger's forgery first, then a stale id, then the answer.
+            let forger = UdpSocket::bind("127.0.0.1:0").unwrap();
+            forger.send_to(&response(&buf[..n], &[([6, 6, 6, 6], 30)]), from).unwrap();
+            let mut stale = response(&buf[..n], &[([7, 7, 7, 7], 30)]);
+            stale[0] ^= 0xFF;
+            up.send_to(&stale, from).unwrap();
+            up.send_to(&response(&buf[..n], &[([1, 2, 3, 4], 30)]), from).unwrap();
+        });
+        let reply = r.forward(&q).unwrap();
+        t.join().unwrap();
+        assert_eq!(answer_ipv4s(&reply), vec![(Ipv4Addr::new(1, 2, 3, 4), 30)]);
+    }
+
+    #[test]
+    fn one_container_cannot_take_every_lookup() {
+        let f = Arc::new(InFlight::new(3, 2));
+        let (a, b) = (Ipv4Addr::new(172, 30, 0, 2), Ipv4Addr::new(172, 31, 0, 2));
+        let a1 = f.take(a).unwrap();
+        let _a2 = f.take(a).unwrap();
+        assert!(f.take(a).is_none(), "its own share is used");
+        let _b1 = f.take(b).unwrap();
+        assert!(f.take(b).is_none(), "all are used");
+        drop(a1);
+        assert!(f.take(b).is_some(), "a finished lookup frees its place");
     }
 
     #[test]

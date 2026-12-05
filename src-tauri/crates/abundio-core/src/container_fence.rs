@@ -18,7 +18,8 @@
 //!
 //! The chain, in order:
 //!
-//! 1. packets of a connection accepted under the fence's current
+//! 1. replies to a connection opened from outside the network (`--ctdir
+//!    REPLY`), and packets of a connection accepted under the fence's current
 //!    generation (its connmark): `RETURN`. A rules change bumps the
 //!    generation, so every open connection is checked again and the ones the
 //!    new rules refuse are cut (ADR-0077);
@@ -281,6 +282,10 @@ pub fn apply_script(spec: &FenceSpec) -> Result<String, String> {
     s.push_str("$IPT -A \"$ACC\" -j ACCEPT\n");
     // The resolver's opened addresses: kept, never flushed here.
     s.push_str("$IPT -N \"$OK\" 2>/dev/null || true\n");
+    // Replies to a connection something outside the network opened (the
+    // Host or the LAN reaching into the container): the container did not
+    // start it, so no rule of its own applies.
+    s.push_str("$IPT -A \"$CHAIN\" -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY -j RETURN\n");
     s.push_str(&format!(
         "$IPT -A \"$CHAIN\" -m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark {} -j RETURN\n",
         c.mark
@@ -431,7 +436,9 @@ mod tests {
     fn allow_list_mode_sends_dns_to_the_resolver_and_accepts_only_what_it_opened() {
         let s = apply_script(&allow_spec()).unwrap();
         let pos = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("missing {needle}\n{s}"));
+        let reply = pos("--ctstate ESTABLISHED,RELATED --ctdir REPLY -j RETURN");
         let est = pos("--ctstate ESTABLISHED,RELATED -m connmark --mark 0x00070000/0x00ff0000 -j RETURN");
+        assert!(reply < est, "replies to inbound connections pass");
         let pg = pos("-d 192.168.5.2 -p tcp --dport 5432 -j \"$ACC\"");
         let lan = pos("-d 192.168.1.20 -p tcp --dport 6379 -j \"$ACC\"");
         let dns = pos("-d 172.22.0.1 -p udp --dport 53853 -j \"$ACC\"");
