@@ -33,8 +33,54 @@ pub const RELAY_SH: &str = "/opt/abundio/hooks/abundio-hook.sh";
 pub const SERVER_BIN: &str = "/opt/abundio/bin/abundio-server";
 /// The name helpers inside use for the Host (`ABUNDIO_HOOK_HOST`).
 pub const HOOK_HOST: &str = "host.docker.internal";
-/// The fence resolver's container, one per Docker engine (ADR-0077).
-pub const RESOLVER_NAME: &str = "abundio-dns";
+/// How many ports, from `fence_resolver::RESOLVER_PORT` on, the installs
+/// sharing an engine pick their resolvers' from.
+const RESOLVER_PORTS: u16 = 100;
+
+/// This install's resolver: `abundio-dns-` and a hash of its rules folder.
+fn resolver_name(dns_dir: &str) -> String {
+    format!("abundio-dns-{:012x}", fnv64(dns_dir) & 0xffff_ffff_ffff)
+}
+
+/// The resolvers `docker ps` listed (`name<TAB>folder<TAB>port` lines):
+/// this install's port, the ports others use, and this install's resolvers
+/// under another name (to remove).
+fn resolvers_on_engine(listed: &str, name: &str, dir: &str) -> (Option<u16>, Vec<u16>, Vec<String>) {
+    let (mut mine, mut taken, mut stale) = (None, Vec::new(), Vec::new());
+    for line in listed.lines() {
+        let mut f = line.split('\t');
+        let (Some(n), Some(d)) = (f.next(), f.next()) else { continue };
+        // A resolver from before ports were per install listens on the first.
+        let port = f.next().and_then(|p| p.trim().parse::<u16>().ok()).unwrap_or(crate::fence_resolver::RESOLVER_PORT);
+        if n == name {
+            mine = Some(port);
+        } else if d == dir {
+            stale.push(n.to_string());
+        } else {
+            taken.push(port);
+        }
+    }
+    (mine, taken, stale)
+}
+
+/// The port for this install's resolver: the one it has, else the first
+/// free one from a place its folder picks.
+fn choose_resolver_port(mine: Option<u16>, taken: &[u16], dir: &str) -> Option<u16> {
+    use crate::fence_resolver::RESOLVER_PORT;
+    let from = fnv64(dir);
+    mine.into_iter()
+        .chain((0..u64::from(RESOLVER_PORTS)).map(|i| RESOLVER_PORT + ((from.wrapping_add(i)) % u64::from(RESOLVER_PORTS)) as u16))
+        .find(|p| !taken.contains(p))
+}
+
+/// FNV-1a: a stable hash, the same in every build.
+fn fnv64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 /// Log lines kept per Workspace.
 const LOG_LINES: usize = 2000;
 
@@ -117,6 +163,10 @@ pub struct ContainerInfo {
     /// Whether that firewall is the Workspace's own (else the Host's default).
     #[serde(default)]
     pub firewall_own: bool,
+    /// The Host's Agents switched on, whose own sites an Allow list always
+    /// lets in.
+    #[serde(default)]
+    pub firewall_agents: Vec<String>,
     /// What happens to a port not seen before.
     #[serde(default)]
     pub port_policy: crate::container_store::PortPolicy,
@@ -479,6 +529,10 @@ struct WsState {
     fence_ctx: Option<FenceCtx>,
     /// The fence's generation, 1 to 255 (`FenceSpec::generation`).
     fence_gen: u8,
+    /// Bumped by every change the fence must follow (firewall, Agents).
+    fence_wanted: u64,
+    /// The `fence_wanted` the last fence set had read.
+    fence_done: u64,
     /// Bumped by every stop, Reset and removal: a prepare that began under
     /// an older one is cancelled and publishes nothing.
     generation: u64,
@@ -533,7 +587,8 @@ struct Inner {
     /// Held while Abundio edits files in a container home (Shared MCP
     /// servers), so two edits never overwrite each other's change.
     home_files: Mutex<()>,
-    /// Held while a running container's fence is set again: one at a time.
+    /// Held while any fence is set (prepare's, or a running container's
+    /// again), so they run one at a time and the last reads the newest rules.
     refence: Mutex<()>,
 }
 
@@ -763,6 +818,7 @@ impl Containers {
             agents_message: st.and_then(|s| s.agents_message.clone()),
             firewall: own.clone().unwrap_or_else(|| self.db().default_firewall().unwrap_or_default()),
             firewall_own: own.is_some(),
+            firewall_agents: self.agents_in_order(),
             port_policy: ports.policy,
             ports: st
                 .map(|s| s.ports_seen.iter().map(|p| PortState { port: *p, forwarded: ports.forwarded(*p) }).collect())
@@ -925,24 +981,42 @@ impl Containers {
         Ok(firewall)
     }
 
+    /// The Host's Agent switches changed: an Allow list lets in the sites of
+    /// the Agents switched on, so every running container behind one gets
+    /// its fence again.
+    pub fn agents_changed(&self) {
+        for row in self.db().container_rows().unwrap_or_default() {
+            if row.enabled && self.firewall_of(&row.workspace_id).mode == crate::container_firewall::FirewallMode::Allow {
+                self.refence_soon(&row.workspace_id);
+                self.changed(&row.workspace_id);
+            }
+        }
+    }
+
     /// Set a running container's fence again, off the caller's thread. If
     /// it cannot be set, the fence is left closed (its script fails before
     /// opening) and the container is stopped.
+    ///
+    /// A container still being prepared is only told: it sets its fence
+    /// again once Ready if this came after its fence read the rules.
     fn refence_soon(&self, ws: &str) {
+        let (ctx, generation) = {
+            let mut states = self.inner.states.lock().unwrap();
+            let Some(st) = states.get_mut(ws) else { return };
+            st.fence_wanted += 1;
+            match st.phase {
+                Some(Phase::Ready) => (st.fence_ctx.clone(), st.generation),
+                _ => return,
+            }
+        };
+        let Some(ctx) = ctx else { return };
         let me = self.clone();
         let ws = ws.to_string();
         let _ = std::thread::Builder::new().name("container-refence".into()).spawn(move || {
-            let (ctx, generation) = {
-                let states = me.inner.states.lock().unwrap();
-                match states.get(&ws) {
-                    Some(st) if st.phase == Some(Phase::Ready) => (st.fence_ctx.clone(), st.generation),
-                    _ => return,
-                }
-            };
-            let Some(ctx) = ctx else { return };
             let Ok(docker) = me.docker() else { return };
             let _guard = me.inner.refence.lock().unwrap();
-            if me.inner.states.lock().unwrap().get(&ws).is_none_or(|st| st.generation != generation) {
+            // Stopped since, or a fence set meanwhile already read this change.
+            if me.inner.states.lock().unwrap().get(&ws).is_none_or(|st| st.generation != generation || st.fence_done >= st.fence_wanted) {
                 return;
             }
             match me.fence(&*docker, &ws, ctx) {
@@ -1019,6 +1093,11 @@ impl Containers {
     /// primary is: else that Agent would start on the Host, outside any
     /// container (ABIO-16 security review). One the user switched off is
     /// refused, never started.
+    ///
+    /// It takes the **Container firewall** and port choices of the Workspace
+    /// whose Agent made it (else of `from_workspace_id`): an Agent fenced by
+    /// an Allow list must not get an Open container by making a worktree.
+    /// An existing Workspace with another firewall is refused to that Agent.
     pub fn inherit(&self, new_workspace_id: &str, from_workspace_id: &str, made_by: Option<&str>) -> Result<bool, AbundioError> {
         let maker_boxed = match made_by {
             Some(m) => self.db().container_enabled(m)?,
@@ -1035,14 +1114,29 @@ impl Containers {
                     "that worktree's Workspace does not run in a container, so an Agent in a container cannot start there".into(),
                 ));
             }
+            if let (true, Some(maker)) = (maker_boxed, made_by) {
+                if self.db().container_firewall(new_workspace_id)? != self.db().container_firewall(maker)? {
+                    return Err(AbundioError::InvalidOperation(
+                        "that worktree's Workspace has another firewall, so an Agent in a container cannot start there".into(),
+                    ));
+                }
+            }
             return Ok(row.enabled);
         }
+        let source = match made_by {
+            Some(m) if maker_boxed => m,
+            _ => from_workspace_id,
+        };
+        let firewall = self.db().container_firewall(source)?;
+        let ports = self.db().container_ports(source)?;
         self.db().put_container_row(&ContainerRow {
             workspace_id: new_workspace_id.to_string(),
             enabled: true,
             made_by: made_by.map(str::to_string),
             ..Default::default()
         })?;
+        self.db().set_container_firewall(new_workspace_id, firewall.as_ref())?;
+        self.db().set_container_ports(new_workspace_id, &ports)?;
         self.changed(new_workspace_id);
         Ok(true)
     }
@@ -1238,7 +1332,11 @@ impl Containers {
             return Err(Fail::Cancelled);
         }
         let (hook_port, _) = self.hook_endpoint(&*docker, native)?;
-        if let Err(m) = self.fence(&*docker, ws, FenceCtx { native, hook_port, arch: arch.clone() }) {
+        let fenced = {
+            let _one_at_a_time = self.inner.refence.lock().unwrap();
+            self.fence(&*docker, ws, FenceCtx { native, hook_port, arch: arch.clone() })
+        };
+        if let Err(m) = fenced {
             let _ = docker.run(&s(&["stop", "-t", "1", &name]), &[], None);
             return Err(Fail::Build(format!("the network fence could not be set, so the container was not started: {m}")));
         }
@@ -1309,7 +1407,7 @@ impl Containers {
             hook_port,
             hook_token: issue_hook_token(ws),
         };
-        {
+        let behind = {
             let mut states = self.inner.states.lock().unwrap();
             let st = states.entry(ws.to_string()).or_default();
             if st.generation != generation {
@@ -1325,6 +1423,11 @@ impl Containers {
             // comes after sees Ready and undoes it; none can come between.
             st.phase = Some(Phase::Ready);
             st.message = None;
+            // The firewall or the Agents changed after the fence read them.
+            st.fence_done != st.fence_wanted
+        };
+        if behind {
+            self.refence_soon(ws);
         }
         self.start_port_watch(ws, &*docker, &name, generation);
         self.log(ws, "Container ready.");
@@ -1528,6 +1631,10 @@ impl Containers {
         if gateway.parse::<std::net::Ipv4Addr>().is_ok() {
             args.extend(s(&["--dns", &gateway]));
         }
+        // No raw sockets: a packet with a forged source (such as a DNS
+        // reply passed off as the nameserver's) is the fence's blind spot.
+        // `ping` still works through the engine's ICMP datagram sockets.
+        args.extend(s(&["--cap-drop", "NET_RAW"]));
         if native {
             args.extend(s(&["--add-host", "host.docker.internal:host-gateway"]));
         }
@@ -1701,60 +1808,86 @@ impl Containers {
         }
     }
 
-    /// Start the fence resolver beside the engine (ADR-0077), or keep the
-    /// one running for this version of Abundio.
-    fn ensure_resolver(&self, docker: &dyn Docker, ws: &str, helper: &str, arch: &str) -> Result<(), String> {
+    /// Start this install's fence resolver beside the engine (ADR-0077), or
+    /// keep the one running for this version of Abundio. Answers the port
+    /// it listens on.
+    ///
+    /// Each install (its rules folder) has a resolver of its own, named and
+    /// labelled for that folder, on a port no other install's resolver on
+    /// the engine uses: two copies of Abundio sharing an engine (a release
+    /// and a dev build) never replace each other's.
+    fn ensure_resolver(&self, docker: &dyn Docker, ws: &str, helper: &str, arch: &str) -> Result<u16, String> {
         let version = env!("CARGO_PKG_VERSION");
         let dir = self.dns_dir();
+        // Made here, never by the resolver: running as root, it would make
+        // them root's, and on a Linux Host the rules could not be written.
+        for sub in ["rules", "blocked", "applied"] {
+            std::fs::create_dir_all(dir.join(sub)).map_err(|e| e.to_string())?;
+        }
         let dir_text = dir.to_string_lossy().into_owned();
-        // A resolver of another version, or reading another folder (another
-        // data epoch), is replaced.
-        let state = docker
+        let name = resolver_name(&dir_text);
+        // Every resolver on the engine: its name, folder and port.
+        let listed = docker
             .run(
                 &s(&[
-                    "container",
-                    "inspect",
+                    "ps",
+                    "-a",
+                    "--filter",
+                    "label=dev.abundio.dns-dir",
                     "--format",
-                    "{{.State.Running}} {{index .Config.Labels \"dev.abundio.version\"}} {{index .Config.Labels \"dev.abundio.dns-dir\"}}",
-                    RESOLVER_NAME,
+                    "{{.Names}}\t{{.Label \"dev.abundio.dns-dir\"}}\t{{.Label \"dev.abundio.dns-port\"}}",
                 ]),
                 &[],
                 None,
             )
             .stdout;
-        if state.trim() == format!("true {version} {dir_text}") {
-            return Ok(());
+        let (mine, taken, stale) = resolvers_on_engine(&listed, &name, &dir_text);
+        for n in stale {
+            let _ = docker.run(&s(&["rm", "-f", &n]), &[], None);
         }
+        if let Some(port) = mine.filter(|p| !taken.contains(p)) {
+            let state = docker
+                .run(
+                    &s(&["container", "inspect", "--format", "{{.State.Running}} {{index .Config.Labels \"dev.abundio.version\"}}", &name]),
+                    &[],
+                    None,
+                )
+                .stdout;
+            if state.trim() == format!("true {version}") {
+                return Ok(port);
+            }
+        }
+        let port = choose_resolver_port(mine, &taken, &dir_text).ok_or("every port for the firewall's resolver is taken by other copies of Abundio on this Docker engine")?;
         let cpu = if crate::container_image::Arch::from_docker(arch) == crate::container_image::Arch::Arm64 { "arm64" } else { "amd64" };
         let bin = (self.inner.cfg.server_binary)(cpu)
             .ok_or("this build has no abundio-server for the Docker engine's CPU, which the firewall's resolver needs")?;
         let bin = bin.to_string_lossy().into_owned();
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dir = dir_text;
         if !mount_value_ok(&bin) || !mount_value_ok(&dir) {
             return Err("Abundio's folder has a comma, quote or line break, so it cannot be mounted".into());
         }
         self.log(ws, "Starting the firewall's resolver…");
-        let _ = docker.run(&s(&["rm", "-f", RESOLVER_NAME]), &[], None);
-        let port = crate::fence_resolver::RESOLVER_PORT.to_string();
-        let mut args = s(&["run", "-d", "--name", RESOLVER_NAME, "--restart", "unless-stopped", "--privileged", "--network", "host"]);
+        let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
+        let port_text = port.to_string();
+        let mut args = s(&["run", "-d", "--name", &name, "--restart", "unless-stopped", "--privileged", "--network", "host"]);
         args.extend(s(&["--label", &format!("dev.abundio.version={version}")]));
         args.extend(s(&["--label", &format!("dev.abundio.dns-dir={dir}")]));
+        args.extend(s(&["--label", &format!("dev.abundio.dns-port={port}")]));
         args.extend(s(&["--mount", &format!("type=bind,source={bin},target={SERVER_BIN},readonly")]));
         args.extend(s(&["--mount", &format!("type=bind,source={dir},target=/var/lib/abundio-dns")]));
-        args.extend(s(&[helper, SERVER_BIN, "dns", "--dir", "/var/lib/abundio-dns", "--port", &port]));
+        args.extend(s(&[helper, SERVER_BIN, "dns", "--dir", "/var/lib/abundio-dns", "--port", &port_text]));
         let out = docker.run(&args, &[], None);
         if !out.ok {
             return Err(format!("the firewall's resolver did not start: {}", first_line(&out.stderr)));
         }
         // Listening, or why not.
         for _ in 0..50 {
-            let logs = docker.run(&s(&["logs", RESOLVER_NAME]), &[], None);
+            let logs = docker.run(&s(&["logs", &name]), &[], None);
             let text = format!("{}{}", logs.stdout, logs.stderr);
             if text.contains("listening on") {
-                return Ok(());
+                return Ok(port);
             }
-            let running = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", RESOLVER_NAME]), &[], None);
+            let running = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", &name]), &[], None);
             if running.stdout.trim() == "false" {
                 return Err(format!("the firewall's resolver stopped: {}", first_line(text.trim())));
             }
@@ -1805,6 +1938,8 @@ impl Containers {
     /// its **Container firewall** (ADR-0077).
     fn fence(&self, docker: &dyn Docker, ws: &str, ctx: FenceCtx) -> Result<(), String> {
         use crate::container_fence as f;
+        // Read before the rules: a change after this sets the fence again.
+        let wanted = self.inner.states.lock().unwrap().get(ws).map(|st| st.fence_wanted).unwrap_or(0);
         let helper = self.ensure_helper(docker, ws)?;
         let (native, hook_port) = (ctx.native, ctx.hook_port);
         let net = network_name(ws);
@@ -1844,9 +1979,9 @@ impl Containers {
         });
         let gateway = if asks_gateway {
             // Every mode: Open forwards each question, the others filter.
-            self.ensure_resolver(docker, ws, &helper, &ctx.arch)?;
+            let port = self.ensure_resolver(docker, ws, &helper, &ctx.arch)?;
             self.send_resolver_rules(ws, &subnet, firewall.clone())?;
-            Some(gw)
+            Some((gw, port))
         } else if firewall.needs_resolver() {
             return Err("this container was made before its firewall could filter sites; Reset container to use the firewall".into());
         } else {
@@ -1866,8 +2001,8 @@ impl Containers {
             host_ips,
             allowed_ports: vec![hook_port],
             firewall,
-            gateway,
-            resolver_port: crate::fence_resolver::RESOLVER_PORT,
+            gateway: gateway.as_ref().map(|(gw, _)| gw.clone()),
+            resolver_port: gateway.map(|(_, port)| port).unwrap_or(0),
             generation,
         };
         let script = f::apply_script(&spec)?;
@@ -1881,6 +2016,7 @@ impl Containers {
             self.log(ws, &format!("Network fence set{what}."));
             if let Some(st) = self.inner.states.lock().unwrap().get_mut(ws) {
                 st.fence_ctx = Some(ctx);
+                st.fence_done = st.fence_done.max(wanted);
             }
             Ok(())
         } else {
@@ -2737,6 +2873,10 @@ mod tests {
     }
 
     fn manager(docker: Arc<FakeDocker>) -> (Containers, String) {
+        manager_with(docker)
+    }
+
+    fn manager_with(docker: Arc<dyn Docker>) -> (Containers, String) {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
@@ -3437,6 +3577,113 @@ mod tests {
     }
 
     #[test]
+    fn each_install_has_its_own_resolver_and_port() {
+        let base = crate::fence_resolver::RESOLVER_PORT;
+        let (a, b) = ("/home/me/.local/share/abundio/v2/containers/dns", "/home/me/.local/share/abundio/v3/containers/dns");
+        assert_ne!(resolver_name(a), resolver_name(b));
+        assert_eq!(resolver_name(a), resolver_name(a));
+        let listed = format!(
+            "{}\t{b}\t{base}\nabundio-dns\t{a}\t\n{}\t{a}\t53900\nabundio-dns-other\t/x\t\n",
+            resolver_name(b),
+            resolver_name(a)
+        );
+        let (mine, taken, stale) = resolvers_on_engine(&listed, &resolver_name(a), a);
+        assert_eq!(mine, Some(53900));
+        assert_eq!(taken, vec![base, base], "another install's, and one from before per-install ports");
+        assert_eq!(stale, vec!["abundio-dns".to_string()], "this install's under its old name");
+        assert_eq!(choose_resolver_port(mine, &taken, a), Some(53900), "kept");
+        let p = choose_resolver_port(Some(base), &taken, a).unwrap();
+        assert!(p != base && (base..base + RESOLVER_PORTS).contains(&p), "moved off a taken one: {p}");
+        let all: Vec<u16> = (base..base + RESOLVER_PORTS).collect();
+        assert_eq!(choose_resolver_port(None, &all, a), None);
+    }
+
+    /// A Docker that runs `hook` before the first fence script.
+    struct Hooked {
+        inner: Arc<FakeDocker>,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl Docker for Hooked {
+        fn run(&self, args: &[String], env: &[(String, String)], stdin: Option<&[u8]>) -> crate::docker::Output {
+            if args.starts_with(&s(&["run", "--rm", "--privileged"])) {
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(h) = hook {
+                    h();
+                }
+            }
+            self.inner.run(args, env, stdin)
+        }
+        fn stream(&self, args: &[String], line: &mut dyn FnMut(&str)) -> crate::docker::Output {
+            self.inner.stream(args, line)
+        }
+        fn argv(&self, args: &[String]) -> Vec<String> {
+            self.inner.argv(args)
+        }
+        fn base_env(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    /// A firewall change made while the container is prepared, after its
+    /// fence read the rules, reaches it once it is Ready.
+    #[test]
+    fn a_firewall_change_while_preparing_is_applied_once_ready() {
+        use crate::container_firewall::{Firewall, HostException};
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Ubuntu"}"#);
+        d.answer(&["container", "inspect", "--format", "{{json .}}"], true, "{}");
+        d.answer(&["run", "--rm", "--network"], true, "192.168.5.2 STREAM host.docker.internal\n");
+        d.answer(&["run", "--rm", "--privileged"], true, "fenced\n");
+        d.answer(&["image", "inspect"], true, "[]");
+        d.answer(&["network", "inspect"], true, "172.30.0.0/16");
+        let hooked = Arc::new(Hooked { inner: d.clone(), hook: Mutex::new(None) });
+        let (c, ws) = manager_with(hooked.clone());
+        c.set_enabled(&ws, true).unwrap();
+        already_made(&c, &ws);
+        let generation = c.generation(&ws);
+        c.inner.states.lock().unwrap().entry(ws.clone()).or_default().phase = Some(Phase::Preparing);
+        let (c2, ws2) = (c.clone(), ws.clone());
+        *hooked.hook.lock().unwrap() = Some(Box::new(move || {
+            let fw = Firewall { exceptions: vec![HostException { address: "host".into(), port: 5432 }], ..Default::default() };
+            c2.set_firewall(&ws2, Some(fw)).unwrap();
+        }));
+        assert!(c.prepare_now(&ws, generation).is_ok());
+        let fences = || d.calls().iter().filter(|a| a.starts_with(&s(&["run", "--rm", "--privileged"]))).count();
+        for _ in 0..100 {
+            if fences() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(fences(), 2, "set again for the change");
+        let last = d.calls().into_iter().rev().find(|a| a.starts_with(&s(&["run", "--rm", "--privileged"]))).unwrap();
+        assert!(last.last().unwrap().contains("--dport 5432"), "with the change");
+    }
+
+    /// An Agent behind an Allow list gets no Open container by making a
+    /// worktree: the new one takes its maker's firewall and port choices.
+    #[test]
+    fn a_worktree_takes_its_makers_firewall_and_ports() {
+        use crate::container_firewall::{Firewall, FirewallMode};
+        use crate::container_store::PortPolicy;
+        let (c, boxed) = manager(Arc::new(FakeDocker::default()));
+        let pid = "00000000-0000-0000-0000-000000000001";
+        let main = c.db().create("main", "/tmp/abundio-fw-main", pid).unwrap().workspace.id;
+        let fresh = c.db().create("new", "/tmp/abundio-fw-new", pid).unwrap().workspace.id;
+        let other = c.db().create("other", "/tmp/abundio-fw-other", pid).unwrap().workspace.id;
+        c.set_enabled(&boxed, true).unwrap();
+        let fw = Firewall { mode: FirewallMode::Allow, allow: vec!["github.com".into()], ..Default::default() };
+        c.set_firewall(&boxed, Some(fw.clone())).unwrap();
+        c.set_port_policy(&boxed, PortPolicy::Never).unwrap();
+        assert!(c.inherit(&fresh, &main, Some(&boxed)).unwrap());
+        assert_eq!(c.db().container_firewall(&fresh).unwrap(), Some(fw.normalized().unwrap()));
+        assert_eq!(c.db().container_ports(&fresh).unwrap().policy, PortPolicy::Never);
+        // An existing Workspace with another firewall is refused to it.
+        c.set_enabled(&other, true).unwrap();
+        assert!(c.inherit(&other, &main, Some(&boxed)).is_err());
+    }
+
+    #[test]
     fn removing_a_workspace_removes_its_docker_things() {
         let d = Arc::new(FakeDocker::default());
         let (c, ws) = manager(d.clone());
@@ -3549,6 +3796,7 @@ mod tests {
             eprintln!("kept {} and {}", dir.display(), ws);
         } else {
             c.remove(&ws);
+            let _ = docker.run(&s(&["rm", "-f", &resolver_name(&dir.join("dns").to_string_lossy())]), &[], None);
             let _ = std::fs::remove_dir_all(&dir);
         }
         if let Err(p) = outcome {
@@ -3646,6 +3894,8 @@ mod tests {
         }));
         let made = c.row(&ws).container.clone().expect("named");
         c.remove(&ws);
+        // The test's own resolver, for its own rules folder.
+        let _ = docker.run(&s(&["rm", "-f", &resolver_name(&dir.join("dns").to_string_lossy())]), &[], None);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(made, "abundio-e2e", "named after the Workspace");
         assert!(!docker.run(&s(&["container", "inspect", &made]), &[], None).ok, "removed");

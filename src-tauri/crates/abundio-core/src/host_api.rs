@@ -629,7 +629,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "host_settings_get" => json(crate::host_settings::get(host.workspaces)?)?,
         "host_settings_set" => {
             let settings = a!(c, raw, { settings: crate::host_settings::HostSettings }).settings;
+            let agents_before = crate::host_settings::get(host.workspaces).ok().flatten().map(|s| s.enabled_builtins());
             crate::host_settings::set(host.workspaces, &settings)?;
+            // An Allow list lets in the sites of the Agents switched on.
+            if agents_before.as_ref() != Some(&settings.enabled_builtins()) {
+                host.containers.agents_changed();
+            }
             settings.apply_to(host.agents);
             if let Some(n) = settings.scrollback {
                 host.ptys.set_scrollback(n);
