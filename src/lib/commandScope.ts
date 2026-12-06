@@ -25,6 +25,8 @@ const DESKTOP = [
 	"open_window_with_profile",
 	"set_active_profile_id",
 	"set_settings_accelerator",
+	// The User guide opens in this computer's browser.
+	"open_docs",
 	// File windows: the window bookkeeping. Their file content is read and
 	// written with `fs_*`, which are host commands.
 	"file_window_focus",

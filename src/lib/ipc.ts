@@ -112,6 +112,12 @@ export function emit(event: string, payload?: unknown): Promise<void> {
 	return isDemoMode() ? Promise.resolve() : realEmit(event, payload);
 }
 
+/** The **User guide** on the website (ADR-0083). Rust holds the URL and opens
+ *  it in the system browser, as Help ▸ Abundio Documentation does. */
+export const userGuide = {
+	open: (): Promise<void> => invoke<void>("open_docs"),
+};
+
 /** The Settings window: its own OS window, never a modal (CLAUDE.md). */
 export const settingsWindow = {
 	/** Open it, or focus it, optionally at one section. */
