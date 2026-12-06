@@ -9,12 +9,13 @@ import { prepareIfNeeded, takeContainerInfo } from "../../lib/containerSync";
 import { containersApi } from "../../lib/ipc";
 import { collectLivePanes, restartWorkspacePtys } from "../../lib/paneRestart";
 import {
+	groupColor,
 	isShared,
 	otherMemberNames,
 	ownerOf,
 	runInChoices,
 } from "../../lib/sharedContainer";
-import type { McpReport } from "../../lib/types";
+import type { ContainerInfo, McpReport } from "../../lib/types";
 import {
 	useContainerInfo,
 	useContainerStore,
@@ -23,12 +24,12 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
-import { Select } from "../PromptActions/Select";
 import { Toggle } from "../Settings/primitives";
 import { agentName, ContainerAgents } from "./ContainerAgents";
 import { ContainerFirewall, ContainerPorts } from "./ContainerNetwork";
 import { DockerfilesLink } from "./DockerfilesDialog";
 import { DockerNote, useDockerCheck } from "./DockerNote";
+import { type RunInChoice, RunInPicker } from "./RunInPicker";
 import { SharedRestartConfirm } from "./SharedRestartConfirm";
 
 /** The confirm text for moving running terminals in or out. */
@@ -167,30 +168,61 @@ export function ContainerSettingsSection({
 		infos,
 	);
 	const runInValue = shared && !isOwner ? owner : "";
-	const runInOptions = [
+	// Who else is in a container, for its line in the picker.
+	const membersNote = (i: ContainerInfo | undefined, except: string) => {
+		const names_ = (i?.members ?? [])
+			.filter((id) => id !== except && id !== workspaceId)
+			.map((id) => names[id] ?? "a workspace of another window");
+		return names_.length ? `also ${names_.join(", ")}` : undefined;
+	};
+	const newContainer = { container: null, color: null };
+	const runInOptions: RunInChoice[] = [
 		...(shared && !isOwner
 			? [
 					{
 						value: owner,
-						label: `The container of ${names[owner] ?? "another workspace"}`,
+						title: `${names[owner] ?? "Another workspace"}'s container`,
+						container: info?.container ?? null,
+						note: membersNote(info, owner),
+						color: groupColor(info),
 					},
 				]
 			: []),
 		{
 			value: "",
-			label:
-				shared && isOwner
-					? "Its own container, shared"
-					: shared
-						? "A container of its own"
-						: "Its own container",
+			...(shared && isOwner
+				? {
+						title: "Its own container, shared",
+						container: info?.container ?? null,
+						note: `with ${others.join(", ")}`,
+						color: groupColor(info),
+					}
+				: shared || !enabled
+					? { title: "A container of its own", ...newContainer }
+					: {
+							title: "Its own container",
+							container: info?.container ?? null,
+							color: null,
+						}),
 		},
 		...(shared && isOwner
-			? [{ value: "leave", label: "A new container of its own" }]
+			? [
+					{
+						value: "leave",
+						title: "A new container of its own",
+						...newContainer,
+					},
+				]
 			: []),
 		...choices
 			.filter((w) => w.id !== owner)
-			.map((w) => ({ value: w.id, label: `The container of ${w.name}` })),
+			.map((w) => ({
+				value: w.id,
+				title: `${w.name}'s container`,
+				container: infos[w.id]?.container ?? null,
+				note: membersNote(infos[w.id], w.id),
+				color: groupColor(infos[w.id]),
+			})),
 	];
 	const chooseRunIn = (value: string) => {
 		if (value === runInValue) return;
@@ -277,17 +309,15 @@ export function ContainerSettingsSection({
 
 			{info && shown && (shared || runInOptions.length > 1) && (
 				<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
-					<div className="flex items-center" style={{ gap: 10, fontSize: 12 }}>
-						<span style={{ color: "var(--fg-secondary)", width: 88 }}>
-							Run in
-						</span>
-						<Select
-							aria-label="Run in"
-							value={runInValue}
-							options={runInOptions}
-							onChange={chooseRunIn}
-						/>
-					</div>
+					<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+						Run in
+					</span>
+					<RunInPicker
+						choices={runInOptions}
+						value={runInValue}
+						onChange={chooseRunIn}
+						disabled={busy}
+					/>
 					{shared && (
 						<span
 							data-shared-with

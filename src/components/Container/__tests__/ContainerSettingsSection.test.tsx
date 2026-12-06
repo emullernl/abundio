@@ -216,3 +216,38 @@ describe("ContainerSettingsSection: Run in (ADR-0084)", () => {
 		expect(container.querySelector("[data-run-in-hint]")).not.toBeNull();
 	});
 });
+
+describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () => {
+	it("names each container it can run in", async () => {
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p" },
+				{ id: "ws-2", name: "api", profileId: "p" },
+			] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ container: "abundio-web" }),
+				"ws-2": info({ workspaceId: "ws-2", container: "abundio-api" }),
+			},
+		});
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+		const rows = [
+			...container.querySelectorAll('[data-run-in] [role="radio"]'),
+		];
+		expect(rows.map((r) => r.textContent)).toEqual([
+			"Its own containerabundio-web",
+			"api's containerabundio-api",
+		]);
+		expect(rows[0].getAttribute("aria-checked")).toBe("true");
+	});
+});

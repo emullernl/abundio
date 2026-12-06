@@ -9,7 +9,7 @@ import {
 } from "../lib/agentIcons";
 import { type FolderCheck, workspaces as workspacesApi } from "../lib/ipc";
 import { LOCAL_MACHINE, lastPart, usedFolderNames } from "../lib/remoteFolders";
-import { runInChoices } from "../lib/sharedContainer";
+import { groupColor, runInChoices } from "../lib/sharedContainer";
 import type { CodingAgent } from "../lib/types";
 import { folderVerdict } from "../lib/workspaceFolder";
 import { isOrchestrator } from "../lib/workspaceKind";
@@ -22,6 +22,7 @@ import { useJoinedStore } from "../stores/joinedStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { DockerNote, useDockerCheck } from "./Container/DockerNote";
+import { RunInPicker } from "./Container/RunInPicker";
 import { FolderBrowser } from "./FolderPicker";
 import type { LaunchChoice } from "./LaunchPicker";
 import { secondaryButtonClass } from "./PromptActions/fieldStyles";
@@ -459,21 +460,37 @@ export function NewWorkspaceDialog({
 
 							{container && runIn.length > 0 && (
 								<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
-									<div className="flex items-center" style={{ gap: 10 }}>
-										<span style={fieldLabelStyle}>Run in</span>
-										<Select
-											aria-label="Run in"
-											value={joining ? joining.id : ""}
-											onChange={setContainerOwner}
-											options={[
-												{ value: "", label: "Its own container" },
-												...runIn.map((w) => ({
+									<span style={fieldLabelStyle}>Run in</span>
+									<RunInPicker
+										value={joining ? joining.id : ""}
+										onChange={setContainerOwner}
+										choices={[
+											{
+												value: "",
+												title: "A container of its own",
+												container: null,
+											},
+											...runIn.map((w) => {
+												const i = containerInfos[w.id];
+												const also = (i?.members ?? [])
+													.filter((id) => id !== w.id)
+													.map(
+														(id) =>
+															work.find((x) => x.id === id)?.name ??
+															"a workspace of another window",
+													);
+												return {
 													value: w.id,
-													label: `The container of ${w.name}`,
-												})),
-											]}
-										/>
-									</div>
+													title: `${w.name}'s container`,
+													container: i?.container ?? null,
+													note: also.length
+														? `also ${also.join(", ")}`
+														: undefined,
+													color: groupColor(i),
+												};
+											}),
+										]}
+									/>
 									{joining && (
 										<span
 											style={{
