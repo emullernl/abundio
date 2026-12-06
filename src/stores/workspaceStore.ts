@@ -247,6 +247,8 @@ interface WorkspaceState {
 		 *  refuse before anything is made. */
 		opts?: {
 			container?: boolean;
+			/** Run in this Workspace's **Shared container** (ADR-0084). */
+			containerOwner?: string | null;
 			background?: boolean;
 			nameFor?: (folder: string) => string;
 		},
@@ -919,7 +921,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// start its panes (and its Agent) on the Host instead.
 		if (opts?.container) {
 			try {
-				const info = await containersApi.setEnabled(workspaceWithTabs.id, true);
+				let info = await containersApi.setEnabled(workspaceWithTabs.id, true);
+				if (opts.containerOwner) {
+					info = await containersApi.setSharedWith(
+						workspaceWithTabs.id,
+						opts.containerOwner,
+					);
+				}
 				useContainerStore.getState().apply(info);
 			} catch (e) {
 				await discardNewWorkspace(workspaceWithTabs.id);

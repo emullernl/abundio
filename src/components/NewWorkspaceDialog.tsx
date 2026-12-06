@@ -8,9 +8,11 @@ import {
 } from "../lib/agentIcons";
 import { type FolderCheck, workspaces as workspacesApi } from "../lib/ipc";
 import { LOCAL_MACHINE, lastPart, usedFolderNames } from "../lib/remoteFolders";
+import { runInChoices } from "../lib/sharedContainer";
 import type { CodingAgent } from "../lib/types";
 import { folderVerdict } from "../lib/workspaceFolder";
 import { isOrchestrator } from "../lib/workspaceKind";
+import { useContainerStore } from "../stores/containerStore";
 import {
 	useAgentsForHost,
 	useAgentsForWorkspace,
@@ -37,6 +39,9 @@ interface NewWorkspaceDialogProps {
 		location: { hostId: string; profileId: string } | null;
 		/** A **Container workspace** from the start (ABIO-16). */
 		container: boolean;
+		/** Run in this Workspace's container (**Shared container**,
+		 *  ADR-0084); `null`: a container of its own. */
+		containerOwner: string | null;
 		/** The **Recent folders** key of the machine it is on (ABIO-29). */
 		machine: string;
 	}) => void;
@@ -117,6 +122,27 @@ export function NewWorkspaceDialog({
 	}, [folderPath, location?.remoteProfileId, location?.hostId]);
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const [container, setContainer] = useState(false);
+	// "": a container of its own; else the Workspace whose container it joins.
+	const [containerOwner, setContainerOwner] = useState("");
+	const containerInfos = useContainerStore((s) => s.byWorkspace);
+	const runIn = useMemo(
+		() =>
+			runInChoices(
+				null,
+				"profile",
+				workspaces
+					.filter(
+						(w) =>
+							!isOrchestrator(w) &&
+							(location ? w.joined?.hostId === location.hostId : !w.joined),
+					)
+					.map((w) => ({ id: w.id, name: w.name, profileId: "profile" })),
+				containerInfos,
+			),
+		[workspaces, location, containerInfos],
+	);
+	const joining = runIn.find((w) => w.id === containerOwner) ?? null;
+	const joiningInfo = joining ? containerInfos[joining.id] : undefined;
 	// Asked once the switch is on: whether this Host can run containers.
 	const docker = useDockerCheck(
 		location?.remoteProfileId ?? fallbackProfileId(),
@@ -153,6 +179,7 @@ export function NewWorkspaceDialog({
 			setFolderPath("");
 			setSelectedIndex(0);
 			setContainer(false);
+			setContainerOwner("");
 			setLocationHost("");
 			nameDirtyRef.current = false;
 			// With a Location to ask, it takes focus; else the Folder picker
@@ -185,6 +212,7 @@ export function NewWorkspaceDialog({
 				? { hostId: location.hostId, profileId: location.remoteProfileId }
 				: null,
 			container,
+			containerOwner: container && joining ? joining.id : null,
 			machine,
 		});
 		onClose();
@@ -427,6 +455,39 @@ export function NewWorkspaceDialog({
 									</span>
 								</div>
 							</div>
+
+							{container && runIn.length > 0 && (
+								<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
+									<div className="flex items-center" style={{ gap: 10 }}>
+										<span style={fieldLabelStyle}>Run in</span>
+										<Select
+											aria-label="Run in"
+											value={joining ? joining.id : ""}
+											onChange={setContainerOwner}
+											options={[
+												{ value: "", label: "Its own container" },
+												...runIn.map((w) => ({
+													value: w.id,
+													label: `The container of ${w.name}`,
+												})),
+											]}
+										/>
+									</div>
+									{joining && (
+										<span
+											style={{
+												fontSize: 11,
+												lineHeight: 1.4,
+												color: "var(--fg-secondary)",
+											}}
+										>
+											{joiningInfo?.phase === "ready"
+												? `It shares ${joining.name}'s tools, sign-ins and services. That container is made again with this folder, so the terminals of every workspace in it restart; agents resume their sessions.`
+												: `It shares ${joining.name}'s tools, sign-ins and services, and sees this folder too.`}
+										</span>
+									)}
+								</div>
+							)}
 
 							{container && <DockerNote check={docker} />}
 

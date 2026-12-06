@@ -453,6 +453,7 @@ export function App() {
 			choice,
 			location,
 			container,
+			containerOwner,
 			machine,
 		}: {
 			name: string;
@@ -460,11 +461,13 @@ export function App() {
 			choice: LaunchChoice;
 			location: { hostId: string; profileId: string } | null;
 			container?: boolean;
+			containerOwner?: string | null;
 			machine?: string;
 		}) => {
 			const agent = choice.kind === "agent" ? choice.agent : undefined;
 			createWorkspace(name, folderPath, agent, location ?? undefined, {
 				container: !!container,
+				containerOwner: container ? (containerOwner ?? null) : null,
 			})
 				.then(() => {
 					// **Recent folders**: only a Workspace actually made counts.

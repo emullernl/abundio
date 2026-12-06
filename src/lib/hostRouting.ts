@@ -217,6 +217,8 @@ export const HOST_ROUTES: Record<string, Route> = {
 	container_stop: w(),
 	container_inherit: w(),
 	container_reset: w(),
+	container_restart: w(),
+	container_set_shared_with: w(),
 	container_copy_now: w(),
 	container_set_copy_skills: w(),
 	container_set_copy_mcp: w(),

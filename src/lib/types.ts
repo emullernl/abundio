@@ -600,6 +600,20 @@ export interface ContainerInfo {
 	portPolicy?: PortPolicy;
 	/** Every port a program in the container listens on, with its switch. */
 	ports?: PortState[];
+	/** The **Container owner** of the container this Workspace runs in
+	 *  (itself when it owns it). Absent from an older Host. */
+	ownerId?: string;
+	/** Every Workspace in that container, the owner first; one entry for a
+	 *  container of its own (**Shared container**, ADR-0084). */
+	members?: string[];
+	/** What the container's Docker names come from: the same for every
+	 *  member, and kept when ownership passes on (the sidebar's colour). */
+	groupKey?: string;
+	/** The container runs without this Workspace's folder: a **Restart
+	 *  container** must make it again before this Workspace's panes start. */
+	needsRestart?: boolean;
+	/** This member's own dev container setup is not used while it shares. */
+	ownSetupUnused?: boolean;
 }
 
 /** How the **Container firewall** treats the internet. */

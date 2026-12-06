@@ -49,6 +49,18 @@ interface ContainerState {
 
 let nextNoticeId = 1;
 
+/** Whether two Workspaces run in one container (a **Shared container**,
+ *  ADR-0084): its port asks and forwards are shown once, not per member. */
+export function sameContainer(
+	byWorkspace: Record<string, ContainerInfo>,
+	a: string,
+	b: string,
+): boolean {
+	if (a === b) return true;
+	const ka = byWorkspace[a]?.groupKey;
+	return !!ka && ka === byWorkspace[b]?.groupKey;
+}
+
 function capped(lines: string[]): string[] {
 	return lines.length > CONTAINER_LOG_CAP
 		? lines.slice(lines.length - CONTAINER_LOG_CAP)
@@ -80,11 +92,24 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 			notices: added.length
 				? [
 						...s.notices,
-						...added.map((forward) => ({
-							id: nextNoticeId++,
-							workspaceId: info.workspaceId,
-							forward,
-						})),
+						...added
+							.filter(
+								(forward) =>
+									!s.notices.some(
+										(n) =>
+											n.forward.containerPort === forward.containerPort &&
+											sameContainer(
+												{ ...s.byWorkspace, [info.workspaceId]: info },
+												n.workspaceId,
+												info.workspaceId,
+											),
+									),
+							)
+							.map((forward) => ({
+								id: nextNoticeId++,
+								workspaceId: info.workspaceId,
+								forward,
+							})),
 					]
 				: s.notices,
 			// A new build starts a new log.
@@ -115,7 +140,9 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 	addAsk: (ask) =>
 		set((s) =>
 			s.asks.some(
-				(a) => a.workspaceId === ask.workspaceId && a.port === ask.port,
+				(a) =>
+					a.port === ask.port &&
+					sameContainer(s.byWorkspace, a.workspaceId, ask.workspaceId),
 			)
 				? s
 				: { asks: [...s.asks, ask] },
@@ -124,7 +151,11 @@ export const useContainerStore = create<ContainerState>((set, get) => ({
 	removeAsk: (ask) =>
 		set((s) => ({
 			asks: s.asks.filter(
-				(a) => !(a.workspaceId === ask.workspaceId && a.port === ask.port),
+				(a) =>
+					!(
+						a.port === ask.port &&
+						sameContainer(s.byWorkspace, a.workspaceId, ask.workspaceId)
+					),
 			),
 		})),
 

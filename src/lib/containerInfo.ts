@@ -59,12 +59,17 @@ export function containerMarkTone(
 	return "muted";
 }
 
-/** The icon's tooltip: name, state, forwards, one per line. */
-export function containerTooltip(info: ContainerInfo): string {
+/** The icon's tooltip: name, state, the Workspaces it is shared with
+ *  (`others`), forwards, one per line. */
+export function containerTooltip(
+	info: ContainerInfo,
+	others: string[] = [],
+): string {
 	const lines = [
 		`Container${info.container ? `: ${info.container}` : ""}`,
 		phaseLabel(info.phase),
 	];
+	if (others.length > 0) lines.push(`Shared with ${others.join(", ")}`);
 	if (info.phase !== "ready" && info.message) lines.push(info.message);
 	for (const f of info.forwards) lines.push(forwardLabel(f));
 	return lines.join("\n");
@@ -83,7 +88,7 @@ export function newForwards(
 
 /** Whether the Workspace's panes give way to the Container panel. */
 export function containerPanelShown(info: ContainerInfo | undefined): boolean {
-	return !!info?.enabled && info.phase !== "ready";
+	return !!info?.enabled && (info.phase !== "ready" || !!info.needsRestart);
 }
 
 export interface ContextOption {

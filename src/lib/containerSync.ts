@@ -16,16 +16,43 @@ import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { containerSpawnBlock } from "./containerUnavailable";
 import { containersApi } from "./ipc";
+import { restartExitedPanes } from "./paneRestart";
 import { retryContainerRefusedPanes } from "./terminalManager";
 import type { ContainerInfo } from "./types";
 import { isOrchestrator } from "./workspaceKind";
 
+/** Shared containers that stopped running while one of their Workspaces is
+ *  open here: when they run again, its terminals start again. */
+const remade = new Set<string>();
+
+/** Whether a container change stopped a running **Shared container** (the
+ *  Workspace's terminals die with it) or started it again. Pure. */
+export function sharedContainerTransition(
+	prev: ContainerInfo | undefined,
+	next: ContainerInfo,
+): "stopped" | "running" | null {
+	const shared = (next.members?.length ?? 1) > 1;
+	if (!shared || !next.enabled) return null;
+	if (prev?.phase === "ready" && next.phase !== "ready") return "stopped";
+	if (next.phase === "ready" && prev?.phase !== "ready") return "running";
+	return null;
+}
+
 /** Take a `ContainerInfo` and act on it: refused panes start again once
- *  nothing blocks their spawn. */
+ *  nothing blocks their spawn; a Shared container made again starts its
+ *  open members' terminals again here (each Window its own). */
 export function takeContainerInfo(info: ContainerInfo): void {
+	const prev = useContainerStore.getState().byWorkspace[info.workspaceId];
 	useContainerStore.getState().apply(info);
+	const id = info.workspaceId;
+	const opened = usePtyActivityStore.getState().openedWorkspaceIds.has(id);
+	const change = sharedContainerTransition(prev, info);
+	if (change === "stopped" && opened) remade.add(id);
 	if (containerSpawnBlock(info) === null) {
-		void retryContainerRefusedPanes(info.workspaceId);
+		void retryContainerRefusedPanes(id);
+		if (change === "running" && remade.delete(id) && opened) {
+			void restartExitedPanes(id);
+		}
 	}
 }
 

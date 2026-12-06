@@ -1,11 +1,15 @@
 import { ChevronRight, Container, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { sourceLabel } from "../../lib/containerInfo";
-import { prepareContainer } from "../../lib/containerSync";
+import { prepareContainer, takeContainerInfo } from "../../lib/containerSync";
+import { containersApi } from "../../lib/ipc";
 import type { ContainerInfo, WorkspaceWithTabs } from "../../lib/types";
 import { useContainerStore } from "../../stores/containerStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { primaryButtonClass } from "../PromptActions/fieldStyles";
 import { DockerfilesLink } from "./DockerfilesDialog";
+import { SharedRestartConfirm } from "./SharedRestartConfirm";
 
 const EMPTY: string[] = [];
 
@@ -16,6 +20,14 @@ function copyFor(info: ContainerInfo): {
 	action: string | null;
 	tone: "busy" | "warning" | "muted";
 } {
+	if (info.phase === "ready" && info.needsRestart) {
+		return {
+			title: "Restart the shared container",
+			body: "This workspace joined its shared container while it was running, so the container can't see this folder yet. Restarting makes it again with this folder; the terminals of every workspace in it restart, and agents resume their sessions.",
+			action: "Restart container",
+			tone: "muted",
+		};
+	}
 	switch (info.phase) {
 		case "preparing":
 			return {
@@ -79,9 +91,29 @@ export function ContainerPanel({
 		if (info.phase === "failed") setLogOpen(true);
 	}, [info.phase]);
 
+	const [confirmRestart, setConfirmRestart] = useState(false);
+	const names = useWorkspaceStore(
+		useShallow((s) =>
+			Object.fromEntries(s.workspaces.map((w) => [w.id, w.name])),
+		),
+	);
 	const retry = async () => {
+		if (info.needsRestart) {
+			setConfirmRestart(true);
+			return;
+		}
 		setRetrying(true);
 		await prepareContainer(workspace.id);
+		setRetrying(false);
+	};
+	const restart = async () => {
+		setConfirmRestart(false);
+		setRetrying(true);
+		try {
+			takeContainerInfo(await containersApi.restart(workspace.id));
+		} catch (e) {
+			console.warn("[container] cannot restart", workspace.id, e);
+		}
 		setRetrying(false);
 	};
 
@@ -216,6 +248,17 @@ export function ContainerPanel({
 							{retrying ? "Starting…" : copy.action}
 						</button>
 					</div>
+				)}
+				{confirmRestart && (
+					<SharedRestartConfirm
+						title="Restart the shared container?"
+						message="It is made again with every workspace's folder. Installs, sign-ins and its home folder stay; these terminals restart and agents resume their sessions."
+						confirmLabel="Restart container"
+						workspaceIds={info.members ?? [workspace.id]}
+						names={names}
+						onConfirm={() => void restart()}
+						onCancel={() => setConfirmRestart(false)}
+					/>
 				)}
 			</div>
 		</div>

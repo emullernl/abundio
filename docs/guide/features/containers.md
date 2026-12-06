@@ -99,15 +99,34 @@ Under **Ports** in the Container tab:
 
 The choice is the Workspace's, so it is the same on every computer that shows it.
 
+## Share one container
+
+Several Workspaces of the same Profile can run in one container, for example a project's worktrees or a few related repositories. They then share the container's tools, Agent logins, running services and home folder, while each keeps its own folder, panes and Agents.
+
+**To join:** in **Workspace settings ▸ Container**, set **Run in** to **The container of** another Container workspace. In the New Workspace dialog, the same choice appears below **Run in container**. Abundio asks first, and lists what changes:
+
+- The joining Workspace's own container and its home folder are deleted, with anything installed there and its Agent sessions.
+- The shared container uses the firewall and port forwards it already has. The dialog says so when they differ from the joining Workspace's own.
+- If the container is running, it is made again so it can see the new folder. The terminals of every Workspace in it restart. Their Agents resume their sessions; the joining Workspace's Agents start fresh.
+
+**What is shared:** the firewall, port forwards, the copy switches and **Reset container** apply to every Workspace in the container, from any of their settings. A Workspace's own dev container setup is not used while it shares; the tab says so. The container stops only when the last of its Workspaces closes.
+
+**Which is which:** the container icon of Workspaces that share a container takes the same colour, and its tooltip lists the others.
+
+**Worktrees:** when a container is shared, the default worktree folder of each Workspace in it (`<repo>.worktrees`, beside the repository) is already visible inside it, so a worktree made there joins at once. A worktree made elsewhere joins too, but waits with **Restart the shared container** until you restart it, which restarts every Workspace's terminals. An Agent's `worktree new` only uses the default folder.
+
+**To leave:** set **Run in** to a container of its own. Only the leaving Workspace's terminals restart, in a new container with the same firewall and ports; its Agents start fresh. The others keep running. Removing a Workspace from a shared container never restarts the others.
+
 ## Docker context
 
 If you have more than one Docker engine, pick the one to use in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are refused.
 
 ## Things to know
 
-- **One container per Workspace.** A worktree of a Container workspace (see [Git changes and worktrees](git-changes-and-worktrees.md)) is a Container workspace too, with its own container and the same firewall and port choices.
+- **Worktrees.** A worktree of a Container workspace (see [Git changes and worktrees](git-changes-and-worktrees.md)) is a Container workspace too. It gets its own container with the same firewall and port choices, or joins its repository's container if that one is shared (see [Share one container](#share-one-container)).
 - **On a remote Host**, the container runs on that Host, using its Docker. Its ports are still forwarded to `localhost` on your own computer. See [Remote hosts](remote-hosts.md).
 - **Git from outside.** Abundio does not run git commands such as fetch or pull on a folder that a container has used, because code in the container could have changed git's settings there. Incoming commits are not checked for such a Workspace, and **Pull** says to fetch and pull in a terminal instead. The git panel still shows changes and commits.
-- **Agent control.** An Agent in a container can use the `abundio` command only on its own Workspace and the Container workspaces it made. It cannot reach your other Workspaces, or change its firewall or ports.
+- **Agent control.** An Agent in a container can use the `abundio` command only on the Workspaces in its container and the Container workspaces they made. It cannot reach your other Workspaces, or change its firewall or ports.
+- **MCP servers** of a shared container are copied for the folder of the Workspace that made it only.
 - **Paths.** On macOS and Linux the folder has the same path inside the container. On a Windows computer it is at `/workspace/<name>`.
 - The [Orchestrator](orchestrator.md) never runs in a container.

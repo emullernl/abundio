@@ -22,6 +22,9 @@ export function containerUnavailableReason(err: unknown): string | null {
 export function containerSpawnBlock(
 	info: ContainerInfo | undefined,
 ): string | null {
+	if (info?.enabled && info.phase === "ready" && info.needsRestart) {
+		return `${CONTAINER_UNAVAILABLE_PREFIX}its shared container was made before this workspace joined; restart the container to add its folder`;
+	}
 	if (!info?.enabled || info.phase === "ready") return null;
 	const why =
 		info.phase === "preparing"
