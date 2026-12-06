@@ -42,7 +42,8 @@
 			"icons/icon.ico"
 		],
 		"macOS": {
-			"entitlements": "Entitlements.plist"
+			"entitlements": "Entitlements.plist",
+			"signingIdentity": "-"
 		}
 	},
 	"plugins": {

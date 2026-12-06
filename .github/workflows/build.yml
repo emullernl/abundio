@@ -17,12 +17,17 @@ jobs:
           - platform: macos-latest
             args: --target universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            # Builds, then checks the ad-hoc signature (ADR-0082) before
+            # tauri-action uploads anything.
+            tauri-script: bash scripts/tauri-ci.sh
           - platform: ubuntu-22.04
             args: ""
             rust-targets: ""
+            tauri-script: ""
           - platform: windows-latest
             args: ""
             rust-targets: ""
+            tauri-script: ""
 
     permissions:
       contents: write
@@ -95,6 +100,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           args: ${{ matrix.args }}
+          tauriScript: ${{ matrix.tauri-script }}
           tagName: ${{ github.ref_name }}
           releaseName: "Abundio v__VERSION__"
           releaseDraft: true
