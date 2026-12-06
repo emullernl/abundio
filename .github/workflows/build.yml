@@ -100,6 +100,21 @@ jobs:
           releaseDraft: true
           prerelease: false
 
+      # The macOS app is ad-hoc signed (`bundle.macOS.signingIdentity`,
+      # ADR-0082), so the Keychain's "Always Allow" survives a restart. Fail
+      # the release rather than ship an unsigned build by accident.
+      - name: Verify the macOS signature
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Abundio.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for arch in arm64 x86_64; do
+            info=$(codesign --display --verbose=2 --arch "$arch" "$app" 2>&1)
+            echo "$info"
+            grep -qx 'Signature=adhoc' <<<"$info" || { echo "$arch slice is not ad-hoc signed" >&2; exit 1; }
+          done
+
   # The headless server a Host runs (docs/plans/remote-hosts.md phase 8e):
   # built for each Host platform and handed to the `build` job, which
   # bundles all three into every installer (phase 15), and attached to the
