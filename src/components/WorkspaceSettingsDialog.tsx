@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
+import { hasOverlay } from "../hooks/useEscapeKey";
 import { takeContainerInfo } from "../lib/containerSync";
 import { containersApi } from "../lib/ipc";
 import { collectLivePanes } from "../lib/paneRestart";
@@ -15,6 +16,7 @@ import {
 	ContainerSettingsSection,
 	switchConfirmText,
 } from "./Container/ContainerSettingsSection";
+import { secondaryButtonClass } from "./PromptActions/fieldStyles";
 import { ApplyEnvToTerminalsDialog } from "./WorkspaceEnv/ApplyEnvToTerminalsDialog";
 import { EnvUsageView } from "./WorkspaceEnv/EnvUsageView";
 import { EnvVarsSection } from "./WorkspaceEnv/EnvVarsSection";
@@ -102,6 +104,21 @@ export function WorkspaceSettingsDialog({
 		loadEnv(workspaceId, inheritFromId);
 		return () => resetEnv();
 	}, [workspaceId, inheritFromId, loadEnv, resetEnv]);
+
+	// Escape cancels even when focus has left the card (a click on its
+	// text puts focus on <body>, so the card's own handler never hears it).
+	// Nested dialogs take the key first through `useEscapeKey`.
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key !== "Escape" || hasOverlay()) return;
+			const active = document.activeElement;
+			if (active && active !== document.body) return;
+			e.preventDefault();
+			onClose();
+		};
+		document.addEventListener("keydown", onKey);
+		return () => document.removeEventListener("keydown", onKey);
+	}, [onClose]);
 
 	if (!workspace) return null;
 
@@ -429,18 +446,35 @@ export function WorkspaceSettingsDialog({
 								{tab === "general"
 									? "Esc to cancel"
 									: tab === "container"
-										? "Switches apply when you press Done"
+										? "Switches apply when you press Done. Esc to cancel"
 										: envView === "usage"
 											? "Click any command to copy it"
 											: "Changes are saved as you make them"}
 							</span>
+						)}
+						{/* The Environment tab saves as it goes: nothing to cancel. */}
+						{tab !== "environment" && (
+							<button
+								type="button"
+								onClick={onClose}
+								className={`${secondaryButtonClass} rounded-md`}
+								style={{
+									marginLeft: "auto",
+									marginRight: -8,
+									padding: "7px 16px",
+									fontSize: 12,
+									fontWeight: 600,
+								}}
+							>
+								Cancel
+							</button>
 						)}
 						<button
 							type="button"
 							onClick={tab === "general" ? save : () => void finish()}
 							className="flex items-center transition-opacity"
 							style={{
-								marginLeft: "auto",
+								marginLeft: tab === "environment" ? "auto" : undefined,
 								gap: 8,
 								padding: "7px 16px",
 								borderRadius: 6,

@@ -202,3 +202,36 @@ describe("Workspace settings: Run in container (ABIO-16)", () => {
 		expect(setEnabled).not.toHaveBeenCalled();
 	});
 });
+
+describe("WorkspaceSettingsDialog: Cancel", () => {
+	const button = (label: string) =>
+		[...container.querySelectorAll("button")].find(
+			(b) => b.textContent === label,
+		);
+
+	it("closes without applying the drafted switch", async () => {
+		await openContainerTab();
+		const toggle = container.querySelector<HTMLButtonElement>(
+			'[aria-label="Run in container"]',
+		);
+		await act(async () => {
+			toggle?.click();
+		});
+		await act(async () => {
+			button("Cancel")?.click();
+		});
+		expect(onClose).toHaveBeenCalled();
+		expect(setEnabled).not.toHaveBeenCalled();
+	});
+
+	it("closes on Escape when focus has left the dialog", async () => {
+		await openContainerTab();
+		(document.activeElement as HTMLElement | null)?.blur();
+		await act(async () => {
+			document.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+			);
+		});
+		expect(onClose).toHaveBeenCalled();
+	});
+});
