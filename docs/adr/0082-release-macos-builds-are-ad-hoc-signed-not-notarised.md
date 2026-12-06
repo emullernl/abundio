@@ -10,5 +10,6 @@ An unsigned app gives macOS nothing to tie a Keychain "Always Allow" to, so ever
 ## Consequences
 
 - An ad-hoc signature names only this exact build, so the Keychain asks once more after every update; "Always Allow" then holds until the next one. The first signed version also asks once, because the unsigned app's answer does not carry over.
+- macOS's privacy permissions (TCC) are tied to the same exact build, so the microphone permission may not carry over an update either: expect a new prompt, or on some macOS versions a silent deny that only `tccutil reset Microphone com.abundio.desktop` clears. To be confirmed on the first update from one signed release to the next.
 - Gatekeeper still blocks the first open of a downloaded copy (System Settings ▸ Privacy & Security ▸ Open Anyway).
 - With hardened runtime, macOS removes `DYLD_*` variables from the environment Abundio itself starts with, so terminals no longer inherit them from how the app was launched. Shell rc files and Environment Bundles still set them.
