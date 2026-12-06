@@ -895,7 +895,13 @@ impl Containers {
             .group(owner)
             .iter()
             .filter_map(|m| self.facts(m).ok())
-            .filter(|f| Path::new(&f.root).is_dir() && mount_value_ok(&f.root))
+            .filter(|f| {
+                let ok = Path::new(&f.root).is_dir() && mount_value_ok(&f.root);
+                if !ok {
+                    log::warn!("[container] {} is left out of {owner}'s container: its folder is missing or cannot be mounted", f.name);
+                }
+                ok
+            })
             .map(|f| cp::MemberFolder { git: Path::new(&f.root).join(".git").exists(), root: f.root, name: f.name })
             .collect();
         let mounts = cp::plan_mounts(&folders, cfg!(windows));
@@ -1431,14 +1437,18 @@ impl Containers {
         match st.and_then(|s| s.target.clone()) {
             Some(mut t) => {
                 drop(states);
-                if owner != workspace_id {
-                    // A member's panes start in, and map through, its own folder.
-                    let root = self.folder_of(workspace_id).unwrap_or_default();
-                    t.path_map = map_within(&t.mounts, &root).ok_or_else(|| {
-                        AbundioError::ContainerUnavailable(
+                // Every pane starts in, and maps through, its own Workspace's
+                // folder: a member's, and an owner's after a hand-over (the
+                // target was made for the old owner).
+                let root = self.folder_of(workspace_id).unwrap_or_default();
+                match map_within(&t.mounts, &root) {
+                    Some(m) => t.path_map = m,
+                    None if owner != workspace_id || t.mounts.len() > 1 => {
+                        return Err(AbundioError::ContainerUnavailable(
                             "its shared container was made before this Workspace joined: restart the container to add its folder".into(),
-                        )
-                    })?;
+                        ));
+                    }
+                    None => {}
                 }
                 self.check_alive_soon(&owner);
                 Ok(Some(t))
@@ -2978,6 +2988,7 @@ impl Containers {
     /// member's panes die with it; the Windows start them again.
     pub fn restart(&self, member: &str) -> Result<ContainerInfo, AbundioError> {
         let owner = self.owner(member);
+        self.inner.open.lock().unwrap().entry(owner.clone()).or_default().insert(member.to_string());
         self.stop_now(&owner);
         self.prepare_owner(&owner)?;
         Ok(self.info(member))
@@ -3099,10 +3110,26 @@ impl Containers {
                 }
             }
         }
+        let mut restart_prepare = false;
         let (moved, runners) = {
             let mut states = self.inner.states.lock().unwrap();
             match states.remove(&old_id) {
                 Some(mut st) => {
+                    // A prepare in flight runs under the old id: cancel it
+                    // (its generation no longer matches either id's) and
+                    // let the new owner prepare afresh.
+                    if let Some(g) = st.busy.take() {
+                        let r = take_runners(&mut st);
+                        st.prepare_again = false;
+                        st.phase = Some(Phase::Stopped);
+                        st.message = None;
+                        restart_prepare = true;
+                        states.insert(
+                            old_id.clone(),
+                            WsState { busy: Some(g), generation: st.generation, ..Default::default() },
+                        );
+                        drop(r);
+                    }
                     let ready = st.phase == Some(Phase::Ready);
                     let name = st.target.as_ref().map(|t| t.container.clone());
                     let runners = st.port_watch.take();
@@ -3125,6 +3152,12 @@ impl Containers {
         }
         self.log(&new, &format!("This container now belongs to {}.", self.facts(&new).map(|f| f.name).unwrap_or(new.clone())));
         self.changed(&new);
+        let open = self.inner.open.lock().unwrap().get(&new).is_some_and(|s| !s.is_empty());
+        if restart_prepare && open {
+            if let Err(e) = self.prepare_owner(&new) {
+                log::warn!("[container] cannot prepare {new}'s container again: {e}");
+            }
+        }
         Some(new)
     }
 
@@ -3212,6 +3245,11 @@ impl Containers {
         if !self.db().container_enabled(&owner)? {
             return Err(AbundioError::InvalidOperation("that Workspace does not run in a container".into()));
         }
+        if !Path::new(&me.root).is_dir() || !mount_value_ok(&me.root) {
+            return Err(AbundioError::InvalidOperation(
+                "this Workspace's folder is missing or its path cannot be mounted in a container".into(),
+            ));
+        }
         if self.group(workspace_id).len() > 1 {
             if self.row(workspace_id).shares_with.is_none() {
                 return Err(AbundioError::InvalidOperation(
@@ -3221,6 +3259,8 @@ impl Containers {
         }
         // Its own container, home, network and builder go (as Reset does).
         let mut row = self.row(workspace_id);
+        // The Shared container it moves out of, if any.
+        let old_owner = row.shares_with.clone();
         let was_open = {
             let mut open = self.inner.open.lock().unwrap();
             let mut was = open.remove(workspace_id).is_some_and(|s| s.contains(workspace_id));
@@ -3231,7 +3271,9 @@ impl Containers {
         };
         if row.shares_with.is_none() {
             self.stop_now(workspace_id);
-            if row.container.is_some() {
+            // Also when no container was recorded: a failed build may have
+            // left its network, home and builder.
+            if row.enabled || row.container.is_some() {
                 if let Ok(docker) = self.docker() {
                     self.log(workspace_id, "Removing this Workspace's own container and its home folder…");
                     self.remove_docker_things(&*docker, &row);
@@ -3256,6 +3298,20 @@ impl Containers {
             let states = self.inner.states.lock().unwrap();
             states.get(&owner).is_some_and(|s| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
         };
+        if let Some(old) = old_owner.filter(|o| *o != owner) {
+            let nobody = {
+                let mut open = self.inner.open.lock().unwrap();
+                let nobody = open.get(&old).is_none_or(|s| s.is_empty());
+                if nobody {
+                    open.remove(&old);
+                }
+                nobody
+            };
+            if nobody {
+                self.stop_now(&old);
+            }
+            self.changed(&old);
+        }
         if live {
             self.log(&owner, &format!("{} joined: making the container again with its folder…", me.name));
             self.stop_now(&owner);
@@ -5006,7 +5062,7 @@ mod tests {
         assert!(create.iter().any(|a| a.starts_with(&format!("{MOUNTS_LABEL}=")) && a.contains(&root_b)));
         // Named for the owner; its home stays.
         assert!(create.iter().any(|a| a == &format!("type=volume,source={},target=/home/abundio", home_volume(&a))) || create.iter().any(|x| x.contains(&home_volume(&a))));
-        assert!(!d.called(&["volume", "rm"]));
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&a)]), "the owner's home stays");
     }
 
     #[test]
@@ -5050,7 +5106,7 @@ mod tests {
             c.remove_row(row);
         }
         assert!(!d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
-        assert!(!d.called(&["volume", "rm"]));
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&a)]), "the owner's home stays");
         let row = c.row(&b);
         assert_eq!(row.shares_with, None);
         assert_eq!(row.container.as_deref(), Some("project1"));
@@ -5117,6 +5173,84 @@ mod tests {
         assert!(d.called(&["volume", "rm", "-f", &home_volume(&a)]));
         assert_eq!(c.row(&a).container, None);
         assert_eq!(c.row(&b).shares_with.as_deref(), Some(a.as_str()), "still shared");
+    }
+
+    #[test]
+    fn moving_to_another_shared_container_stops_and_tells_the_old_one() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let y = another(&c, "y");
+        for w in [&a, &b, &y] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        // Only B has A's container open.
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().insert(b.clone());
+        c.set_shared_with(&b, Some(&y)).unwrap();
+        assert!(d.called(&["stop", "-t", "3", "project1"]), "{:?}", d.calls());
+        assert_eq!(c.info(&a).members, vec![a.clone()]);
+        assert_eq!(c.info(&b).owner_id, y);
+    }
+
+    #[test]
+    fn a_hand_over_during_a_prepare_starts_the_new_owner_afresh() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "not running");
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        {
+            let mut states = c.inner.states.lock().unwrap();
+            let st = states.entry(a.clone()).or_default();
+            st.phase = Some(Phase::Preparing);
+            st.busy = Some(st.generation);
+        }
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_enabled(&a, false).unwrap();
+        wait_idle(&c, &b);
+        let states = c.inner.states.lock().unwrap();
+        let st = states.get(&b).expect("moved");
+        assert!(st.busy.is_none(), "never stuck preparing");
+        assert_ne!(st.phase, Some(Phase::Preparing));
+    }
+
+    #[test]
+    fn after_a_hand_over_the_new_owners_panes_start_in_its_own_folder() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let (root_a, root_b) = (c.folder_of(&a).unwrap(), c.folder_of(&b).unwrap());
+        ready(&c, &a);
+        {
+            let mut states = c.inner.states.lock().unwrap();
+            let t = states.get_mut(&a).unwrap().target.as_mut().unwrap();
+            t.path_map = crate::container_paths::PathMap::for_host(&root_a, "a", false);
+            t.mounts = vec![t.path_map.clone(), crate::container_paths::PathMap::for_host(&root_b, "b", false)];
+        }
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_enabled(&a, false).unwrap();
+        let t = c.exec_target(&b).unwrap().expect("runs");
+        assert_eq!(t.path_map.host_root, root_b);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_mounted_cannot_join() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let dir = std::env::temp_dir().join(format!("abundio-ct-a,b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = c.db().create("b", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        c.set_enabled(&a, true).unwrap();
+        assert!(c.set_shared_with(&b, Some(&a)).is_err());
+        assert_eq!(c.info(&a).members, vec![a.clone()]);
     }
 
     #[test]

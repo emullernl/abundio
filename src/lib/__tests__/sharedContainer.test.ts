@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { containerPanelShown, containerTooltip } from "../containerInfo";
-import { sharedContainerTransition } from "../containerSync";
+import { homeRemoved, sharedContainerTransition } from "../containerSync";
 import { containerSpawnBlock } from "../containerUnavailable";
 import {
 	GROUP_COLORS,
@@ -146,5 +146,16 @@ describe("sharedContainerTransition", () => {
 		expect(
 			sharedContainerTransition(info("a"), info("a", { phase: "stopped" })),
 		).toBeNull();
+	});
+});
+
+describe("homeRemoved", () => {
+	it("is a Reset: the container had one and now has none", () => {
+		expect(homeRemoved(info("a"), info("a", { container: null }))).toBe(true);
+		expect(homeRemoved(info("a"), info("a"))).toBe(false);
+		expect(homeRemoved(undefined, info("a", { container: null }))).toBe(false);
+		expect(
+			homeRemoved(info("a"), info("a", { enabled: false, container: null })),
+		).toBe(false);
 	});
 });

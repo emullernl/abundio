@@ -38,6 +38,15 @@ export function sharedContainerTransition(
 	return null;
 }
 
+/** Whether a container change removed the container and its home folder
+ *  (Reset container): it had one and now has none. Pure. */
+export function homeRemoved(
+	prev: ContainerInfo | undefined,
+	next: ContainerInfo,
+): boolean {
+	return !!prev?.enabled && !!prev.container && next.enabled && !next.container;
+}
+
 /** Take a `ContainerInfo` and act on it: refused panes start again once
  *  nothing blocks their spawn; a Shared container made again starts its
  *  open members' terminals again here (each Window its own). */
@@ -48,6 +57,12 @@ export function takeContainerInfo(info: ContainerInfo): void {
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds.has(id);
 	const change = sharedContainerTransition(prev, info);
 	if (change === "stopped" && opened) remade.add(id);
+	// Its container was removed (a Reset, from any Workspace in it): the
+	// Agent sessions were in the home folder that went with it, so a
+	// relaunch here must not try to resume them.
+	if (homeRemoved(prev, info)) {
+		useWorkspaceStore.getState().forgetAgentSessions(id);
+	}
 	if (containerSpawnBlock(info) === null) {
 		void retryContainerRefusedPanes(id);
 		if (change === "running" && remade.delete(id) && opened) {
@@ -66,11 +81,21 @@ const PREPARE_FROM = new Set<ContainerInfo["phase"]>([
 ]);
 
 /** Prepare a Container workspace's container, if it is not already
- *  preparing or running. */
+ *  preparing or running. Either way the Host hears that the Workspace is
+ *  open: a **Shared container** runs while any of its Workspaces is
+ *  (ADR-0084), so a member opened while it runs must count too. */
 export async function prepareIfNeeded(workspaceId: string): Promise<void> {
 	const info = useContainerStore.getState().byWorkspace[workspaceId];
-	if (!info?.enabled || !PREPARE_FROM.has(info.phase)) return;
-	await prepareContainer(workspaceId);
+	if (!info?.enabled) return;
+	if (PREPARE_FROM.has(info.phase)) {
+		await prepareContainer(workspaceId);
+		return;
+	}
+	try {
+		takeContainerInfo(await containersApi.prepare(workspaceId));
+	} catch (e) {
+		console.warn("[container] cannot mark open", workspaceId, e);
+	}
 }
 
 /** `container_prepare`, its answer taken; Retry in the Container panel. */

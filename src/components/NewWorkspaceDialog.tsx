@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useWorkWorkspaces } from "../hooks/useWorkWorkspaces";
 import {
 	FallbackAgentIcon,
 	getAgentIconComponent,
@@ -125,21 +126,21 @@ export function NewWorkspaceDialog({
 	// "": a container of its own; else the Workspace whose container it joins.
 	const [containerOwner, setContainerOwner] = useState("");
 	const containerInfos = useContainerStore((s) => s.byWorkspace);
+	// Never a Removing worktree, nor the Orchestrator.
+	const work = useWorkWorkspaces();
 	const runIn = useMemo(
 		() =>
 			runInChoices(
 				null,
 				"profile",
-				workspaces
-					.filter(
-						(w) =>
-							!isOrchestrator(w) &&
-							(location ? w.joined?.hostId === location.hostId : !w.joined),
+				work
+					.filter((w) =>
+						location ? w.joined?.hostId === location.hostId : !w.joined,
 					)
 					.map((w) => ({ id: w.id, name: w.name, profileId: "profile" })),
 				containerInfos,
 			),
-		[workspaces, location, containerInfos],
+		[work, location, containerInfos],
 	);
 	const joining = runIn.find((w) => w.id === containerOwner) ?? null;
 	const joiningInfo = joining ? containerInfos[joining.id] : undefined;

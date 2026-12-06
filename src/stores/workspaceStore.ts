@@ -2201,12 +2201,13 @@ async function refuseOpenHostWorkspace(
 	}
 }
 
-/** Prepare an open Container workspace's container unless it is already
- *  preparing or ready; refused panes start once it is (`container-changed`). */
+/** Prepare an open Container workspace's container (a no-op on the Host
+ *  when it already runs, but it counts the Workspace as open there, which a
+ *  **Shared container** needs); refused panes start once it is
+ *  (`container-changed`). */
 async function startOpenContainer(workspaceId: string): Promise<void> {
 	const info = useContainerStore.getState().byWorkspace[workspaceId];
-	if (!info?.enabled || info.phase === "ready" || info.phase === "preparing")
-		return;
+	if (!info?.enabled) return;
 	try {
 		useContainerStore
 			.getState()
