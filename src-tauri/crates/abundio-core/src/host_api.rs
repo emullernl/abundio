@@ -348,6 +348,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             Value::Null
         }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_restart" => json(host.containers.restart(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        // **Shared containers** (ADR-0084): run in another Workspace's
+        // container, or (`null`) in one of its own again.
+        "container_set_shared_with" => {
+            let a = a!(c, raw, { workspace_id: String, owner_workspace_id: Option<String> });
+            json(host.containers.set_shared_with(&a.workspace_id, a.owner_workspace_id.as_deref())?)?
+        }
         "container_copy_now" => {
             host.containers.copy_now(&a!(c, raw, { workspace_id: String }).workspace_id)?;
             Value::Null

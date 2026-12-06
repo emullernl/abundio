@@ -407,8 +407,10 @@ fn pty_workspace(app: &Host, pty_id: &str) -> Option<String> {
 /// Whether a request with a container's token (`scope`: its Workspace) may
 /// touch a PTY or Bundle of `target` (`None`: unknown). The shared token
 /// (`scope` `None`) may touch any.
+/// A container token (issued to its **Container owner**) reaches the PTYs of
+/// every Workspace in that container (ADR-0072, ADR-0084), nothing else.
 fn container_may_reach(scope: Option<&str>, target: Option<&str>) -> bool {
-    scope.is_none_or(|ws| target == Some(ws))
+    scope.is_none_or(|owner| target.is_some_and(|t| crate::container::container_reaches(owner, t)))
 }
 
 fn handle_env_request(app: &Host, path: &str, mut request: tiny_http::Request, container_scope: Option<&str>) {

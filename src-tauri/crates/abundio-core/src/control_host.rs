@@ -197,8 +197,18 @@ fn reach_of(store: &crate::workspace_store::WorkspaceStore, workspace_id: &str) 
     if let Ok(false) = store.container_enabled(workspace_id) {
         return None;
     }
-    let mut reach = store.containers_made_by(workspace_id).unwrap_or_default();
-    reach.push(workspace_id.to_string());
+    // Every Workspace of its container (a **Shared container**'s members,
+    // ADR-0084), and the Container workspaces any of them made.
+    let group = store.container_group(workspace_id).unwrap_or_else(|_| vec![workspace_id.to_string()]);
+    let mut reach = group.clone();
+    for ws in &group {
+        reach.extend(store.containers_made_by(ws).unwrap_or_default());
+    }
+    if !reach.iter().any(|w| w == workspace_id) {
+        reach.push(workspace_id.to_string());
+    }
+    reach.sort();
+    reach.dedup();
     Some(reach)
 }
 
@@ -1229,6 +1239,32 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    /// ADR-0084: a pane of a **Shared container** reaches every member and
+    /// what any member made, and nothing else.
+    #[test]
+    fn a_shared_container_pane_reaches_every_member() {
+        let (store, ids) = store_with(&["owner", "member", "made", "other"]);
+        let (owner, member, made, other) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        boxed(&store, owner, None);
+        store
+            .put_container_row(&crate::container_store::ContainerRow {
+                workspace_id: member.clone(),
+                enabled: true,
+                shares_with: Some(owner.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        boxed(&store, made, Some(member));
+        boxed(&store, other, None);
+        for from in [owner, member] {
+            let reach = reach_of(&store, from).unwrap();
+            assert!(reach.contains(owner) && reach.contains(member) && reach.contains(made), "{reach:?}");
+            assert!(!reach.contains(other), "{reach:?}");
+        }
+        let reach = reach_of(&store, other).unwrap();
+        assert_eq!(reach, vec![other.clone()]);
     }
 
     /// ADR-0072: a container pane reaches its own Workspace and the Container

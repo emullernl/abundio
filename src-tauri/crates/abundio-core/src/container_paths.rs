@@ -102,6 +102,66 @@ impl PathMap {
     }
 }
 
+/// One folder of a **Shared container** (ADR-0084): a member's Workspace
+/// folder, with its name and whether it is a git repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberFolder {
+    pub root: String,
+    pub name: String,
+    pub git: bool,
+}
+
+/// The folder mounts of a container: each member's folder, then, when the
+/// container is shared, each git member's default worktree folder
+/// (`<folder>.worktrees`), so a worktree made there joins without making the
+/// container again. A folder already inside another mount is not mounted
+/// twice; on Windows, two folders with one name get `-2`, `-3`, ….
+pub fn plan_mounts(members: &[MemberFolder], windows: bool) -> Vec<PathMap> {
+    let mut out: Vec<PathMap> = Vec::new();
+    let add = |root: &str, name: &str, out: &mut Vec<PathMap>| {
+        if out.iter().any(|m| m.to_container(root).is_some()) {
+            return;
+        }
+        let mut map = PathMap::for_host(root, name, windows);
+        if windows {
+            let base = map.container_root.clone();
+            let mut n = 2;
+            while out.iter().any(|m| m.container_root == map.container_root) {
+                map.container_root = format!("{base}-{n}");
+                n += 1;
+            }
+        }
+        out.push(map);
+    };
+    // The owner's folder first: it is where the container's own work
+    // (the project's first-run command) happens. Worktree folders next, so
+    // a member that is a worktree in one is seen through it, and the set
+    // stays the same when another worktree joins there.
+    let Some((owner, rest)) = members.split_first() else { return out };
+    add(&owner.root, &owner.name, &mut out);
+    if !rest.is_empty() {
+        for m in members.iter().filter(|m| m.git) {
+            let root = if windows { windows_display(&m.root) } else { unix_trim(&m.root) };
+            let folder = format!("{}.worktrees", root.trim_end_matches(['/', '\\']));
+            add(&folder, &format!("{}.worktrees", m.name), &mut out);
+        }
+    }
+    for m in rest {
+        add(&m.root, &m.name, &mut out);
+    }
+    out
+}
+
+/// The default worktree folders `plan_mounts` adds, to make before mounting.
+pub fn worktree_folders(mounts: &[PathMap], members: &[MemberFolder]) -> Vec<String> {
+    mounts
+        .iter()
+        .filter(|m| m.host_root.ends_with(".worktrees"))
+        .filter(|m| !members.iter().any(|f| PathMap::for_host(&f.root, &f.name, m.windows).host_root == m.host_root))
+        .map(|m| m.host_root.clone())
+        .collect()
+}
+
 /// Where a linked worktree's main `.git` folder is mounted: the same path on
 /// macOS and Linux; on Windows `/workspace-git/<the whole path, sanitised>`,
 /// so two repositories never share a mount.
@@ -231,6 +291,46 @@ fn join_unix(root: &str, rest: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    fn folder(root: &str, name: &str, git: bool) -> MemberFolder {
+        MemberFolder { root: root.into(), name: name.into(), git }
+    }
+
+    #[test]
+    fn a_container_of_its_own_mounts_only_its_folder() {
+        let m = plan_mounts(&[folder("/src/app", "app", true)], false);
+        assert_eq!(m.iter().map(|m| m.host_root.as_str()).collect::<Vec<_>>(), ["/src/app"]);
+    }
+
+    #[test]
+    fn a_shared_container_mounts_every_member_and_their_worktree_folders() {
+        let members = [folder("/src/app", "app", true), folder("/src/api", "api", true), folder("/src/notes", "notes", false)];
+        let m = plan_mounts(&members, false);
+        let roots: Vec<&str> = m.iter().map(|m| m.host_root.as_str()).collect();
+        assert_eq!(roots, ["/src/app", "/src/app.worktrees", "/src/api.worktrees", "/src/api", "/src/notes"]);
+        assert!(m.iter().all(|m| m.host_root == m.container_root), "the same paths inside");
+        assert_eq!(worktree_folders(&m, &members), ["/src/app.worktrees", "/src/api.worktrees"]);
+    }
+
+    #[test]
+    fn a_worktree_member_is_seen_through_its_repositorys_worktree_folder() {
+        let members = [folder("/src/app", "app", true), folder("/src/app.worktrees/feat", "feat", true)];
+        let m = plan_mounts(&members, false);
+        let roots: Vec<&str> = m.iter().map(|m| m.host_root.as_str()).collect();
+        // A worktree joining there later changes nothing.
+        assert_eq!(roots, ["/src/app", "/src/app.worktrees"]);
+        let more = [folder("/src/app", "app", true), folder("/src/app.worktrees/feat", "feat", true), folder("/src/app.worktrees/fix", "fix", true)];
+        assert_eq!(plan_mounts(&more, false), m);
+    }
+
+    #[test]
+    fn windows_members_with_one_name_get_their_own_folder_inside() {
+        let members = [folder(r"C:\a\app", "app", false), folder(r"D:\b\app", "app", false)];
+        let m = plan_mounts(&members, true);
+        assert_eq!(m[0].container_root, "/workspace/app");
+        assert_eq!(m[1].container_root, "/workspace/app-2");
+        assert_eq!(m[1].to_container(r"D:\b\app\src").as_deref(), Some("/workspace/app-2/src"));
+    }
     use super::*;
 
     #[test]

@@ -97,6 +97,19 @@ pub struct ContainerRow {
     pub copy_mcp: bool,
     /// The Container workspace whose Agent made this one (ADR-0072).
     pub made_by: Option<String>,
+    /// The **Container owner** whose container this Workspace runs in
+    /// (ADR-0084); `None`: its own.
+    pub shares_with: Option<String>,
+    /// What the container's Docker names come from; `None`: this
+    /// Workspace's id. Kept when ownership passes on.
+    pub docker_key: Option<String>,
+}
+
+impl ContainerRow {
+    /// What this record's container's Docker names come from.
+    pub fn key(&self) -> &str {
+        self.docker_key.as_deref().unwrap_or(&self.workspace_id)
+    }
 }
 
 impl Default for ContainerRow {
@@ -110,6 +123,8 @@ impl Default for ContainerRow {
             copy_skills: true,
             copy_mcp: true,
             made_by: None,
+            shares_with: None,
+            docker_key: None,
         }
     }
 }
@@ -124,6 +139,8 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<ContainerRow> {
         copy_skills: row.get::<_, i64>(5)? != 0,
         made_by: row.get(6)?,
         copy_mcp: row.get::<_, i64>(7)? != 0,
+        shares_with: row.get(8)?,
+        docker_key: row.get(9)?,
     })
 }
 
@@ -135,7 +152,7 @@ fn with_conn<T>(
     f(&conn).map_err(AbundioError::Db)
 }
 
-const COLUMNS: &str = "workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp";
+const COLUMNS: &str = "workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp, shares_with, docker_key";
 
 impl WorkspaceStore {
     /// A Workspace's container record; `None`: never switched on.
@@ -258,12 +275,13 @@ impl WorkspaceStore {
     pub fn put_container_row(&self, row: &ContainerRow) -> Result<(), AbundioError> {
         with_conn(self, |conn| {
             conn.execute(
-                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch())
+                "INSERT INTO workspace_containers (workspace_id, enabled, source, container, image, copy_skills, made_by, copy_mcp, shares_with, docker_key, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, unixepoch())
                  ON CONFLICT(workspace_id) DO UPDATE SET
                    enabled = excluded.enabled, source = excluded.source, container = excluded.container,
                    image = excluded.image, copy_skills = excluded.copy_skills, made_by = excluded.made_by,
-                   copy_mcp = excluded.copy_mcp, updated_at = unixepoch()",
+                   copy_mcp = excluded.copy_mcp, shares_with = excluded.shares_with,
+                   docker_key = excluded.docker_key, updated_at = unixepoch()",
                 rusqlite::params![
                     row.workspace_id,
                     row.enabled as i64,
@@ -273,6 +291,8 @@ impl WorkspaceStore {
                     row.copy_skills as i64,
                     row.made_by,
                     row.copy_mcp as i64,
+                    row.shares_with,
+                    row.docker_key,
                 ],
             )?;
             Ok(())
@@ -283,6 +303,47 @@ impl WorkspaceStore {
     pub fn workspace_name(&self, workspace_id: &str) -> Result<Option<String>, AbundioError> {
         with_conn(self, |conn| {
             conn.query_row("SELECT name FROM workspaces WHERE id = ?1", [workspace_id], |r| r.get(0)).optional()
+        })
+    }
+
+    /// The **Container owner** of a Workspace's container (ADR-0084): the
+    /// Workspace its record shares with, else itself.
+    pub fn container_owner(&self, workspace_id: &str) -> Result<String, AbundioError> {
+        Ok(self.container_row(workspace_id)?.and_then(|r| r.shares_with).unwrap_or_else(|| workspace_id.to_string()))
+    }
+
+    /// The Workspaces that run in `owner`'s container besides the owner,
+    /// oldest Workspace first.
+    pub fn container_members(&self, owner: &str) -> Result<Vec<String>, AbundioError> {
+        with_conn(self, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.workspace_id FROM workspace_containers c LEFT JOIN workspaces w ON w.id = c.workspace_id
+                 WHERE c.shares_with = ?1 AND c.enabled = 1 ORDER BY w.created_at, w.rowid, c.workspace_id",
+            )?;
+            let ids = stmt.query_map([owner], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Every Workspace of `workspace_id`'s container, the owner first.
+    pub fn container_group(&self, workspace_id: &str) -> Result<Vec<String>, AbundioError> {
+        let owner = self.container_owner(workspace_id)?;
+        let mut all = vec![owner.clone()];
+        all.extend(self.container_members(&owner)?);
+        Ok(all)
+    }
+
+    /// Whether any record's container still carries Docker names from `key`.
+    pub fn container_key_in_use(&self, key: &str) -> Result<bool, AbundioError> {
+        with_conn(self, |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT 1 FROM workspace_containers WHERE COALESCE(docker_key, workspace_id) = ?1 AND shares_with IS NULL LIMIT 1",
+                    [key],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
         })
     }
 
