@@ -24,7 +24,7 @@ Download a pre-built binary for your platform from the [**latest release**](http
 
 See [all releases](https://github.com/emullernl/abundio/releases) for previous versions and changelogs. Prefer to build from source? See [Getting Started](#getting-started) below.
 
-> **Note:** Abundio is not yet code-signed. On macOS, right-click the app and choose **Open** the first time to bypass Gatekeeper; on Windows, click **More info → Run anyway** if SmartScreen warns you.
+> **Note:** On macOS, Abundio is ad-hoc signed but not notarised, so the first time you open it macOS blocks it: open **System Settings → Privacy & Security** and click **Open Anyway** (on older macOS, right-click the app and choose **Open**). If you use environment variables, the Keychain asks for your password once to unlock Abundio's key; choose **Always Allow** and it stays quiet until the next update, which asks once more. On Windows, Abundio is not code-signed: click **More info → Run anyway** if SmartScreen warns you.
 
 ## Features
 
