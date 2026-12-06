@@ -1,0 +1,108 @@
+---
+title: Remote hosts
+description: Run your Workspaces and Agents on another machine over SSH, keep them running while your laptop is closed, and see them in Abundio like local ones.
+sidebar:
+  order: 12
+---
+
+A **Remote profile** is a Profile whose Workspaces, terminals and Agents live on another machine, its **Host**: a build server, a cloud machine, or a Mac under your desk. You reach it over SSH. Abundio shows its Workspaces like local ones, but everything runs on the Host.
+
+Use it when:
+
+- your Agents should keep working while your laptop is closed or offline,
+- the code, or the power to build it, lives on another machine,
+- you want to look in on the same Agents from more than one computer.
+
+The program that runs on the Host is the **Abundio server**. It has no windows. It holds the Host's Profiles, Workspaces, terminals and Agents, and keeps them running whether or not an Abundio app is connected.
+
+## What you need
+
+- A Host running **Linux** (x86_64 or ARM64) or **macOS**. Windows Hosts are not supported yet.
+- SSH access to it from this computer, so that `ssh <host>` works in a terminal. Abundio uses your own `ssh` with your keys, your `~/.ssh/config` and your jump hosts. It opens no port of its own and has no login of its own.
+- No root (administrator) rights. The server installs into your home folder on the Host.
+- `git` on the Host, for the git panel and worktrees.
+- The same version of Abundio and of the server. Abundio brings its own copy of the server and installs it for you.
+
+## Set up a Host
+
+1. Open **Settings ▸ Hosts** and click **Add a Host**.
+2. Enter the **ssh destination**: an alias from `~/.ssh/config`, or `user@host`. Optionally give it a name. Click **Add and check**.
+3. Abundio connects and shows a checklist of what the Host needs. If ssh asks for a password, a passphrase, a second factor or whether to trust a new host key, Abundio shows the question in a dialog.
+4. Fix the lines that need it. Usually that is **Install** (Abundio uploads the server to `~/.abundio-server` on the Host), then **Start**.
+
+When everything is in order, the Host shows **Ready**.
+
+### Keep the server running after a reboot
+
+The server keeps running when you log out of the Host. To have it come back after the Host restarts, click **Set up as a service** in the checklist:
+
+- **Linux**: it becomes a user service of `systemd`. This works only if your user may keep services running while logged out. If the checklist says so, run this once on the Host: `sudo loginctl enable-linger <user>`.
+- **macOS**: it starts when you log in on the Mac.
+
+:::note
+Terminals on a Mac Host have the limits of an SSH login. For example, the Keychain may be locked, and some folders need **Allow full disk access for remote users** in System Settings ▸ General ▸ Sharing ▸ Remote Login. The checklist explains this.
+:::
+
+## Open a Remote profile
+
+1. Choose **File ▸ Open Remote Profile…**.
+2. Pick the Host and click **Connect**.
+3. Pick a Profile on that Host, or type a name and click **Create** to make a new one. If the Host has only one Profile, it opens straight away.
+
+The Profile opens in a Window of its own. Its title and the top of its Workspace list name the Host, with a cloud icon. From here on it works like a local Profile: add Workspaces (the folder picker browses the Host's folders), open Tabs, start Agents, use the explorer, the editor and the git panel on the Host's files.
+
+Remote Windows open again when you restart Abundio.
+
+To rename, add or delete Profiles on a Host, open **Settings ▸ Profiles** and pick the Host at the top.
+
+## What happens when you disconnect
+
+Closing the Window, quitting Abundio or losing the network does **not** stop anything on the Host. Agents keep working and their status keeps updating. When you open the Profile again, Abundio reattaches to the running terminals.
+
+If the connection drops while the Window is open:
+
+- Its panes dim and stop taking keystrokes (what you type is dropped, not saved for later).
+- A banner says **Reconnecting to <host>…** and tries again, waiting a little longer each time (up to 30 seconds). Click **Try now** to retry at once.
+- If ssh needs you (a password, or a host key to trust), the banner says **Sign in needed**, with **Sign in**.
+- Once connected again, the panes catch up on what they missed. If you have unsaved files, Abundio asks you to save them first and then **Reload**.
+
+## Host settings
+
+Some settings belong to the machine, not to you: the Agent list (which Agents are on, and your custom Agents), whether Abundio writes its hooks and skill into the Agents, whether Agent control is on, the default shell, and terminal scrollback. These are **Host settings**. Every Profile on a Host shares them.
+
+To edit them, open Settings and pick the Host in **Host settings for** at the top. Settings then shows only the sections that belong to the Host (Agents, Containers, Profiles and Terminal). Appearance, fonts, the keyboard shortcuts and Prompt actions stay with this computer.
+
+## Join a Remote profile into a local Window
+
+You can also show a Remote profile inside a local Profile's Window, next to your local Workspaces. This is a **Joined profile**.
+
+1. At the bottom of the Workspace list, click **+ Join remote profile…**.
+2. Pick the Host and the Profile.
+
+The Joined profile gets its own section in the Workspace list and the Agents list, below a divider, headed with the Host's name and a dot for its connection (green: online, amber: connecting, grey: offline). Its Agents, tiles in the [Fleet Console](fleet-console.md) and search results carry a small **☁ host** chip. While it is offline its rows are greyed out. When you add a Workspace, a **Location** field lets you choose this computer or the Host.
+
+- Your local Agents, the [Orchestrator](orchestrator.md) included, can see and drive the joined Agents. The Host's Agents can never reach this computer.
+- To stop showing it, open the **⋯** menu on its section and choose **Leave <Profile>**. This only hides it here: its Agents keep running on the Host.
+- A Remote profile is shown in one place at a time on a computer: either in a Window of its own or joined into one Window.
+
+## Several computers, one Host
+
+Several computers (or Windows) can show the same Remote profile at once. They share its Workspaces, Tabs, layouts, notes and Agent status. Each Window keeps its own Active workspace and panels. A terminal takes the size of whichever computer last typed in it or resized it.
+
+One Host can hold any number of Remote profiles.
+
+## Differences from local Workspaces
+
+- **Reveal in Finder** is not offered, since the files are not on this computer.
+- The button that opens the Workspace in your own editor offers only editors that can open a folder over SSH: VS Code, VS Code Insiders, Cursor, Windsurf and Zed.
+- Dropping a file from this computer onto a Host's Workspace does not open it. Dropping it on a terminal still types its path.
+- The [Pull requests](pull-requests.md) section does not track a Host's repositories.
+
+## Update or remove a Host
+
+The app and the server must run the same version. After Abundio updates, a banner says the Host needs the new server: click **Open Settings**, then **Update** on that Host. The Window reconnects by itself. Updating ends the Host's running terminals (Abundio asks first); layouts are kept and Agents resume their sessions where they can.
+
+To remove a Host, click **Remove** on its row in **Settings ▸ Hosts**:
+
+- **Remove from list** only forgets it here. Nothing changes on the Host.
+- **Uninstall from the Host too…** also stops the server and deletes `~/.abundio-server` there: every running terminal and Agent ends, and the Host's Profiles, Workspaces, layouts and notes are deleted. Your project folders are not touched.

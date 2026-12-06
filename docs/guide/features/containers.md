@@ -1,0 +1,113 @@
+---
+title: Containers
+description: Run a Workspace's terminals and Agents inside a Docker container that sees only the Workspace folder, with a firewall you control and ports forwarded to your computer.
+sidebar:
+  order: 13
+---
+
+A **Container workspace** runs its terminals and Agents inside a Docker container (a sealed-off Linux system on your machine). The container sees only the Workspace folder, its own home folder and Abundio. It cannot read the rest of your files, your SSH keys or your logins.
+
+Use it when you want to give an Agent more freedom, for example to run commands without asking, while keeping it away from everything else on your computer.
+
+Only the terminals move into the container. The explorer, the editor, the git panel, search and notes keep working on the folder from outside, as for any Workspace.
+
+## What you need
+
+Docker, installed and running on the Workspace's Host: Docker Desktop, Colima or OrbStack all work. If Docker is missing or stopped, Abundio says so beside the switch below, and the Workspace's terminals do not start until it runs.
+
+## Turn it on
+
+**For a new Workspace:** in the New Workspace dialog, turn on **Run in container**.
+
+**For an existing Workspace:**
+
+1. Right-click it in the left sidebar and choose **Workspace settings…**.
+2. Open the **Container** tab and turn on **Run in container**.
+3. Click **Done**. The switch takes effect only then.
+
+If terminals are running, Abundio asks before it restarts them inside the container. Agents start a fresh conversation there, because their sessions do not cross into or out of a container. Turning the switch off works the same way, in the other direction.
+
+## The first start
+
+The first time, Abundio builds the container's image, which can take a few minutes. Meanwhile the Workspace shows **Preparing container…** in place of its panes, with **Show log** to follow the build. Terminals open by themselves once the container runs. A terminal never falls back to running outside the container.
+
+Which image is used:
+
+- If the project has a **dev container** setup (`.devcontainer/devcontainer.json` or `.devcontainer.json`) that names an image or a Dockerfile, Abundio uses it, including its forwarded ports, environment variables and post-create command. Setups based on Docker Compose, and dev container "Features", are not supported yet; such a project gets the Default image.
+- Otherwise it uses Abundio's **Default image**: Debian with common tools (git, zsh, bash, ripgrep, fd, jq, gh, Python 3, Node and build tools).
+
+On top of the image, Abundio installs the built-in Agents you turned on in **Settings ▸ Agents**, at their newest release. Click **View the Dockerfiles** in the build panel, or **View** in the Container tab, to see exactly how the container is built.
+
+A container icon after the Workspace's name and in each pane's title bar marks a Container workspace. Hover it for the container's name, its state and its forwarded ports.
+
+If the container cannot start, the panel says why, with **Retry**. Abundio stops a Workspace's container when you close the Workspace, and starts it again when you open it.
+
+## Sign in inside the container
+
+Your Agents' logins on your computer are never copied into a container, and logins made inside are never copied out. Sign in to each Agent once inside the container, as you would on a new machine. The login is kept in the container's home folder until you reset the container.
+
+## The Container tab
+
+With the container on, **Workspace settings ▸ Container** shows:
+
+- **State**, the container's name, where its image comes from, and its Dockerfiles.
+- **Agents**: each Agent's version while the container runs. **Update Agents** installs their newest releases.
+- **Firewall** and **Ports** (see below).
+- **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it.
+- **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside.
+- **Copy now** copies skills and MCP servers at once.
+- **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens. When a newer image is available, the tab says so; reset to use it.
+
+## Network: what the container can reach
+
+Every container has a **network fence**, which you cannot turn off: the container can reach the internet and Abundio, but no other program on your computer or your local network. If the fence cannot be set, the container does not start.
+
+### Firewall
+
+The **Container firewall** decides which internet sites the container may reach. It has three modes:
+
+| Mode | The container reaches |
+| --- | --- |
+| **Open** (the default) | any site. |
+| **Block list** | every site except the ones you list. A program can get around this, so use Allow list to keep a container in. |
+| **Allow list** | only the sites you list, the Agents' own sites, and the groups you tick under **Also allow**: GitHub, npm, PyPI, crates.io, Debian and Ubuntu packages, Docker Hub. |
+
+A rule is a domain, which also covers its subdomains (`github.com`), a single name with `=` in front (`=api.example.com`), or an address range (`140.82.112.0/20`).
+
+Each Host has default firewall rules, set in **Settings ▸ Containers ▸ Firewall**. A Workspace uses them while **Use this computer's default** is on in its Container tab. Turn that off to give the Workspace rules of its own.
+
+While the container runs in Block list or Allow list mode, **Recently blocked** lists the sites it was refused. With the Workspace's own rules, click **Allow** next to a site to let it through.
+
+Changes apply to a running container at once, and cut connections that are no longer allowed. Only you can change the firewall; an Agent inside the container cannot.
+
+:::tip
+In Allow list mode, a project's own image is also built behind the firewall. Tick the groups the build needs, such as Docker Hub, npm or Debian and Ubuntu packages.
+:::
+
+### Reach a program on your computer
+
+To let the container reach one program on your computer or local network, such as a database, add it under **This computer and local network** in the firewall: `host:5432` for port 5432 on your computer, or `192.168.1.20:6379` for another machine. Click **Open**.
+
+## Ports
+
+When a program inside the container starts listening on a port, for example a dev server on port 5173, Abundio makes it reachable at `localhost` on your computer, under the same number if it is free, and shows a short notice: **Forwarded localhost:5173 → container port 5173**.
+
+Under **Ports** in the Container tab:
+
+- **New ports** sets what happens with a port Abundio has not seen before: **Forward automatically** (the default), **Ask me**, or **Never**.
+- Each port has a switch. Switching a port off also closes its open connections.
+
+The choice is the Workspace's, so it is the same on every computer that shows it.
+
+## Docker context
+
+If you have more than one Docker engine, pick the one to use in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are refused.
+
+## Things to know
+
+- **One container per Workspace.** A worktree of a Container workspace (see [Git changes and worktrees](git-changes-and-worktrees.md)) is a Container workspace too, with its own container and the same firewall and port choices.
+- **On a remote Host**, the container runs on that Host, using its Docker. Its ports are still forwarded to `localhost` on your own computer. See [Remote hosts](remote-hosts.md).
+- **Git from outside.** Abundio does not run git commands such as fetch or pull on a folder that a container has used, because code in the container could have changed git's settings there. Incoming commits are not checked for such a Workspace, and **Pull** says to fetch and pull in a terminal instead. The git panel still shows changes and commits.
+- **Agent control.** An Agent in a container can use the `abundio` command only on its own Workspace and the Container workspaces it made. It cannot reach your other Workspaces, or change its firewall or ports.
+- **Paths.** On macOS and Linux the folder has the same path inside the container. On a Windows computer it is at `/workspace/<name>`.
+- The [Orchestrator](orchestrator.md) never runs in a container.
