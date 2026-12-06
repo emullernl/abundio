@@ -18,6 +18,7 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 });
 
 import { useContainerStore } from "../../../stores/containerStore";
+import { useWorkspaceStore } from "../../../stores/workspaceStore";
 import { ContainerSettingsSection } from "../ContainerSettingsSection";
 
 (
@@ -157,5 +158,61 @@ describe("ContainerSettingsSection: Copy my MCP servers (ADR-0075)", () => {
 		await render();
 		expect(container.querySelector("[data-mcp-report]")).toBeNull();
 		expect(mcpToggle()?.getAttribute("aria-checked")).toBe("false");
+	});
+});
+
+describe("ContainerSettingsSection: Run in (ADR-0084)", () => {
+	const render = async (draftEnabled?: boolean) => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					draftEnabled={draftEnabled}
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+	};
+	const withOther = (self: Partial<ContainerInfo>) => {
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p" },
+				{ id: "ws-2", name: "api", profileId: "p" },
+			] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info(self),
+				"ws-2": info({ workspaceId: "ws-2" }),
+			},
+		});
+	};
+
+	it("offers another workspace's container as soon as the switch is turned on", async () => {
+		withOther({ enabled: false, container: null });
+		await render(true);
+		const runIn = container.querySelector("[data-run-in]");
+		expect(runIn).not.toBeNull();
+		expect(runIn?.textContent).toContain("Run in");
+	});
+
+	it("shows nothing while the switch is off", async () => {
+		withOther({ enabled: false, container: null });
+		await render(false);
+		expect(container.querySelector("[data-run-in]")).toBeNull();
+	});
+
+	it("says what to do when no other workspace runs in a container", async () => {
+		useWorkspaceStore.setState({
+			workspaces: [{ id: "ws-1", name: "web", profileId: "p" }] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: { "ws-1": info({ enabled: false, container: null }) },
+		});
+		await render(true);
+		expect(container.querySelector("[data-run-in]")).toBeNull();
+		expect(container.querySelector("[data-run-in-hint]")).not.toBeNull();
 	});
 });

@@ -103,7 +103,7 @@ The choice is the Workspace's, so it is the same on every computer that shows it
 
 Several Workspaces of the same Profile can run in one container, for example a project's worktrees or a few related repositories. They then share the container's tools, Agent logins, running services and home folder, while each keeps its own folder, panes and Agents.
 
-**To join:** in **Workspace settings ▸ Container**, set **Run in** to **The container of** another Container workspace. In the New Workspace dialog, the same choice appears below **Run in container**. Abundio asks first, and lists what changes:
+**To join:** in **Workspace settings ▸ Container**, turn on **Run in container**; **Run in** appears right under it. Set it to **The container of** another Container workspace. This works for a Workspace that is not in a container yet too. In the New Workspace dialog, the same choice appears below **Run in container**. Abundio asks first, and lists what changes:
 
 - The joining Workspace's own container and its home folder are deleted, with anything installed there and its Agent sessions.
 - The shared container uses the firewall and port forwards it already has. The dialog says so when they differ from the joining Workspace's own.

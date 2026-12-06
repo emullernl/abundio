@@ -275,6 +275,60 @@ export function ContainerSettingsSection({
 				</div>
 			</div>
 
+			{info && shown && (shared || runInOptions.length > 1) && (
+				<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
+					<div className="flex items-center" style={{ gap: 10, fontSize: 12 }}>
+						<span style={{ color: "var(--fg-secondary)", width: 88 }}>
+							Run in
+						</span>
+						<Select
+							aria-label="Run in"
+							value={runInValue}
+							options={runInOptions}
+							onChange={chooseRunIn}
+						/>
+					</div>
+					{shared && (
+						<span
+							data-shared-with
+							style={{
+								fontSize: 11.5,
+								lineHeight: 1.45,
+								color: "var(--fg-secondary)",
+							}}
+						>
+							Shared with {others.join(", ")}. Its firewall, port forwards and
+							copy switches apply to all of them, from any of their settings.
+							{info.ownSetupUnused &&
+								" This workspace's own dev container setup is not used while it shares."}
+						</span>
+					)}
+					{info.needsRestart && (
+						<span
+							role="status"
+							style={{ fontSize: 12, color: "var(--warning)" }}
+						>
+							The container was made before this workspace joined. Restart it
+							from this workspace's panel to add its folder.
+						</span>
+					)}
+				</div>
+			)}
+
+			{info && shown && !shared && runInOptions.length === 1 && (
+				<span
+					data-run-in-hint
+					style={{
+						fontSize: 11.5,
+						lineHeight: 1.45,
+						color: "var(--fg-secondary)",
+					}}
+				>
+					To share a container with another workspace of this profile, turn on
+					Run in container for that workspace first.
+				</span>
+			)}
+
 			{changing && (
 				<span
 					data-container-pending
@@ -343,50 +397,6 @@ export function ContainerSettingsSection({
 							</Row>
 						)}
 					</dl>
-
-					{(shared || runInOptions.length > 1) && (
-						<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
-							<div
-								className="flex items-center"
-								style={{ gap: 10, fontSize: 12 }}
-							>
-								<span style={{ color: "var(--fg-secondary)", width: 88 }}>
-									Run in
-								</span>
-								<Select
-									aria-label="Run in"
-									value={runInValue}
-									options={runInOptions}
-									onChange={chooseRunIn}
-								/>
-							</div>
-							{shared && (
-								<span
-									data-shared-with
-									style={{
-										fontSize: 11.5,
-										lineHeight: 1.45,
-										color: "var(--fg-secondary)",
-									}}
-								>
-									Shared with {others.join(", ")}. Its firewall, port forwards
-									and copy switches apply to all of them, from any of their
-									settings.
-									{info.ownSetupUnused &&
-										" This workspace's own dev container setup is not used while it shares."}
-								</span>
-							)}
-							{info.needsRestart && (
-								<span
-									role="status"
-									style={{ fontSize: 12, color: "var(--warning)" }}
-								>
-									The container was made before this workspace joined. Restart
-									it from this workspace's panel to add its folder.
-								</span>
-							)}
-						</div>
-					)}
 
 					{ready && <ContainerAgents workspaceId={workspaceId} info={info} />}
 
@@ -550,7 +560,7 @@ export function ContainerSettingsSection({
 							? "This workspace's own container and its home folder are deleted: anything installed there, sign-ins and agent sessions."
 							: null,
 						`Its terminals then run in ${names[pending.ownerId] ?? "that workspace"}'s container, which sees this folder too.`,
-						firewallDiffers
+						enabled && firewallDiffers
 							? `It uses ${names[pending.ownerId] ?? "that workspace"}'s firewall and port forwards instead of its own.`
 							: null,
 						ownerInfo?.phase === "ready"
