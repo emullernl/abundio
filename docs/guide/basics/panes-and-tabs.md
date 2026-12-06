@@ -1,0 +1,79 @@
+---
+title: Panes and tabs
+description: Split a Workspace into panes, organise them in Tabs, and move between them with the mouse or keyboard.
+sidebar:
+  order: 2
+---
+
+Each Workspace shows its work in **Tabs**, and each Tab is split into **Panes**. A pane is one slot on screen: most often a terminal, but it can also show a file. Use Tabs to keep separate jobs apart (say, one Tab per feature) and panes to see several things at once (an agent, a dev server and its logs).
+
+The shortcuts below are the defaults. You can change any of them in **Settings ▸ Keyboard**; the full list is in [Keyboard shortcuts](../reference/keyboard-shortcuts.md).
+
+## Tabs
+
+The tab bar runs along the top of the Workspace.
+
+- **New tab**: click the **+** button in the tab bar, or press **Cmd+T** (macOS) / **Ctrl+T** (Windows/Linux). A picker asks whether the Tab starts a plain terminal or an agent.
+- **Rename a Tab**: double-click its name.
+- **Next / previous Tab**: **Cmd+Shift+]** / **Cmd+Shift+[** (macOS) or **Ctrl+PageDown** / **Ctrl+PageUp** (Windows/Linux).
+- **Close a Tab**: click its close button, or press **Cmd+W** (macOS) / **Ctrl+W** (Windows/Linux). If an agent or a command is still running in it, Abundio asks first; if it holds a file with unsaved changes, it offers to save.
+
+Each Tab shows a status icon for its agents, so you can see from the tab bar which Tab needs you. See [Agents and status icons](agents-and-status-icons.md).
+
+## Splitting a pane
+
+| To put a new pane | macOS | Windows/Linux |
+| ----------------- | ----- | ------------- |
+| To the right | **Cmd+Shift+V** | **Ctrl+Alt+V** |
+| Below | **Cmd+Shift+H** | **Ctrl+Alt+H** |
+
+You can also use the **Split Right** and **Split Down** buttons in the pane's title bar. Either way, a picker asks what the new pane runs: **New Terminal** or one of your agents. Choose with the mouse, the arrow keys and **Enter**, or the number keys.
+
+You can split any pane again, as often as you like. Drag the line between two panes to resize them.
+
+:::note
+On some Linux desktops, `Ctrl+Alt` plus a letter is taken by the window manager. On some international keyboard layouts `Ctrl+Alt` acts as `AltGr` and types a character instead. If a split shortcut does nothing, that is usually why; choose another one in Settings ▸ Keyboard.
+:::
+
+## Moving between panes
+
+The pane you are typing into is the **Focused pane**. The other panes in the Tab are drawn dimmed. Click a pane to focus it, or use the keyboard:
+
+- **Focus the pane on that side**: **Cmd+Shift+Arrow** (macOS) / **Ctrl+Shift+Arrow** (Windows/Linux).
+- **Next / previous pane**, in turn and wrapping around: **Ctrl+Cmd+]** / **Ctrl+Cmd+[** (macOS) or **Ctrl+Tab** / **Ctrl+Shift+Tab** (Windows/Linux).
+
+To jump to a pane anywhere, in any Tab or Workspace, use the [Navigator](../features/navigator-and-command-palette.md).
+
+## Moving a pane
+
+Drag a pane by its title bar and drop it on the edge of another pane to place it there. To move it to another Tab, hold it over that Tab's name in the tab bar until the Tab opens, then drop it.
+
+## Closing a pane
+
+Click the **×** in the pane's title bar, or press **Cmd+Shift+W** (macOS) / **Ctrl+Shift+W** (Windows/Linux). Abundio asks before it closes the pane, since closing a terminal ends whatever runs in it.
+
+## The pane title bar and menu
+
+Each pane's title bar shows its title, its status icon and, for an agent, its **Agent handle** (its name, such as "Claude 2"). On the right are buttons to split, close and open the pane menu (**⋯**). The pane menu, also opened by right-clicking a terminal (unless the program in it uses the mouse, see below), offers:
+
+- **Copy**, **Paste** and **Find** (search the terminal's text).
+- **Clear Terminal** and **Reset Terminal**.
+- **Agents**: start an agent in this pane.
+- **Name Agent…** / **Rename Agent…** and **Add Prompt Action…**, in a pane running an agent. See [Prompt actions](../features/prompt-actions.md).
+- **Split Right**, **Split Down** and **Close Pane**.
+
+## Working in a terminal
+
+- **Copy and paste**: **Cmd+C** / **Cmd+V** on macOS; **Ctrl+Shift+C** / **Ctrl+Shift+V** on Windows and Linux (plain Ctrl+C still stops the running program).
+- **Find in the terminal**: **Cmd+F** (macOS) / **Ctrl+F** (Windows/Linux).
+- **Open a file from the output**: hold **Cmd** (macOS) / **Ctrl** (Windows/Linux) and click a file path printed in the terminal, such as a compiler error. It opens in the editor, at the line number when the path has one.
+- **Text size**: **Cmd+=** / **Cmd+-** (macOS) or **Ctrl+=** / **Ctrl+-** (Windows/Linux).
+- **Scrollback is kept.** When you restart Abundio, each terminal shows its earlier output again.
+
+### Programs that use the mouse
+
+Some programs, such as `vim`, `tmux` and many agents, take over the mouse. In those panes, clicks go to the program, and you select text by holding **Option** (macOS) or **Shift** (Windows/Linux) while you drag. A small mouse badge in the title bar shows this; click it to give the mouse back to Abundio for that pane. To stop all programs from taking the mouse, turn on **Settings ▸ Terminal ▸ Block mouse reporting**.
+
+## File panes
+
+A pane can also show a file: code in an editor, a Markdown file as a formatted page, an image or a PDF. Files open in panes from the file explorer, from search results, or from a path in the terminal. See [Files and the editor](../features/files-and-editor.md).

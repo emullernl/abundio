@@ -65,6 +65,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `gh_commands.rs` — GitHub CLI integration: PR status, review requests, user's PRs.
 - `dev_environments.rs` — Desktop IDE detection and launch (VS Code, Cursor, JetBrains, etc.). Pure Rust, no app state.
 - `process_monitor.rs` — Process monitoring for PTY child processes.
+- `user_guide.rs` — `DOCS_URL` and opening the **User guide** in the system browser (Help ▸ Abundio Documentation, the `open_docs` command for the command palette). ADR-0083.
 - `lib.rs` — App entry with `Builder::setup()` that initializes DB, PTY manager, agent registry, and file watcher via `app.manage()`.
 
 ### Frontend (`src/`)
@@ -178,6 +179,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `lib/terminalResetFilter.ts` — Filters terminal reset sequences.
 - `lib/base64.ts` — Base64 encoding/decoding utilities.
 - `lib/unifiedDiff.ts` — Parses unified `.diff`/`.patch` files for the read-only diff viewer.
+- `lib/guideReference.ts` — Pure: the User guide's generated reference pages (keyboard shortcuts, supported agents) and `AGENT_DOCS`; held to `docs/guide/reference/` by `guideReference.test.ts`.
 - `lib/types.ts` — Shared TypeScript type definitions.
 - `lib/agentIcons.tsx` — Icon components for each supported agent.
 - `lib/devEnvironments.ts` — IPC helpers and types for dev environment detection/launch.
@@ -290,6 +292,17 @@ git push --follow-tags         # triggers CI build for all platforms
 - The per-Pane state indicator is the **status icon** (component `AgentStatusIcon`) — call it a "status icon", never a "status dot". It renders as a spinner, chevron `>>>`, check, or coloured glyph depending on state/mode. See the `Status indicator` entry in `GLOSSARY.md`.
 - macOS uses native titlebar with `titleBarStyle: "Overlay"` — content extends behind traffic lights. The React `Titlebar` component renders a 28px strip (`bg-secondary`) with the title text aligned to the traffic-light row.
 - Cross-platform keybindings: `Cmd` on macOS, `Ctrl` on Windows/Linux.
+
+## User guide (ADR-0083)
+
+The **User guide** in `docs/guide/` is the end-user documentation, published on the website under `/abundio/docs/` from the latest release tag (the website repo's `npm run publish-site`). ADRs and plans are internal and never part of it.
+
+- **Any change a user can see updates the guide in the same change**: a new or changed feature, setting, shortcut, menu item, dialog or supported Agent adds or edits its page. The work is not done until it does.
+- Where things live: `get-started/` (install, first Workspace, first Agent), `basics/` (Workspaces and Profiles, panes and Tabs, Agents and status icons), `features/` (one page per feature: Fleet Console, Orchestrator, git and worktrees, pull requests, files and editor, search, notes, New task, Prompt actions, environment variables, Navigator and command palette, remote hosts, containers), `reference/` (shortcuts, supported agents, settings). A new feature gets a new page in `features/`.
+- `reference/keyboard-shortcuts.md` and `reference/supported-agents.md` are **generated** by `src/lib/guideReference.ts`; never edit them by hand. After changing a default Shortcut or a built-in Agent, run `UPDATE_GUIDE_REFERENCE=1 npx vitest run src/lib/__tests__/guideReference.test.ts`; the test fails until you do. A new built-in Agent needs an `AGENT_DOCS` entry.
+- Plain Markdown only (no MDX), with `title`, `description` and `sidebar.order` front matter and no `# H1`. Link pages with relative `.md` paths (`../features/notes.md`); the website build fails on a broken link or anchor. Use `GLOSSARY.md` terms, plain English, both platforms' shortcuts.
+- Screenshots are in `docs/guide/images/`, made from demo mode by `pnpm docs:screenshots` (`scripts/guide-screenshots.mjs`; first run `npx playwright install webkit`). Rerun it when a pictured screen changes; add a shot there rather than a hand-made image.
+- Help ▸ Abundio Documentation and the command palette open the guide; its URL is `DOCS_URL` in `src-tauri/src/user_guide.rs`.
 
 ## Environment variables (ADR-0024)
 

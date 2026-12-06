@@ -1,4 +1,5 @@
 pub mod agent_control;
+mod user_guide;
 mod worktree_quit;
 pub mod hosts;
 pub mod host_setup_commands;
@@ -437,13 +438,28 @@ pub fn build_menu(
         ],
     )?;
 
+    // Help menu: the User guide on every platform (ADR-0083); About sits in
+    // the app menu on macOS, here elsewhere.
+    let docs_item = MenuItem::with_id(
+        handle,
+        user_guide::MENU_ID,
+        "Abundio Documentation",
+        true,
+        None::<&str>,
+    )?;
     #[cfg(not(target_os = "macos"))]
     let help_menu = Submenu::with_items(
         handle,
         "Help",
         true,
-        &[&PredefinedMenuItem::about(handle, None, Some(about_metadata))?],
+        &[
+            &docs_item,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::about(handle, None, Some(about_metadata))?,
+        ],
     )?;
+    #[cfg(target_os = "macos")]
+    let help_menu = Submenu::with_items(handle, "Help", true, &[&docs_item])?;
 
     Menu::with_items(
         handle,
@@ -456,7 +472,6 @@ pub fn build_menu(
             &view_menu,
             &go_menu,
             &window_menu,
-            #[cfg(not(target_os = "macos"))]
             &help_menu,
         ],
     )
@@ -1651,6 +1666,12 @@ pub fn run() {
                 );
                 return;
             }
+            if id == user_guide::MENU_ID {
+                if let Err(e) = user_guide::open(app) {
+                    eprintln!("[abundio] {e}");
+                }
+                return;
+            }
             if id == "quit-app" {
                 request_quit(app);
                 return;
@@ -1727,6 +1748,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            user_guide::open_docs,
             host_commands::host_call,
             host_commands::host_connect,
             host_commands::host_bind,

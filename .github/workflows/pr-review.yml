@@ -60,8 +60,14 @@ jobs:
 
             5. **Documentation**
                - Ensure code is properly documented
-               - Verify README updates for new features
                - Check API documentation accuracy
+               - **User guide:** if the PR adds or changes anything a user can see
+                 (a feature, setting, shortcut, menu item, dialog or supported agent),
+                 it must add or update the matching page in `docs/guide/` (see the
+                 "User guide" section of CLAUDE.md). If it does not, say so in an
+                 inline comment naming the page that should change. A changed default
+                 shortcut or built-in agent must also regenerate
+                 `docs/guide/reference/` (`UPDATE_GUIDE_REFERENCE=1`).
 
             Provide detailed feedback using inline comments for specific issues.
             Each issue should be in a separate inline comment.
