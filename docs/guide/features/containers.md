@@ -15,6 +15,28 @@ Only the terminals move into the container. The explorer, the editor, the git pa
 
 Docker, installed and running on the Workspace's Host: Docker Desktop, Colima or OrbStack all work. If Docker is missing or stopped, Abundio says so beside the switch below, and the Workspace's terminals do not start until it runs.
 
+## One container for everything
+
+To put every Workspace of a Profile in a container in one step, open **Settings ▸ Containers** and turn on **Run all workspaces in one container** for that Profile. Each Profile on this computer (or on the Host you picked at the top of Settings) has its own switch, with how many Workspaces are in its container and whether it runs.
+
+Before anything changes, Abundio lists the Workspaces that move and the terminals and Agents that restart. Then every Workspace of that Profile that is not in a container yet moves into one **Profile container**:
+
+- Agents sign in once, inside it, and every Workspace uses those logins. Tools you install and services you start in one Workspace are there for the others.
+- Its Agents start a fresh conversation, as on any move into a container. A Workspace that had a container of its own that was switched off loses that old container and its home folder; the list says so.
+- Workspaces that already have their own container, or share one, stay as they are. A Workspace whose folder is missing is left out and listed.
+- The Profile container always uses Abundio's **Default image**, with the Agents you turned on and the Host's default firewall. A project's own dev container setup is not used there; give such a project a container of its own.
+
+New Workspaces of that Profile go into the Profile container by default; the New Workspace dialog lets you pick a container of its own, another Workspace's container, or no container instead. A worktree's Workspace follows the Workspace it was made from. If the Profile container is running when a new Workspace joins, nothing restarts: the new Workspace shows **Restart the shared container**, and you press it when it suits you. Agents in the container resume their conversations after that restart.
+
+Any Workspace can leave through **Workspace settings ▸ Container ▸ Run in** (pick **A container of its own**) and come back the same way: the **Profile container** is the first entry there. The Profile container belongs to the Profile, so it is kept, with its sign-ins and installs, even when no Workspace is in it. **Reset container**, from any of its Workspaces, empties it as for any shared container.
+
+**Turning the switch off** asks what to do with it:
+
+- **Keep it as a shared container**: its Workspaces stay in it and nothing restarts. It is no longer the default for new Workspaces. An empty one is deleted.
+- **Take every workspace out and delete it**: their terminals restart outside containers and Agents start fresh; the container and its home folder, with its sign-ins, are deleted.
+
+Deleting a Profile deletes its Profile container too.
+
 ## Turn it on
 
 **For a new Workspace:** in the New Workspace dialog, turn on **Run in container**.
