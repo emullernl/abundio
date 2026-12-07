@@ -16,7 +16,11 @@ import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { containerSpawnBlock } from "./containerUnavailable";
 import { containersApi } from "./ipc";
-import { restartExitedPanes } from "./paneRestart";
+import {
+	clearPaneSignals,
+	collectLivePanes,
+	restartExitedPanes,
+} from "./paneRestart";
 import { retryContainerRefusedPanes } from "./terminalManager";
 import type { ContainerInfo } from "./types";
 import { isOrchestrator } from "./workspaceKind";
@@ -38,6 +42,18 @@ export function sharedContainerTransition(
 	return null;
 }
 
+/** The terminals of `workspaceId` that died with its Shared container, which
+ *  is being made again: their exit is no failure (they start again once it
+ *  runs), so they show no Error, nor anything their Agents said before. */
+export function quietRemadePanes(workspaceId: string): void {
+	const statuses = useWorkspaceStore.getState().ptyStatuses;
+	for (const p of collectLivePanes(workspaceId)) {
+		if (statuses[p.ptyId]?.type === "exited") {
+			clearPaneSignals(p.paneId, p.ptyId);
+		}
+	}
+}
+
 /** Whether a container change removed the container and its home folder
  *  (Reset container): it had one and now has none. Pure. */
 export function homeRemoved(
@@ -57,6 +73,7 @@ export function takeContainerInfo(info: ContainerInfo): void {
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds.has(id);
 	const change = sharedContainerTransition(prev, info);
 	if (change === "stopped" && opened) remade.add(id);
+	if (remade.has(id)) quietRemadePanes(id);
 	// Its container was removed (a Reset, from any Workspace in it): the
 	// Agent sessions were in the home folder that went with it, so a
 	// relaunch here must not try to resume them.
@@ -181,6 +198,10 @@ export function startContainerSync(): () => void {
 	syncWorkspaces();
 	const unsubWorkspaces = useWorkspaceStore.subscribe((s, prev) => {
 		if (s.workspaces !== prev.workspaces) syncWorkspaces();
+		// A terminal can exit after the container said it stopped.
+		if (s.ptyStatuses !== prev.ptyStatuses) {
+			for (const id of remade) quietRemadePanes(id);
+		}
 	});
 
 	for (const id of usePtyActivityStore.getState().openedWorkspaceIds) {

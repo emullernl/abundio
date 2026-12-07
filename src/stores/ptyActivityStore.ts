@@ -509,6 +509,23 @@ function setShellCommandRunningNow(ptyId: string, running: boolean): void {
 
 // ── Store ──
 
+/** PTYs this Window removed (a restart, a close). A status Rust sent before
+ *  it heard the removal (an exit's Error) must not bring the entry back: it
+ *  would count in the Attention count with no pane to show it. Bounded. */
+const removedPtys = new Set<string>();
+const REMOVED_PTYS_KEPT = 500;
+function noteRemoved(ptyId: string): void {
+	removedPtys.add(ptyId);
+	if (removedPtys.size > REMOVED_PTYS_KEPT) {
+		const oldest = removedPtys.values().next().value;
+		if (oldest !== undefined) removedPtys.delete(oldest);
+	}
+}
+/** Whether this Window removed `ptyId` (exported for tests). */
+export function wasPtyRemoved(ptyId: string): boolean {
+	return removedPtys.has(ptyId);
+}
+
 export const usePtyActivityStore = create<PtyActivityState_Store>(
 	(set, get) => ({
 		activities: {},
@@ -521,6 +538,8 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		detectedAgentIds: {},
 
 		initPty: (ptyId, mode) => {
+			// Tracked again (a Host's PTY that ran on while it was away).
+			removedPtys.delete(ptyId);
 			initPtyNow(ptyId, mode);
 			sendStatusOp({ op: "init", ptyId, mode: mode ?? null });
 		},
@@ -767,6 +786,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		},
 
 		removePty: (ptyId, opts) => {
+			noteRemoved(ptyId);
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
 			subagentState.delete(ptyId);
@@ -949,6 +969,8 @@ export function applyRustUpdate(
 	incoming: StatusUpdate,
 	incomingFromScan: boolean,
 ): void {
+	// Sent before Rust heard the removal: nothing is shown for it any more.
+	if (removedPtys.has(incoming.ptyId)) return;
 	let u = incoming;
 	let fromScan = incomingFromScan;
 	if (fromScan && u.change) {

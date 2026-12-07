@@ -5,6 +5,7 @@
 // "which panes are live" rule testable, since it is the part with real edge
 // cases (unmounted panes, stale layout ptyIds, non-terminal nodes).
 
+import { useAgentSignalsStore } from "../stores/agentSignalsStore";
 import type { PtyActivityEntry } from "../stores/ptyActivityStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
@@ -155,9 +156,22 @@ export function restartExitedPanes(workspaceId: string) {
 	});
 }
 
+/**
+ * Forget what a pane's old process said: its status (Working, Waiting,
+ * Ready, Error), Attention flag and Progress line. For a terminal that
+ * restarts, or that died with its container and restarts once it runs:
+ * none of it is about what runs there next.
+ */
+export function clearPaneSignals(paneId: string, ptyId: string): void {
+	const act = usePtyActivityStore.getState();
+	if (act.activities[ptyId]) act.removePty(ptyId);
+	useAgentSignalsStore.getState().clearPane(paneId);
+}
+
 /** Kill and respawn one live pane, relaunching its Agent with **Session
  *  resume** when it has one. */
 async function restartLivePane(pane: LivePane): Promise<void> {
+	clearPaneSignals(pane.paneId, pane.ptyId);
 	const command = relaunchCommandForPane({
 		type: "terminal",
 		id: pane.paneId,
