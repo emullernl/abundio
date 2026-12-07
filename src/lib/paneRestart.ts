@@ -5,6 +5,7 @@
 // "which panes are live" rule testable, since it is the part with real edge
 // cases (unmounted panes, stale layout ptyIds, non-terminal nodes).
 
+import { useAgentSignalsStore } from "../stores/agentSignalsStore";
 import type { PtyActivityEntry } from "../stores/ptyActivityStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
@@ -118,9 +119,13 @@ export async function restartWorkspacePtys(
 		 *  move into or out of a container, where the session is not
 		 *  (ABIO-16). */
 		fresh?: boolean;
+		/** Only these panes (by default every live one). */
+		only?: (pane: LivePane) => boolean;
 	} = {},
 ): Promise<{ restarted: number; failed: number }> {
-	const panes = collectLivePanes(workspaceId);
+	const panes = collectLivePanes(workspaceId).filter(
+		(p) => !opts.only || opts.only(p),
+	);
 	// Not only for this restart: a later relaunch must not resume either.
 	if (opts.fresh) useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 	let restarted = 0;
@@ -140,9 +145,33 @@ export async function restartWorkspacePtys(
 	return { restarted, failed };
 }
 
+/** A **Shared container** was made again (a Workspace joined, a Restart
+ *  container): its members' terminals died with it. Once it runs, each one
+ *  whose PTY exited starts again, its Agent resuming its session (ADR-0084).
+ *  Panes already started again (a Reset's) are left alone. */
+export function restartExitedPanes(workspaceId: string) {
+	const statuses = useWorkspaceStore.getState().ptyStatuses;
+	return restartWorkspacePtys(workspaceId, {
+		only: (p) => statuses[p.ptyId]?.type === "exited",
+	});
+}
+
+/**
+ * Forget what a pane's old process said: its status (Working, Waiting,
+ * Ready, Error), Attention flag and Progress line. For a terminal that
+ * restarts, or that died with its container and restarts once it runs:
+ * none of it is about what runs there next.
+ */
+export function clearPaneSignals(paneId: string, ptyId: string): void {
+	const act = usePtyActivityStore.getState();
+	if (act.activities[ptyId]) act.removePty(ptyId);
+	useAgentSignalsStore.getState().clearPane(paneId);
+}
+
 /** Kill and respawn one live pane, relaunching its Agent with **Session
  *  resume** when it has one. */
 async function restartLivePane(pane: LivePane): Promise<void> {
+	clearPaneSignals(pane.paneId, pane.ptyId);
 	const command = relaunchCommandForPane({
 		type: "terminal",
 		id: pane.paneId,

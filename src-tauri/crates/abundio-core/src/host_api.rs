@@ -342,12 +342,28 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, enabled: bool });
             json(host.containers.set_enabled(&a.workspace_id, a.enabled)?)?
         }
-        "container_prepare" => json(host.containers.prepare(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_prepare" => {
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            let info = host.containers.prepare(&ws)?;
+            host.containers.held_by(client.as_str(), &ws);
+            json(info)?
+        }
+        // Stops only once no other Window has it open.
         "container_stop" => {
-            host.containers.stop(&a!(c, raw, { workspace_id: String }).workspace_id);
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            if host.containers.released_by(client.as_str(), &ws) {
+                host.containers.stop(&ws);
+            }
             Value::Null
         }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_restart" => json(host.containers.restart(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        // **Shared containers** (ADR-0084): run in another Workspace's
+        // container, or (`null`) in one of its own again.
+        "container_set_shared_with" => {
+            let a = a!(c, raw, { workspace_id: String, owner_workspace_id: Option<String> });
+            json(host.containers.set_shared_with(&a.workspace_id, a.owner_workspace_id.as_deref())?)?
+        }
         "container_copy_now" => {
             host.containers.copy_now(&a!(c, raw, { workspace_id: String }).workspace_id)?;
             Value::Null
@@ -390,6 +406,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
         }
         "docker_contexts" => json(host.containers.docker_contexts()?)?,
+        "container_context_usage" => json(host.containers.context_usage()?)?,
         "docker_check" => json(host.containers.docker_check())?,
         "workspace_folder_check" => {
             let a = a!(c, raw, { root_folder: String, profile_id: String });

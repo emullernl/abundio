@@ -33,6 +33,7 @@ import type {
 	CommitFile,
 	CommitHistory,
 	ContainerInfo,
+	ContextUsage,
 	DetectedDevEnvironment,
 	DirEntry,
 	DockerCheck,
@@ -817,9 +818,22 @@ export const containersApi = {
 			fromWorkspaceId,
 			madeBy,
 		}),
-	/** **Reset container**: remove it and its home folder. */
+	/** **Reset container**: remove it and its home folder (for every
+	 *  Workspace of a **Shared container**). */
 	reset: (workspaceId: string) =>
 		invoke<ContainerInfo>("container_reset", { workspaceId }),
+	/** **Restart container**: make the running container again now, with
+	 *  every member's folder. Every member's panes stop with it. */
+	restart: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_restart", { workspaceId }),
+	/** **Run in** (ADR-0084): run in `ownerWorkspaceId`'s container, or
+	 *  (`null`) in one of its own again. Joining deletes the Workspace's own
+	 *  container and home, and makes a running shared one again. */
+	setSharedWith: (workspaceId: string, ownerWorkspaceId: string | null) =>
+		invoke<ContainerInfo>("container_set_shared_with", {
+			workspaceId,
+			ownerWorkspaceId,
+		}),
 	/** **Copy now**: the user's skills, and the MCP servers while that
 	 *  switch is on. */
 	copyNow: (workspaceId: string) =>
@@ -886,6 +900,7 @@ export const containersApi = {
 	dockerfiles: (workspaceId: string) =>
 		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),
 	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	contextUsage: () => invoke<ContextUsage>("container_context_usage"),
 	/** Whether the Profile's Host can run containers right now. `hostId`:
 	 *  in a Joined profile, on its Host. */
 	dockerCheck: (profileId: string, hostId: string | null = null) =>

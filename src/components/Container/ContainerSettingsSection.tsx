@@ -1,5 +1,7 @@
 import { useState } from "react";
+import { useWorkWorkspaces } from "../../hooks/useWorkWorkspaces";
 import {
+	contextElsewhere,
 	dockerProblem,
 	phaseLabel,
 	sourceLabel,
@@ -7,8 +9,18 @@ import {
 import { prepareIfNeeded, takeContainerInfo } from "../../lib/containerSync";
 import { containersApi } from "../../lib/ipc";
 import { collectLivePanes, restartWorkspacePtys } from "../../lib/paneRestart";
-import type { McpReport } from "../../lib/types";
-import { useContainerInfo } from "../../stores/containerStore";
+import {
+	groupColor,
+	isShared,
+	otherMemberNames,
+	ownerOf,
+	runInChoices,
+} from "../../lib/sharedContainer";
+import type { ContainerInfo, McpReport } from "../../lib/types";
+import {
+	useContainerInfo,
+	useContainerStore,
+} from "../../stores/containerStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { ConfirmDialog } from "../ConfirmDialog";
@@ -18,6 +30,8 @@ import { agentName, ContainerAgents } from "./ContainerAgents";
 import { ContainerFirewall, ContainerPorts } from "./ContainerNetwork";
 import { DockerfilesLink } from "./DockerfilesDialog";
 import { DockerNote, useDockerCheck } from "./DockerNote";
+import { type RunInChoice, RunInPicker } from "./RunInPicker";
+import { SharedRestartConfirm } from "./SharedRestartConfirm";
 
 /** The confirm text for moving running terminals in or out. */
 export function switchConfirmText(
@@ -55,6 +69,33 @@ export async function applyContainerSwitch(
 }
 
 /**
+ * Move a Workspace into another Workspace's container (`ownerId`) or out to
+ * a container of its own (`null`): what Workspace settings does on Done when
+ * **Run in** changed (ADR-0084). Its live terminals restart there, fresh.
+ */
+export async function applyRunIn(
+	workspaceId: string,
+	ownerId: string | null,
+): Promise<void> {
+	takeContainerInfo(await containersApi.setSharedWith(workspaceId, ownerId));
+	// Its sessions were in a home folder it no longer uses.
+	useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
+	const opened = usePtyActivityStore
+		.getState()
+		.openedWorkspaceIds.has(workspaceId);
+	if (!opened) return;
+	if (collectLivePanes(workspaceId).length > 0) {
+		await restartWorkspacePtys(workspaceId, { fresh: true });
+	}
+	await prepareIfNeeded(workspaceId);
+}
+
+/** The **Run in** draft as `applyRunIn` takes it: "" and "leave" leave. */
+export function runInTarget(draft: string): string | null {
+	return draft === "" || draft === "leave" ? null : draft;
+}
+
+/**
  * Workspace settings ▸ Container (ABIO-16): whether the Workspace is a
  * **Container workspace**, its container's state, **Reset container** and
  * the Copy my skills and Copy my MCP servers switches (on by default; see
@@ -72,6 +113,8 @@ export function ContainerSettingsSection({
 	onDraftCopySkills,
 	draftCopyMcp,
 	onDraftCopyMcp,
+	draftRunIn,
+	onDraftRunIn = () => {},
 }: {
 	workspaceId: string;
 	/** The switch as the user left it; `undefined`: as it is. */
@@ -83,6 +126,9 @@ export function ContainerSettingsSection({
 	/** The Copy my MCP servers switch as the user left it. */
 	draftCopyMcp?: boolean;
 	onDraftCopyMcp: (copy: boolean) => void;
+	/** The **Run in** choice as the user left it; `undefined`: as it is. */
+	draftRunIn?: string;
+	onDraftRunIn?: (value: string | undefined) => void;
 }) {
 	const info = useContainerInfo(workspaceId);
 	const opened = usePtyActivityStore((s) =>
@@ -134,6 +180,94 @@ export function ContainerSettingsSection({
 			await prepareIfNeeded(workspaceId);
 		});
 
+	// **Shared containers** (ADR-0084).
+	const work = useWorkWorkspaces();
+	const infos = useContainerStore((s) => s.byWorkspace);
+	const names: Record<string, string> = {};
+	for (const w of work) names[w.id] = w.name;
+	const shared = isShared(info);
+	const owner = info ? ownerOf(info) : workspaceId;
+	const isOwner = owner === workspaceId;
+	const others = info ? otherMemberNames(info, names) : [];
+	const choices = runInChoices(
+		workspaceId,
+		profileId ?? "",
+		work
+			.filter((w) => (w.joined?.hostId ?? null) === hostId)
+			.map((w) => ({ id: w.id, name: w.name, profileId: w.profileId ?? "" })),
+		infos,
+	);
+	const runInCurrent = shared && !isOwner ? owner : "";
+	const runInValue = draftRunIn ?? runInCurrent;
+	// Who else is in a container, for its line in the picker.
+	const membersNote = (i: ContainerInfo | undefined, except: string) => {
+		const names_ = (i?.members ?? [])
+			.filter((id) => id !== except && id !== workspaceId)
+			.map((id) => names[id] ?? "a workspace of another window");
+		return names_.length ? `also ${names_.join(", ")}` : undefined;
+	};
+	const newContainer = { container: null, color: null };
+	const runInOptions: RunInChoice[] = [
+		...(shared && !isOwner
+			? [
+					{
+						value: owner,
+						title: `${names[owner] ?? "Another workspace"}'s container`,
+						container: info?.container ?? null,
+						context: info?.dockerContext,
+						note: membersNote(info, owner),
+						color: groupColor(info),
+					},
+				]
+			: []),
+		{
+			value: "",
+			...(shared && isOwner
+				? {
+						title: "Its own container, shared",
+						container: info?.container ?? null,
+						context: info?.dockerContext,
+						note: `with ${others.join(", ")}`,
+						color: groupColor(info),
+					}
+				: shared || !enabled
+					? { title: "A container of its own", ...newContainer }
+					: {
+							title: "Its own container",
+							container: info?.container ?? null,
+							context: info?.dockerContext,
+							color: null,
+						}),
+		},
+		...(shared && isOwner
+			? [
+					{
+						value: "leave",
+						title: "A new container of its own",
+						...newContainer,
+					},
+				]
+			: []),
+		...choices
+			.filter((w) => w.id !== owner)
+			.map((w) => ({
+				value: w.id,
+				title: `${w.name}'s container`,
+				container: infos[w.id]?.container ?? null,
+				context: infos[w.id]?.dockerContext,
+				note: membersNote(infos[w.id], w.id),
+				color: groupColor(infos[w.id]),
+			})),
+	];
+	const chooseRunIn = (value: string) =>
+		onDraftRunIn(value === runInCurrent ? undefined : value);
+	const runInPending =
+		draftRunIn === undefined
+			? null
+			: runInTarget(draftRunIn) === null
+				? "The workspace leaves the shared container when you press Done."
+				: `The workspace moves into ${names[draftRunIn] ?? "that workspace"}'s container when you press Done.`;
+
 	const copyNow = () =>
 		run(async () => {
 			await containersApi.copyNow(workspaceId);
@@ -178,7 +312,69 @@ export function ContainerSettingsSection({
 				</div>
 			</div>
 
-			{changing && (
+			{info && shown && (shared || runInOptions.length > 1) && (
+				<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
+					<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+						Run in
+					</span>
+					<RunInPicker
+						choices={runInOptions}
+						value={runInValue}
+						onChange={chooseRunIn}
+						disabled={busy}
+					/>
+					{shared && (
+						<span
+							data-shared-with
+							style={{
+								fontSize: 11.5,
+								lineHeight: 1.45,
+								color: "var(--fg-secondary)",
+							}}
+						>
+							Shared with {others.join(", ")}. Its firewall, port forwards and
+							copy switches apply to all of them, from any of their settings.
+							{info.ownSetupUnused &&
+								" This workspace's own dev container setup is not used while it shares."}
+						</span>
+					)}
+					{info.needsRestart && (
+						<span
+							role="status"
+							style={{ fontSize: 12, color: "var(--warning)" }}
+						>
+							The container was made before this workspace joined. Restart it
+							from this workspace's panel to add its folder.
+						</span>
+					)}
+				</div>
+			)}
+
+			{info && shown && !shared && runInOptions.length === 1 && (
+				<span
+					data-run-in-hint
+					style={{
+						fontSize: 11.5,
+						lineHeight: 1.45,
+						color: "var(--fg-secondary)",
+					}}
+				>
+					To share a container with another workspace of this profile, turn on
+					Run in container for that workspace first.
+				</span>
+			)}
+
+			{runInPending && shown && (
+				<span
+					data-run-in-pending
+					role="status"
+					style={{ fontSize: 12, color: "var(--fg-primary)" }}
+				>
+					{runInPending}
+				</span>
+			)}
+
+			{changing && !(runInPending && shown) && (
 				<span
 					data-container-pending
 					role="status"
@@ -230,6 +426,20 @@ export function ContainerSettingsSection({
 						{info.container && (
 							<Row label="Container" mono>
 								{info.container}
+							</Row>
+						)}
+						{info.dockerContext && (
+							<Row label="Docker">
+								<span data-docker-context>
+									{info.dockerContext}
+									{contextElsewhere(info) && (
+										<span style={{ color: "var(--fg-secondary)" }}>
+											{" "}
+											(new containers are made on {info.contextInUse}; Reset
+											container to move it)
+										</span>
+									)}
+								</span>
 							</Row>
 						)}
 						{source && <Row label="Source">{source}</Row>}
@@ -404,7 +614,7 @@ export function ContainerSettingsSection({
 			{pending?.kind === "reset" && (
 				<ConfirmDialog
 					title="Reset container?"
-					message="This removes the container and its home folder: anything installed there, agent sessions and copied skills. Your project folder is never touched. It is built again the next time this workspace opens."
+					message={`This removes the container and its home folder${shared ? `, for every workspace in it (this one, ${others.join(", ")})` : ""}: anything installed there, agent sessions and copied skills. Your project ${shared ? "folders are" : "folder is"} never touched. It is built again${info?.contextInUse ? ` on ${info.contextInUse}` : ""} the next time this workspace opens.`}
 					confirmLabel="Reset container"
 					confirmVariant="danger"
 					onConfirm={() => {
@@ -489,5 +699,84 @@ function Row({
 				{children}
 			</dd>
 		</>
+	);
+}
+
+/**
+ * The confirm Workspace settings shows on Done when **Run in** changed: what
+ * joining another Workspace's container, or leaving a shared one, deletes,
+ * changes and restarts (ADR-0084).
+ */
+export function RunInConfirm({
+	workspaceId,
+	draft,
+	onConfirm,
+	onCancel,
+}: {
+	workspaceId: string;
+	draft: string;
+	onConfirm: () => void;
+	onCancel: () => void;
+}) {
+	const info = useContainerInfo(workspaceId);
+	const infos = useContainerStore((s) => s.byWorkspace);
+	const work = useWorkWorkspaces();
+	const names: Record<string, string> = {};
+	for (const w of work) names[w.id] = w.name;
+	const enabled = !!info?.enabled;
+	const shared = isShared(info);
+	const ownerId = runInTarget(draft);
+
+	if (ownerId === null) {
+		const isOwner = info ? ownerOf(info) === workspaceId : true;
+		const others = info ? otherMemberNames(info, names) : [];
+		return (
+			<SharedRestartConfirm
+				title="Leave the shared container?"
+				message={`This workspace gets a new container of its own, built when it next starts, with the same firewall and port forwards. Its terminals restart there and its agents start fresh: their sessions and sign-ins stay in the shared container${isOwner ? `, which passes on to ${others[0] ?? "the others"}` : ""}. The others keep running.`}
+				confirmLabel="Leave container"
+				workspaceIds={[workspaceId]}
+				names={names}
+				onConfirm={onConfirm}
+				onCancel={onCancel}
+			/>
+		);
+	}
+
+	const name = names[ownerId] ?? "that workspace";
+	const ownerInfo = infos[ownerId];
+	const firewallDiffers =
+		enabled &&
+		!!ownerInfo &&
+		JSON.stringify(ownerInfo.firewall ?? null) !==
+			JSON.stringify(info?.firewall ?? null);
+	const remade = ownerInfo?.phase === "ready";
+	return (
+		<SharedRestartConfirm
+			title={`Run in ${name}'s container?`}
+			message={[
+				enabled && !shared
+					? "This workspace's own container and its home folder are deleted: anything installed there, sign-ins and agent sessions."
+					: null,
+				`Its terminals then run in ${name}'s container${ownerInfo?.container ? ` (${ownerInfo.container})` : ""}, which sees this folder too.`,
+				firewallDiffers
+					? `It uses ${name}'s firewall and port forwards instead of its own.`
+					: null,
+				remade
+					? "That container is made again with this folder, so the terminals below restart. Agents in it resume their sessions; this workspace's agents start fresh."
+					: null,
+			]
+				.filter(Boolean)
+				.join(" ")}
+			confirmLabel="Join container"
+			confirmVariant={enabled && !shared ? "danger" : "default"}
+			workspaceIds={[
+				workspaceId,
+				...(remade ? (ownerInfo.members ?? [ownerId]) : []),
+			]}
+			names={names}
+			onConfirm={onConfirm}
+			onCancel={onCancel}
+		/>
 	);
 }

@@ -1,9 +1,11 @@
 import { Container } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import {
 	type ContainerMarkTone,
 	containerMarkTone,
 	containerTooltip,
 } from "../../lib/containerInfo";
+import { groupColor, otherMemberNames } from "../../lib/sharedContainer";
 import {
 	useContainerInfo,
 	useContainerStore,
@@ -34,18 +36,32 @@ export function ContainerMark({
 }) {
 	const info = useContainerInfo(workspaceId);
 	const tone = containerMarkTone(info);
+	const others = useWorkspaceStore(
+		useShallow((s) =>
+			info
+				? otherMemberNames(
+						info,
+						Object.fromEntries(s.workspaces.map((w) => [w.id, w.name])),
+					)
+				: [],
+		),
+	);
 	if (!info || !tone) return null;
-	const title = containerTooltip(info);
+	const title = containerTooltip(info, others);
+	// A **Shared container**'s Workspaces share a colour (ADR-0084) while
+	// it runs; the busy and warning tones still win.
+	const group = tone === "muted" ? groupColor(info) : null;
 	return (
 		<span
 			data-container-mark={tone}
+			data-container-group={group ? info.groupKey : undefined}
 			role="img"
 			aria-label={title}
 			title={title}
 			className="inline-flex flex-shrink-0 items-center"
 			style={{
-				color: TONE_COLOR[tone],
-				opacity: tone === "muted" ? 0.75 : 1,
+				color: group ?? TONE_COLOR[tone],
+				opacity: tone === "muted" && !group ? 0.75 : 1,
 				...style,
 			}}
 		>

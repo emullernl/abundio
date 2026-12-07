@@ -1296,6 +1296,7 @@ pub fn run() {
                             )
                         }),
                         docker: None,
+                        contexts: None,
                         agents_asked_file: None,
                         dns_dir: None,
                     },
@@ -1563,6 +1564,11 @@ pub fn run() {
                 }
                 if let Some(pm) = app_handle.try_state::<PtyManager>() {
                     pm.sizes.forget_client(&label);
+                }
+                // The Workspaces it had open: React cleanup never ran, so no
+                // `container_stop` came for them.
+                if let Some(c) = app_handle.try_state::<container::Containers>() {
+                    c.release_client(&label);
                 }
                 // And its PTYs. Snapshots were saved before the window was
                 // destroyed, and the logs stay, so nothing is lost; a Profile

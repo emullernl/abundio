@@ -361,4 +361,24 @@ describe("applying Rust's status updates", () => {
 		expect(warn).not.toHaveBeenCalled();
 		warn.mockRestore();
 	});
+
+	it("ignores a late update for a PTY the Window removed (a restart)", () => {
+		workingAgent(1);
+		const view = __statusViewForTests("p");
+		if (!view) throw new Error("no view");
+		usePtyActivityStore.getState().removePty("p");
+		// The old process's exit, sent before Rust heard the removal.
+		applyRustUpdate(update("p", { ...view, state: "error" }), true);
+		expect(usePtyActivityStore.getState().activities.p).toBeUndefined();
+	});
+
+	it("takes updates again once the PTY is tracked again", () => {
+		workingAgent(1);
+		usePtyActivityStore.getState().removePty("p");
+		workingAgent(2);
+		const view = __statusViewForTests("p");
+		if (!view) throw new Error("no view");
+		applyRustUpdate(update("p", { ...view, state: "ready" }), true);
+		expect(usePtyActivityStore.getState().activities.p.state).toBe("ready");
+	});
 });

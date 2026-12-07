@@ -18,6 +18,7 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 });
 
 import { useContainerStore } from "../../../stores/containerStore";
+import { useWorkspaceStore } from "../../../stores/workspaceStore";
 import { ContainerSettingsSection } from "../ContainerSettingsSection";
 
 (
@@ -157,5 +158,133 @@ describe("ContainerSettingsSection: Copy my MCP servers (ADR-0075)", () => {
 		await render();
 		expect(container.querySelector("[data-mcp-report]")).toBeNull();
 		expect(mcpToggle()?.getAttribute("aria-checked")).toBe("false");
+	});
+});
+
+describe("ContainerSettingsSection: Run in (ADR-0084)", () => {
+	const render = async (draftEnabled?: boolean) => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					draftEnabled={draftEnabled}
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+	};
+	const withOther = (self: Partial<ContainerInfo>) => {
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p" },
+				{ id: "ws-2", name: "api", profileId: "p" },
+			] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info(self),
+				"ws-2": info({ workspaceId: "ws-2" }),
+			},
+		});
+	};
+
+	it("offers another workspace's container as soon as the switch is turned on", async () => {
+		withOther({ enabled: false, container: null });
+		await render(true);
+		const runIn = container.querySelector("[data-run-in]");
+		expect(runIn).not.toBeNull();
+		expect(runIn?.textContent).toContain("Run in");
+	});
+
+	it("shows nothing while the switch is off", async () => {
+		withOther({ enabled: false, container: null });
+		await render(false);
+		expect(container.querySelector("[data-run-in]")).toBeNull();
+	});
+
+	it("says what to do when no other workspace runs in a container", async () => {
+		useWorkspaceStore.setState({
+			workspaces: [{ id: "ws-1", name: "web", profileId: "p" }] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: { "ws-1": info({ enabled: false, container: null }) },
+		});
+		await render(true);
+		expect(container.querySelector("[data-run-in]")).toBeNull();
+		expect(container.querySelector("[data-run-in-hint]")).not.toBeNull();
+	});
+});
+
+describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () => {
+	it("names each container it can run in", async () => {
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p" },
+				{ id: "ws-2", name: "api", profileId: "p" },
+			] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ container: "abundio-web" }),
+				"ws-2": info({ workspaceId: "ws-2", container: "abundio-api" }),
+			},
+		});
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+		const rows = [
+			...container.querySelectorAll('[data-run-in] [role="radio"]'),
+		];
+		expect(rows.map((r) => r.textContent)).toEqual([
+			"Its own containerabundio-web",
+			"api's containerabundio-api",
+		]);
+		expect(rows[0].getAttribute("aria-checked")).toBe("true");
+	});
+});
+
+describe("ContainerSettingsSection: the container's context (ADR-0085)", () => {
+	const render = async () => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+	};
+	const row = () => container.querySelector("[data-docker-context]");
+
+	it("names the context and says new containers go elsewhere", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ dockerContext: "colima", contextInUse: "desktop" }),
+			},
+		});
+		await render();
+		expect(row()?.textContent).toContain("colima");
+		expect(row()?.textContent).toContain("new containers are made on desktop");
+	});
+
+	it("names only the context when it is the one in use", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ dockerContext: "colima", contextInUse: "colima" }),
+			},
+		});
+		await render();
+		expect(row()?.textContent).toBe("colima");
 	});
 });

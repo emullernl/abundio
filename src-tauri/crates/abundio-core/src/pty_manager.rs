@@ -2386,6 +2386,7 @@ mod tests {
             user: "abundio".into(),
             shell: "/bin/zsh".into(),
             path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            mounts: vec![],
             hook_host: "h".into(),
             hook_port: 1,
             hook_token: "t".into(),

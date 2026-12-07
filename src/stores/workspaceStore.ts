@@ -247,6 +247,8 @@ interface WorkspaceState {
 		 *  refuse before anything is made. */
 		opts?: {
 			container?: boolean;
+			/** Run in this Workspace's **Shared container** (ADR-0084). */
+			containerOwner?: string | null;
 			background?: boolean;
 			nameFor?: (folder: string) => string;
 		},
@@ -919,7 +921,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// start its panes (and its Agent) on the Host instead.
 		if (opts?.container) {
 			try {
-				const info = await containersApi.setEnabled(workspaceWithTabs.id, true);
+				let info = await containersApi.setEnabled(workspaceWithTabs.id, true);
+				if (opts.containerOwner) {
+					info = await containersApi.setSharedWith(
+						workspaceWithTabs.id,
+						opts.containerOwner,
+					);
+				}
 				useContainerStore.getState().apply(info);
 			} catch (e) {
 				await discardNewWorkspace(workspaceWithTabs.id);
@@ -2193,12 +2201,13 @@ async function refuseOpenHostWorkspace(
 	}
 }
 
-/** Prepare an open Container workspace's container unless it is already
- *  preparing or ready; refused panes start once it is (`container-changed`). */
+/** Prepare an open Container workspace's container (a no-op on the Host
+ *  when it already runs, but it counts the Workspace as open there, which a
+ *  **Shared container** needs); refused panes start once it is
+ *  (`container-changed`). */
 async function startOpenContainer(workspaceId: string): Promise<void> {
 	const info = useContainerStore.getState().byWorkspace[workspaceId];
-	if (!info?.enabled || info.phase === "ready" || info.phase === "preparing")
-		return;
+	if (!info?.enabled) return;
 	try {
 		useContainerStore
 			.getState()

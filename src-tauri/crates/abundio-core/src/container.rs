@@ -26,6 +26,8 @@ use crate::event_sink::{Events, EventsExt};
 use crate::workspace_store::WorkspaceStore;
 
 /// Where Abundio's helpers sit inside every container (read-only).
+/// The Host setting that keeps the **Automatic context** once picked.
+const AUTOMATIC_CONTEXT_KEY: &str = "docker_context_automatic";
 pub const HELPERS: &str = "/opt/abundio";
 pub const INTEGRATION_DIR: &str = "/opt/abundio/shell-integration";
 pub const HOOKS_DIR: &str = "/opt/abundio/hooks";
@@ -178,6 +180,49 @@ pub struct ContainerInfo {
     /// Every port a program in the container listens on, with its switch.
     #[serde(default)]
     pub ports: Vec<PortState>,
+    /// The **Container owner** of the container this Workspace runs in
+    /// (itself when it owns it).
+    #[serde(default)]
+    pub owner_id: String,
+    /// Every Workspace in that container, the owner first; one for a
+    /// container of its own (ADR-0084).
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// What the container's Docker names come from: the same for every
+    /// member and across a hand-over (the sidebar's group colour).
+    #[serde(default)]
+    pub group_key: String,
+    /// The container runs, but without this Workspace's folder: it must be
+    /// made again (a **Restart container**) before this Workspace's panes start.
+    #[serde(default)]
+    pub needs_restart: bool,
+    /// This member has a dev container setup of its own, not used while it
+    /// shares the owner's container.
+    #[serde(default)]
+    pub own_setup_unused: bool,
+    /// The **Container's context** (ADR-0085); `None`: none recorded yet.
+    #[serde(default)]
+    pub docker_context: Option<String>,
+    /// The context a new container is made on, when known.
+    #[serde(default)]
+    pub context_in_use: Option<String>,
+}
+
+/// Which containers are on which Docker context (`Containers::context_usage`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    /// The context a new container is made on, when known.
+    pub in_use: Option<String>,
+    pub containers: Vec<ContextUse>,
+}
+
+/// One container's context, by its owner Workspace's name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUse {
+    pub workspace: String,
+    pub context: String,
 }
 
 /// One port a program in a container listens on.
@@ -290,6 +335,9 @@ pub struct ExecTarget {
     /// The shell inside, by path.
     pub shell: String,
     pub path_map: crate::container_paths::PathMap,
+    /// Every folder mounted from the Host (a **Shared container** mounts
+    /// each member's): a pane's folder is mapped through the one holding it.
+    pub mounts: Vec<crate::container_paths::PathMap>,
     pub hook_host: String,
     pub hook_port: u16,
     pub hook_token: String,
@@ -319,10 +367,23 @@ fn hook_tokens() -> &'static DashMap<String, String> {
     T.get_or_init(DashMap::new)
 }
 
-/// The Workspace a container's own hook token was issued to; `None` for any
-/// other token (the shared one included).
+/// The Workspace a container's own hook token was issued to (the
+/// **Container owner**); `None` for any other token (the shared one included).
 pub fn workspace_of_hook_token(token: &str) -> Option<String> {
     hook_tokens().get(token).map(|w| w.clone())
+}
+
+/// Member → **Container owner**, for every Workspace that runs in a
+/// **Shared container** it does not own (ADR-0084).
+fn shared_owners() -> &'static DashMap<String, String> {
+    static T: OnceLock<DashMap<String, String>> = OnceLock::new();
+    T.get_or_init(DashMap::new)
+}
+
+/// Whether a container token issued to `owner` may act for `target`'s PTYs:
+/// `target` runs in that container (ADR-0072, ADR-0084).
+pub fn container_reaches(owner: &str, target: &str) -> bool {
+    target == owner || shared_owners().get(target).is_some_and(|o| *o == owner)
 }
 
 fn issue_hook_token(workspace_id: &str) -> String {
@@ -411,6 +472,23 @@ fn bake_file(p: &ProjectBuild, base: &str, layer: &str, build_dir: &Path) -> ser
             },
         }
     })
+}
+
+/// Why a container cannot start when its Docker does not answer: which
+/// context it is on, and that Reset container makes it again on the one in
+/// use when that is another.
+pub fn not_running_message(context: Option<&str>, in_use: Option<&str>, stderr: &str) -> String {
+    let detail = first_line(stderr);
+    match (context, in_use) {
+        (Some(ctx), Some(other)) if ctx != other => format!(
+            "This container is on the Docker context \u{201c}{ctx}\u{201d}, which isn't running. \
+             Start it and try again, or Reset container to make it again on \u{201c}{other}\u{201d}. ({detail})"
+        ),
+        (Some(ctx), _) => format!(
+            "Docker isn't running (context \u{201c}{ctx}\u{201d}). Start Docker Desktop, Colima or OrbStack, then try again. ({detail})"
+        ),
+        _ => format!("Docker isn't running. Start Docker Desktop, Colima or OrbStack, then try again. ({detail})"),
+    }
 }
 
 pub fn network_name(workspace_id: &str) -> String {
@@ -533,6 +611,19 @@ pub fn shell_inside(host_shell: &str, found: &str) -> String {
     has("bash").map(str::to_string).unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// How long one Docker context may take to say whether a container from
+/// before contexts were recorded is there (ADR-0085).
+const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// One Docker context's answer to "is this container here?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Has,
+    HasNot,
+    /// Its engine is stopped, stuck or unreachable.
+    NoAnswer,
+}
+
 // ── The manager ──
 
 /// What the app around it gives [`Containers`].
@@ -548,6 +639,9 @@ pub struct ContainersConfig {
     pub bridge_listener: Box<dyn Fn(std::net::IpAddr) -> Result<u16, String> + Send + Sync>,
     /// Tests: this Docker instead of the `docker` command.
     pub docker: Option<Arc<dyn Docker>>,
+    /// Tests, with `docker`: the contexts it lists, so a container's
+    /// recorded context is still checked (ADR-0085).
+    pub contexts: Option<Vec<DockerContext>>,
     /// Tests: this file instead of `<data>/v3/containers/agents-updated`.
     pub agents_asked_file: Option<PathBuf>,
     /// Tests: this folder instead of `<data>/v3/containers/dns`, the fence
@@ -562,6 +656,7 @@ impl Default for ContainersConfig {
             server_binary: Box::new(|_| None),
             bridge_listener: Box::new(|_| Err("no bridge listener".into())),
             docker: None,
+            contexts: None,
             agents_asked_file: None,
             dns_dir: None,
         }
@@ -611,6 +706,61 @@ pub fn mount_value_ok(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c == ',' || c == '"' || c.is_control())
 }
 
+/// A container record as read before its Workspace is deleted, with the
+/// settings that go with the row (`Containers::rows_of`).
+#[derive(Debug, Clone)]
+pub struct ContainerRecord {
+    pub row: ContainerRow,
+    pub firewall: Option<crate::container_firewall::Firewall>,
+    pub ports: crate::container_store::PortSettings,
+    /// The **Container's context** and whether it is still to be looked for
+    /// (ADR-0085).
+    pub context: (Option<String>, bool),
+}
+
+/// The map for `host_root` through whichever mount holds it; `None` when
+/// none does.
+pub fn map_within(mounts: &[crate::container_paths::PathMap], host_root: &str) -> Option<crate::container_paths::PathMap> {
+    mounts.iter().find_map(|m| {
+        let inside = m.to_container(host_root)?;
+        let mut map = crate::container_paths::PathMap::for_host(host_root, "", m.windows);
+        map.container_root = inside;
+        Some(map)
+    })
+}
+
+/// The label listing every folder a container mounts and where (ADR-0084).
+const MOUNTS_LABEL: &str = "dev.abundio.mounts";
+const MOUNTS_LABEL_FORMAT: &str = "{{index .Config.Labels \"dev.abundio.mounts\"}}";
+
+/// `MOUNTS_LABEL`'s value: `[[host, inside], …]`.
+fn mounts_label(mounts: &[crate::container_paths::PathMap]) -> String {
+    let pairs: Vec<[&str; 2]> = mounts.iter().map(|m| [m.host_root.as_str(), m.container_root()]).collect();
+    serde_json::to_string(&pairs).expect("serialisable")
+}
+
+/// The mounts a container was made with; `None` for one made before the
+/// label (it mounts only its owner's folder).
+fn parse_mounts_label(text: &str) -> Option<Vec<crate::container_paths::PathMap>> {
+    let pairs: Vec<[String; 2]> = serde_json::from_str(text.trim()).ok()?;
+    Some(
+        pairs
+            .into_iter()
+            .map(|[host, inside]| crate::container_paths::PathMap { host_root: host, container_root: inside, windows: cfg!(windows) })
+            .collect(),
+    )
+}
+
+/// Whether two mount lists mount the same Host folders.
+fn same_folders(a: &[crate::container_paths::PathMap], b: &[crate::container_paths::PathMap]) -> bool {
+    let set = |l: &[crate::container_paths::PathMap]| l.iter().map(|m| m.host_root.clone()).collect::<std::collections::BTreeSet<_>>();
+    set(a) == set(b)
+}
+
+fn folder_list(mounts: &[crate::container_paths::PathMap]) -> String {
+    mounts.iter().map(|m| m.host_root.as_str()).collect::<Vec<_>>().join(", ")
+}
+
 /// The label naming the Workspace folder a container mounts.
 const FOLDER_LABEL: &str = "dev.abundio.folder";
 const FOLDER_LABEL_FORMAT: &str = "{{index .Config.Labels \"dev.abundio.folder\"}}";
@@ -657,6 +807,13 @@ struct Inner {
     /// Held while any fence is set (prepare's, or a running container's
     /// again), so they run one at a time and the last reads the newest rules.
     refence: Mutex<()>,
+    /// Per **Container owner**, the Workspaces of its container open now
+    /// (ADR-0084): it stops when the last one closes.
+    open: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Per Workspace, the Clients (Windows) that have it open, so one that
+    /// goes away without closing it (a crash, a reloaded webview) does not
+    /// keep its container running for ever.
+    holders: Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 /// Every Container workspace of this Host. Cheap to clone.
@@ -687,6 +844,8 @@ impl Containers {
                 forwards,
                 home_files: Mutex::new(()),
                 refence: Mutex::new(()),
+                open: Mutex::new(HashMap::new()),
+                holders: Mutex::new(HashMap::new()),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -704,6 +863,11 @@ impl Containers {
         // container can write (its worktree's `.git` file).
         for path in c.db().container_writable_dirs().unwrap_or_default() {
             mark_container_writable(Path::new(&path));
+        }
+        for row in c.db().container_rows().unwrap_or_default() {
+            if let (true, Some(owner)) = (row.enabled, row.shares_with.as_ref()) {
+                shared_owners().insert(row.workspace_id.clone(), owner.clone());
+            }
         }
         // Containers made before that record was kept.
         for row in c.db().container_rows().unwrap_or_default() {
@@ -767,8 +931,7 @@ impl Containers {
     /// Windows); `None` when the container is not ready or the path is
     /// outside the Workspace folder.
     pub fn host_path(&self, workspace_id: &str, container_path: &str) -> Option<String> {
-        let states = self.inner.states.lock().unwrap();
-        states.get(workspace_id)?.target.as_ref()?.path_map.to_host(container_path)
+        self.exec_target(workspace_id).ok().flatten()?.path_map.to_host(container_path)
     }
 
     /// The hook server's loopback port, once it listens.
@@ -778,6 +941,48 @@ impl Containers {
 
     fn db(&self) -> &WorkspaceStore {
         &self.inner.db
+    }
+
+    /// The **Container owner** of `ws`'s container (ADR-0084): whose record,
+    /// state and Docker things it uses. `ws` itself unless it is a member.
+    pub fn owner(&self, ws: &str) -> String {
+        self.db().container_owner(ws).unwrap_or_else(|_| ws.to_string())
+    }
+
+    /// Every Workspace of `ws`'s container, the owner first.
+    pub fn group(&self, ws: &str) -> Vec<String> {
+        self.db().container_group(ws).unwrap_or_else(|_| vec![ws.to_string()])
+    }
+
+    /// The folders `owner`'s container mounts: every member's that exists,
+    /// and (shared) their default worktree folders, made here if missing.
+    fn plan(&self, owner: &str) -> Vec<crate::container_paths::PathMap> {
+        use crate::container_paths as cp;
+        let folders: Vec<cp::MemberFolder> = self
+            .group(owner)
+            .iter()
+            .filter_map(|m| self.facts(m).ok())
+            .filter(|f| {
+                let ok = Path::new(&f.root).is_dir() && mount_value_ok(&f.root);
+                if !ok {
+                    log::warn!("[container] {} is left out of {owner}'s container: its folder is missing or cannot be mounted", f.name);
+                }
+                ok
+            })
+            .map(|f| cp::MemberFolder { git: Path::new(&f.root).join(".git").exists(), root: f.root, name: f.name })
+            .collect();
+        let mounts = cp::plan_mounts(&folders, cfg!(windows));
+        for dir in cp::worktree_folders(&mounts, &folders) {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                log::warn!("[container] cannot make the worktree folder {dir}: {e}");
+            }
+        }
+        mounts.into_iter().filter(|m| Path::new(&m.host_root).is_dir()).collect()
+    }
+
+    /// What the Docker names of `owner`'s container come from.
+    fn key_of(&self, owner: &str) -> String {
+        self.row(owner).key().to_string()
     }
 
     fn facts(&self, workspace_id: &str) -> Result<WsFacts, AbundioError> {
@@ -798,17 +1003,162 @@ impl Containers {
             .unwrap_or(ContainerRow { workspace_id: workspace_id.to_string(), ..Default::default() })
     }
 
-    /// The Docker this Host uses, per its Docker context setting.
-    fn docker(&self) -> Result<Arc<dyn Docker>, String> {
+    /// The Docker a new container is made on: the Host's Docker context
+    /// setting, else the **Automatic context**.
+    fn docker_in_use(&self) -> Result<Arc<dyn Docker>, String> {
         if let Some(d) = &self.inner.cfg.docker {
             return Ok(d.clone());
         }
         let bin = crate::docker::find_docker()
             .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
         let contexts = crate::docker::list_contexts(&bin)?;
-        let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
-        let ctx = crate::docker::pick_context(&contexts, setting.as_deref())?;
+        let ctx = self.context_in_use(&contexts)?;
         Ok(Arc::new(DockerCli { bin, context: ctx.name }))
+    }
+
+    /// The context a new container is made on (see `docker_in_use`).
+    fn context_in_use(&self, contexts: &[DockerContext]) -> Result<DockerContext, String> {
+        let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
+        match setting {
+            Some(name) => crate::docker::pick_context(contexts, Some(&name), None),
+            None => self.automatic_context(contexts),
+        }
+    }
+
+    /// The name of the context a new container is made on, without asking
+    /// Docker: the setting, else the Automatic context picked before.
+    fn context_in_use_name(&self) -> Option<String> {
+        crate::host_settings::get(self.db())
+            .ok()
+            .flatten()
+            .and_then(|s| s.docker_context)
+            .or_else(|| self.db().get_setting(AUTOMATIC_CONTEXT_KEY).ok().flatten())
+    }
+
+    /// The Docker of the container `owner` owns: on the **Container's
+    /// context** (ADR-0085), recorded here the first time one is needed.
+    /// Refused when that context is gone or not on this Host: the container
+    /// never moves by itself.
+    fn docker_for(&self, workspace_id: &str) -> Result<Arc<dyn Docker>, String> {
+        let owner = self.owner(workspace_id);
+        let (ctx, unknown) = self.db().container_context(&owner).unwrap_or((None, false));
+        self.docker_on(&owner, ctx, unknown, true)
+    }
+
+    /// `docker_for` from a context read earlier (a record already deleted);
+    /// `record`: write what was found back to `owner`'s record.
+    fn docker_on(&self, owner: &str, ctx: Option<String>, unknown: bool, record: bool) -> Result<Arc<dyn Docker>, String> {
+        if let Some(d) = &self.inner.cfg.docker {
+            if let Some(list) = &self.inner.cfg.contexts {
+                self.context_for(owner, list, ctx, unknown, record, &|_| Lookup::HasNot)?;
+            }
+            return Ok(d.clone());
+        }
+        let bin = crate::docker::find_docker()
+            .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
+        let contexts = crate::docker::list_contexts(&bin)?;
+        let key = self.key_of(owner);
+        let container = self.row(owner).container;
+        let has_it = |c: &DockerContext| {
+            let docker = DockerCli { bin: bin.clone(), context: c.name.clone() };
+            let ask = |args: &[&str]| match docker.run_within(&s(args), LOOKUP_LIMIT) {
+                Some(out) if out.ok => Lookup::Has,
+                // Docker answered: no such volume or container there.
+                Some(out) if out.stderr.to_ascii_lowercase().contains("no such") => Lookup::HasNot,
+                // Its engine is stopped, stuck or unreachable.
+                _ => Lookup::NoAnswer,
+            };
+            let home = ask(&["volume", "inspect", &home_volume(&key)]);
+            match (home, container.as_deref()) {
+                (Lookup::Has, _) | (_, None) => home,
+                (_, Some(n)) => match ask(&["container", "inspect", n]) {
+                    Lookup::HasNot => home,
+                    other => other,
+                },
+            }
+        };
+        let name = self.context_for(owner, &contexts, ctx, unknown, record, &has_it)?;
+        Ok(Arc::new(DockerCli { bin, context: name }))
+    }
+
+    /// Which context `owner`'s container is on (`docker_on`), from the
+    /// listed `contexts`; `has_it` asks one context whether the container (or
+    /// its home folder) is there, for one from before contexts were recorded.
+    fn context_for(
+        &self,
+        owner: &str,
+        contexts: &[DockerContext],
+        ctx: Option<String>,
+        unknown: bool,
+        record: bool,
+        has_it: &dyn Fn(&DockerContext) -> Lookup,
+    ) -> Result<String, String> {
+        if let Some(name) = ctx {
+            let reset_to = self.context_in_use(contexts).map(|c| format!(" on \u{201c}{}\u{201d}", c.name)).unwrap_or_default();
+            return match contexts.iter().find(|c| c.name == name) {
+                None => Err(format!(
+                    "This container is on the Docker context \u{201c}{name}\u{201d}, which no longer exists. \
+                     Reset container to make it again{reset_to}."
+                )),
+                Some(c) if !c.local => Err(format!(
+                    "This container is on the Docker context \u{201c}{name}\u{201d}, which now runs on another machine ({}). \
+                     Reset container to make it again{reset_to}.",
+                    c.endpoint
+                )),
+                Some(_) => Ok(name),
+            };
+        }
+        let in_use = self.context_in_use(contexts)?;
+        let mut sure = true;
+        let name = if unknown {
+            // The one in use first, then the other local ones.
+            let mut order: Vec<&DockerContext> = contexts.iter().filter(|c| c.local && c.name == in_use.name).collect();
+            order.extend(contexts.iter().filter(|c| c.local && c.name != in_use.name));
+            let mut found = None;
+            for c in order {
+                match has_it(c) {
+                    Lookup::Has => {
+                        found = Some(c.name.clone());
+                        break;
+                    }
+                    Lookup::HasNot => {}
+                    Lookup::NoAnswer => {
+                        log::info!("[container] Docker context {} did not answer while looking for {owner}'s container", c.name);
+                        sure = false;
+                    }
+                }
+            }
+            match found {
+                Some(name) => {
+                    sure = true;
+                    name
+                }
+                None => in_use.name,
+            }
+        } else {
+            in_use.name
+        };
+        // Not found, but a context gave no answer: the container may be
+        // there, so nothing is recorded and it is looked for again next time.
+        if record && sure {
+            if let Err(e) = self.db().set_container_context(owner, Some(&name)) {
+                log::warn!("[container] cannot record {owner}'s Docker context: {e}");
+            }
+        }
+        Ok(name)
+    }
+
+    /// The **Automatic context**, remembered on this Host once picked
+    /// (`docker::automatic_context`).
+    fn automatic_context(&self, contexts: &[DockerContext]) -> Result<DockerContext, String> {
+        let remembered = self.db().get_setting(AUTOMATIC_CONTEXT_KEY).ok().flatten();
+        let ctx = crate::docker::automatic_context(contexts, remembered.as_deref())?;
+        if remembered.as_deref() != Some(ctx.name.as_str()) {
+            if let Err(e) = self.db().set_setting(AUTOMATIC_CONTEXT_KEY, &ctx.name) {
+                log::warn!("[container] cannot remember the Docker context: {e}");
+            }
+        }
+        Ok(ctx)
     }
 
     fn docker_installed(&self) -> bool {
@@ -820,7 +1170,7 @@ impl Containers {
         if !self.docker_installed() {
             return DockerCheck { installed: false, running: false, message: Some(DOCKER_MISSING.into()) };
         }
-        let docker = match self.docker() {
+        let docker = match self.docker_in_use() {
             Ok(d) => d,
             Err(m) => return DockerCheck { installed: true, running: false, message: Some(m) },
         };
@@ -840,16 +1190,39 @@ impl Containers {
     }
 
     /// Every Docker context, for Settings ▸ Containers.
+    /// `automatic` marks the **Automatic context**, which is then remembered:
+    /// what the picker shows is what is used.
     pub fn docker_contexts(&self) -> Result<Vec<DockerContext>, AbundioError> {
         let bin = crate::docker::find_docker()
             .ok_or_else(|| AbundioError::NotFound("Docker is not installed on this computer".into()))?;
-        crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)
+        let mut contexts = crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)?;
+        if let Ok(auto) = self.automatic_context(&contexts) {
+            for c in contexts.iter_mut() {
+                c.automatic = c.name == auto.name;
+            }
+        }
+        Ok(contexts)
+    }
+
+    /// Which containers are on which context, for Settings ▸ Containers'
+    /// note (ADR-0085).
+    pub fn context_usage(&self) -> Result<ContextUsage, AbundioError> {
+        Ok(ContextUsage {
+            in_use: self.context_in_use_name(),
+            containers: self
+                .db()
+                .container_contexts()?
+                .into_iter()
+                .map(|(workspace, context)| ContextUse { workspace, context })
+                .collect(),
+        })
     }
 
     /// The Dockerfiles the Workspace's container was built from, in build
     /// order; empty for a container made before they were recorded.
     pub fn dockerfiles(&self, workspace_id: &str) -> Vec<UsedDockerfile> {
-        std::fs::read_to_string(build_dir_of(workspace_id).join(USED_DOCKERFILES))
+        let workspace_id = &self.owner(workspace_id);
+        std::fs::read_to_string(build_dir_of(&self.key_of(workspace_id)).join(USED_DOCKERFILES))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
@@ -857,20 +1230,27 @@ impl Containers {
 
     // ── State ──
 
-    pub fn info(&self, workspace_id: &str) -> ContainerInfo {
-        let row = self.row(workspace_id);
+    pub fn info(&self, member: &str) -> ContainerInfo {
+        let own_row = self.row(member);
+        let members = if own_row.enabled { self.group(member) } else { vec![member.to_string()] };
+        let owner = members[0].clone();
+        let workspace_id = owner.as_str();
+        let row = if owner == member { own_row.clone() } else { self.row(workspace_id) };
+        let own_setup_unused = owner != member
+            && self.folder_of(member).is_some_and(|root| crate::devcontainer::find(Path::new(&root)).is_some());
+        let needs_restart = owner != member && !self.mounted_in_target(&owner, member);
         let own = self.db().container_firewall(workspace_id).ok().flatten();
         let ports = self.db().container_ports(workspace_id).unwrap_or_default();
         let states = self.inner.states.lock().unwrap();
         let st = states.get(workspace_id);
-        let phase = if !row.enabled {
+        let phase = if !own_row.enabled {
             Phase::Off
         } else {
             st.and_then(|s| s.phase).unwrap_or(Phase::Stopped)
         };
         ContainerInfo {
-            workspace_id: workspace_id.to_string(),
-            enabled: row.enabled,
+            workspace_id: member.to_string(),
+            enabled: own_row.enabled,
             phase,
             container: row.container.clone(),
             source: row.source,
@@ -890,11 +1270,33 @@ impl Containers {
             ports: st
                 .map(|s| s.ports_seen.iter().map(|p| PortState { port: *p, forwarded: ports.forwarded(*p) }).collect())
                 .unwrap_or_default(),
+            owner_id: owner.clone(),
+            group_key: row.key().to_string(),
+            members,
+            needs_restart,
+            own_setup_unused,
+            docker_context: if own_row.enabled {
+                self.db().container_context(workspace_id).ok().and_then(|c| c.0)
+            } else {
+                None
+            },
+            context_in_use: self.context_in_use_name(),
         }
     }
 
-    fn changed(&self, workspace_id: &str) {
-        self.inner.events.broadcast("container-changed", self.info(workspace_id));
+    /// Whether `member`'s folder is mounted in `owner`'s running container
+    /// (true when it is not running: it is made with it when it starts).
+    fn mounted_in_target(&self, owner: &str, member: &str) -> bool {
+        let target = self.inner.states.lock().unwrap().get(owner).and_then(|s| s.target.clone());
+        let Some(target) = target else { return true };
+        self.folder_of(member).is_some_and(|root| map_within(&target.mounts, &root).is_some())
+    }
+
+    /// Tell every Window of every Workspace in `ws`'s container.
+    fn changed(&self, ws: &str) {
+        for m in self.group(ws) {
+            self.inner.events.broadcast("container-changed", self.info(&m));
+        }
     }
 
     fn set_phase(&self, workspace_id: &str, phase: Phase, message: Option<String>) {
@@ -919,13 +1321,13 @@ impl Containers {
                 st.log.pop_front();
             }
         }
-        self.inner.events.broadcast(
-            "container-log",
-            serde_json::json!({ "workspaceId": workspace_id, "line": line }),
-        );
+        for m in self.group(workspace_id) {
+            self.inner.events.broadcast("container-log", serde_json::json!({ "workspaceId": m, "line": line }));
+        }
     }
 
     pub fn log_lines(&self, workspace_id: &str) -> Vec<String> {
+        let workspace_id = &self.owner(workspace_id);
         self.inner.states.lock().unwrap().get(workspace_id).map(|s| s.log.iter().cloned().collect()).unwrap_or_default()
     }
 
@@ -951,7 +1353,9 @@ impl Containers {
             new.into_iter().filter(|p| settings.forwarded(*p).is_none()).collect()
         };
         for port in asked {
-            self.inner.events.broadcast("container-port-ask", serde_json::json!({ "workspaceId": ws, "port": port }));
+            for m in self.group(ws) {
+                self.inner.events.broadcast("container-port-ask", serde_json::json!({ "workspaceId": m, "port": port }));
+            }
         }
         self.apply_ports(ws);
     }
@@ -979,48 +1383,59 @@ impl Containers {
     }
 
     /// Switch one Port forward on or off (the user's choice, remembered).
-    pub fn set_port(&self, ws: &str, port: u16, forwarded: bool) -> Result<ContainerInfo, AbundioError> {
+    pub fn set_port(&self, member: &str, port: u16, forwarded: bool) -> Result<ContainerInfo, AbundioError> {
+        let ws = &self.owner(member);
         if port == 0 {
             return Err(AbundioError::InvalidOperation("port 0 is not a port".into()));
         }
         let mut settings = self.db().container_ports(ws)?;
         settings.choices.insert(port, forwarded);
         self.db().set_container_ports(ws, &settings)?;
-        self.inner.events.broadcast("container-port-answered", serde_json::json!({ "workspaceId": ws, "port": port }));
+        self.port_answered(ws, port);
         self.apply_ports(ws);
-        Ok(self.info(ws))
+        Ok(self.info(member))
     }
 
     /// Forget a port's switch: the Port policy decides again (Not now).
-    pub fn forget_port(&self, ws: &str, port: u16) -> Result<ContainerInfo, AbundioError> {
+    pub fn forget_port(&self, member: &str, port: u16) -> Result<ContainerInfo, AbundioError> {
+        let ws = &self.owner(member);
         let mut settings = self.db().container_ports(ws)?;
         settings.choices.remove(&port);
         self.db().set_container_ports(ws, &settings)?;
-        self.inner.events.broadcast("container-port-answered", serde_json::json!({ "workspaceId": ws, "port": port }));
+        self.port_answered(ws, port);
         self.apply_ports(ws);
-        Ok(self.info(ws))
+        Ok(self.info(member))
+    }
+
+    /// A port's ask is answered, for every Workspace of the container.
+    fn port_answered(&self, ws: &str, port: u16) {
+        for m in self.group(ws) {
+            self.inner.events.broadcast("container-port-answered", serde_json::json!({ "workspaceId": m, "port": port }));
+        }
     }
 
     /// What `ws` does with a port it has not seen before.
-    pub fn set_port_policy(&self, ws: &str, policy: crate::container_store::PortPolicy) -> Result<ContainerInfo, AbundioError> {
+    pub fn set_port_policy(&self, member: &str, policy: crate::container_store::PortPolicy) -> Result<ContainerInfo, AbundioError> {
+        let ws = &self.owner(member);
         let mut settings = self.db().container_ports(ws)?;
         settings.policy = policy;
         self.db().set_container_ports(ws, &settings)?;
         self.apply_ports(ws);
-        Ok(self.info(ws))
+        Ok(self.info(member))
     }
 
     /// Give `ws` its own **Container firewall**, or (`None`) the Host's
     /// default again. A running container gets it at once.
     pub fn set_firewall(
         &self,
-        ws: &str,
+        member: &str,
         firewall: Option<crate::container_firewall::Firewall>,
     ) -> Result<ContainerInfo, AbundioError> {
+        let ws = &self.owner(member);
         let firewall = firewall.map(|f| f.normalized()).transpose().map_err(AbundioError::InvalidOperation)?;
         self.db().set_container_firewall(ws, firewall.as_ref())?;
         self.refence_soon(ws);
-        let info = self.info(ws);
+        let info = self.info(member);
         self.changed(ws);
         Ok(info)
     }
@@ -1039,7 +1454,7 @@ impl Containers {
         let firewall = firewall.normalized().map_err(AbundioError::InvalidOperation)?;
         self.db().set_default_firewall(&firewall)?;
         for row in self.db().container_rows().unwrap_or_default() {
-            if row.enabled && self.db().container_firewall(&row.workspace_id).ok().flatten().is_none() {
+            if row.enabled && row.shares_with.is_none() && self.db().container_firewall(&row.workspace_id).ok().flatten().is_none() {
                 self.refence_soon(&row.workspace_id);
                 self.changed(&row.workspace_id);
             }
@@ -1053,7 +1468,7 @@ impl Containers {
     /// its fence again.
     pub fn agents_changed(&self) {
         for row in self.db().container_rows().unwrap_or_default() {
-            if row.enabled && self.firewall_of(&row.workspace_id).mode == crate::container_firewall::FirewallMode::Allow {
+            if row.enabled && row.shares_with.is_none() && self.firewall_of(&row.workspace_id).mode == crate::container_firewall::FirewallMode::Allow {
                 self.refence_soon(&row.workspace_id);
                 self.changed(&row.workspace_id);
             }
@@ -1080,7 +1495,7 @@ impl Containers {
         let me = self.clone();
         let ws = ws.to_string();
         let _ = std::thread::Builder::new().name("container-refence".into()).spawn(move || {
-            let Ok(docker) = me.docker() else { return };
+            let Ok(docker) = me.docker_for(&ws) else { return };
             let _guard = me.inner.refence.lock().unwrap();
             // Stopped since, or a fence set meanwhile already read this change.
             if me.inner.states.lock().unwrap().get(&ws).is_none_or(|st| st.generation != generation || st.fence_done >= st.fence_wanted) {
@@ -1090,7 +1505,7 @@ impl Containers {
                 Ok(()) => me.changed(&ws),
                 Err(e) => {
                     me.log(&ws, &format!("abundio: the firewall could not be changed, so the container was stopped: {e}"));
-                    me.stop(&ws);
+                    me.stop_now(&ws);
                     me.set_phase(&ws, Phase::Failed, Some(format!("The firewall could not be changed: {e}")));
                 }
             }
@@ -1111,6 +1526,12 @@ impl Containers {
         if row.enabled == enabled {
             return Ok(self.info(workspace_id));
         }
+        // Switched off, it leaves its Shared container first (ADR-0084): a
+        // member just goes, an owner hands the container on.
+        if !enabled && (row.shares_with.is_some() || !self.group(workspace_id)[1..].is_empty()) {
+            self.leave(workspace_id)?;
+            row = self.row(workspace_id);
+        }
         row.enabled = enabled;
         self.db().put_container_row(&row)?;
         // Untrusted code gets no port on this computer's localhost unasked:
@@ -1120,7 +1541,8 @@ impl Containers {
             self.db().set_container_ports(workspace_id, &ports)?;
         }
         if !enabled {
-            self.stop(workspace_id);
+            self.inner.open.lock().unwrap().remove(workspace_id);
+            self.stop_now(workspace_id);
         } else {
             self.set_phase(workspace_id, Phase::Stopped, None);
         }
@@ -1136,18 +1558,19 @@ impl Containers {
     /// The Workspace's folder changed. Its container mounts the old one, so
     /// a running one is stopped and prepared again, which makes it anew for
     /// the new folder (one that is not running is made anew when it next
-    /// starts).
+    /// starts). For a **Shared container**, every member's panes restart.
     pub fn folder_changed(&self, workspace_id: &str) {
         if !self.db().container_enabled(workspace_id).unwrap_or(false) {
             return;
         }
+        let owner = self.owner(workspace_id);
         let live = {
             let states = self.inner.states.lock().unwrap();
-            states.get(workspace_id).is_some_and(|s| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
+            states.get(&owner).is_some_and(|s| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
         };
         if live {
-            self.stop(workspace_id);
-            let _ = self.prepare(workspace_id);
+            self.stop_now(&owner);
+            let _ = self.prepare_owner(&owner);
         }
     }
 
@@ -1160,7 +1583,8 @@ impl Containers {
 
     /// A new worktree Workspace of a Container workspace is one too, with a
     /// container of its own (`made_by`: the Workspace whose Agent made it,
-    /// ADR-0072).
+    /// ADR-0072), or, when that Workspace's container is a **Shared
+    /// container**, in that container (ADR-0084).
     ///
     /// Made by a Container workspace's Agent, it is always one, whatever the
     /// primary is: else that Agent would start on the Host, outside any
@@ -1171,6 +1595,10 @@ impl Containers {
     /// whose Agent made it (else of `from_workspace_id`): an Agent fenced by
     /// an Allow list must not get an Open container by making a worktree.
     /// An existing Workspace with another firewall is refused to that Agent.
+    ///
+    /// An Agent's worktree joins a Shared container only where the running
+    /// container already sees its folder: one elsewhere would restart the
+    /// container under that Agent, so it is refused.
     pub fn inherit(&self, new_workspace_id: &str, from_workspace_id: &str, made_by: Option<&str>) -> Result<bool, AbundioError> {
         let maker_boxed = match made_by {
             Some(m) => self.db().container_enabled(m)?,
@@ -1188,7 +1616,8 @@ impl Containers {
                 ));
             }
             if let (true, Some(maker)) = (maker_boxed, made_by) {
-                if self.db().container_firewall(new_workspace_id)? != self.db().container_firewall(maker)? {
+                let fw = |ws: &str| self.db().container_firewall(&self.owner(ws));
+                if fw(new_workspace_id)? != fw(maker)? {
                     return Err(AbundioError::InvalidOperation(
                         "that worktree's Workspace has another firewall, so an Agent in a container cannot start there".into(),
                     ));
@@ -1200,8 +1629,27 @@ impl Containers {
             Some(m) if maker_boxed => m,
             _ => from_workspace_id,
         };
-        let firewall = self.db().container_firewall(source)?;
-        let ports = self.db().container_ports(source)?;
+        // Its maker's (or primary's) container is shared: the worktree joins it.
+        let owner = self.owner(source);
+        if self.db().container_enabled(&owner)? && self.group(&owner).len() > 1 {
+            if made_by.is_some() && !self.mounted_in_target(&owner, new_workspace_id) {
+                return Err(AbundioError::InvalidOperation(
+                    "the worktree's folder is outside the folders its shared container sees, and adding it would restart that container: make the worktree in the default worktree folder, or ask the user".into(),
+                ));
+            }
+            self.db().put_container_row(&ContainerRow {
+                workspace_id: new_workspace_id.to_string(),
+                enabled: true,
+                made_by: made_by.map(str::to_string),
+                shares_with: Some(owner.clone()),
+                ..Default::default()
+            })?;
+            shared_owners().insert(new_workspace_id.to_string(), owner.clone());
+            self.changed(&owner);
+            return Ok(true);
+        }
+        let firewall = self.db().container_firewall(&owner)?;
+        let ports = self.db().container_ports(&owner)?;
         self.db().put_container_row(&ContainerRow {
             workspace_id: new_workspace_id.to_string(),
             enabled: true,
@@ -1223,12 +1671,26 @@ impl Containers {
         if !self.db().container_enabled(workspace_id)? {
             return Ok(None);
         }
+        let owner = self.owner(workspace_id);
         let states = self.inner.states.lock().unwrap();
-        let st = states.get(workspace_id);
+        let st = states.get(&owner);
         match st.and_then(|s| s.target.clone()) {
-            Some(t) => {
+            Some(mut t) => {
                 drop(states);
-                self.check_alive_soon(workspace_id);
+                // Every pane starts in, and maps through, its own Workspace's
+                // folder: a member's, and an owner's after a hand-over (the
+                // target was made for the old owner).
+                let root = self.folder_of(workspace_id).unwrap_or_default();
+                match map_within(&t.mounts, &root) {
+                    Some(m) => t.path_map = m,
+                    None if owner != workspace_id || t.mounts.len() > 1 => {
+                        return Err(AbundioError::ContainerUnavailable(
+                            "its shared container was made before this Workspace joined: restart the container to add its folder".into(),
+                        ));
+                    }
+                    None => {}
+                }
+                self.check_alive_soon(&owner);
                 Ok(Some(t))
             }
             None => {
@@ -1250,7 +1712,21 @@ impl Containers {
 
     /// Make and start a Workspace's container, in the background. Answers at
     /// once; `container-changed` tells how it went.
+    ///
+    /// For a **Shared container** (ADR-0084), `workspace_id` counts as open
+    /// until [`Containers::stop`]: the container runs while any member is.
     pub fn prepare(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+        if !self.db().container_enabled(workspace_id)? {
+            return Ok(self.info(workspace_id));
+        }
+        let owner = self.owner(workspace_id);
+        self.inner.open.lock().unwrap().entry(owner.clone()).or_default().insert(workspace_id.to_string());
+        self.prepare_owner(&owner)?;
+        Ok(self.info(workspace_id))
+    }
+
+    /// Make and start `workspace_id`'s own container (an owner's).
+    fn prepare_owner(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
         if !self.db().container_enabled(workspace_id)? {
             return Ok(self.info(workspace_id));
         }
@@ -1313,7 +1789,7 @@ impl Containers {
             // Whatever it ended with, a stop came since: say nothing,
             // and start the prepare asked meanwhile.
             if again {
-                let _ = self.prepare(ws);
+                let _ = self.prepare_owner(ws);
             }
             return;
         }
@@ -1347,12 +1823,13 @@ impl Containers {
         if !self.docker_installed() {
             return Err(Fail::DockerMissing);
         }
-        let docker = self.docker().map_err(Fail::Docker)?;
+        let docker = self.docker_for(ws).map_err(Fail::Docker)?;
         let info = docker.run(&s(&["info", "--format", "{{json .}}"]), &[], None);
         if !info.ok {
-            return Err(Fail::Docker(format!(
-                "Docker isn't running. Start Docker Desktop, Colima or OrbStack, then try again. ({})",
-                first_line(&info.stderr)
+            return Err(Fail::Docker(not_running_message(
+                docker.context_name().as_deref(),
+                self.context_in_use_name().as_deref(),
+                &info.stderr,
             )));
         }
         let engine: serde_json::Value = serde_json::from_str(info.stdout.trim()).unwrap_or_default();
@@ -1368,7 +1845,10 @@ impl Containers {
         if facts.root.contains(',') {
             return Err(Fail::Build("a Workspace folder whose path has a comma cannot be mounted into a container".into()));
         }
-        self.remember_writable(ws, &facts.root);
+        let mounts = self.plan(ws);
+        for m in &mounts {
+            self.remember_writable(ws, &m.host_root);
+        }
         // This version's wrapper scripts, for a container made by an older one.
         container_integration_dir().map_err(Fail::Build)?;
         let mut row = self.row(ws);
@@ -1386,8 +1866,15 @@ impl Containers {
                     .stdout
                     .trim()
                     .to_string();
-                if folder_moved(&folder, &facts.root) {
-                    self.log(ws, &format!("The Workspace folder changed: making {name} again for {}…", facts.root));
+                let had = docker
+                    .run(&s(&["container", "inspect", "--format", MOUNTS_LABEL_FORMAT, &name]), &[], None)
+                    .stdout;
+                let other_set = match parse_mounts_label(&had) {
+                    Some(had) => !same_folders(&had, &mounts),
+                    None => mounts.len() > 1,
+                };
+                if folder_moved(&folder, &facts.root) || other_set {
+                    self.log(ws, &format!("The folders changed: making {name} again for {}…", folder_list(&mounts)));
                     let _ = docker.run(&s(&["rm", "-f", &name]), &[], None);
                     row.container = None;
                     self.db().put_container_row(&row).map_err(|e| Fail::Build(e.to_string()))?;
@@ -1399,8 +1886,8 @@ impl Containers {
             }
             None => None,
         };
-        let post_create = if made.is_some() { None } else { self.create(&*docker, ws, &facts, &arch, native, &mut row)? };
-        let name = row.container.clone().unwrap_or_else(|| container_name(ws));
+        let post_create = if made.is_some() { None } else { self.create(&*docker, ws, &facts, &mounts, &arch, native, &mut row)? };
+        let name = row.container.clone().unwrap_or_else(|| container_name(&self.key_of(ws)));
         if self.cancelled(ws, generation) {
             return Err(Fail::Cancelled);
         }
@@ -1423,11 +1910,17 @@ impl Containers {
             .stdout
             .trim()
             .to_string();
+        let made_mounts = parse_mounts_label(
+            &docker.run(&s(&["container", "inspect", "--format", MOUNTS_LABEL_FORMAT, &name]), &[], None).stdout,
+        );
         let mut path_map = crate::container_paths::PathMap::for_host(&facts.root, &facts.name, cfg!(windows));
         if mount_root.starts_with('/') {
             // Where it was mounted when made: a rename since does not move it.
             path_map.container_root = mount_root;
         }
+        // Where each folder was mounted when made (one made before this
+        // label mounts only the owner's).
+        let mounts_made = made_mounts.unwrap_or_else(|| vec![path_map.clone()]);
         // The project's own first-run command, fenced like everything else.
         if let Some(cmd) = post_create {
             self.log(ws, "Running the project's postCreateCommand…");
@@ -1476,6 +1969,7 @@ impl Containers {
             user,
             shell,
             path_map,
+            mounts: mounts_made,
             hook_host: HOOK_HOST.to_string(),
             hook_port,
             hook_token: issue_hook_token(ws),
@@ -1522,14 +2016,16 @@ impl Containers {
         docker: &dyn Docker,
         ws: &str,
         facts: &WsFacts,
+        mounts: &[crate::container_paths::PathMap],
         arch: &str,
         native: bool,
         row: &mut ContainerRow,
     ) -> Result<Option<Vec<String>>, Fail> {
         use crate::container_image as img;
-        let short = short_id(ws);
+        let key = row.key().to_string();
+        let short = short_id(&key);
         let version = env!("CARGO_PKG_VERSION");
-        let build_dir = build_dir_of(ws);
+        let build_dir = build_dir_of(&key);
         let make_build_dir =
             || std::fs::create_dir_all(&build_dir).map_err(|e| Fail::Build(format!("cannot make {}: {e}", build_dir.display())));
         // What it is built from, written as each step starts, so the
@@ -1623,7 +2119,7 @@ impl Containers {
 
         // Its network first: a project's own image is built on it, behind
         // the fence (ADR-0078).
-        let net = network_name(ws);
+        let net = network_name(&key);
         // IPv4 only: the fence is iptables, so an IPv6 route would pass it.
         // An engine may turn IPv6 on for every new network (Docker's
         // `default-network-opts`, Docker Desktop's setting), so it is turned
@@ -1634,7 +2130,7 @@ impl Containers {
         }
         if !docker.run(&s(&["network", "inspect", &net]), &[], None).ok {
             let made = docker.run(
-                &s(&["network", "create", "--ipv6=false", "--label", &format!("dev.abundio.workspace={ws}"), &net]),
+                &s(&["network", "create", "--ipv6=false", "--label", &format!("dev.abundio.workspace={key}"), &net]),
                 &[],
                 None,
             );
@@ -1669,7 +2165,7 @@ impl Containers {
         // names by a stand-in: a builder of its own has no engine images.
         let (uid, gid) = host_ids();
         let layer_from = match (&builder, &project_build) {
-            (Some(FencedBuilder::Kit(_)), Some(_)) => bake_base(ws),
+            (Some(FencedBuilder::Kit(_)), Some(_)) => bake_base(&key),
             _ => base.clone(),
         };
         let plan = img::agent_layer_dockerfile(&img::LayerSpec {
@@ -1728,10 +2224,11 @@ impl Containers {
         // The name is set per try below (index 3).
         let mut args = s(&["create", "--init", "--name", "", "--hostname", &hostname_for(&facts.name)]);
         for label in [
-            format!("dev.abundio.workspace={ws}"),
+            format!("dev.abundio.workspace={key}"),
             format!("dev.abundio.install={}", install_id()),
             format!("dev.abundio.root={}", path_map.container_root()),
             format!("{FOLDER_LABEL}={}", facts.root),
+            format!("{MOUNTS_LABEL}={}", mounts_label(mounts)),
             format!("dev.abundio.profile={}", facts.profile_id),
             format!("dev.abundio.version={version}"),
             format!("dev.abundio.base={base}"),
@@ -1760,24 +2257,31 @@ impl Containers {
                 if ro { ",readonly" } else { "" }
             ));
         };
-        for (what, value) in [("Workspace folder", facts.root.as_str()), ("Workspace path inside", path_map.container_root())] {
-            if !mount_value_ok(value) {
-                return Err(Fail::Build(format!("the {what} {value:?} has a comma, quote or line break, so it cannot be mounted")));
-            }
-        }
-        mount(&facts.root, path_map.container_root(), false);
-        match checked_main_git_dir(Path::new(&facts.root)) {
-            Ok(Some(main)) => {
-                let main = main.to_string_lossy().into_owned();
-                let dst = crate::container_paths::git_dir_mount(&main, cfg!(windows));
-                if !mount_value_ok(&main) || !mount_value_ok(&dst) {
-                    return Err(Fail::Build("the repository's .git folder has a comma in its path, so it cannot be mounted".into()));
+        let mut git_dirs: Vec<String> = Vec::new();
+        for m in mounts {
+            for (what, value) in [("Workspace folder", m.host_root.as_str()), ("Workspace path inside", m.container_root())] {
+                if !mount_value_ok(value) {
+                    return Err(Fail::Build(format!("the {what} {value:?} has a comma, quote or line break, so it cannot be mounted")));
                 }
-                mount(&main, &dst, false);
             }
-            Ok(None) => {}
-            Err(why) => {
-                return Err(Fail::Build(format!("the Workspace folder is not mounted as a git worktree: {why}")));
+            mount(&m.host_root, m.container_root(), false);
+            match checked_main_git_dir(Path::new(&m.host_root)) {
+                Ok(Some(main)) => {
+                    let main = main.to_string_lossy().into_owned();
+                    if git_dirs.contains(&main) || mounts.iter().any(|o| o.to_container(&main).is_some()) {
+                        continue;
+                    }
+                    let dst = crate::container_paths::git_dir_mount(&main, cfg!(windows));
+                    if !mount_value_ok(&main) || !mount_value_ok(&dst) {
+                        return Err(Fail::Build("the repository's .git folder has a comma in its path, so it cannot be mounted".into()));
+                    }
+                    mount(&main, &dst, false);
+                    git_dirs.push(main);
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    return Err(Fail::Build(format!("the folder {} is not mounted as a git worktree: {why}", m.host_root)));
+                }
             }
         }
         let integration = container_integration_dir().map_err(Fail::Build)?;
@@ -1804,7 +2308,7 @@ impl Containers {
             return Err(Fail::Build(format!("the home folder {home:?} cannot be mounted")));
         }
         args.push("--mount".into());
-        args.push(format!("type=volume,source={},target={home}", home_volume(ws)));
+        args.push(format!("type=volume,source={},target={home}", home_volume(&key)));
         if let Some(dc) = &dc {
             for (k, v) in &dc.container_env {
                 args.push("-e".into());
@@ -1858,7 +2362,7 @@ impl Containers {
         if !docker.run(&s(&["buildx", "version"]), &[], None).ok {
             return classic("Docker's buildx is not installed");
         }
-        let name = builder_name(ws);
+        let name = builder_name(&self.key_of(ws));
         let net_id = docker.run(&s(&["network", "inspect", "--format", "{{.Id}}", net]), &[], None).stdout.trim().to_string();
         let found = docker.run(
             &s(&["container", "inspect", "--format", "{{.State.Running}} {{range .NetworkSettings.Networks}}{{.NetworkID}} {{end}}", &name]),
@@ -1876,7 +2380,7 @@ impl Containers {
         if !usable {
             self.log(ws, &format!("Making the fenced builder {name}…"));
             let mut args = s(&["run", "-d", "--name", &name]);
-            for label in [format!("dev.abundio.workspace={ws}"), format!("dev.abundio.install={}", install_id()), "dev.abundio.role=builder".into()] {
+            for label in [format!("dev.abundio.workspace={}", self.key_of(ws)), format!("dev.abundio.install={}", install_id()), "dev.abundio.role=builder".into()] {
                 args.push("--label".into());
                 args.push(label);
             }
@@ -1933,7 +2437,7 @@ impl Containers {
                 match project {
                     Some(p) => {
                         self.log(ws, &format!("Building the project's image from {}, with the Agent layer, in the fenced builder…", p.dockerfile.display()));
-                        let bake = bake_file(p, &bake_base(ws), layer, build_dir);
+                        let bake = bake_file(p, &bake_base(&self.key_of(ws)), layer, build_dir);
                         let file = build_dir.join("bake.json");
                         std::fs::write(&file, bake.to_string()).map_err(|e| Fail::Build(e.to_string()))?;
                         args.extend(s(&["bake", "--builder", name, "--progress", "plain", "--load"]));
@@ -2147,7 +2651,7 @@ impl Containers {
     fn send_resolver_rules(&self, ws: &str, subnet: &str, firewall: crate::container_firewall::Effective) -> Result<(), String> {
         use crate::fence_resolver as r;
         let dir = self.dns_dir();
-        let chain = crate::container_fence::chain_name(ws);
+        let chain = crate::container_fence::chain_name(&self.key_of(ws));
         let version = chrono::Utc::now().timestamp_millis() as u64;
         let rules = r::ResolverRules { chain: chain.clone(), subnet: subnet.to_string(), version, firewall };
         std::fs::create_dir_all(dir.join("rules")).map_err(|e| e.to_string())?;
@@ -2170,13 +2674,14 @@ impl Containers {
 
     /// Take `ws`'s rules from the fence resolver (Open mode, or removed).
     fn drop_resolver_rules(&self, ws: &str) {
-        let _ = std::fs::remove_file(crate::fence_resolver::rules_path(&self.dns_dir(), &crate::container_fence::chain_name(ws)));
+        let _ = std::fs::remove_file(crate::fence_resolver::rules_path(&self.dns_dir(), &crate::container_fence::chain_name(&self.key_of(ws))));
     }
 
     /// The sites `ws`'s container asked for and the firewall refused, newest
     /// first (**Blocked sites**).
     pub fn blocked_sites(&self, ws: &str) -> Vec<crate::fence_resolver::BlockedSite> {
-        let path = crate::fence_resolver::blocked_path(&self.dns_dir(), &crate::container_fence::chain_name(ws));
+        let key = self.key_of(&self.owner(ws));
+        let path = crate::fence_resolver::blocked_path(&self.dns_dir(), &crate::container_fence::chain_name(&key));
         std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
@@ -2188,7 +2693,8 @@ impl Containers {
         let wanted = self.inner.states.lock().unwrap().get(ws).map(|st| st.fence_wanted).unwrap_or(0);
         let helper = self.ensure_helper(docker, ws)?;
         let (native, hook_port) = (ctx.native, ctx.hook_port);
-        let net = network_name(ws);
+        let key = self.key_of(ws);
+        let net = network_name(&key);
         let subnet = docker
             .run(&s(&["network", "inspect", &net, "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
             .stdout
@@ -2247,7 +2753,7 @@ impl Containers {
         };
         let mode = firewall.mode;
         let spec = f::FenceSpec {
-            chain: f::chain_name(ws),
+            chain: f::chain_name(&key),
             subnet,
             host_ips,
             allowed_ports: vec![hook_port],
@@ -2301,6 +2807,7 @@ impl Containers {
 
     /// Each Agent turned on, with its version in the running container.
     pub fn agent_versions(&self, workspace_id: &str) -> Result<Vec<AgentVersion>, AbundioError> {
+        let workspace_id = &self.owner(workspace_id);
         let target = self
             .exec_target(workspace_id)?
             .ok_or_else(|| AbundioError::InvalidOperation("not a Container workspace".into()))?;
@@ -2308,7 +2815,7 @@ impl Containers {
         if agents.is_empty() {
             return Ok(Vec::new());
         }
-        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
+        let docker = self.docker_for(&self.owner(workspace_id)).map_err(AbundioError::ContainerUnavailable)?;
         let out = docker.run(
             &s(&["exec", "-u", &target.user, &target.container, "sh", "-c", &versions_script(&agents)]),
             &[],
@@ -2324,7 +2831,8 @@ impl Containers {
     /// container, now (its home folder included, which no image reaches),
     /// and have the next build of the Agent layer skip Docker's cache. Runs
     /// in the background; `container-changed` says when it is done.
-    pub fn update_agents(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+    pub fn update_agents(&self, member: &str) -> Result<ContainerInfo, AbundioError> {
+        let workspace_id = &self.owner(member);
         let target = self
             .exec_target(workspace_id)?
             .ok_or_else(|| AbundioError::InvalidOperation("not a Container workspace".into()))?;
@@ -2333,7 +2841,7 @@ impl Containers {
             let st = states.entry(workspace_id.to_string()).or_default();
             if st.agents_updating {
                 drop(states);
-                return Ok(self.info(workspace_id));
+                return Ok(self.info(member));
             }
             st.agents_updating = true;
             st.agents_message = None;
@@ -2355,6 +2863,8 @@ impl Containers {
             }
             me.changed(ws);
         };
+        // Read before the update can end: it answers that it started.
+        let started = self.info(member);
         let spawned = std::thread::Builder::new().name(format!("agents-{}", short_id(&ws))).spawn(move || {
             let result = me.update_agents_now(&ws, &target);
             finish(&me, &ws, result);
@@ -2363,12 +2873,12 @@ impl Containers {
             finish(self, workspace_id, Err(e.to_string()));
             return Err(AbundioError::Io(e));
         }
-        Ok(self.info(workspace_id))
+        Ok(started)
     }
 
     fn update_agents_now(&self, ws: &str, target: &ExecTarget) -> Result<(), String> {
         use crate::container_image as img;
-        let docker = self.docker()?;
+        let docker = self.docker_for(ws)?;
         let ask = |user: &str, script: &str| {
             docker.run(&s(&["exec", "-u", user, &target.container, "sh", "-c", script]), &[], None)
         };
@@ -2409,7 +2919,7 @@ impl Containers {
 
     /// Agent hooks and the Abundio skill, inside the container's home.
     fn provision(&self, ws: &str, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
-        let staging = build_dir_of(ws).join("home");
+        let staging = build_dir_of(&self.key_of(ws)).join("home");
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         let hooks_on = crate::host_settings::get(self.db()).ok().flatten().map(|s| s.agent_hooks_enabled).unwrap_or(true);
@@ -2498,7 +3008,7 @@ impl Containers {
                 _ => return false,
             }
         };
-        let Ok(docker) = self.docker() else { return false };
+        let Ok(docker) = self.docker_for(ws) else { return false };
         let out = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", &name]), &[], None);
         // Only a clear answer counts: stopped, or no such container. Docker
         // not answering at all is shown by the pane that fails.
@@ -2519,7 +3029,7 @@ impl Containers {
         self.inner.forwards.stop(ws);
         self.log(ws, "The container had stopped outside Abundio; starting it again.");
         self.changed(ws);
-        if let Err(e) = self.prepare(ws) {
+        if let Err(e) = self.prepare_owner(ws) {
             self.log(ws, &format!("abundio: cannot start the container again: {e}"));
         }
         true
@@ -2532,9 +3042,10 @@ impl Containers {
         workspace_id: &str,
         port: u16,
     ) -> Result<Box<dyn crate::port_forward::Duplex>, String> {
+        let owner = self.owner(workspace_id);
         let target = {
             let states = self.inner.states.lock().unwrap();
-            states.get(workspace_id).and_then(|s| s.target.clone())
+            states.get(&owner).and_then(|s| s.target.clone())
         }
         .ok_or_else(|| "the container is not running".to_string())?;
         let mut argv = target.docker_argv.clone();
@@ -2547,7 +3058,74 @@ impl Containers {
 
     /// Stop a Workspace's container (closed, switched off). Its PTYs die
     /// with their `docker exec`.
+    ///
+    /// A **Shared container** (ADR-0084) only stops once no member is open.
     pub fn stop(&self, workspace_id: &str) {
+        let owner = self.owner(workspace_id);
+        {
+            let mut open = self.inner.open.lock().unwrap();
+            if let Some(set) = open.get_mut(&owner) {
+                set.remove(workspace_id);
+                if !set.is_empty() {
+                    return;
+                }
+            }
+            open.remove(&owner);
+        }
+        self.stop_now(&owner);
+    }
+
+    /// `client` has `workspace_id` open (it prepared its container).
+    pub fn held_by(&self, client: &str, workspace_id: &str) {
+        self.inner.holders.lock().unwrap().entry(workspace_id.to_string()).or_default().insert(client.to_string());
+    }
+
+    /// `client` closed `workspace_id`: whether no other Client still has it
+    /// open, so its container may stop.
+    pub fn released_by(&self, client: &str, workspace_id: &str) -> bool {
+        let mut holders = self.inner.holders.lock().unwrap();
+        let Some(set) = holders.get_mut(workspace_id) else { return true };
+        set.remove(client);
+        let last = set.is_empty();
+        if last {
+            holders.remove(workspace_id);
+        }
+        last
+    }
+
+    /// The Workspaces `client` alone had open: what a Client that went away
+    /// without closing them leaves behind.
+    fn take_client(&self, client: &str) -> Vec<String> {
+        let mut holders = self.inner.holders.lock().unwrap();
+        let mut left = Vec::new();
+        holders.retain(|ws, set| {
+            if set.remove(client) && set.is_empty() {
+                left.push(ws.clone());
+                return false;
+            }
+            !set.is_empty()
+        });
+        left
+    }
+
+    /// A Client went away (its Window destroyed, its connection gone):
+    /// the Workspaces only it had open are closed, as `stop` would have,
+    /// off the caller's thread since stopping waits on Docker.
+    pub fn release_client(&self, client: &str) {
+        let left = self.take_client(client);
+        if left.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for ws in left {
+                me.stop(&ws);
+            }
+        });
+    }
+
+    /// Stop `workspace_id`'s own container (an owner's) now, whoever has it open.
+    fn stop_now(&self, workspace_id: &str) {
         let (had, runners) = {
             let mut states = self.inner.states.lock().unwrap();
             let st = states.entry(workspace_id.to_string()).or_default();
@@ -2559,7 +3137,7 @@ impl Containers {
         hook_tokens().retain(|_, w| w != workspace_id);
         let row = self.row(workspace_id);
         if let (Some(name), true) = (row.container.as_deref(), had || row.enabled) {
-            if let Ok(docker) = self.docker() {
+            if let Ok(docker) = self.docker_for(workspace_id) {
                 let _ = docker.run(&s(&["stop", "-t", "3", name]), &[], None);
             }
         }
@@ -2581,13 +3159,15 @@ impl Containers {
                 .map(|(k, _)| k.clone())
                 .collect()
         };
+        self.inner.open.lock().unwrap().clear();
+        self.inner.holders.lock().unwrap().clear();
         let (tx, rx) = std::sync::mpsc::channel();
         for ws in &running {
             let me = self.clone();
             let ws = ws.clone();
             let tx = tx.clone();
             std::thread::spawn(move || {
-                me.stop(&ws);
+                me.stop_now(&ws);
                 let _ = tx.send(());
             });
         }
@@ -2611,6 +3191,7 @@ impl Containers {
             take_runners(states.entry(workspace_id.to_string()).or_default())
         };
         drop(runners);
+        let key = row.key();
         // Found by its label, whatever it is called; then by its recorded
         // name and the name of containers made before (`abundio-<id>`).
         let labelled = docker.run(
@@ -2618,7 +3199,7 @@ impl Containers {
                 "ps",
                 "-aq",
                 "--filter",
-                &format!("label=dev.abundio.workspace={workspace_id}"),
+                &format!("label=dev.abundio.workspace={key}"),
                 "--filter",
                 &format!("label=dev.abundio.install={}", install_id()),
             ]),
@@ -2627,20 +3208,20 @@ impl Containers {
         );
         let mut names: Vec<String> = labelled.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
         names.extend(row.container.clone());
-        names.push(container_name(workspace_id));
+        names.push(container_name(key));
         // Its Fenced builder, cache and all; buildx's record of it first.
-        names.push(builder_name(workspace_id));
-        let _ = docker.run(&s(&["buildx", "rm", &builder_name(workspace_id)]), &[], None);
+        names.push(builder_name(key));
+        let _ = docker.run(&s(&["buildx", "rm", &builder_name(key)]), &[], None);
         names.sort();
         names.dedup();
         for name in &names {
             let _ = docker.run(&s(&["rm", "-f", name]), &[], None);
         }
-        let _ = docker.run(&s(&["volume", "rm", "-f", &home_volume(workspace_id)]), &[], None);
-        let chain = crate::container_fence::chain_name(workspace_id);
+        let _ = docker.run(&s(&["volume", "rm", "-f", &home_volume(key)]), &[], None);
+        let chain = crate::container_fence::chain_name(key);
         let helper = crate::container_image::helper_image_tag(env!("CARGO_PKG_VERSION"));
         let subnet = docker
-            .run(&s(&["network", "inspect", &network_name(workspace_id), "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
+            .run(&s(&["network", "inspect", &network_name(key), "--format", "{{(index .IPAM.Config 0).Subnet}}"]), &[], None)
             .stdout
             .trim()
             .to_string();
@@ -2656,69 +3237,411 @@ impl Containers {
             let script = crate::container_fence::remove_script(&chain, Some(&subnet).filter(|s| !s.is_empty()).map(|s| s.as_str()));
             let _ = docker.run(&s(&["run", "--rm", "--privileged", "--network", "host", &helper, "sh", "-c", &script]), &[], None);
         }
-        let _ = docker.run(&s(&["network", "rm", &network_name(workspace_id)]), &[], None);
+        let _ = docker.run(&s(&["network", "rm", &network_name(key)]), &[], None);
         // The Agent layer may be another Workspace's too (`abundio-agents`):
         // a plain `image rm` leaves an image while any container uses it.
-        let legacy = crate::container_image::legacy_layer_tag(&short_id(workspace_id));
+        let legacy = crate::container_image::legacy_layer_tag(&short_id(key));
         for tag in row.image.iter().filter(|t| **t != legacy).chain([&legacy]) {
             let _ = docker.run(&s(&["image", "rm", tag]), &[], None);
         }
-        remove_build_dir(workspace_id);
+        remove_build_dir(key);
     }
 
     /// **Reset container**: remove the container and its home folder, then
-    /// make them afresh.
-    pub fn reset(&self, workspace_id: &str) -> Result<ContainerInfo, AbundioError> {
+    /// make them afresh. For a **Shared container**, for every member.
+    pub fn reset(&self, member: &str) -> Result<ContainerInfo, AbundioError> {
         if !self.docker_installed() {
             return Err(AbundioError::ContainerUnavailable(DOCKER_MISSING.into()));
         }
-        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
+        let workspace_id = &self.owner(member);
         self.set_phase(workspace_id, Phase::Preparing, None);
         self.log(workspace_id, "Removing the container and its home folder…");
         let mut row = self.row(workspace_id);
-        self.remove_docker_things(&*docker, &row);
+        // Reset is also the way off a context that is gone or stopped
+        // (ADR-0085): what cannot be removed there is left, and the
+        // container is made again on the context in use.
+        match self.docker_for(workspace_id) {
+            Ok(docker) => self.remove_docker_things(&*docker, &row),
+            Err(m) => self.log(workspace_id, &format!("Could not remove the old container: {m}")),
+        }
+        hook_tokens().retain(|_, w| w != workspace_id);
         row.container = None;
         row.image = None;
         row.source = None;
         self.db().put_container_row(&row)?;
-        if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id) {
+        self.db().set_container_context(workspace_id, None)?;
+        if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id.as_str()) {
             st.newer_image = false;
         }
         self.log(workspace_id, "Removed. The container is made again when the Workspace opens.");
         // The Window prepares it again when the Workspace is open.
         self.set_phase(workspace_id, Phase::Stopped, None);
-        Ok(self.info(workspace_id))
+        Ok(self.info(member))
+    }
+
+    /// **Restart container**: make a running container again now, with
+    /// every member's folder (a Workspace that joined while it ran). Every
+    /// member's panes die with it; the Windows start them again.
+    pub fn restart(&self, member: &str) -> Result<ContainerInfo, AbundioError> {
+        let owner = self.owner(member);
+        self.inner.open.lock().unwrap().entry(owner.clone()).or_default().insert(member.to_string());
+        self.stop_now(&owner);
+        self.prepare_owner(&owner)?;
+        Ok(self.info(member))
     }
 
     /// The Workspace is being deleted: remove all it had in Docker.
     pub fn remove(&self, workspace_id: &str) {
-        self.remove_row(self.row(workspace_id));
+        if let Some(rec) = self.rows_of([&workspace_id.to_string()]).pop() {
+            self.remove_row(rec);
+        }
     }
 
     /// The records of these Workspaces, read before a delete that may be
     /// refused, for `remove_row` once it is done.
-    pub fn rows_of<'a>(&self, workspace_ids: impl IntoIterator<Item = &'a String>) -> Vec<ContainerRow> {
-        workspace_ids.into_iter().filter_map(|id| self.db().container_row(id).ok().flatten()).collect()
+    pub fn rows_of<'a>(&self, workspace_ids: impl IntoIterator<Item = &'a String>) -> Vec<ContainerRecord> {
+        workspace_ids
+            .into_iter()
+            .filter_map(|id| {
+                let row = self.db().container_row(id).ok().flatten()?;
+                Some(ContainerRecord {
+                    context: self.db().container_context(id).unwrap_or((None, false)),
+                    firewall: self.db().container_firewall(id).ok().flatten(),
+                    ports: self.db().container_ports(id).unwrap_or_default(),
+                    row,
+                })
+            })
+            .collect()
     }
 
     /// Remove all a Workspace had in Docker, from its record read before
-    /// the Workspace was deleted (the record goes with it).
-    pub fn remove_row(&self, row: ContainerRow) {
+    /// the Workspace was deleted (the record goes with it). A member of a
+    /// **Shared container** only leaves it; an owner hands the container on
+    /// to the oldest member left (ADR-0084), and only a container nobody
+    /// else runs in is removed.
+    pub fn remove_row(&self, rec: ContainerRecord) {
+        let row = rec.row.clone();
         let workspace_id = row.workspace_id.as_str();
+        shared_owners().remove(workspace_id);
+        if let Some(owner) = &row.shares_with {
+            let last = {
+                let mut open = self.inner.open.lock().unwrap();
+                let last = open.get_mut(owner).is_some_and(|s| s.remove(workspace_id) && s.is_empty());
+                if last {
+                    open.remove(owner);
+                }
+                last
+            };
+            if last {
+                self.stop_now(owner);
+            }
+            self.changed(owner);
+            return;
+        }
+        if row.enabled && self.hand_over(&rec).is_some() {
+            return;
+        }
         let had = row.container.is_some();
         hook_tokens().retain(|_, w| w != workspace_id);
+        self.inner.open.lock().unwrap().remove(workspace_id);
         let gone = {
             let mut states = self.inner.states.lock().unwrap();
             let runners = states.get_mut(workspace_id).map(take_runners);
             (runners, states.remove(workspace_id))
         };
         drop(gone);
-        remove_build_dir(workspace_id);
+        remove_build_dir(row.key());
         if had {
-            if let Ok(docker) = self.docker() {
+            // The record is gone: its context was read before.
+            if let Ok(docker) = self.docker_on(workspace_id, rec.context.0.clone(), rec.context.1, false) {
                 self.remove_docker_things(&*docker, &row);
             }
         }
+    }
+
+    // ── Shared containers (ADR-0084) ──
+
+    /// Hand `old`'s container, with its name, home, network and settings,
+    /// to the oldest member left. Answers the new owner; `None` when there
+    /// is no member. `old`'s own record is left for the caller.
+    fn hand_over(&self, old: &ContainerRecord) -> Option<String> {
+        let old_id = old.row.workspace_id.clone();
+        let members = self.db().container_members(&old_id).ok()?;
+        let new = members.first()?.clone();
+        let mut row = old.row.clone();
+        row.workspace_id = new.clone();
+        row.shares_with = None;
+        row.enabled = true;
+        row.docker_key = Some(old.row.key().to_string());
+        row.made_by = self.row(&new).made_by;
+        if let Err(e) = (|| -> Result<(), AbundioError> {
+            self.db().put_container_row(&row)?;
+            // The container stays where it is (ADR-0085).
+            self.db().put_container_context(&new, old.context.0.as_deref(), old.context.1)?;
+            self.db().set_container_firewall(&new, old.firewall.as_ref())?;
+            self.db().set_container_ports(&new, &old.ports)?;
+            for m in &members[1..] {
+                let mut r = self.row(m);
+                r.shares_with = Some(new.clone());
+                self.db().put_container_row(&r)?;
+            }
+            Ok(())
+        })() {
+            log::warn!("[container] cannot hand {old_id}'s container to {new}: {e}");
+            return None;
+        }
+        shared_owners().remove(&new);
+        for m in &members[1..] {
+            shared_owners().insert(m.clone(), new.clone());
+        }
+        // What runs beside it, its token and who has it open move along; the
+        // container itself never stops.
+        for mut entry in hook_tokens().iter_mut() {
+            if *entry.value() == old_id {
+                *entry.value_mut() = new.clone();
+            }
+        }
+        {
+            let mut open = self.inner.open.lock().unwrap();
+            if let Some(mut set) = open.remove(&old_id) {
+                set.remove(&old_id);
+                if !set.is_empty() {
+                    open.insert(new.clone(), set);
+                }
+            }
+        }
+        let mut restart_prepare = false;
+        let (moved, runners) = {
+            let mut states = self.inner.states.lock().unwrap();
+            match states.remove(&old_id) {
+                Some(mut st) => {
+                    // A prepare in flight runs under the old id: cancel it
+                    // (its generation no longer matches either id's) and
+                    // let the new owner prepare afresh.
+                    if let Some(g) = st.busy.take() {
+                        let r = take_runners(&mut st);
+                        st.prepare_again = false;
+                        st.phase = Some(Phase::Stopped);
+                        st.message = None;
+                        restart_prepare = true;
+                        states.insert(
+                            old_id.clone(),
+                            WsState { busy: Some(g), generation: st.generation, ..Default::default() },
+                        );
+                        drop(r);
+                    }
+                    let ready = st.phase == Some(Phase::Ready);
+                    let name = st.target.as_ref().map(|t| t.container.clone());
+                    let runners = st.port_watch.take();
+                    st.port_opener = None;
+                    st.ports_seen.clear();
+                    st.forwards.clear();
+                    let generation = st.generation;
+                    states.insert(new.clone(), st);
+                    (ready.then_some(name).flatten().map(|n| (n, generation)), runners)
+                }
+                None => (None, None),
+            }
+        };
+        drop(runners);
+        self.inner.forwards.stop(&old_id);
+        if let Some((name, generation)) = moved {
+            if let Ok(docker) = self.docker_for(&new) {
+                self.start_port_watch(&new, &*docker, &name, generation);
+            }
+        }
+        self.log(&new, &format!("This container now belongs to {}.", self.facts(&new).map(|f| f.name).unwrap_or(new.clone())));
+        self.changed(&new);
+        let open = self.inner.open.lock().unwrap().get(&new).is_some_and(|s| !s.is_empty());
+        if restart_prepare && open {
+            if let Err(e) = self.prepare_owner(&new) {
+                log::warn!("[container] cannot prepare {new}'s container again: {e}");
+            }
+        }
+        Some(new)
+    }
+
+    /// `workspace_id` leaves its **Shared container** and gets a fresh
+    /// record of its own, with the container's firewall and port choices.
+    /// The container keeps running (with its folder until it is next made);
+    /// only the leaver's panes, which the Window restarts, are affected.
+    fn leave(&self, workspace_id: &str) -> Result<(), AbundioError> {
+        let row = self.row(workspace_id);
+        let owner = self.owner(workspace_id);
+        let firewall = self.db().container_firewall(&owner)?;
+        let ports = self.db().container_ports(&owner)?;
+        let was_open = self.inner.open.lock().unwrap().get(&owner).is_some_and(|s| s.contains(workspace_id));
+        let remaining = if row.shares_with.is_none() {
+            // The owner: the container, its state and its open set pass on.
+            let rec = ContainerRecord {
+                row: row.clone(),
+                firewall: firewall.clone(),
+                ports: ports.clone(),
+                context: self.db().container_context(workspace_id)?,
+            };
+            match self.hand_over(&rec) {
+                Some(new) => new,
+                None => return Ok(()),
+            }
+        } else {
+            if let Some(set) = self.inner.open.lock().unwrap().get_mut(&owner) {
+                set.remove(workspace_id);
+            }
+            owner
+        };
+        shared_owners().remove(workspace_id);
+        // A fresh key: its old one names the container it leaves.
+        let fresh = ContainerRow {
+            workspace_id: workspace_id.to_string(),
+            enabled: true,
+            copy_skills: row.copy_skills,
+            copy_mcp: row.copy_mcp,
+            made_by: row.made_by.clone(),
+            docker_key: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        self.db().put_container_row(&fresh)?;
+        // Its new container is made on the context in use (ADR-0085).
+        self.db().set_container_context(workspace_id, None)?;
+        self.db().set_container_firewall(workspace_id, firewall.as_ref())?;
+        self.db().set_container_ports(workspace_id, &ports)?;
+        let nobody = {
+            let mut open = self.inner.open.lock().unwrap();
+            if was_open {
+                open.entry(workspace_id.to_string()).or_default().insert(workspace_id.to_string());
+            }
+            let nobody = open.get(&remaining).is_none_or(|s| s.is_empty());
+            if nobody {
+                open.remove(&remaining);
+            }
+            nobody
+        };
+        if nobody {
+            self.stop_now(&remaining);
+        }
+        self.set_phase(workspace_id, Phase::Stopped, None);
+        self.changed(&remaining);
+        Ok(())
+    }
+
+    /// **Run in**: put `workspace_id` into the container of `target` (or of
+    /// its owner), or (`None`) give it a container of its own again.
+    ///
+    /// Joining deletes the joiner's own container and home, and makes the
+    /// shared container again with the joiner's folder if it runs: the
+    /// Window asked first, and restarts every open member's panes.
+    pub fn set_shared_with(&self, workspace_id: &str, target: Option<&str>) -> Result<ContainerInfo, AbundioError> {
+        let Some(target) = target else {
+            if self.group(workspace_id).len() > 1 {
+                self.leave(workspace_id)?;
+            }
+            return Ok(self.info(workspace_id));
+        };
+        let me = self.facts(workspace_id)?;
+        let them = self.facts(target)?;
+        if self.is_orchestrator(workspace_id) || self.is_orchestrator(target) {
+            return Err(AbundioError::InvalidOperation("the Orchestrator workspace never runs in a container".into()));
+        }
+        if me.profile_id != them.profile_id {
+            return Err(AbundioError::InvalidOperation("only Workspaces of the same Profile can share a container".into()));
+        }
+        let owner = self.owner(target);
+        if owner == workspace_id || self.owner(workspace_id) == owner {
+            return Ok(self.info(workspace_id));
+        }
+        if !self.db().container_enabled(&owner)? {
+            return Err(AbundioError::InvalidOperation("that Workspace does not run in a container".into()));
+        }
+        if !Path::new(&me.root).is_dir() || !mount_value_ok(&me.root) {
+            return Err(AbundioError::InvalidOperation(
+                "this Workspace's folder is missing or its path cannot be mounted in a container".into(),
+            ));
+        }
+        if self.group(workspace_id).len() > 1 {
+            if self.row(workspace_id).shares_with.is_none() {
+                return Err(AbundioError::InvalidOperation(
+                    "other Workspaces run in this Workspace's container: they must leave it first".into(),
+                ));
+            }
+        }
+        // Its own container, home, network and builder go (as Reset does).
+        let mut row = self.row(workspace_id);
+        // The Shared container it moves out of, if any.
+        let old_owner = row.shares_with.clone();
+        // Its own Docker, asked before anything changes: a container it
+        // cannot reach (its context gone, or Docker stopped) would be lost
+        // once its key is cleared below, so the join is refused and Reset
+        // container deals with it first (ADR-0085).
+        let own_docker = (row.shares_with.is_none() && (row.enabled || row.container.is_some()))
+            .then(|| self.docker_for(workspace_id));
+        if let (Some(Err(m)), Some(_)) = (&own_docker, &row.container) {
+            return Err(AbundioError::ContainerUnavailable(format!(
+                "This workspace's own container cannot be removed: {m} Reset container first, then join."
+            )));
+        }
+        let was_open = {
+            let mut open = self.inner.open.lock().unwrap();
+            let mut was = open.remove(workspace_id).is_some_and(|s| s.contains(workspace_id));
+            if let Some(old) = &row.shares_with {
+                was |= open.get_mut(old).is_some_and(|s| s.remove(workspace_id));
+            }
+            was
+        };
+        if row.shares_with.is_none() {
+            self.stop_now(workspace_id);
+            // Also when no container was recorded: a failed build may have
+            // left its network, home and builder.
+            match own_docker {
+                Some(Ok(docker)) => {
+                    self.log(workspace_id, "Removing this Workspace's own container and its home folder…");
+                    self.remove_docker_things(&*docker, &row);
+                }
+                Some(Err(m)) => self.log(workspace_id, &format!("Could not remove what a build left: {m}")),
+                None => {}
+            }
+            hook_tokens().retain(|_, w| w != workspace_id);
+            let gone = self.inner.states.lock().unwrap().remove(workspace_id);
+            drop(gone);
+        }
+        row.enabled = true;
+        row.shares_with = Some(owner.clone());
+        row.docker_key = None;
+        row.container = None;
+        row.image = None;
+        row.source = None;
+        self.db().put_container_row(&row)?;
+        // It runs on the shared container's context; its own is gone.
+        self.db().set_container_context(workspace_id, None)?;
+        shared_owners().insert(workspace_id.to_string(), owner.clone());
+        if was_open {
+            self.inner.open.lock().unwrap().entry(owner.clone()).or_default().insert(workspace_id.to_string());
+        }
+        let live = {
+            let states = self.inner.states.lock().unwrap();
+            states.get(&owner).is_some_and(|s| matches!(s.phase, Some(Phase::Ready) | Some(Phase::Preparing)))
+        };
+        if let Some(old) = old_owner.filter(|o| *o != owner) {
+            let nobody = {
+                let mut open = self.inner.open.lock().unwrap();
+                let nobody = open.get(&old).is_none_or(|s| s.is_empty());
+                if nobody {
+                    open.remove(&old);
+                }
+                nobody
+            };
+            if nobody {
+                self.stop_now(&old);
+            }
+            self.changed(&old);
+        }
+        if live {
+            self.log(&owner, &format!("{} joined: making the container again with its folder…", me.name));
+            self.stop_now(&owner);
+            self.prepare_owner(&owner)?;
+        } else {
+            self.changed(&owner);
+        }
+        Ok(self.info(workspace_id))
     }
 
     /// Containers whose Workspace no longer exists (deleted while this Host
@@ -2726,7 +3649,8 @@ impl Containers {
     pub fn remove_orphans(&self) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let Ok(docker) = me.docker() else { return };
+            // On the context in use; a container on another is some record's.
+            let Ok(docker) = me.docker_in_use() else { return };
             let out = docker.run(
                 &s(&[
                     "ps",
@@ -2743,7 +3667,9 @@ impl Containers {
                 return;
             }
             for ws in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if me.workspace_exists(ws) == Some(false) {
+                // Labelled with its Docker key: a container handed on (or a
+                // leaver's fresh one) is still some record's.
+                if me.workspace_exists(ws) == Some(false) && me.db().container_key_in_use(ws).ok() == Some(false) {
                     log::info!("[container] removing the container of deleted Workspace {ws}");
                     me.remove_docker_things(&*docker, &me.row(ws));
                 }
@@ -2755,7 +3681,8 @@ impl Containers {
 
     /// Switch copying the user's skills in on each start (Workspace
     /// settings ▸ Container). Switched on while it runs, they are copied now.
-    pub fn set_copy_skills(&self, workspace_id: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
+    pub fn set_copy_skills(&self, member: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
+        let workspace_id = &self.owner(member);
         let mut row = self.row(workspace_id);
         if row.copy_skills != copy {
             row.copy_skills = copy;
@@ -2765,12 +3692,13 @@ impl Containers {
             }
             self.changed(workspace_id);
         }
-        Ok(self.info(workspace_id))
+        Ok(self.info(member))
     }
 
     /// **Copy now** (Workspace settings ▸ Container): the user's skills, and
     /// the Host's MCP servers while that switch is on.
     pub fn copy_now(&self, workspace_id: &str) -> Result<(), AbundioError> {
+        let workspace_id = &self.owner(workspace_id);
         self.copy_skills(workspace_id)?;
         let me = self.clone();
         let ws = workspace_id.to_string();
@@ -2782,7 +3710,8 @@ impl Containers {
 
     /// Switch copying the Host's MCP servers in. Switched on while it runs,
     /// they are copied now; switched off, what Abundio copied is removed.
-    pub fn set_copy_mcp(&self, workspace_id: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
+    pub fn set_copy_mcp(&self, member: &str, copy: bool) -> Result<ContainerInfo, AbundioError> {
+        let workspace_id = &self.owner(member);
         let mut row = self.row(workspace_id);
         if row.copy_mcp != copy {
             row.copy_mcp = copy;
@@ -2792,7 +3721,7 @@ impl Containers {
             std::thread::spawn(move || me.share_mcp(&ws));
             self.changed(workspace_id);
         }
-        Ok(self.info(workspace_id))
+        Ok(self.info(member))
     }
 
     /// The running container's files, probe, home and folder map.
@@ -2802,7 +3731,7 @@ impl Containers {
             let st = states.get(ws)?;
             (st.target.clone()?, st.home.clone()?)
         };
-        let docker = self.docker().ok()?;
+        let docker = self.docker_for(&self.owner(ws)).ok()?;
         let files = ExecFiles { docker: docker.clone(), container: target.container.clone(), user: target.user.clone() };
         let probe = ExecProbe { docker, container: target.container, user: target.user, shell: target.shell };
         Some((files, probe, home, target.path_map))
@@ -2846,6 +3775,7 @@ impl Containers {
     /// Copy the user's Agent skills into the container: `~/.agents/skills`
     /// and Claude Code's skills folder (links followed).
     pub fn copy_skills(&self, workspace_id: &str) -> Result<(), AbundioError> {
+        let workspace_id = &self.owner(workspace_id);
         let target = self.exec_target(workspace_id)?.ok_or_else(|| {
             AbundioError::InvalidOperation("not a Container workspace".into())
         })?;
@@ -3106,6 +4036,7 @@ mod tests {
             user: "abundio".into(),
             shell: "/usr/bin/zsh".into(),
             path_map: crate::container_paths::PathMap::for_host("/src/app", "app", false),
+            mounts: vec![crate::container_paths::PathMap::for_host("/p", "w", false)],
             hook_host: HOOK_HOST.into(),
             hook_port: 4000,
             hook_token: "t".into(),
@@ -3166,6 +4097,133 @@ mod tests {
         (c, ws)
     }
 
+    fn ctxs(current: &str) -> Vec<DockerContext> {
+        ["colima", "desktop-linux", "cloud"]
+            .iter()
+            .map(|n| DockerContext {
+                name: n.to_string(),
+                endpoint: if *n == "cloud" { "ssh://box".into() } else { format!("unix:///{n}.sock") },
+                local: *n != "cloud",
+                current: *n == current,
+                automatic: false,
+            })
+            .collect()
+    }
+
+    /// The context `ws`'s container is on, as Docker calls would pick it.
+    fn context_of(c: &Containers, ws: &str, contexts: &[DockerContext], has: &[&str]) -> Result<String, String> {
+        let (ctx, unknown) = c.db().container_context(ws).unwrap();
+        c.context_for(ws, contexts, ctx, unknown, true, &|x: &DockerContext| {
+            if has.contains(&x.name.as_str()) {
+                Lookup::Has
+            } else {
+                Lookup::HasNot
+            }
+        })
+    }
+
+    fn set_context_setting(c: &Containers, name: Option<&str>) {
+        let mut hs = crate::host_settings::get(c.db()).unwrap().unwrap_or_else(|| crate::host_settings::HostSettings::from_installed(|_| false));
+        hs.docker_context = name.map(str::to_string);
+        crate::host_settings::set(c.db(), &hs).unwrap();
+    }
+
+    #[test]
+    fn a_container_stays_on_the_context_it_was_made_on() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "colima");
+        // The setting changes: the container stays; a new one would not.
+        set_context_setting(&c, Some("desktop-linux"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "colima");
+        assert_eq!(c.info(&ws).docker_context.as_deref(), Some("colima"));
+        assert_eq!(c.info(&ws).context_in_use.as_deref(), Some("desktop-linux"));
+    }
+
+    #[test]
+    fn a_container_whose_context_is_gone_is_refused_not_moved() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().set_container_context(&ws, Some("gone")).unwrap();
+        let err = context_of(&c, &ws, &ctxs("colima"), &[]).unwrap_err();
+        assert!(err.contains("\u{201c}gone\u{201d}") && err.contains("Reset container"), "{err}");
+        assert_eq!(c.db().container_context(&ws).unwrap().0.as_deref(), Some("gone"));
+        // Nor onto a context that now points at another machine.
+        c.db().set_container_context(&ws, Some("cloud")).unwrap();
+        assert!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap_err().contains("another machine"));
+    }
+
+    #[test]
+    fn a_container_from_before_is_found_where_it_is() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        // Only desktop-linux has it: that is where it stays.
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &["desktop-linux"]).unwrap(), "desktop-linux");
+        assert_eq!(c.db().container_context(&ws).unwrap(), (Some("desktop-linux".into()), false));
+    }
+
+    #[test]
+    fn a_container_from_before_is_looked_for_again_while_a_context_gives_no_answer() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d);
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        let all = ctxs("desktop-linux");
+        let stopped = |x: &DockerContext| if x.name == "colima" { Lookup::NoAnswer } else { Lookup::HasNot };
+        // Colima is stopped: it runs on the one in use for now, pinned nowhere.
+        assert_eq!(c.context_for(&ws, &all, None, true, true, &stopped).unwrap(), "desktop-linux");
+        assert_eq!(c.db().container_context(&ws).unwrap(), (None, true));
+        // Colima answers later and has it: found and pinned there.
+        let found = |x: &DockerContext| if x.name == "colima" { Lookup::Has } else { Lookup::HasNot };
+        assert_eq!(c.context_for(&ws, &all, None, true, true, &found).unwrap(), "colima");
+        assert_eq!(c.db().container_context(&ws).unwrap().0.as_deref(), Some("colima"));
+    }
+
+    #[test]
+    fn a_container_from_before_found_nowhere_takes_the_context_in_use() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        // On both: the one in use wins.
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &["colima", "desktop-linux"]).unwrap(), "colima");
+    }
+
+    #[test]
+    fn reset_forgets_the_context_and_the_next_container_uses_the_one_in_use() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().set_container_context(&ws, Some("colima")).unwrap();
+        c.reset(&ws).unwrap();
+        assert_eq!(c.db().container_context(&ws).unwrap(), (None, false));
+        set_context_setting(&c, Some("desktop-linux"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "desktop-linux");
+    }
+
+    #[test]
+    fn the_automatic_context_is_remembered_and_kept_when_docker_switches() {
+        let (c, _) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        let ctx = |current: &str| {
+            ["colima", "desktop-linux", "cloud"]
+                .iter()
+                .map(|n| DockerContext {
+                    name: n.to_string(),
+                    endpoint: if *n == "cloud" { "ssh://box".into() } else { format!("unix:///{n}.sock") },
+                    local: *n != "cloud",
+                    current: *n == current,
+                    automatic: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(c.automatic_context(&ctx("colima")).unwrap().name, "colima");
+        // `docker context use` elsewhere: Abundio stays where it was.
+        assert_eq!(c.automatic_context(&ctx("desktop-linux")).unwrap().name, "colima");
+        assert_eq!(c.automatic_context(&ctx("cloud")).unwrap().name, "colima");
+    }
+
     /// The container counts as running, as `abundio-w`, user `abundio`.
     fn ready(c: &Containers, ws: &str) {
         let mut states = c.inner.states.lock().unwrap();
@@ -3178,6 +4236,7 @@ mod tests {
             user: "abundio".into(),
             shell: "/bin/zsh".into(),
             path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            mounts: vec![crate::container_paths::PathMap::for_host("/p", "w", false)],
             hook_host: HOOK_HOST.into(),
             hook_port: 4000,
             hook_token: "t".into(),
@@ -3872,7 +4931,7 @@ mod tests {
         assert!(!d.called(&["run", "--rm", "--privileged"]), "no fence script ran");
         let facts = c.facts(&ws).unwrap();
         let mut row = c.row(&ws);
-        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let _ = c.create(&*d, &ws, &facts, &c.plan(&ws), "x86_64", false, &mut row);
         assert!(d.called(&["network", "rm", &net]));
         assert!(d.calls().iter().any(|a| a.starts_with(&s(&["network", "create", "--ipv6=false"]))));
     }
@@ -3914,7 +4973,7 @@ mod tests {
         let facts = c.facts(&ws).unwrap();
         let mut row = c.row(&ws);
         // The builds come first; the fake has no free container name after.
-        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let _ = c.create(&*d, &ws, &facts, &c.plan(&ws), "x86_64", false, &mut row);
         let calls = d.calls();
         let net = network_name(&ws);
         let name = builder_name(&ws);
@@ -3948,7 +5007,7 @@ mod tests {
         let facts = c.facts(&ws).unwrap();
         let mut row = c.row(&ws);
         // The builds come first; the fake has no free container name after.
-        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let _ = c.create(&*d, &ws, &facts, &c.plan(&ws), "x86_64", false, &mut row);
         let calls = d.calls();
         let name = builder_name(&ws);
         assert!(position(&calls, &["run", "--rm", "--privileged"]) < position(&calls, &["buildx", "build", "--builder", &name]));
@@ -3968,7 +5027,7 @@ mod tests {
         let facts = c.facts(&ws).unwrap();
         let mut row = c.row(&ws);
         // The builds come first; the fake has no free container name after.
-        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let _ = c.create(&*d, &ws, &facts, &c.plan(&ws), "x86_64", false, &mut row);
         let net = network_name(&ws);
         let builds: Vec<_> = d.streamed.lock().unwrap().iter().filter(|(a, _)| a[0] == "build").cloned().collect();
         assert_eq!(builds.len(), 2, "the project's image, then the Agent layer: {builds:?}");
@@ -3991,7 +5050,7 @@ mod tests {
         let facts = c.facts(&ws).unwrap();
         let mut row = c.row(&ws);
         // The builds come first; the fake has no free container name after.
-        let _ = c.create(&*d, &ws, &facts, "x86_64", false, &mut row);
+        let _ = c.create(&*d, &ws, &facts, &c.plan(&ws), "x86_64", false, &mut row);
         assert!(!d.called(&["buildx"]) && !d.called(&["run", "--rm", "--privileged"]), "{:?}", d.calls());
         assert!(d.called(&["build", "-t"]));
         remove_build_dir(&ws);
@@ -4358,5 +5417,500 @@ mod tests {
         if let Err(p) = outcome {
             std::panic::resume_unwind(p);
         }
+    }
+
+    // ── Shared containers (ADR-0084) ──
+
+    /// Another Workspace of the same Profile, with a folder of its own.
+    fn another(c: &Containers, name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("abundio-ct-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        c.db().create(name, &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id
+    }
+
+    fn wait_idle(c: &Containers, ws: &str) {
+        for _ in 0..200 {
+            if c.inner.states.lock().unwrap().get(ws).is_none_or(|s| s.busy.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn joining_removes_the_joiners_own_container_and_links_it() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        let mut row = c.row(&b);
+        row.container = Some("abundio-b".into());
+        c.db().put_container_row(&row).unwrap();
+        let info = c.set_shared_with(&b, Some(&a)).unwrap();
+        assert!(d.called(&["rm", "-f", "abundio-b"]), "{:?}", d.calls());
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&b)]));
+        assert_eq!(info.owner_id, a);
+        assert_eq!(info.members, vec![a.clone(), b.clone()]);
+        assert_eq!(info.group_key, a);
+        assert_eq!(c.info(&a).members, vec![a.clone(), b.clone()]);
+        assert!(container_reaches(&a, &b) && !container_reaches(&b, &a));
+        // The owner's own container is untouched.
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&a)]));
+    }
+
+    #[test]
+    fn a_member_cannot_bring_its_own_members_and_profiles_stay_apart() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let x = another(&c, "x");
+        for w in [&a, &b, &x] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        // Joining a member means joining its owner.
+        let info = c.set_shared_with(&x, Some(&b)).unwrap();
+        assert_eq!(info.owner_id, a);
+        let y = another(&c, "y");
+        c.set_enabled(&y, true).unwrap();
+        assert!(c.set_shared_with(&a, Some(&y)).is_err(), "an owner with members cannot join");
+        let elsewhere = {
+            let dir = std::env::temp_dir().join(format!("abundio-ct-p-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid = "00000000-0000-0000-0000-000000000002";
+            c.db().conn.lock().unwrap().execute("INSERT INTO profiles (id, name) VALUES (?1, 'Other')", [pid]).unwrap();
+            c.db().create("p", &dir.to_string_lossy(), pid).unwrap().workspace.id
+        };
+        c.set_enabled(&elsewhere, true).unwrap();
+        assert!(c.set_shared_with(&elsewhere, Some(&a)).is_err(), "another Profile");
+    }
+
+    #[test]
+    fn the_container_is_made_again_with_every_members_folder() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], true, r#"{"Architecture":"x86_64","OperatingSystem":"Docker Desktop"}"#);
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        already_made(&c, &a);
+        let root_a = c.folder_of(&a).unwrap();
+        let root_b = c.folder_of(&b).unwrap();
+        // Made for A alone.
+        d.answer(&["container", "inspect", "--format", FOLDER_LABEL_FORMAT], true, &format!("{root_a}\n"));
+        d.answer(&["container", "inspect", "--format", MOUNTS_LABEL_FORMAT], true, &format!("[[\"{root_a}\",\"{root_a}\"]]\n"));
+        d.answer(&["container", "inspect", "--format", "{{.Id}}"], false, "");
+        d.answer(&["run", "--rm", "--privileged"], false, "stop here");
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        let _ = c.prepare_now(&a, 0);
+        assert!(d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
+        let create = d.calls().into_iter().find(|a| a.starts_with(&s(&["create", "--init"]))).expect("made again");
+        let mounts: Vec<&String> = create.iter().filter(|a| a.starts_with("type=bind,source=")).collect();
+        assert!(mounts.iter().any(|m| m.contains(&format!("source={root_a},"))), "{mounts:?}");
+        assert!(mounts.iter().any(|m| m.contains(&format!("source={root_b},"))), "{mounts:?}");
+        assert!(create.iter().any(|a| a.starts_with(&format!("{MOUNTS_LABEL}=")) && a.contains(&root_b)));
+        // Named for the owner; its home stays.
+        assert!(create.iter().any(|a| a == &format!("type=volume,source={},target=/home/abundio", home_volume(&a))) || create.iter().any(|x| x.contains(&home_volume(&a))));
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&a)]), "the owner's home stays");
+    }
+
+    #[test]
+    fn a_shared_container_stops_when_its_last_member_closes() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "not running");
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        c.prepare(&a).unwrap();
+        wait_idle(&c, &a);
+        c.prepare(&b).unwrap();
+        wait_idle(&c, &a);
+        let stops = |d: &FakeDocker| d.calls().iter().filter(|x| x.starts_with(&s(&["stop", "-t", "3", "project1"]))).count();
+        c.stop(&a);
+        assert_eq!(stops(&d), 0, "B is still open");
+        c.stop(&b);
+        assert_eq!(stops(&d), 1);
+    }
+
+    #[test]
+    fn the_container_passes_on_when_its_owner_is_deleted() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let x = another(&c, "x");
+        for w in [&a, &b, &x] {
+            c.set_enabled(w, true).unwrap();
+        }
+        let fw = crate::container_firewall::Firewall { mode: crate::container_firewall::FirewallMode::Allow, ..Default::default() };
+        c.set_firewall(&a, Some(fw.clone())).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.set_shared_with(&x, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let rows = c.rows_of([&a]);
+        c.db().delete(&a).unwrap();
+        for row in rows {
+            c.remove_row(row);
+        }
+        assert!(!d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&a)]), "the owner's home stays");
+        let row = c.row(&b);
+        assert_eq!(row.shares_with, None);
+        assert_eq!(row.container.as_deref(), Some("project1"));
+        assert_eq!(row.key(), a, "its Docker names stay");
+        assert_eq!(c.db().container_firewall(&b).unwrap().map(|f| f.mode), Some(fw.mode));
+        assert_eq!(c.info(&x).owner_id, b);
+        assert!(container_reaches(&b, &x));
+        // Still some record's: not an orphan.
+        assert!(c.db().container_key_in_use(&a).unwrap());
+    }
+
+    #[test]
+    fn a_hand_over_moves_the_token_who_has_it_open_and_the_port_choices() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let x = another(&c, "x");
+        for w in [&a, &b, &x] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.set_shared_with(&x, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let mut ports = crate::container_store::PortSettings::default();
+        ports.choices.insert(3000, true);
+        c.db().set_container_ports(&a, &ports).unwrap();
+        let token = issue_hook_token(&a);
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone(), x.clone()]);
+        let rows = c.rows_of([&a]);
+        c.db().delete(&a).unwrap();
+        for row in rows {
+            c.remove_row(row);
+        }
+        // The member that joined first owns it now.
+        assert_eq!(c.info(&b).owner_id, b);
+        assert_eq!(c.info(&x).owner_id, b);
+        // The container's hook token now answers for its new owner, whose
+        // reach is the group; the old owner reaches nothing.
+        assert_eq!(workspace_of_hook_token(&token).as_deref(), Some(b.as_str()));
+        assert!(container_reaches(&b, &x));
+        assert!(!container_reaches(&a, &x) && !container_reaches(&a, &b));
+        // Still open for the members that remain, under the new owner.
+        let open = c.inner.open.lock().unwrap().clone();
+        assert_eq!(open.get(&b), Some(&[b.clone(), x.clone()].into_iter().collect()));
+        assert!(!open.contains_key(&a));
+        assert_eq!(c.db().container_ports(&b).unwrap().choices.get(&3000), Some(&true));
+        hook_tokens().remove(&token);
+    }
+
+    #[test]
+    fn a_member_leaving_keeps_the_owners_token_and_open_set() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let token = issue_hook_token(&a);
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_shared_with(&b, None).unwrap();
+        assert_eq!(workspace_of_hook_token(&token).as_deref(), Some(a.as_str()));
+        assert!(!container_reaches(&a, &b));
+        let open = c.inner.open.lock().unwrap().clone();
+        assert_eq!(open.get(&a), Some(&[a.clone()].into_iter().collect()));
+        // Open still, now in a container of its own.
+        assert_eq!(open.get(&b), Some(&[b.clone()].into_iter().collect()));
+        hook_tokens().remove(&token);
+    }
+
+    #[test]
+    fn a_member_leaving_gets_a_fresh_container_of_its_own() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let info = c.set_shared_with(&b, None).unwrap();
+        assert_eq!(info.members, vec![b.clone()]);
+        assert!(info.enabled);
+        let row = c.row(&b);
+        assert_eq!(row.shares_with, None);
+        assert_eq!(row.container, None);
+        assert_ne!(short_id(row.key()), short_id(&a), "never the names of the container it left");
+        assert_eq!(c.info(&a).members, vec![a.clone()]);
+        assert!(!container_reaches(&a, &b));
+        assert!(!d.called(&["rm", "-f", "project1"]), "the shared container is kept");
+    }
+
+    #[test]
+    fn switching_the_owner_off_hands_the_container_on() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        // B is open: the container keeps running for it.
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        let info = c.set_enabled(&a, false).unwrap();
+        assert!(!info.enabled);
+        assert_eq!(c.row(&b).container.as_deref(), Some("project1"));
+        assert_eq!(c.info(&b).owner_id, b);
+        assert!(!d.called(&["stop", "-t", "3", "project1"]), "{:?}", d.calls());
+        assert_ne!(short_id(c.row(&a).key()), short_id(&a));
+    }
+
+    #[test]
+    fn reset_from_a_member_resets_the_owners_container() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let info = c.reset(&b).unwrap();
+        assert_eq!(info.workspace_id, b);
+        assert!(d.called(&["rm", "-f", "project1"]));
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&a)]));
+        assert_eq!(c.row(&a).container, None);
+        assert_eq!(c.row(&b).shares_with.as_deref(), Some(a.as_str()), "still shared");
+    }
+
+    #[test]
+    fn moving_to_another_shared_container_stops_and_tells_the_old_one() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let y = another(&c, "y");
+        for w in [&a, &b, &y] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        // Only B has A's container open.
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().insert(b.clone());
+        c.set_shared_with(&b, Some(&y)).unwrap();
+        assert!(d.called(&["stop", "-t", "3", "project1"]), "{:?}", d.calls());
+        assert_eq!(c.info(&a).members, vec![a.clone()]);
+        assert_eq!(c.info(&b).owner_id, y);
+    }
+
+    #[test]
+    fn a_hand_over_during_a_prepare_starts_the_new_owner_afresh() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["info"], false, "not running");
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        {
+            let mut states = c.inner.states.lock().unwrap();
+            let st = states.entry(a.clone()).or_default();
+            st.phase = Some(Phase::Preparing);
+            st.busy = Some(st.generation);
+        }
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_enabled(&a, false).unwrap();
+        wait_idle(&c, &b);
+        let states = c.inner.states.lock().unwrap();
+        let st = states.get(&b).expect("moved");
+        assert!(st.busy.is_none(), "never stuck preparing");
+        assert_ne!(st.phase, Some(Phase::Preparing));
+    }
+
+    #[test]
+    fn after_a_hand_over_the_new_owners_panes_start_in_its_own_folder() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let (root_a, root_b) = (c.folder_of(&a).unwrap(), c.folder_of(&b).unwrap());
+        ready(&c, &a);
+        {
+            let mut states = c.inner.states.lock().unwrap();
+            let t = states.get_mut(&a).unwrap().target.as_mut().unwrap();
+            t.path_map = crate::container_paths::PathMap::for_host(&root_a, "a", false);
+            t.mounts = vec![t.path_map.clone(), crate::container_paths::PathMap::for_host(&root_b, "b", false)];
+        }
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_enabled(&a, false).unwrap();
+        let t = c.exec_target(&b).unwrap().expect("runs");
+        assert_eq!(t.path_map.host_root, root_b);
+    }
+
+    #[test]
+    fn a_shared_container_keeps_its_context_and_a_leaver_takes_the_one_in_use() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.db().set_container_context(&a, Some("colima")).unwrap();
+        c.db().set_container_context(&b, Some("desktop-linux")).unwrap();
+        set_context_setting(&c, Some("desktop-linux"));
+        // b joins a's container, on colima; its own context is gone.
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        assert_eq!(c.db().container_context(&b).unwrap().0, None);
+        assert_eq!(c.info(&b).docker_context.as_deref(), Some("colima"));
+        assert_eq!(context_of(&c, &a, &ctxs("colima"), &[]).unwrap(), "colima");
+        // b leaves: its new container is made on the context in use.
+        c.set_shared_with(&b, None).unwrap();
+        assert_eq!(context_of(&c, &b, &ctxs("colima"), &[]).unwrap(), "desktop-linux");
+    }
+
+    #[test]
+    fn a_join_is_refused_while_the_joiners_own_container_cannot_be_reached() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager_cfg(d.clone(), |cfg| cfg.contexts = Some(ctxs("colima")));
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        let mut row = c.row(&b);
+        row.container = Some("abundio-b".into());
+        c.db().put_container_row(&row).unwrap();
+        c.db().set_container_context(&b, Some("gone")).unwrap();
+        let err = c.set_shared_with(&b, Some(&a)).unwrap_err().to_string();
+        assert!(err.contains("Reset container first"), "{err}");
+        // Nothing changed: still its own container, key and context.
+        assert_eq!(c.row(&b).shares_with, None);
+        assert_eq!(c.row(&b).container.as_deref(), Some("abundio-b"));
+        assert_eq!(c.db().container_context(&b).unwrap().0.as_deref(), Some("gone"));
+        // After a Reset it can join.
+        c.reset(&b).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        assert_eq!(c.info(&b).owner_id, a);
+    }
+
+    #[test]
+    fn a_client_that_goes_away_closes_what_only_it_had_open() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.held_by("w1", &a);
+        c.held_by("w1", &b);
+        c.held_by("w2", &b);
+        // w1 goes: B is still open in w2, A only in w1.
+        assert_eq!(c.take_client("w1"), vec![a.clone()]);
+        // w2 closes B itself: the last one, so it may stop.
+        assert!(c.released_by("w2", &b));
+        // Two Windows with one Workspace: the first close keeps it.
+        c.held_by("w1", &a);
+        c.held_by("w2", &a);
+        assert!(!c.released_by("w1", &a));
+        assert!(c.released_by("w2", &a));
+        // Never recorded (an older Client): a close stops it, as before.
+        assert!(c.released_by("w3", &b));
+    }
+
+    #[test]
+    fn a_hand_over_keeps_the_containers_context() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.db().set_container_context(&a, Some("colima")).unwrap();
+        set_context_setting(&c, Some("desktop-linux"));
+        c.set_enabled(&a, false).unwrap();
+        assert_eq!(c.info(&b).owner_id, b);
+        assert_eq!(c.db().container_context(&b).unwrap().0.as_deref(), Some("colima"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_mounted_cannot_join() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let dir = std::env::temp_dir().join(format!("abundio-ct-a,b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = c.db().create("b", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        c.set_enabled(&a, true).unwrap();
+        assert!(c.set_shared_with(&b, Some(&a)).is_err());
+        assert_eq!(c.info(&a).members, vec![a.clone()]);
+    }
+
+    #[test]
+    fn a_members_worktree_joins_the_shared_container() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let wt = another(&c, "wt");
+        let alone = another(&c, "alone");
+        let alone_wt = another(&c, "alone-wt");
+        for w in [&a, &b, &alone] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        assert!(c.inherit(&wt, &b, None).unwrap());
+        assert_eq!(c.row(&wt).shares_with.as_deref(), Some(a.as_str()));
+        assert_eq!(c.info(&wt).members.len(), 3);
+        // Not shared: a container of its own, as before.
+        assert!(c.inherit(&alone_wt, &alone, None).unwrap());
+        assert_eq!(c.row(&alone_wt).shares_with, None);
+    }
+
+    #[test]
+    fn an_agents_worktree_outside_the_running_containers_folders_is_refused() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let wt = another(&c, "wt");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        ready(&c, &a);
+        let err = c.inherit(&wt, &b, Some(&b)).unwrap_err().to_string();
+        assert!(err.contains("default worktree folder"), "{err}");
+        assert_eq!(c.db().container_row(&wt).unwrap(), None);
+        // One the user made joins, waiting for a Restart container.
+        assert!(c.inherit(&wt, &b, None).unwrap());
+        assert!(c.info(&wt).needs_restart);
+        assert!(matches!(c.exec_target(&wt), Err(AbundioError::ContainerUnavailable(_))));
+    }
+
+    #[test]
+    fn a_members_pane_starts_in_its_own_folder() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        let root_a = c.folder_of(&a).unwrap();
+        let root_b = c.folder_of(&b).unwrap();
+        ready(&c, &a);
+        {
+            let mut states = c.inner.states.lock().unwrap();
+            let t = states.get_mut(&a).unwrap().target.as_mut().unwrap();
+            t.path_map = crate::container_paths::PathMap::for_host(&root_a, "w", false);
+            t.mounts = crate::container_paths::plan_mounts(
+                &[
+                    crate::container_paths::MemberFolder { root: root_a.clone(), name: "w".into(), git: false },
+                    crate::container_paths::MemberFolder { root: root_b.clone(), name: "b".into(), git: false },
+                ],
+                false,
+            );
+        }
+        let t = c.exec_target(&b).unwrap().unwrap();
+        assert_eq!(t.container, "abundio-w");
+        assert_eq!(t.path_map.container_root(), root_b);
+        assert!(!c.info(&b).needs_restart);
+        assert_eq!(c.host_path(&b, &format!("{root_b}/src")).as_deref(), Some(format!("{root_b}/src").as_str()));
     }
 }

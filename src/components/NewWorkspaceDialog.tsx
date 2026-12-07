@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useWorkWorkspaces } from "../hooks/useWorkWorkspaces";
 import {
 	FallbackAgentIcon,
 	getAgentIconComponent,
@@ -8,9 +9,11 @@ import {
 } from "../lib/agentIcons";
 import { type FolderCheck, workspaces as workspacesApi } from "../lib/ipc";
 import { LOCAL_MACHINE, lastPart, usedFolderNames } from "../lib/remoteFolders";
+import { groupColor, runInChoices } from "../lib/sharedContainer";
 import type { CodingAgent } from "../lib/types";
 import { folderVerdict } from "../lib/workspaceFolder";
 import { isOrchestrator } from "../lib/workspaceKind";
+import { useContainerStore } from "../stores/containerStore";
 import {
 	useAgentsForHost,
 	useAgentsForWorkspace,
@@ -19,6 +22,7 @@ import { useJoinedStore } from "../stores/joinedStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { DockerNote, useDockerCheck } from "./Container/DockerNote";
+import { RunInPicker } from "./Container/RunInPicker";
 import { FolderBrowser } from "./FolderPicker";
 import type { LaunchChoice } from "./LaunchPicker";
 import { secondaryButtonClass } from "./PromptActions/fieldStyles";
@@ -37,6 +41,9 @@ interface NewWorkspaceDialogProps {
 		location: { hostId: string; profileId: string } | null;
 		/** A **Container workspace** from the start (ABIO-16). */
 		container: boolean;
+		/** Run in this Workspace's container (**Shared container**,
+		 *  ADR-0084); `null`: a container of its own. */
+		containerOwner: string | null;
 		/** The **Recent folders** key of the machine it is on (ABIO-29). */
 		machine: string;
 	}) => void;
@@ -117,6 +124,27 @@ export function NewWorkspaceDialog({
 	}, [folderPath, location?.remoteProfileId, location?.hostId]);
 	const [selectedIndex, setSelectedIndex] = useState(0);
 	const [container, setContainer] = useState(false);
+	// "": a container of its own; else the Workspace whose container it joins.
+	const [containerOwner, setContainerOwner] = useState("");
+	const containerInfos = useContainerStore((s) => s.byWorkspace);
+	// Never a Removing worktree, nor the Orchestrator.
+	const work = useWorkWorkspaces();
+	const runIn = useMemo(
+		() =>
+			runInChoices(
+				null,
+				"profile",
+				work
+					.filter((w) =>
+						location ? w.joined?.hostId === location.hostId : !w.joined,
+					)
+					.map((w) => ({ id: w.id, name: w.name, profileId: "profile" })),
+				containerInfos,
+			),
+		[work, location, containerInfos],
+	);
+	const joining = runIn.find((w) => w.id === containerOwner) ?? null;
+	const joiningInfo = joining ? containerInfos[joining.id] : undefined;
 	// Asked once the switch is on: whether this Host can run containers.
 	const docker = useDockerCheck(
 		location?.remoteProfileId ?? fallbackProfileId(),
@@ -153,6 +181,7 @@ export function NewWorkspaceDialog({
 			setFolderPath("");
 			setSelectedIndex(0);
 			setContainer(false);
+			setContainerOwner("");
 			setLocationHost("");
 			nameDirtyRef.current = false;
 			// With a Location to ask, it takes focus; else the Folder picker
@@ -185,6 +214,7 @@ export function NewWorkspaceDialog({
 				? { hostId: location.hostId, profileId: location.remoteProfileId }
 				: null,
 			container,
+			containerOwner: container && joining ? joining.id : null,
 			machine,
 		});
 		onClose();
@@ -427,6 +457,56 @@ export function NewWorkspaceDialog({
 									</span>
 								</div>
 							</div>
+
+							{container && runIn.length > 0 && (
+								<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
+									<span style={fieldLabelStyle}>Run in</span>
+									<RunInPicker
+										value={joining ? joining.id : ""}
+										onChange={setContainerOwner}
+										choices={[
+											{
+												value: "",
+												title: "A container of its own",
+												container: null,
+											},
+											...runIn.map((w) => {
+												const i = containerInfos[w.id];
+												const also = (i?.members ?? [])
+													.filter((id) => id !== w.id)
+													.map(
+														(id) =>
+															work.find((x) => x.id === id)?.name ??
+															"a workspace of another window",
+													);
+												return {
+													value: w.id,
+													title: `${w.name}'s container`,
+													container: i?.container ?? null,
+													context: i?.dockerContext,
+													note: also.length
+														? `also ${also.join(", ")}`
+														: undefined,
+													color: groupColor(i),
+												};
+											}),
+										]}
+									/>
+									{joining && (
+										<span
+											style={{
+												fontSize: 11,
+												lineHeight: 1.4,
+												color: "var(--fg-secondary)",
+											}}
+										>
+											{joiningInfo?.phase === "ready"
+												? `It shares ${joining.name}'s tools, sign-ins and services. That container is made again with this folder, so the terminals of every workspace in it restart; agents resume their sessions.`
+												: `It shares ${joining.name}'s tools, sign-ins and services, and sees this folder too.`}
+										</span>
+									)}
+								</div>
+							)}
 
 							{container && <DockerNote check={docker} />}
 

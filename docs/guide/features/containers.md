@@ -56,7 +56,7 @@ With the container on, **Workspace settings ▸ Container** shows:
 - **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it.
 - **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside.
 - **Copy now** copies skills and MCP servers at once.
-- **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens. When a newer image is available, the tab says so; reset to use it.
+- **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens, on the Docker context in use. When a newer image is available, the tab says so; reset to use it.
 
 ## Network: what the container can reach
 
@@ -99,15 +99,44 @@ Under **Ports** in the Container tab:
 
 The choice is the Workspace's, so it is the same on every computer that shows it.
 
+## Share one container
+
+Several Workspaces of the same Profile can run in one container, for example a project's worktrees or a few related repositories. They then share the container's tools, Agent logins, running services and home folder, while each keeps its own folder, panes and Agents.
+
+**To join:** in **Workspace settings ▸ Container**, turn on **Run in container**; **Run in** appears right under it. It lists each container this Workspace can run in, with its name and the Workspaces already in it; a long list scrolls, and from seven containers on a box above it filters them by name. Pick another Container workspace's container. This works for a Workspace that is not in a container yet too. In the New Workspace dialog, the same choice appears below **Run in container**. Nothing changes until you press **Done** (or **Save**); **Cancel** or Esc drops the choice. Abundio then asks first, and lists what changes:
+
+- The joining Workspace's own container and its home folder are deleted, with anything installed there and its Agent sessions.
+- The shared container uses the firewall and port forwards it already has. The dialog says so when they differ from the joining Workspace's own.
+- If the container is running, it is made again so it can see the new folder. The terminals of every Workspace in it restart. Their Agents resume their sessions; the joining Workspace's Agents start fresh.
+
+**Restarted terminals start clean:** a terminal that restarts because its Workspace moved into or out of a container, or because a shared container is made again, drops the status icon, attention flag and progress line its old Agent left. While a shared container is being made again, its other Workspaces' terminals show no error.
+
+**What is shared:** the firewall, port forwards, the copy switches and **Reset container** apply to every Workspace in the container, from any of their settings. A Workspace's own dev container setup is not used while it shares; the tab says so. The container stops only when the last of its Workspaces closes, in every window, or when the windows showing them are gone.
+
+**Which is which:** the container icon of Workspaces that share a container takes the same colour, and its tooltip lists the others.
+
+**Worktrees:** when a container is shared, the default worktree folder of each Workspace in it (`<repo>.worktrees`, beside the repository) is already visible inside it, so a worktree made there joins at once. A worktree made elsewhere joins too, but waits with **Restart the shared container** until you restart it, which restarts every Workspace's terminals. An Agent's `worktree new` only uses the default folder.
+
+**What joining exposes:** anything running in a shared container can read and change every folder it sees. That is the folder of every Workspace in it, and the whole default worktree folder, including worktrees that are not in the container. Files git ignores, such as `.env` files with secrets, are no exception. Share a container only between Workspaces you would trust with each other's files.
+
+**To leave:** set **Run in** to a container of its own. Only the leaving Workspace's terminals restart, in a new container with the same firewall and ports; its Agents start fresh. The others keep running. Removing a Workspace from a shared container never restarts the others.
+
 ## Docker context
 
-If you have more than one Docker engine, pick the one to use in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are refused.
+By default, **Docker context** is **Automatic**: Abundio picks a Docker engine on this computer (`docker`'s current context if it is local, else `default`, else the first local one) and keeps using it. Switching contexts with `docker context use` outside Abundio does not move your containers to another engine. If the one it picked is removed, it picks again.
+
+To choose an engine yourself, pick it in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are listed but cannot be picked.
+
+**A container stays on the context it was made on.** The setting only decides where new containers are made, so changing it never starts your existing containers over. Settings says which containers stay on another context, and so do the **Docker** row in **Workspace settings ▸ Container**, the container icon's tooltip and the **Run in** list. To move a container to the context in use, **Reset container**: it is then made again there, empty.
+
+If a container's context is removed, or its engine isn't running, the Workspace doesn't start its container elsewhere: the Container panel says which context it needs, with **Retry** and **Reset container**.
 
 ## Things to know
 
-- **One container per Workspace.** A worktree of a Container workspace (see [Git changes and worktrees](git-changes-and-worktrees.md)) is a Container workspace too, with its own container and the same firewall and port choices.
+- **Worktrees.** A worktree of a Container workspace (see [Git changes and worktrees](git-changes-and-worktrees.md)) is a Container workspace too. It gets its own container with the same firewall and port choices, or joins its repository's container if that one is shared (see [Share one container](#share-one-container)).
 - **On a remote Host**, the container runs on that Host, using its Docker. Its ports are still forwarded to `localhost` on your own computer. See [Remote hosts](remote-hosts.md).
 - **Git from outside.** Abundio does not run git commands such as fetch or pull on a folder that a container has used, because code in the container could have changed git's settings there. Incoming commits are not checked for such a Workspace, and **Pull** says to fetch and pull in a terminal instead. The git panel still shows changes and commits.
-- **Agent control.** An Agent in a container can use the `abundio` command only on its own Workspace and the Container workspaces it made. It cannot reach your other Workspaces, or change its firewall or ports.
+- **Agent control.** An Agent in a container can use the `abundio` command only on the Workspaces in its container and the Container workspaces they made. It cannot reach your other Workspaces, or change its firewall or ports.
+- **MCP servers** of a shared container are copied for the folder of the Workspace that made it only.
 - **Paths.** On macOS and Linux the folder has the same path inside the container. On a Windows computer it is at `/workspace/<name>`.
 - The [Orchestrator](orchestrator.md) never runs in a container.

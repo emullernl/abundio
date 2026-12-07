@@ -3,6 +3,8 @@ import {
 	containerMarkTone,
 	containerPanelShown,
 	containerTooltip,
+	contextElsewhere,
+	contextNote,
 	dockerContextOptions,
 	newForwards,
 	phaseLabel,
@@ -26,13 +28,19 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 
 describe("dockerContextOptions", () => {
 	const contexts: DockerContext[] = [
-		{ name: "colima", endpoint: "unix:///c.sock", local: true, current: true },
-		{ name: "box", endpoint: "ssh://box", local: false, current: false },
+		{
+			name: "colima",
+			endpoint: "unix:///c.sock",
+			local: true,
+			current: false,
+			automatic: true,
+		},
+		{ name: "box", endpoint: "ssh://box", local: false, current: true },
 	];
 
-	it("puts the current context first, by name", () => {
+	it("puts Automatic first, naming the local context it keeps", () => {
 		const opts = dockerContextOptions(contexts);
-		expect(opts[0]).toEqual({ value: "", label: "Current context (colima)" });
+		expect(opts[0]).toEqual({ value: "", label: "Automatic (colima)" });
 	});
 
 	it("lists a remote context but never lets it be picked", () => {
@@ -44,16 +52,9 @@ describe("dockerContextOptions", () => {
 		expect(colima?.disabled).toBeUndefined();
 	});
 
-	it("disables the current-context choice when that context is remote", () => {
-		const opts = dockerContextOptions([
-			{ name: "box", endpoint: "ssh://box", local: false, current: true },
-		]);
-		expect(opts[0]).toMatchObject({ value: "", disabled: true });
-	});
-
-	it("still offers the current context with nothing listed", () => {
+	it("still offers Automatic with nothing listed", () => {
 		expect(dockerContextOptions([])).toEqual([
-			{ value: "", label: "Current context" },
+			{ value: "", label: "Automatic" },
 		]);
 	});
 });
@@ -105,5 +106,56 @@ describe("containerPanelShown", () => {
 			false,
 		);
 		expect(containerPanelShown(undefined)).toBe(false);
+	});
+});
+
+describe("a container's context (ADR-0085)", () => {
+	it("is elsewhere only when it differs from the one in use", () => {
+		expect(
+			contextElsewhere(
+				info({ dockerContext: "colima", contextInUse: "desktop" }),
+			),
+		).toBe("colima");
+		expect(
+			contextElsewhere(
+				info({ dockerContext: "colima", contextInUse: "colima" }),
+			),
+		).toBeNull();
+		expect(contextElsewhere(info({ dockerContext: "colima" }))).toBeNull();
+		expect(contextElsewhere(info({ contextInUse: "colima" }))).toBeNull();
+	});
+
+	it("is named in the tooltip when elsewhere", () => {
+		expect(
+			containerTooltip(
+				info({ dockerContext: "colima", contextInUse: "desktop" }),
+			),
+		).toContain("On the Docker context colima");
+		expect(
+			containerTooltip(
+				info({ dockerContext: "colima", contextInUse: "colima" }),
+			),
+		).not.toContain("colima\n");
+	});
+
+	it("says which containers stay on another context", () => {
+		expect(
+			contextNote("desktop", [
+				{ workspace: "api", context: "colima" },
+				{ workspace: "web", context: "colima" },
+				{ workspace: "docs", context: "desktop" },
+			]),
+		).toBe(
+			"New containers are made on desktop. 2 stay on colima: api, web. Reset a workspace's container to move it.",
+		);
+	});
+
+	it("says nothing when every container is on the context in use", () => {
+		expect(
+			contextNote("colima", [{ workspace: "api", context: "colima" }]),
+		).toBeNull();
+		expect(
+			contextNote(null, [{ workspace: "api", context: "colima" }]),
+		).toBeNull();
 	});
 });

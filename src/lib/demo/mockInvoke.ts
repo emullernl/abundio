@@ -759,6 +759,12 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				image: "abundio/default:demo",
 			};
 		}
+		case "container_restart":
+		case "container_set_shared_with":
+			return {
+				...fixtures.containerInfo(String(args?.workspaceId)),
+				enabled: true,
+			};
 		case "container_reset":
 			return {
 				...fixtures.containerInfo(String(args?.workspaceId)),
@@ -801,6 +807,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return undefined;
 		case "docker_contexts":
 			return fixtures.dockerContexts;
+		case "container_context_usage":
+			return { inUse: null, containers: [] };
 		case "docker_check":
 			return { installed: true, running: true, message: null };
 

@@ -16,17 +16,104 @@ import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { containerSpawnBlock } from "./containerUnavailable";
 import { containersApi } from "./ipc";
+import {
+	clearPaneSignals,
+	collectLivePanes,
+	restartExitedPanes,
+} from "./paneRestart";
 import { retryContainerRefusedPanes } from "./terminalManager";
 import type { ContainerInfo } from "./types";
 import { isOrchestrator } from "./workspaceKind";
 
-/** Take a `ContainerInfo` and act on it: refused panes start again once
- *  nothing blocks their spawn. */
-export function takeContainerInfo(info: ContainerInfo): void {
-	useContainerStore.getState().apply(info);
-	if (containerSpawnBlock(info) === null) {
-		void retryContainerRefusedPanes(info.workspaceId);
+/** Shared containers that stopped running while one of their Workspaces is
+ *  open here: when they run again, its terminals start again. */
+const remade = new Set<string>();
+
+/** Whether a container change stopped a running **Shared container** (the
+ *  Workspace's terminals die with it) or started it again. Pure. */
+export function sharedContainerTransition(
+	prev: ContainerInfo | undefined,
+	next: ContainerInfo,
+): "stopped" | "running" | null {
+	const shared = (next.members?.length ?? 1) > 1;
+	if (!shared || !next.enabled) return null;
+	if (prev?.phase === "ready" && next.phase !== "ready") return "stopped";
+	if (next.phase === "ready" && prev?.phase !== "ready") return "running";
+	return null;
+}
+
+/** The terminals of `workspaceId` that died with its Shared container, which
+ *  is being made again: their exit is no failure (they start again once it
+ *  runs), so they show no Error, nor anything their Agents said before. */
+export function quietRemadePanes(workspaceId: string): void {
+	const statuses = useWorkspaceStore.getState().ptyStatuses;
+	for (const p of collectLivePanes(workspaceId)) {
+		if (statuses[p.ptyId]?.type === "exited") {
+			clearPaneSignals(p.paneId, p.ptyId);
+		}
 	}
+}
+
+/** Whether `id`'s exited terminals are kept quiet: its Shared container is
+ *  being made again. Not once that failed: a later exit is then news. */
+function quieting(id: string, info: ContainerInfo | undefined): boolean {
+	return remade.has(id) && info?.phase !== "failed";
+}
+
+/** Test-only: whether `id` waits for its Shared container to run again. */
+export function __isRemadeForTests(id: string): boolean {
+	return remade.has(id);
+}
+
+/** Whether a container change removed the container and its home folder
+ *  (Reset container): it had one and now has none. Pure. */
+export function homeRemoved(
+	prev: ContainerInfo | undefined,
+	next: ContainerInfo,
+): boolean {
+	return !!prev?.enabled && !!prev.container && next.enabled && !next.container;
+}
+
+/** Take a `ContainerInfo` and act on it: refused panes start again once
+ *  nothing blocks their spawn; a Shared container made again starts its
+ *  open members' terminals again here (each Window its own). */
+export function takeContainerInfo(info: ContainerInfo): void {
+	const prev = useContainerStore.getState().byWorkspace[info.workspaceId];
+	useContainerStore.getState().apply(info);
+	const id = info.workspaceId;
+	const opened = usePtyActivityStore.getState().openedWorkspaceIds.has(id);
+	const change = sharedContainerTransition(prev, info);
+	if (change === "stopped" && opened) remade.add(id);
+	// No longer waiting for it to run again here: closed in this Window,
+	// out of a container, or no longer shared (it left the group).
+	if (!opened || !info.enabled || (info.members?.length ?? 1) <= 1) {
+		remade.delete(id);
+	}
+	if (quieting(id, info)) quietRemadePanes(id);
+	// Its container was removed (a Reset, from any Workspace in it): the
+	// Agent sessions were in the home folder that went with it, so a
+	// relaunch here must not try to resume them.
+	if (homeRemoved(prev, info)) {
+		useWorkspaceStore.getState().forgetAgentSessions(id);
+	}
+	if (containerSpawnBlock(info) === null) {
+		void retryContainerRefusedPanes(id);
+		if (change === "running" && remade.delete(id) && opened) {
+			void restartExitedPanes(id);
+		}
+	}
+}
+
+/** A container change the Window made after its dialog closed failed: say
+ *  so where the Workspace shows its container (the Container panel and its
+ *  log), since nothing else is left on screen to say it. */
+export function reportContainerFailure(workspaceId: string, e: unknown): void {
+	const message = e instanceof Error ? e.message : String(e);
+	console.warn("[container] change failed", workspaceId, e);
+	const store = useContainerStore.getState();
+	store.appendLog(workspaceId, `Could not apply the change: ${message}`);
+	const info = store.byWorkspace[workspaceId];
+	if (info?.enabled) store.apply({ ...info, phase: "failed", message });
 }
 
 /** Phases from which opening a Workspace prepares its container. */
@@ -39,11 +126,21 @@ const PREPARE_FROM = new Set<ContainerInfo["phase"]>([
 ]);
 
 /** Prepare a Container workspace's container, if it is not already
- *  preparing or running. */
+ *  preparing or running. Either way the Host hears that the Workspace is
+ *  open: a **Shared container** runs while any of its Workspaces is
+ *  (ADR-0084), so a member opened while it runs must count too. */
 export async function prepareIfNeeded(workspaceId: string): Promise<void> {
 	const info = useContainerStore.getState().byWorkspace[workspaceId];
-	if (!info?.enabled || !PREPARE_FROM.has(info.phase)) return;
-	await prepareContainer(workspaceId);
+	if (!info?.enabled) return;
+	if (PREPARE_FROM.has(info.phase)) {
+		await prepareContainer(workspaceId);
+		return;
+	}
+	try {
+		takeContainerInfo(await containersApi.prepare(workspaceId));
+	} catch (e) {
+		console.warn("[container] cannot mark open", workspaceId, e);
+	}
 }
 
 /** `container_prepare`, its answer taken; Retry in the Container panel. */
@@ -129,6 +226,12 @@ export function startContainerSync(): () => void {
 	syncWorkspaces();
 	const unsubWorkspaces = useWorkspaceStore.subscribe((s, prev) => {
 		if (s.workspaces !== prev.workspaces) syncWorkspaces();
+		// A terminal can exit after the container said it stopped.
+		if (s.ptyStatuses !== prev.ptyStatuses) {
+			const infos = useContainerStore.getState().byWorkspace;
+			for (const id of remade)
+				if (quieting(id, infos[id])) quietRemadePanes(id);
+		}
 	});
 
 	for (const id of usePtyActivityStore.getState().openedWorkspaceIds) {
@@ -138,6 +241,10 @@ export function startContainerSync(): () => void {
 		if (s.openedWorkspaceIds === prev.openedWorkspaceIds) return;
 		for (const id of s.openedWorkspaceIds) {
 			if (!prev.openedWorkspaceIds.has(id)) void onOpened(id);
+		}
+		// Closed here: nothing of it waits for its container any more.
+		for (const id of prev.openedWorkspaceIds) {
+			if (!s.openedWorkspaceIds.has(id)) remade.delete(id);
 		}
 	});
 
