@@ -3,6 +3,7 @@
 // Workspace to carry it out. This module answers.
 
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
+import { useContainerStore } from "../../stores/containerStore";
 import { useControlBadgeStore } from "../../stores/controlBadgeStore";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { agentsForWorkspace } from "../../stores/hostAgentsStore";
@@ -612,9 +613,18 @@ async function addWorkspaceFor(
 		.getState()
 		.workspaces.filter((w) => !before.has(w.id) && w.id !== ws.id)
 		.map((w) => w.name);
+	// In a running Profile container that does not see its folder yet
+	// (ADR-0086): its terminals wait for the user, never for an Agent.
+	const waits =
+		useContainerStore.getState().byWorkspace[ws.id]?.needsRestart === true;
 	return {
 		workspace: ws.name,
 		folder: ws.rootFolder,
+		...(waits
+			? {
+					note: "it joined the running Profile container, which does not see its folder yet: its terminals start once the user restarts that container; ask the user",
+				}
+			: {}),
 		...(request.otherProfiles.length > 0
 			? { otherProfiles: request.otherProfiles }
 			: {}),

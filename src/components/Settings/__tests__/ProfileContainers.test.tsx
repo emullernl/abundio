@@ -130,4 +130,21 @@ describe("Settings ▸ Containers: one container per Profile (ADR-0086)", () => 
 		await click(button("Turn off"));
 		expect(c.disable).toHaveBeenCalledWith("p1", "removeAll");
 	});
+
+	it("says which workspaces could not move after all", async () => {
+		const c = calls(false);
+		c.enable = vi.fn(async () => ({
+			moves: [],
+			leftOut: [
+				...plan.leftOut,
+				{ ...plan.moves[0], reason: "Docker is not running" },
+			],
+		}));
+		await render(c);
+		await click(container.querySelector('[role="switch"]'));
+		await click(button("Turn on"));
+		const alert = container.querySelector('[role="alert"]')?.textContent;
+		expect(alert).toContain("api: Docker is not running");
+		expect(alert).not.toContain("docs");
+	});
 });

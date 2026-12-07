@@ -67,6 +67,7 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 		try {
 			const list = await calls.list();
 			setProfiles(Array.isArray(list) ? list : []);
+			setError(null);
 			const first = list[0]?.profileId;
 			if (first) {
 				calls
@@ -88,18 +89,32 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 		};
 	}, [load]);
 
-	const run = async (work: () => Promise<unknown>) => {
+	const run = async (work: () => Promise<string | null>) => {
 		setBusy(true);
 		setError(null);
+		let note: string | null = null;
 		try {
-			await work();
+			note = await work();
 		} catch (e) {
-			setError(String(e));
+			note = String(e);
 		} finally {
 			setBusy(false);
 			setPending(null);
-			void load();
+			await load();
+			if (note) setError(note);
 		}
+	};
+
+	/** Switch on, and say which Workspaces could not move after all. */
+	const enable = async (p: ProfileContainerState, planned: ProfilePlan) => {
+		const done = await calls.enable(p.profileId);
+		const expected = new Set(planned.leftOut.map((w) => w.workspaceId));
+		const failed = (done?.leftOut ?? []).filter(
+			(w) => !expected.has(w.workspaceId),
+		);
+		return failed.length
+			? `Some workspaces could not move and stay on the host: ${failed.map(leftOutLine).join("; ")}`
+			: null;
 	};
 
 	const flip = (p: ProfileContainerState, on: boolean) => {
@@ -197,7 +212,7 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 					confirmLabel="Turn on"
 					onCancel={() => setPending(null)}
 					onConfirm={() =>
-						void run(() => calls.enable(pending.profile.profileId))
+						void run(() => enable(pending.profile, pending.plan))
 					}
 					details={
 						<div data-profile-plan>
@@ -239,7 +254,10 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 					confirmVariant={offMode === "removeAll" ? "danger" : "default"}
 					onCancel={() => setPending(null)}
 					onConfirm={() =>
-						void run(() => calls.disable(pending.profile.profileId, offMode))
+						void run(async () => {
+							await calls.disable(pending.profile.profileId, offMode);
+							return null;
+						})
 					}
 					details={
 						<div
@@ -252,7 +270,7 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 								checked={offMode === "keep"}
 								onChoose={() => setOffMode("keep")}
 								title="Keep it as a shared container"
-								body="Its workspaces stay in it and nothing restarts. An empty one is deleted."
+								body="Its workspaces stay in it and nothing restarts. From its next rebuild it is built like any shared container: from its first workspace's dev container setup, if that has one. An empty one is deleted."
 							/>
 							<OffChoice
 								checked={offMode === "removeAll"}

@@ -97,16 +97,6 @@ impl Containers {
         self.db().profile_container_by_key(key).ok().flatten()
     }
 
-    /// Whether `ws`'s container is its Profile's Profile container.
-    pub fn in_profile_container(&self, ws: &str) -> bool {
-        let row = self.row(ws);
-        if !row.enabled {
-            return false;
-        }
-        let owner = self.owner(ws);
-        self.profile_of_key(self.row(&owner).key()).is_some()
-    }
-
     /// The member that owns the Profile container inside; `None` while it
     /// has no member.
     fn profile_owner(&self, pc: &ProfileContainer) -> Option<String> {

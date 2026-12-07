@@ -777,12 +777,20 @@ export function RunInConfirm({
 	const enabled = !!info?.enabled;
 	const shared = isShared(info);
 	const target = runInTarget(draft);
-	// The Profile container's owner, when this Window knows it.
+	const self = work.find((w) => w.id === workspaceId);
+	// The Profile container's owner, when this Window knows it: of this
+	// Workspace's own Profile and Host.
 	const profileOwner =
 		target === PROFILE_CONTAINER
-			? (Object.values(infos).find(
-					(i) => i.profileContainer && ownerOf(i) === i.workspaceId,
-				)?.workspaceId ?? null)
+			? (Object.values(infos).find((i) => {
+					const w = work.find((x) => x.id === i.workspaceId);
+					return (
+						i.profileContainer &&
+						ownerOf(i) === i.workspaceId &&
+						w?.profileId === self?.profileId &&
+						(w?.joined?.hostId ?? null) === (self?.joined?.hostId ?? null)
+					);
+				})?.workspaceId ?? null)
 			: null;
 	const ownerId = target === PROFILE_CONTAINER ? profileOwner : target;
 

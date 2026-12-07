@@ -32,7 +32,7 @@ Any Workspace can leave through **Workspace settings ▸ Container ▸ Run in** 
 
 **Turning the switch off** asks what to do with it:
 
-- **Keep it as a shared container**: its Workspaces stay in it and nothing restarts. It is no longer the default for new Workspaces. An empty one is deleted.
+- **Keep it as a shared container**: its Workspaces stay in it and nothing restarts. It is no longer the default for new Workspaces, and from its next rebuild it is built like any shared container, from its first Workspace's dev container setup if that has one. An empty one is deleted.
 - **Take every workspace out and delete it**: their terminals restart outside containers and Agents start fresh; the container and its home folder, with its sign-ins, are deleted.
 
 Deleting a Profile deletes its Profile container too.

@@ -795,8 +795,6 @@ export const FOLDER_MISSING_PREFIX = "Folder not found: ";
  *  `AbundioError::ContainerUnavailable`. Nothing falls back to the Host. */
 export const CONTAINER_UNAVAILABLE_PREFIX = "Container not ready: ";
 
-/** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
- *  host commands, run where the Workspace's PTYs run. */
 /** **Run all Workspaces in one container** (ADR-0086), per Profile, on the
  *  Profile's Host. */
 export const profileContainersApi = {
@@ -836,6 +834,8 @@ export const profileContainersApi = {
 		),
 };
 
+/** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
+ *  host commands, run where the Workspace's PTYs run. */
 export const containersApi = {
 	get: (workspaceId: string) =>
 		invoke<ContainerInfo>("container_get", { workspaceId }),
