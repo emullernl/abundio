@@ -611,6 +611,19 @@ pub fn shell_inside(host_shell: &str, found: &str) -> String {
     has("bash").map(str::to_string).unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// How long one Docker context may take to say whether a container from
+/// before contexts were recorded is there (ADR-0085).
+const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// One Docker context's answer to "is this container here?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Has,
+    HasNot,
+    /// Its engine is stopped, stuck or unreachable.
+    NoAnswer,
+}
+
 // ── The manager ──
 
 /// What the app around it gives [`Containers`].
@@ -797,6 +810,10 @@ struct Inner {
     /// Per **Container owner**, the Workspaces of its container open now
     /// (ADR-0084): it stops when the last one closes.
     open: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Per Workspace, the Clients (Windows) that have it open, so one that
+    /// goes away without closing it (a crash, a reloaded webview) does not
+    /// keep its container running for ever.
+    holders: Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 /// Every Container workspace of this Host. Cheap to clone.
@@ -828,6 +845,7 @@ impl Containers {
                 home_files: Mutex::new(()),
                 refence: Mutex::new(()),
                 open: Mutex::new(HashMap::new()),
+                holders: Mutex::new(HashMap::new()),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -1032,7 +1050,7 @@ impl Containers {
     fn docker_on(&self, owner: &str, ctx: Option<String>, unknown: bool, record: bool) -> Result<Arc<dyn Docker>, String> {
         if let Some(d) = &self.inner.cfg.docker {
             if let Some(list) = &self.inner.cfg.contexts {
-                self.context_for(owner, list, ctx, unknown, record, &|_| false)?;
+                self.context_for(owner, list, ctx, unknown, record, &|_| Lookup::HasNot)?;
             }
             return Ok(d.clone());
         }
@@ -1043,8 +1061,21 @@ impl Containers {
         let container = self.row(owner).container;
         let has_it = |c: &DockerContext| {
             let docker = DockerCli { bin: bin.clone(), context: c.name.clone() };
-            docker.run(&s(&["volume", "inspect", &home_volume(&key)]), &[], None).ok
-                || container.as_deref().is_some_and(|n| docker.run(&s(&["container", "inspect", n]), &[], None).ok)
+            let ask = |args: &[&str]| match docker.run_within(&s(args), LOOKUP_LIMIT) {
+                Some(out) if out.ok => Lookup::Has,
+                // Docker answered: no such volume or container there.
+                Some(out) if out.stderr.to_ascii_lowercase().contains("no such") => Lookup::HasNot,
+                // Its engine is stopped, stuck or unreachable.
+                _ => Lookup::NoAnswer,
+            };
+            let home = ask(&["volume", "inspect", &home_volume(&key)]);
+            match (home, container.as_deref()) {
+                (Lookup::Has, _) | (_, None) => home,
+                (_, Some(n)) => match ask(&["container", "inspect", n]) {
+                    Lookup::HasNot => home,
+                    other => other,
+                },
+            }
         };
         let name = self.context_for(owner, &contexts, ctx, unknown, record, &has_it)?;
         Ok(Arc::new(DockerCli { bin, context: name }))
@@ -1060,7 +1091,7 @@ impl Containers {
         ctx: Option<String>,
         unknown: bool,
         record: bool,
-        has_it: &dyn Fn(&DockerContext) -> bool,
+        has_it: &dyn Fn(&DockerContext) -> Lookup,
     ) -> Result<String, String> {
         if let Some(name) = ctx {
             let reset_to = self.context_in_use(contexts).map(|c| format!(" on \u{201c}{}\u{201d}", c.name)).unwrap_or_default();
@@ -1078,15 +1109,38 @@ impl Containers {
             };
         }
         let in_use = self.context_in_use(contexts)?;
+        let mut sure = true;
         let name = if unknown {
             // The one in use first, then the other local ones.
             let mut order: Vec<&DockerContext> = contexts.iter().filter(|c| c.local && c.name == in_use.name).collect();
             order.extend(contexts.iter().filter(|c| c.local && c.name != in_use.name));
-            order.into_iter().find(|c| has_it(c)).map(|c| c.name.clone()).unwrap_or(in_use.name)
+            let mut found = None;
+            for c in order {
+                match has_it(c) {
+                    Lookup::Has => {
+                        found = Some(c.name.clone());
+                        break;
+                    }
+                    Lookup::HasNot => {}
+                    Lookup::NoAnswer => {
+                        log::info!("[container] Docker context {} did not answer while looking for {owner}'s container", c.name);
+                        sure = false;
+                    }
+                }
+            }
+            match found {
+                Some(name) => {
+                    sure = true;
+                    name
+                }
+                None => in_use.name,
+            }
         } else {
             in_use.name
         };
-        if record {
+        // Not found, but a context gave no answer: the container may be
+        // there, so nothing is recorded and it is looked for again next time.
+        if record && sure {
             if let Err(e) = self.db().set_container_context(owner, Some(&name)) {
                 log::warn!("[container] cannot record {owner}'s Docker context: {e}");
             }
@@ -3021,6 +3075,55 @@ impl Containers {
         self.stop_now(&owner);
     }
 
+    /// `client` has `workspace_id` open (it prepared its container).
+    pub fn held_by(&self, client: &str, workspace_id: &str) {
+        self.inner.holders.lock().unwrap().entry(workspace_id.to_string()).or_default().insert(client.to_string());
+    }
+
+    /// `client` closed `workspace_id`: whether no other Client still has it
+    /// open, so its container may stop.
+    pub fn released_by(&self, client: &str, workspace_id: &str) -> bool {
+        let mut holders = self.inner.holders.lock().unwrap();
+        let Some(set) = holders.get_mut(workspace_id) else { return true };
+        set.remove(client);
+        let last = set.is_empty();
+        if last {
+            holders.remove(workspace_id);
+        }
+        last
+    }
+
+    /// The Workspaces `client` alone had open: what a Client that went away
+    /// without closing them leaves behind.
+    fn take_client(&self, client: &str) -> Vec<String> {
+        let mut holders = self.inner.holders.lock().unwrap();
+        let mut left = Vec::new();
+        holders.retain(|ws, set| {
+            if set.remove(client) && set.is_empty() {
+                left.push(ws.clone());
+                return false;
+            }
+            !set.is_empty()
+        });
+        left
+    }
+
+    /// A Client went away (its Window destroyed, its connection gone):
+    /// the Workspaces only it had open are closed, as `stop` would have,
+    /// off the caller's thread since stopping waits on Docker.
+    pub fn release_client(&self, client: &str) {
+        let left = self.take_client(client);
+        if left.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for ws in left {
+                me.stop(&ws);
+            }
+        });
+    }
+
     /// Stop `workspace_id`'s own container (an owner's) now, whoever has it open.
     fn stop_now(&self, workspace_id: &str) {
         let (had, runners) = {
@@ -3057,6 +3160,7 @@ impl Containers {
                 .collect()
         };
         self.inner.open.lock().unwrap().clear();
+        self.inner.holders.lock().unwrap().clear();
         let (tx, rx) = std::sync::mpsc::channel();
         for ws in &running {
             let me = self.clone();
@@ -4009,7 +4113,13 @@ mod tests {
     /// The context `ws`'s container is on, as Docker calls would pick it.
     fn context_of(c: &Containers, ws: &str, contexts: &[DockerContext], has: &[&str]) -> Result<String, String> {
         let (ctx, unknown) = c.db().container_context(ws).unwrap();
-        c.context_for(ws, contexts, ctx, unknown, true, &|x: &DockerContext| has.contains(&x.name.as_str()))
+        c.context_for(ws, contexts, ctx, unknown, true, &|x: &DockerContext| {
+            if has.contains(&x.name.as_str()) {
+                Lookup::Has
+            } else {
+                Lookup::HasNot
+            }
+        })
     }
 
     fn set_context_setting(c: &Containers, name: Option<&str>) {
@@ -4053,6 +4163,23 @@ mod tests {
         // Only desktop-linux has it: that is where it stays.
         assert_eq!(context_of(&c, &ws, &ctxs("colima"), &["desktop-linux"]).unwrap(), "desktop-linux");
         assert_eq!(c.db().container_context(&ws).unwrap(), (Some("desktop-linux".into()), false));
+    }
+
+    #[test]
+    fn a_container_from_before_is_looked_for_again_while_a_context_gives_no_answer() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d);
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        let all = ctxs("desktop-linux");
+        let stopped = |x: &DockerContext| if x.name == "colima" { Lookup::NoAnswer } else { Lookup::HasNot };
+        // Colima is stopped: it runs on the one in use for now, pinned nowhere.
+        assert_eq!(c.context_for(&ws, &all, None, true, true, &stopped).unwrap(), "desktop-linux");
+        assert_eq!(c.db().container_context(&ws).unwrap(), (None, true));
+        // Colima answers later and has it: found and pinned there.
+        let found = |x: &DockerContext| if x.name == "colima" { Lookup::Has } else { Lookup::HasNot };
+        assert_eq!(c.context_for(&ws, &all, None, true, true, &found).unwrap(), "colima");
+        assert_eq!(c.db().container_context(&ws).unwrap().0.as_deref(), Some("colima"));
     }
 
     #[test]
@@ -5442,6 +5569,65 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_over_moves_the_token_who_has_it_open_and_the_port_choices() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        let x = another(&c, "x");
+        for w in [&a, &b, &x] {
+            c.set_enabled(w, true).unwrap();
+        }
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.set_shared_with(&x, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let mut ports = crate::container_store::PortSettings::default();
+        ports.choices.insert(3000, true);
+        c.db().set_container_ports(&a, &ports).unwrap();
+        let token = issue_hook_token(&a);
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone(), x.clone()]);
+        let rows = c.rows_of([&a]);
+        c.db().delete(&a).unwrap();
+        for row in rows {
+            c.remove_row(row);
+        }
+        // The member that joined first owns it now.
+        assert_eq!(c.info(&b).owner_id, b);
+        assert_eq!(c.info(&x).owner_id, b);
+        // The container's hook token now answers for its new owner, whose
+        // reach is the group; the old owner reaches nothing.
+        assert_eq!(workspace_of_hook_token(&token).as_deref(), Some(b.as_str()));
+        assert!(container_reaches(&b, &x));
+        assert!(!container_reaches(&a, &x) && !container_reaches(&a, &b));
+        // Still open for the members that remain, under the new owner.
+        let open = c.inner.open.lock().unwrap().clone();
+        assert_eq!(open.get(&b), Some(&[b.clone(), x.clone()].into_iter().collect()));
+        assert!(!open.contains_key(&a));
+        assert_eq!(c.db().container_ports(&b).unwrap().choices.get(&3000), Some(&true));
+        hook_tokens().remove(&token);
+    }
+
+    #[test]
+    fn a_member_leaving_keeps_the_owners_token_and_open_set() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        already_made(&c, &a);
+        let token = issue_hook_token(&a);
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.set_shared_with(&b, None).unwrap();
+        assert_eq!(workspace_of_hook_token(&token).as_deref(), Some(a.as_str()));
+        assert!(!container_reaches(&a, &b));
+        let open = c.inner.open.lock().unwrap().clone();
+        assert_eq!(open.get(&a), Some(&[a.clone()].into_iter().collect()));
+        // Open still, now in a container of its own.
+        assert_eq!(open.get(&b), Some(&[b.clone()].into_iter().collect()));
+        hook_tokens().remove(&token);
+    }
+
+    #[test]
     fn a_member_leaving_gets_a_fresh_container_of_its_own() {
         let d = Arc::new(FakeDocker::default());
         let (c, a) = manager(d.clone());
@@ -5605,6 +5791,31 @@ mod tests {
         c.reset(&b).unwrap();
         c.set_shared_with(&b, Some(&a)).unwrap();
         assert_eq!(c.info(&b).owner_id, a);
+    }
+
+    #[test]
+    fn a_client_that_goes_away_closes_what_only_it_had_open() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
+        c.held_by("w1", &a);
+        c.held_by("w1", &b);
+        c.held_by("w2", &b);
+        // w1 goes: B is still open in w2, A only in w1.
+        assert_eq!(c.take_client("w1"), vec![a.clone()]);
+        // w2 closes B itself: the last one, so it may stop.
+        assert!(c.released_by("w2", &b));
+        // Two Windows with one Workspace: the first close keeps it.
+        c.held_by("w1", &a);
+        c.held_by("w2", &a);
+        assert!(!c.released_by("w1", &a));
+        assert!(c.released_by("w2", &a));
+        // Never recorded (an older Client): a close stops it, as before.
+        assert!(c.released_by("w3", &b));
     }
 
     #[test]

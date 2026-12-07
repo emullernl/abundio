@@ -111,11 +111,13 @@ Several Workspaces of the same Profile can run in one container, for example a p
 
 **Restarted terminals start clean:** a terminal that restarts because its Workspace moved into or out of a container, or because a shared container is made again, drops the status icon, attention flag and progress line its old Agent left. While a shared container is being made again, its other Workspaces' terminals show no error.
 
-**What is shared:** the firewall, port forwards, the copy switches and **Reset container** apply to every Workspace in the container, from any of their settings. A Workspace's own dev container setup is not used while it shares; the tab says so. The container stops only when the last of its Workspaces closes.
+**What is shared:** the firewall, port forwards, the copy switches and **Reset container** apply to every Workspace in the container, from any of their settings. A Workspace's own dev container setup is not used while it shares; the tab says so. The container stops only when the last of its Workspaces closes, in every window, or when the windows showing them are gone.
 
 **Which is which:** the container icon of Workspaces that share a container takes the same colour, and its tooltip lists the others.
 
 **Worktrees:** when a container is shared, the default worktree folder of each Workspace in it (`<repo>.worktrees`, beside the repository) is already visible inside it, so a worktree made there joins at once. A worktree made elsewhere joins too, but waits with **Restart the shared container** until you restart it, which restarts every Workspace's terminals. An Agent's `worktree new` only uses the default folder.
+
+**What joining exposes:** anything running in a shared container can read and change every folder it sees. That is the folder of every Workspace in it, and the whole default worktree folder, including worktrees that are not in the container. Files git ignores, such as `.env` files with secrets, are no exception. Share a container only between Workspaces you would trust with each other's files.
 
 **To leave:** set **Run in** to a container of its own. Only the leaving Workspace's terminals restart, in a new container with the same firewall and ports; its Agents start fresh. The others keep running. Removing a Workspace from a shared container never restarts the others.
 

@@ -206,6 +206,38 @@ impl DockerCli {
     }
 }
 
+impl DockerCli {
+    /// Run a quick question (`inspect`) that must not hang: an engine that
+    /// is stopped or stuck can keep `docker` waiting for minutes. `None`
+    /// when it gave no answer within `limit` (it is killed then).
+    pub fn run_within(&self, args: &[String], limit: std::time::Duration) -> Option<Output> {
+        let mut cmd = self.command(args, &[]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().ok()?;
+        // Read on its own thread, so a full pipe never stalls the child.
+        let mut err = child.stderr.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut err, &mut text);
+            text
+        });
+        let deadline = std::time::Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        let stderr = reader.join().unwrap_or_default();
+        Some(Output { ok: status.success(), stdout: String::new(), stderr })
+    }
+}
+
 impl Docker for DockerCli {
     fn context_name(&self) -> Option<String> {
         Some(self.context.clone())
@@ -440,5 +472,26 @@ not json
         assert_eq!(d.run(&s(&["info", "--format", "x"]), &[], None).stdout, "x86_64");
         assert!(d.run(&s(&["ps"]), &[], None).ok);
         assert!(d.called(&["info"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_question_docker_does_not_answer_in_time_gives_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            DockerCli { bin: p, context: "colima".into() }
+        };
+        let args = vec!["volume".to_string(), "inspect".into(), "x".into()];
+        let started = std::time::Instant::now();
+        let stuck = fake("stuck", "sleep 30");
+        assert!(stuck.run_within(&args, std::time::Duration::from_millis(300)).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let missing = fake("missing", "echo 'Error: No such volume: x' >&2; exit 1");
+        let out = missing.run_within(&args, std::time::Duration::from_secs(5)).unwrap();
+        assert!(!out.ok && out.stderr.contains("No such volume"));
     }
 }

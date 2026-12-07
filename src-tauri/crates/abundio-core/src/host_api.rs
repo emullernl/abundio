@@ -342,9 +342,18 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, enabled: bool });
             json(host.containers.set_enabled(&a.workspace_id, a.enabled)?)?
         }
-        "container_prepare" => json(host.containers.prepare(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_prepare" => {
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            let info = host.containers.prepare(&ws)?;
+            host.containers.held_by(client.as_str(), &ws);
+            json(info)?
+        }
+        // Stops only once no other Window has it open.
         "container_stop" => {
-            host.containers.stop(&a!(c, raw, { workspace_id: String }).workspace_id);
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            if host.containers.released_by(client.as_str(), &ws) {
+                host.containers.stop(&ws);
+            }
             Value::Null
         }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
