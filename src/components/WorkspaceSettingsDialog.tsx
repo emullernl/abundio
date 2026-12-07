@@ -204,8 +204,8 @@ export function WorkspaceSettingsDialog({
 					exit={{ opacity: 0, scale: 0.96, y: 12 }}
 					transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
 					style={{
-						width: 660,
-						maxHeight: "min(86vh, 840px)",
+						width: "min(780px, 94vw)",
+						maxHeight: "min(92vh, 980px)",
 						backgroundColor: "var(--bg-secondary)",
 						border: "1px solid var(--border)",
 						boxShadow:
