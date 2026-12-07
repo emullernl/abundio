@@ -1,5 +1,5 @@
-import { AnimatePresence, motion } from "framer-motion";
-import { CornerDownLeft } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { Boxes, CornerDownLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useProfileContainer } from "../hooks/useProfileContainer";
 import { useWorkWorkspaces } from "../hooks/useWorkWorkspaces";
@@ -36,7 +36,10 @@ import { ProfileContainerEnableConfirm } from "./Container/ProfileContainerEnabl
 import { RunInPicker } from "./Container/RunInPicker";
 import { FolderBrowser } from "./FolderPicker";
 import type { LaunchChoice } from "./LaunchPicker";
-import { secondaryButtonClass } from "./PromptActions/fieldStyles";
+import {
+	primaryButtonClass,
+	secondaryButtonClass,
+} from "./PromptActions/fieldStyles";
 import { Select } from "./PromptActions/Select";
 import { Toggle } from "./Settings/primitives";
 
@@ -159,6 +162,7 @@ export function NewWorkspaceDialog({
 	// **Profile container** (ADR-0086): while its Profile's switch is on, a
 	// new Workspace goes into it unless the user picks otherwise.
 	const [profileReload, setProfileReload] = useState(0);
+	const reduceMotion = useReducedMotion();
 	const profileState = useProfileContainer(
 		isOpen ? (location?.remoteProfileId ?? fallbackProfileId()) : null,
 		location?.hostId ?? null,
@@ -538,36 +542,76 @@ export function NewWorkspaceDialog({
 								</div>
 
 								{container && profileState && !profileOn && (
-									<div
+									<motion.div
 										data-profile-container-offer
-										className="flex items-center"
+										className="flex items-center rounded-lg"
+										initial={reduceMotion ? false : { opacity: 0, y: -4 }}
+										animate={{ opacity: 1, y: 0 }}
+										transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
 										style={{
-											gap: 10,
-											fontSize: 11,
-											lineHeight: 1.4,
-											color: "var(--fg-secondary)",
+											gap: 12,
+											padding: "10px 12px",
+											border:
+												"1px solid color-mix(in srgb, var(--accent) 45%, var(--border))",
+											backgroundColor:
+												"color-mix(in srgb, var(--accent) 9%, var(--bg-primary))",
 										}}
 									>
-										<span className="flex-1 min-w-0">
-											Or run every workspace of {profileState.profileName} in
-											one Profile container: agents sign in once, and tools and
-											services are shared.
+										<span
+											aria-hidden
+											className="flex items-center justify-center rounded-md"
+											style={{
+												width: 30,
+												height: 30,
+												flexShrink: 0,
+												color: "var(--accent)",
+												backgroundColor:
+													"color-mix(in srgb, var(--accent) 18%, transparent)",
+											}}
+										>
+											<Boxes size={17} strokeWidth={1.75} />
 										</span>
+										<div
+											className="flex flex-col flex-1 min-w-0"
+											style={{ gap: 2 }}
+										>
+											<span
+												style={{
+													fontSize: 12.5,
+													fontWeight: 600,
+													color: "var(--fg-primary)",
+												}}
+											>
+												{`Put every workspace of profile '${profileState.profileName}' in one container`}
+											</span>
+											<span
+												style={{
+													fontSize: 11,
+													lineHeight: 1.4,
+													color: "var(--fg-secondary)",
+												}}
+											>
+												Agents sign in once, and tools and services are shared
+												by all your workspaces.
+											</span>
+										</div>
 										<button
 											type="button"
-											className={secondaryButtonClass}
+											className={`${primaryButtonClass} rounded-md`}
 											style={{
-												fontSize: 11,
-												padding: "2px 8px",
-												borderRadius: 5,
 												flexShrink: 0,
+												fontSize: 12,
+												height: 26,
+												padding: "0 12px",
+												color: "white",
+												backgroundColor: "var(--accent)",
 											}}
 											disabled={profileBusy}
 											onClick={askProfileContainer}
 										>
-											Turn on…
+											{profileBusy ? "Checking…" : "Turn on…"}
 										</button>
-									</div>
+									</motion.div>
 								)}
 								{container && profileNote && (
 									<span

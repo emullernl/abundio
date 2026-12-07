@@ -384,7 +384,9 @@ describe("NewWorkspaceDialog: Run in container (ABIO-16)", () => {
 				),
 			);
 			const offer = container.querySelector("[data-profile-container-offer]");
-			expect(offer?.textContent).toContain("every workspace of Work");
+			expect(offer?.textContent).toContain(
+				"Put every workspace of profile 'Work' in one container",
+			);
 			await click(button("Turn on…"));
 			expect(plan).toHaveBeenCalledWith("p", null);
 			expect(
