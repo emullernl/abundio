@@ -136,6 +136,10 @@ pub trait Docker: Send + Sync {
     /// The environment every `docker` process gets (its PATH, so credential
     /// helpers resolve from a GUI app).
     fn base_env(&self) -> Vec<(String, String)>;
+    /// The Docker context its calls go to, for messages; `None`: not known.
+    fn context_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The `docker` command, on one context.
@@ -203,6 +207,10 @@ impl DockerCli {
 }
 
 impl Docker for DockerCli {
+    fn context_name(&self) -> Option<String> {
+        Some(self.context.clone())
+    }
+
     fn run(&self, args: &[String], env: &[(String, String)], stdin: Option<&[u8]>) -> Output {
         let mut cmd = self.command(args, env);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

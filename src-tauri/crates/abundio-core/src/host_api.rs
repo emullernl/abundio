@@ -397,6 +397,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
         }
         "docker_contexts" => json(host.containers.docker_contexts()?)?,
+        "container_context_usage" => json(host.containers.context_usage()?)?,
         "docker_check" => json(host.containers.docker_check())?,
         "workspace_folder_check" => {
             let a = a!(c, raw, { root_folder: String, profile_id: String });

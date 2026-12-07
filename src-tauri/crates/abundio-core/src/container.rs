@@ -200,6 +200,29 @@ pub struct ContainerInfo {
     /// shares the owner's container.
     #[serde(default)]
     pub own_setup_unused: bool,
+    /// The **Container's context** (ADR-0085); `None`: none recorded yet.
+    #[serde(default)]
+    pub docker_context: Option<String>,
+    /// The context a new container is made on, when known.
+    #[serde(default)]
+    pub context_in_use: Option<String>,
+}
+
+/// Which containers are on which Docker context (`Containers::context_usage`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    /// The context a new container is made on, when known.
+    pub in_use: Option<String>,
+    pub containers: Vec<ContextUse>,
+}
+
+/// One container's context, by its owner Workspace's name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUse {
+    pub workspace: String,
+    pub context: String,
 }
 
 /// One port a program in a container listens on.
@@ -451,6 +474,23 @@ fn bake_file(p: &ProjectBuild, base: &str, layer: &str, build_dir: &Path) -> ser
     })
 }
 
+/// Why a container cannot start when its Docker does not answer: which
+/// context it is on, and that Reset container makes it again on the one in
+/// use when that is another.
+pub fn not_running_message(context: Option<&str>, in_use: Option<&str>, stderr: &str) -> String {
+    let detail = first_line(stderr);
+    match (context, in_use) {
+        (Some(ctx), Some(other)) if ctx != other => format!(
+            "This container is on the Docker context \u{201c}{ctx}\u{201d}, which isn't running. \
+             Start it and try again, or Reset container to make it again on \u{201c}{other}\u{201d}. ({detail})"
+        ),
+        (Some(ctx), _) => format!(
+            "Docker isn't running (context \u{201c}{ctx}\u{201d}). Start Docker Desktop, Colima or OrbStack, then try again. ({detail})"
+        ),
+        _ => format!("Docker isn't running. Start Docker Desktop, Colima or OrbStack, then try again. ({detail})"),
+    }
+}
+
 pub fn network_name(workspace_id: &str) -> String {
     format!("abundio-net-{}", short_id(workspace_id))
 }
@@ -656,6 +696,9 @@ pub struct ContainerRecord {
     pub row: ContainerRow,
     pub firewall: Option<crate::container_firewall::Firewall>,
     pub ports: crate::container_store::PortSettings,
+    /// The **Container's context** and whether it is still to be looked for
+    /// (ADR-0085).
+    pub context: (Option<String>, bool),
 }
 
 /// The map for `host_root` through whichever mount holds it; `None` when
@@ -938,20 +981,110 @@ impl Containers {
             .unwrap_or(ContainerRow { workspace_id: workspace_id.to_string(), ..Default::default() })
     }
 
-    /// The Docker this Host uses, per its Docker context setting.
-    fn docker(&self) -> Result<Arc<dyn Docker>, String> {
+    /// The Docker a new container is made on: the Host's Docker context
+    /// setting, else the **Automatic context**.
+    fn docker_in_use(&self) -> Result<Arc<dyn Docker>, String> {
         if let Some(d) = &self.inner.cfg.docker {
             return Ok(d.clone());
         }
         let bin = crate::docker::find_docker()
             .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
         let contexts = crate::docker::list_contexts(&bin)?;
-        let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
-        let ctx = match setting {
-            Some(name) => crate::docker::pick_context(&contexts, Some(&name), None)?,
-            None => self.automatic_context(&contexts)?,
-        };
+        let ctx = self.context_in_use(&contexts)?;
         Ok(Arc::new(DockerCli { bin, context: ctx.name }))
+    }
+
+    /// The context a new container is made on (see `docker_in_use`).
+    fn context_in_use(&self, contexts: &[DockerContext]) -> Result<DockerContext, String> {
+        let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
+        match setting {
+            Some(name) => crate::docker::pick_context(contexts, Some(&name), None),
+            None => self.automatic_context(contexts),
+        }
+    }
+
+    /// The name of the context a new container is made on, without asking
+    /// Docker: the setting, else the Automatic context picked before.
+    fn context_in_use_name(&self) -> Option<String> {
+        crate::host_settings::get(self.db())
+            .ok()
+            .flatten()
+            .and_then(|s| s.docker_context)
+            .or_else(|| self.db().get_setting(AUTOMATIC_CONTEXT_KEY).ok().flatten())
+    }
+
+    /// The Docker of the container `owner` owns: on the **Container's
+    /// context** (ADR-0085), recorded here the first time one is needed.
+    /// Refused when that context is gone or not on this Host: the container
+    /// never moves by itself.
+    fn docker_for(&self, workspace_id: &str) -> Result<Arc<dyn Docker>, String> {
+        let owner = self.owner(workspace_id);
+        let (ctx, unknown) = self.db().container_context(&owner).unwrap_or((None, false));
+        self.docker_on(&owner, ctx, unknown, true)
+    }
+
+    /// `docker_for` from a context read earlier (a record already deleted);
+    /// `record`: write what was found back to `owner`'s record.
+    fn docker_on(&self, owner: &str, ctx: Option<String>, unknown: bool, record: bool) -> Result<Arc<dyn Docker>, String> {
+        if let Some(d) = &self.inner.cfg.docker {
+            return Ok(d.clone());
+        }
+        let bin = crate::docker::find_docker()
+            .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
+        let contexts = crate::docker::list_contexts(&bin)?;
+        let key = self.key_of(owner);
+        let container = self.row(owner).container;
+        let has_it = |c: &DockerContext| {
+            let docker = DockerCli { bin: bin.clone(), context: c.name.clone() };
+            docker.run(&s(&["volume", "inspect", &home_volume(&key)]), &[], None).ok
+                || container.as_deref().is_some_and(|n| docker.run(&s(&["container", "inspect", n]), &[], None).ok)
+        };
+        let name = self.context_for(owner, &contexts, ctx, unknown, record, &has_it)?;
+        Ok(Arc::new(DockerCli { bin, context: name }))
+    }
+
+    /// Which context `owner`'s container is on (`docker_on`), from the
+    /// listed `contexts`; `has_it` asks one context whether the container (or
+    /// its home folder) is there, for one from before contexts were recorded.
+    fn context_for(
+        &self,
+        owner: &str,
+        contexts: &[DockerContext],
+        ctx: Option<String>,
+        unknown: bool,
+        record: bool,
+        has_it: &dyn Fn(&DockerContext) -> bool,
+    ) -> Result<String, String> {
+        if let Some(name) = ctx {
+            let reset_to = self.context_in_use(contexts).map(|c| format!(" on \u{201c}{}\u{201d}", c.name)).unwrap_or_default();
+            return match contexts.iter().find(|c| c.name == name) {
+                None => Err(format!(
+                    "This container is on the Docker context \u{201c}{name}\u{201d}, which no longer exists. \
+                     Reset container to make it again{reset_to}."
+                )),
+                Some(c) if !c.local => Err(format!(
+                    "This container is on the Docker context \u{201c}{name}\u{201d}, which now runs on another machine ({}). \
+                     Reset container to make it again{reset_to}.",
+                    c.endpoint
+                )),
+                Some(_) => Ok(name),
+            };
+        }
+        let in_use = self.context_in_use(contexts)?;
+        let name = if unknown {
+            // The one in use first, then the other local ones.
+            let mut order: Vec<&DockerContext> = contexts.iter().filter(|c| c.local && c.name == in_use.name).collect();
+            order.extend(contexts.iter().filter(|c| c.local && c.name != in_use.name));
+            order.into_iter().find(|c| has_it(c)).map(|c| c.name.clone()).unwrap_or(in_use.name)
+        } else {
+            in_use.name
+        };
+        if record {
+            if let Err(e) = self.db().set_container_context(owner, Some(&name)) {
+                log::warn!("[container] cannot record {owner}'s Docker context: {e}");
+            }
+        }
+        Ok(name)
     }
 
     /// The **Automatic context**, remembered on this Host once picked
@@ -976,7 +1109,7 @@ impl Containers {
         if !self.docker_installed() {
             return DockerCheck { installed: false, running: false, message: Some(DOCKER_MISSING.into()) };
         }
-        let docker = match self.docker() {
+        let docker = match self.docker_in_use() {
             Ok(d) => d,
             Err(m) => return DockerCheck { installed: true, running: false, message: Some(m) },
         };
@@ -1008,6 +1141,20 @@ impl Containers {
             }
         }
         Ok(contexts)
+    }
+
+    /// Which containers are on which context, for Settings ▸ Containers'
+    /// note (ADR-0085).
+    pub fn context_usage(&self) -> Result<ContextUsage, AbundioError> {
+        Ok(ContextUsage {
+            in_use: self.context_in_use_name(),
+            containers: self
+                .db()
+                .container_contexts()?
+                .into_iter()
+                .map(|(workspace, context)| ContextUse { workspace, context })
+                .collect(),
+        })
     }
 
     /// The Dockerfiles the Workspace's container was built from, in build
@@ -1067,6 +1214,12 @@ impl Containers {
             members,
             needs_restart,
             own_setup_unused,
+            docker_context: if own_row.enabled {
+                self.db().container_context(workspace_id).ok().and_then(|c| c.0)
+            } else {
+                None
+            },
+            context_in_use: self.context_in_use_name(),
         }
     }
 
@@ -1281,7 +1434,7 @@ impl Containers {
         let me = self.clone();
         let ws = ws.to_string();
         let _ = std::thread::Builder::new().name("container-refence".into()).spawn(move || {
-            let Ok(docker) = me.docker() else { return };
+            let Ok(docker) = me.docker_for(&ws) else { return };
             let _guard = me.inner.refence.lock().unwrap();
             // Stopped since, or a fence set meanwhile already read this change.
             if me.inner.states.lock().unwrap().get(&ws).is_none_or(|st| st.generation != generation || st.fence_done >= st.fence_wanted) {
@@ -1609,12 +1762,13 @@ impl Containers {
         if !self.docker_installed() {
             return Err(Fail::DockerMissing);
         }
-        let docker = self.docker().map_err(Fail::Docker)?;
+        let docker = self.docker_for(ws).map_err(Fail::Docker)?;
         let info = docker.run(&s(&["info", "--format", "{{json .}}"]), &[], None);
         if !info.ok {
-            return Err(Fail::Docker(format!(
-                "Docker isn't running. Start Docker Desktop, Colima or OrbStack, then try again. ({})",
-                first_line(&info.stderr)
+            return Err(Fail::Docker(not_running_message(
+                docker.context_name().as_deref(),
+                self.context_in_use_name().as_deref(),
+                &info.stderr,
             )));
         }
         let engine: serde_json::Value = serde_json::from_str(info.stdout.trim()).unwrap_or_default();
@@ -2601,7 +2755,7 @@ impl Containers {
         if agents.is_empty() {
             return Ok(Vec::new());
         }
-        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
+        let docker = self.docker_for(&self.owner(workspace_id)).map_err(AbundioError::ContainerUnavailable)?;
         let out = docker.run(
             &s(&["exec", "-u", &target.user, &target.container, "sh", "-c", &versions_script(&agents)]),
             &[],
@@ -2664,7 +2818,7 @@ impl Containers {
 
     fn update_agents_now(&self, ws: &str, target: &ExecTarget) -> Result<(), String> {
         use crate::container_image as img;
-        let docker = self.docker()?;
+        let docker = self.docker_for(ws)?;
         let ask = |user: &str, script: &str| {
             docker.run(&s(&["exec", "-u", user, &target.container, "sh", "-c", script]), &[], None)
         };
@@ -2794,7 +2948,7 @@ impl Containers {
                 _ => return false,
             }
         };
-        let Ok(docker) = self.docker() else { return false };
+        let Ok(docker) = self.docker_for(ws) else { return false };
         let out = docker.run(&s(&["container", "inspect", "--format", "{{.State.Running}}", &name]), &[], None);
         // Only a clear answer counts: stopped, or no such container. Docker
         // not answering at all is shown by the pane that fails.
@@ -2874,7 +3028,7 @@ impl Containers {
         hook_tokens().retain(|_, w| w != workspace_id);
         let row = self.row(workspace_id);
         if let (Some(name), true) = (row.container.as_deref(), had || row.enabled) {
-            if let Ok(docker) = self.docker() {
+            if let Ok(docker) = self.docker_for(workspace_id) {
                 let _ = docker.run(&s(&["stop", "-t", "3", name]), &[], None);
             }
         }
@@ -2990,16 +3144,22 @@ impl Containers {
             return Err(AbundioError::ContainerUnavailable(DOCKER_MISSING.into()));
         }
         let workspace_id = &self.owner(member);
-        let docker = self.docker().map_err(AbundioError::ContainerUnavailable)?;
         self.set_phase(workspace_id, Phase::Preparing, None);
         self.log(workspace_id, "Removing the container and its home folder…");
         let mut row = self.row(workspace_id);
-        self.remove_docker_things(&*docker, &row);
+        // Reset is also the way off a context that is gone or stopped
+        // (ADR-0085): what cannot be removed there is left, and the
+        // container is made again on the context in use.
+        match self.docker_for(workspace_id) {
+            Ok(docker) => self.remove_docker_things(&*docker, &row),
+            Err(m) => self.log(workspace_id, &format!("Could not remove the old container: {m}")),
+        }
         hook_tokens().retain(|_, w| w != workspace_id);
         row.container = None;
         row.image = None;
         row.source = None;
         self.db().put_container_row(&row)?;
+        self.db().set_container_context(workspace_id, None)?;
         if let Some(st) = self.inner.states.lock().unwrap().get_mut(workspace_id.as_str()) {
             st.newer_image = false;
         }
@@ -3035,6 +3195,7 @@ impl Containers {
             .filter_map(|id| {
                 let row = self.db().container_row(id).ok().flatten()?;
                 Some(ContainerRecord {
+                    context: self.db().container_context(id).unwrap_or((None, false)),
                     firewall: self.db().container_firewall(id).ok().flatten(),
                     ports: self.db().container_ports(id).unwrap_or_default(),
                     row,
@@ -3081,7 +3242,8 @@ impl Containers {
         drop(gone);
         remove_build_dir(row.key());
         if had {
-            if let Ok(docker) = self.docker() {
+            // The record is gone: its context was read before.
+            if let Ok(docker) = self.docker_on(workspace_id, rec.context.0.clone(), rec.context.1, false) {
                 self.remove_docker_things(&*docker, &row);
             }
         }
@@ -3104,6 +3266,8 @@ impl Containers {
         row.made_by = self.row(&new).made_by;
         if let Err(e) = (|| -> Result<(), AbundioError> {
             self.db().put_container_row(&row)?;
+            // The container stays where it is (ADR-0085).
+            self.db().put_container_context(&new, old.context.0.as_deref(), old.context.1)?;
             self.db().set_container_firewall(&new, old.firewall.as_ref())?;
             self.db().set_container_ports(&new, &old.ports)?;
             for m in &members[1..] {
@@ -3172,7 +3336,7 @@ impl Containers {
         drop(runners);
         self.inner.forwards.stop(&old_id);
         if let Some((name, generation)) = moved {
-            if let Ok(docker) = self.docker() {
+            if let Ok(docker) = self.docker_for(&new) {
                 self.start_port_watch(&new, &*docker, &name, generation);
             }
         }
@@ -3199,7 +3363,12 @@ impl Containers {
         let was_open = self.inner.open.lock().unwrap().get(&owner).is_some_and(|s| s.contains(workspace_id));
         let remaining = if row.shares_with.is_none() {
             // The owner: the container, its state and its open set pass on.
-            let rec = ContainerRecord { row: row.clone(), firewall: firewall.clone(), ports: ports.clone() };
+            let rec = ContainerRecord {
+                row: row.clone(),
+                firewall: firewall.clone(),
+                ports: ports.clone(),
+                context: self.db().container_context(workspace_id)?,
+            };
             match self.hand_over(&rec) {
                 Some(new) => new,
                 None => return Ok(()),
@@ -3222,6 +3391,8 @@ impl Containers {
             ..Default::default()
         };
         self.db().put_container_row(&fresh)?;
+        // Its new container is made on the context in use (ADR-0085).
+        self.db().set_container_context(workspace_id, None)?;
         self.db().set_container_firewall(workspace_id, firewall.as_ref())?;
         self.db().set_container_ports(workspace_id, &ports)?;
         let nobody = {
@@ -3300,7 +3471,7 @@ impl Containers {
             // Also when no container was recorded: a failed build may have
             // left its network, home and builder.
             if row.enabled || row.container.is_some() {
-                if let Ok(docker) = self.docker() {
+                if let Ok(docker) = self.docker_for(workspace_id) {
                     self.log(workspace_id, "Removing this Workspace's own container and its home folder…");
                     self.remove_docker_things(&*docker, &row);
                 }
@@ -3316,6 +3487,8 @@ impl Containers {
         row.image = None;
         row.source = None;
         self.db().put_container_row(&row)?;
+        // It runs on the shared container's context; its own is gone.
+        self.db().set_container_context(workspace_id, None)?;
         shared_owners().insert(workspace_id.to_string(), owner.clone());
         if was_open {
             self.inner.open.lock().unwrap().entry(owner.clone()).or_default().insert(workspace_id.to_string());
@@ -3353,7 +3526,8 @@ impl Containers {
     pub fn remove_orphans(&self) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let Ok(docker) = me.docker() else { return };
+            // On the context in use; a container on another is some record's.
+            let Ok(docker) = me.docker_in_use() else { return };
             let out = docker.run(
                 &s(&[
                     "ps",
@@ -3434,7 +3608,7 @@ impl Containers {
             let st = states.get(ws)?;
             (st.target.clone()?, st.home.clone()?)
         };
-        let docker = self.docker().ok()?;
+        let docker = self.docker_for(&self.owner(ws)).ok()?;
         let files = ExecFiles { docker: docker.clone(), container: target.container.clone(), user: target.user.clone() };
         let probe = ExecProbe { docker, container: target.container, user: target.user, shell: target.shell };
         Some((files, probe, home, target.path_map))
@@ -3798,6 +3972,89 @@ mod tests {
         let c = Containers::new(db, sink, cfg);
         c.set_hook_port(4000);
         (c, ws)
+    }
+
+    fn ctxs(current: &str) -> Vec<DockerContext> {
+        ["colima", "desktop-linux", "cloud"]
+            .iter()
+            .map(|n| DockerContext {
+                name: n.to_string(),
+                endpoint: if *n == "cloud" { "ssh://box".into() } else { format!("unix:///{n}.sock") },
+                local: *n != "cloud",
+                current: *n == current,
+                automatic: false,
+            })
+            .collect()
+    }
+
+    /// The context `ws`'s container is on, as Docker calls would pick it.
+    fn context_of(c: &Containers, ws: &str, contexts: &[DockerContext], has: &[&str]) -> Result<String, String> {
+        let (ctx, unknown) = c.db().container_context(ws).unwrap();
+        c.context_for(ws, contexts, ctx, unknown, true, &|x: &DockerContext| has.contains(&x.name.as_str()))
+    }
+
+    fn set_context_setting(c: &Containers, name: Option<&str>) {
+        let mut hs = crate::host_settings::get(c.db()).unwrap().unwrap_or_else(|| crate::host_settings::HostSettings::from_installed(|_| false));
+        hs.docker_context = name.map(str::to_string);
+        crate::host_settings::set(c.db(), &hs).unwrap();
+    }
+
+    #[test]
+    fn a_container_stays_on_the_context_it_was_made_on() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "colima");
+        // The setting changes: the container stays; a new one would not.
+        set_context_setting(&c, Some("desktop-linux"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "colima");
+        assert_eq!(c.info(&ws).docker_context.as_deref(), Some("colima"));
+        assert_eq!(c.info(&ws).context_in_use.as_deref(), Some("desktop-linux"));
+    }
+
+    #[test]
+    fn a_container_whose_context_is_gone_is_refused_not_moved() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().set_container_context(&ws, Some("gone")).unwrap();
+        let err = context_of(&c, &ws, &ctxs("colima"), &[]).unwrap_err();
+        assert!(err.contains("\u{201c}gone\u{201d}") && err.contains("Reset container"), "{err}");
+        assert_eq!(c.db().container_context(&ws).unwrap().0.as_deref(), Some("gone"));
+        // Nor onto a context that now points at another machine.
+        c.db().set_container_context(&ws, Some("cloud")).unwrap();
+        assert!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap_err().contains("another machine"));
+    }
+
+    #[test]
+    fn a_container_from_before_is_found_where_it_is() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        // Only desktop-linux has it: that is where it stays.
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &["desktop-linux"]).unwrap(), "desktop-linux");
+        assert_eq!(c.db().container_context(&ws).unwrap(), (Some("desktop-linux".into()), false));
+    }
+
+    #[test]
+    fn a_container_from_before_found_nowhere_takes_the_context_in_use() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().put_container_context(&ws, None, true).unwrap();
+        set_context_setting(&c, Some("colima"));
+        // On both: the one in use wins.
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &["colima", "desktop-linux"]).unwrap(), "colima");
+    }
+
+    #[test]
+    fn reset_forgets_the_context_and_the_next_container_uses_the_one_in_use() {
+        let (c, ws) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        c.set_enabled(&ws, true).unwrap();
+        c.db().set_container_context(&ws, Some("colima")).unwrap();
+        c.reset(&ws).unwrap();
+        assert_eq!(c.db().container_context(&ws).unwrap(), (None, false));
+        set_context_setting(&c, Some("desktop-linux"));
+        assert_eq!(context_of(&c, &ws, &ctxs("colima"), &[]).unwrap(), "desktop-linux");
     }
 
     #[test]
@@ -5286,6 +5543,41 @@ mod tests {
         c.set_enabled(&a, false).unwrap();
         let t = c.exec_target(&b).unwrap().expect("runs");
         assert_eq!(t.path_map.host_root, root_b);
+    }
+
+    #[test]
+    fn a_shared_container_keeps_its_context_and_a_leaver_takes_the_one_in_use() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.db().set_container_context(&a, Some("colima")).unwrap();
+        c.db().set_container_context(&b, Some("desktop-linux")).unwrap();
+        set_context_setting(&c, Some("desktop-linux"));
+        // b joins a's container, on colima; its own context is gone.
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        assert_eq!(c.db().container_context(&b).unwrap().0, None);
+        assert_eq!(c.info(&b).docker_context.as_deref(), Some("colima"));
+        assert_eq!(context_of(&c, &a, &ctxs("colima"), &[]).unwrap(), "colima");
+        // b leaves: its new container is made on the context in use.
+        c.set_shared_with(&b, None).unwrap();
+        assert_eq!(context_of(&c, &b, &ctxs("colima"), &[]).unwrap(), "desktop-linux");
+    }
+
+    #[test]
+    fn a_hand_over_keeps_the_containers_context() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        c.db().set_container_context(&a, Some("colima")).unwrap();
+        set_context_setting(&c, Some("desktop-linux"));
+        c.set_enabled(&a, false).unwrap();
+        assert_eq!(c.info(&b).owner_id, b);
+        assert_eq!(c.db().container_context(&b).unwrap().0.as_deref(), Some("colima"));
     }
 
     #[test]

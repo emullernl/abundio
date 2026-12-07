@@ -271,6 +271,56 @@ impl WorkspaceStore {
         Ok(self.container_row(workspace_id)?.is_some_and(|r| r.enabled))
     }
 
+    /// The **Container's context** (ADR-0085) of the container this record
+    /// owns: `(context, unknown)`, where `unknown` marks a container from
+    /// before contexts were recorded, still to be looked for.
+    pub fn container_context(&self, workspace_id: &str) -> Result<(Option<String>, bool), AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row(
+                "SELECT docker_context, docker_context_unknown FROM workspace_containers WHERE workspace_id = ?1",
+                [workspace_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map(|o| o.unwrap_or((None, false)))
+        })
+    }
+
+    /// Record (or, with `None`, forget) the container's context. Either way
+    /// it is no longer unknown. A record not written yet is left alone.
+    pub fn set_container_context(&self, workspace_id: &str, context: Option<&str>) -> Result<(), AbundioError> {
+        self.put_container_context(workspace_id, context, false)
+    }
+
+    /// Write both halves of `container_context` (a hand-over carries them).
+    pub fn put_container_context(
+        &self,
+        workspace_id: &str,
+        context: Option<&str>,
+        unknown: bool,
+    ) -> Result<(), AbundioError> {
+        with_conn(self, |conn| {
+            conn.execute(
+                "UPDATE workspace_containers SET docker_context = ?2, docker_context_unknown = ?3 WHERE workspace_id = ?1",
+                rusqlite::params![workspace_id, context, unknown as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded context with the Workspaces whose container is there,
+    /// for Settings ▸ Containers: `(workspace name, context)`, owners only.
+    pub fn container_contexts(&self) -> Result<Vec<(String, String)>, AbundioError> {
+        with_conn(self, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT w.name, c.docker_context FROM workspace_containers c JOIN workspaces w ON w.id = c.workspace_id
+                 WHERE c.shares_with IS NULL AND c.docker_context IS NOT NULL ORDER BY w.name COLLATE NOCASE",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
     /// Write a whole record (made if missing).
     pub fn put_container_row(&self, row: &ContainerRow) -> Result<(), AbundioError> {
         with_conn(self, |conn| {
