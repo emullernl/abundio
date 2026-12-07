@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { withDefaults } from "../../lib/containerFirewall";
-import { dockerContextOptions } from "../../lib/containerInfo";
+import { contextNote, dockerContextOptions } from "../../lib/containerInfo";
 import { containersApi } from "../../lib/ipc";
-import type { DockerContext, Firewall } from "../../lib/types";
+import type { ContextUsage, DockerContext, Firewall } from "../../lib/types";
 import { useSettingsHostStore } from "../../stores/settingsHostStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { FirewallEditor } from "../Container/FirewallEditor";
@@ -19,12 +19,25 @@ export function DockerContextPicker({
 	value,
 	onChange,
 	listContexts,
+	loadUsage,
 }: {
 	value: string | null;
 	onChange: (name: string | null) => void;
 	listContexts: () => Promise<DockerContext[]>;
+	/** Which containers are on which context, for the note (ADR-0085). */
+	loadUsage?: () => Promise<ContextUsage>;
 }) {
 	const [contexts, setContexts] = useState<DockerContext[] | null>(null);
+	const [usage, setUsage] = useState<ContextUsage | null>(null);
+	useEffect(() => {
+		let live = true;
+		loadUsage?.()
+			.then((u) => live && setUsage(u))
+			.catch(() => {});
+		return () => {
+			live = false;
+		};
+	}, [loadUsage]);
 	const [error, setError] = useState<string | null>(null);
 	useEffect(() => {
 		let live = true;
@@ -41,6 +54,10 @@ export function DockerContextPicker({
 	}, [listContexts]);
 
 	const options = dockerContextOptions(contexts ?? []);
+	// Where a new container is made: the choice, else the Automatic one.
+	const inUse =
+		value ?? contexts?.find((c) => c.automatic)?.name ?? usage?.inUse ?? null;
+	const note = usage ? contextNote(inUse, usage.containers) : null;
 	// A saved context that is gone still shows, so the choice is not lost.
 	if (value && !options.some((o) => o.value === value)) {
 		options.push({ value, label: value, hint: "Not found" });
@@ -52,6 +69,18 @@ export function DockerContextPicker({
 				options={options}
 				onChange={(v) => onChange(v || null)}
 			/>
+			{note && (
+				<span
+					data-context-note
+					style={{
+						fontSize: 11.5,
+						lineHeight: 1.45,
+						color: "var(--fg-secondary)",
+					}}
+				>
+					{note}
+				</span>
+			)}
 			{error && (
 				<span style={{ fontSize: 11.5, color: "var(--warning)" }}>
 					Docker could not be asked for its contexts: {error}
@@ -171,6 +200,7 @@ export function DefaultFirewall({
 }
 
 const listLocal = () => containersApi.dockerContexts();
+const usageLocal = () => containersApi.contextUsage();
 const loadLocalFirewall = () => containersApi.defaultFirewall();
 const saveLocalFirewall = (f: Firewall) => containersApi.setDefaultFirewall(f);
 const loadHostFirewall = () =>
@@ -192,6 +222,7 @@ function LocalContainers() {
 					value={value}
 					onChange={setDockerContext}
 					listContexts={listLocal}
+					loadUsage={usageLocal}
 				/>
 			</div>
 			<DefaultFirewall load={loadLocalFirewall} save={saveLocalFirewall} />
@@ -202,6 +233,8 @@ function LocalContainers() {
 
 const listOnHost = () =>
 	useSettingsHostStore.getState().call<DockerContext[]>("docker_contexts");
+const usageOnHost = () =>
+	useSettingsHostStore.getState().call<ContextUsage>("container_context_usage");
 
 function HostContainers() {
 	const settings = useSettingsHostStore((s) => s.settings);
@@ -219,6 +252,7 @@ function HostContainers() {
 							.update((s) => ({ ...s, dockerContext: name }))
 					}
 					listContexts={listOnHost}
+					loadUsage={usageOnHost}
 				/>
 			</div>
 			<DefaultFirewall load={loadHostFirewall} save={saveHostFirewall} />

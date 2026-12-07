@@ -79,4 +79,24 @@ describe("RunInPicker (ADR-0084)", () => {
 		expect(runInMatches(c, "nope")).toBe(false);
 		expect(runInMatches(c, "  ")).toBe(true);
 	});
+
+	it("names the context a container is on", async () => {
+		await act(async () => {
+			root.render(
+				<RunInPicker
+					choices={[
+						{
+							value: "",
+							title: "Its own container",
+							container: "abundio-w",
+							context: "colima",
+						},
+					]}
+					value=""
+					onChange={vi.fn()}
+				/>,
+			);
+		});
+		expect(rows()[0].textContent).toContain("abundio-w on colima");
+	});
 });

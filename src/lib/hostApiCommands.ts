@@ -151,6 +151,7 @@ export const HOST_API_COMMANDS: ReadonlySet<string> = new Set([
 	"container_agent_versions",
 	"container_update_agents",
 	"docker_contexts",
+	"container_context_usage",
 	"docker_check",
 	// Prompt actions, notes, statistics
 	"note_get",

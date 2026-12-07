@@ -614,6 +614,11 @@ export interface ContainerInfo {
 	needsRestart?: boolean;
 	/** This member's own dev container setup is not used while it shares. */
 	ownSetupUnused?: boolean;
+	/** The **Container's context**: the Docker context the container was
+	 *  made on and stays on (ADR-0085); null: none recorded yet. */
+	dockerContext?: string | null;
+	/** The context a new container is made on, when known. */
+	contextInUse?: string | null;
 }
 
 /** How the **Container firewall** treats the internet. */
@@ -661,6 +666,14 @@ export interface AgentVersion {
 	agent: string;
 	/** The first line its `--version` printed; null when not installed. */
 	version: string | null;
+}
+
+/** Which containers are on which Docker context (Settings ▸ Containers). */
+export interface ContextUsage {
+	/** The context a new container is made on, when known. */
+	inUse: string | null;
+	/** Each container by its Workspace's name. */
+	containers: { workspace: string; context: string }[];
 }
 
 /** A **Docker context** a Host could use. Only `local` ones qualify. */

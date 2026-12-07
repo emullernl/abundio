@@ -8,6 +8,8 @@ export interface RunInChoice {
 	title: string;
 	/** The container's Docker name, or what happens when there is none yet. */
 	container: string | null;
+	/** The Docker context it is on (ADR-0085). */
+	context?: string | null;
 	/** What else is said about it: the Workspaces already in it. */
 	note?: string;
 	/** The shared container's colour, as its icon in the sidebar has it. */
@@ -184,6 +186,7 @@ export function RunInPicker({
 									) : (
 										"A new container, built when it starts"
 									)}
+									{c.container && c.context && ` on ${c.context}`}
 									{c.note && ` · ${c.note}`}
 								</span>
 							</span>

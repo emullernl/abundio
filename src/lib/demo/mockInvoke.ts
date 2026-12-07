@@ -807,6 +807,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return undefined;
 		case "docker_contexts":
 			return fixtures.dockerContexts;
+		case "container_context_usage":
+			return { inUse: null, containers: [] };
 		case "docker_check":
 			return { installed: true, running: true, message: null };
 

@@ -70,9 +70,45 @@ export function containerTooltip(
 		phaseLabel(info.phase),
 	];
 	if (others.length > 0) lines.push(`Shared with ${others.join(", ")}`);
+	const elsewhere = contextElsewhere(info);
+	if (elsewhere) lines.push(`On the Docker context ${elsewhere}`);
 	if (info.phase !== "ready" && info.message) lines.push(info.message);
 	for (const f of info.forwards) lines.push(forwardLabel(f));
 	return lines.join("\n");
+}
+
+/** The **Container's context** when it is not the one new containers are
+ *  made on (ADR-0085); `null` otherwise, or when either is unknown. */
+export function contextElsewhere(
+	info: ContainerInfo | undefined,
+): string | null {
+	const own = info?.dockerContext;
+	const inUse = info?.contextInUse;
+	return own && inUse && own !== inUse ? own : null;
+}
+
+/** Settings ▸ Containers' note under the Docker context picker: which
+ *  containers stay on another context than the one new containers are
+ *  made on (ADR-0085). `null`: none do, or the one in use is unknown. */
+export function contextNote(
+	inUse: string | null,
+	containers: { workspace: string; context: string }[],
+): string | null {
+	if (!inUse) return null;
+	const byContext = new Map<string, string[]>();
+	for (const c of containers) {
+		if (c.context === inUse) continue;
+		byContext.set(c.context, [
+			...(byContext.get(c.context) ?? []),
+			c.workspace,
+		]);
+	}
+	if (byContext.size === 0) return null;
+	const stay = [...byContext].map(([ctx, names]) => {
+		const n = names.length === 1 ? "1 stays" : `${names.length} stay`;
+		return `${n} on ${ctx}: ${names.join(", ")}`;
+	});
+	return `New containers are made on ${inUse}. ${stay.join(". ")}. Reset a workspace's container to move it.`;
 }
 
 /** The forwards in `next` that `prev` did not have. */

@@ -3,6 +3,8 @@ import {
 	containerMarkTone,
 	containerPanelShown,
 	containerTooltip,
+	contextElsewhere,
+	contextNote,
 	dockerContextOptions,
 	newForwards,
 	phaseLabel,
@@ -104,5 +106,56 @@ describe("containerPanelShown", () => {
 			false,
 		);
 		expect(containerPanelShown(undefined)).toBe(false);
+	});
+});
+
+describe("a container's context (ADR-0085)", () => {
+	it("is elsewhere only when it differs from the one in use", () => {
+		expect(
+			contextElsewhere(
+				info({ dockerContext: "colima", contextInUse: "desktop" }),
+			),
+		).toBe("colima");
+		expect(
+			contextElsewhere(
+				info({ dockerContext: "colima", contextInUse: "colima" }),
+			),
+		).toBeNull();
+		expect(contextElsewhere(info({ dockerContext: "colima" }))).toBeNull();
+		expect(contextElsewhere(info({ contextInUse: "colima" }))).toBeNull();
+	});
+
+	it("is named in the tooltip when elsewhere", () => {
+		expect(
+			containerTooltip(
+				info({ dockerContext: "colima", contextInUse: "desktop" }),
+			),
+		).toContain("On the Docker context colima");
+		expect(
+			containerTooltip(
+				info({ dockerContext: "colima", contextInUse: "colima" }),
+			),
+		).not.toContain("colima\n");
+	});
+
+	it("says which containers stay on another context", () => {
+		expect(
+			contextNote("desktop", [
+				{ workspace: "api", context: "colima" },
+				{ workspace: "web", context: "colima" },
+				{ workspace: "docs", context: "desktop" },
+			]),
+		).toBe(
+			"New containers are made on desktop. 2 stay on colima: api, web. Reset a workspace's container to move it.",
+		);
+	});
+
+	it("says nothing when every container is on the context in use", () => {
+		expect(
+			contextNote("colima", [{ workspace: "api", context: "colima" }]),
+		).toBeNull();
+		expect(
+			contextNote(null, [{ workspace: "api", context: "colima" }]),
+		).toBeNull();
 	});
 });

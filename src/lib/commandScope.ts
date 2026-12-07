@@ -204,6 +204,7 @@ const HOST = [
 	"container_agent_versions",
 	"container_update_agents",
 	"docker_contexts",
+	"container_context_usage",
 	"docker_check",
 	"note_get",
 	"note_set",

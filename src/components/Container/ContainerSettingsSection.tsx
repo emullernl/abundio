@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useWorkWorkspaces } from "../../hooks/useWorkWorkspaces";
 import {
+	contextElsewhere,
 	dockerProblem,
 	phaseLabel,
 	sourceLabel,
@@ -213,6 +214,7 @@ export function ContainerSettingsSection({
 						value: owner,
 						title: `${names[owner] ?? "Another workspace"}'s container`,
 						container: info?.container ?? null,
+						context: info?.dockerContext,
 						note: membersNote(info, owner),
 						color: groupColor(info),
 					},
@@ -224,6 +226,7 @@ export function ContainerSettingsSection({
 				? {
 						title: "Its own container, shared",
 						container: info?.container ?? null,
+						context: info?.dockerContext,
 						note: `with ${others.join(", ")}`,
 						color: groupColor(info),
 					}
@@ -232,6 +235,7 @@ export function ContainerSettingsSection({
 					: {
 							title: "Its own container",
 							container: info?.container ?? null,
+							context: info?.dockerContext,
 							color: null,
 						}),
 		},
@@ -250,6 +254,7 @@ export function ContainerSettingsSection({
 				value: w.id,
 				title: `${w.name}'s container`,
 				container: infos[w.id]?.container ?? null,
+				context: infos[w.id]?.dockerContext,
 				note: membersNote(infos[w.id], w.id),
 				color: groupColor(infos[w.id]),
 			})),
@@ -421,6 +426,20 @@ export function ContainerSettingsSection({
 						{info.container && (
 							<Row label="Container" mono>
 								{info.container}
+							</Row>
+						)}
+						{info.dockerContext && (
+							<Row label="Docker">
+								<span data-docker-context>
+									{info.dockerContext}
+									{contextElsewhere(info) && (
+										<span style={{ color: "var(--fg-secondary)" }}>
+											{" "}
+											(new containers are made on {info.contextInUse}; Reset
+											container to move it)
+										</span>
+									)}
+								</span>
 							</Row>
 						)}
 						{source && <Row label="Source">{source}</Row>}
@@ -595,7 +614,7 @@ export function ContainerSettingsSection({
 			{pending?.kind === "reset" && (
 				<ConfirmDialog
 					title="Reset container?"
-					message={`This removes the container and its home folder${shared ? `, for every workspace in it (this one, ${others.join(", ")})` : ""}: anything installed there, agent sessions and copied skills. Your project ${shared ? "folders are" : "folder is"} never touched. It is built again the next time this workspace opens.`}
+					message={`This removes the container and its home folder${shared ? `, for every workspace in it (this one, ${others.join(", ")})` : ""}: anything installed there, agent sessions and copied skills. Your project ${shared ? "folders are" : "folder is"} never touched. It is built again${info?.contextInUse ? ` on ${info.contextInUse}` : ""} the next time this workspace opens.`}
 					confirmLabel="Reset container"
 					confirmVariant="danger"
 					onConfirm={() => {

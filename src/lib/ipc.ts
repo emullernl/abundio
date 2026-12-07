@@ -33,6 +33,7 @@ import type {
 	CommitFile,
 	CommitHistory,
 	ContainerInfo,
+	ContextUsage,
 	DetectedDevEnvironment,
 	DirEntry,
 	DockerCheck,
@@ -899,6 +900,7 @@ export const containersApi = {
 	dockerfiles: (workspaceId: string) =>
 		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),
 	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	contextUsage: () => invoke<ContextUsage>("container_context_usage"),
 	/** Whether the Profile's Host can run containers right now. `hostId`:
 	 *  in a Joined profile, on its Host. */
 	dockerCheck: (profileId: string, hostId: string | null = null) =>

@@ -483,6 +483,7 @@ export function NewWorkspaceDialog({
 													value: w.id,
 													title: `${w.name}'s container`,
 													container: i?.container ?? null,
+													context: i?.dockerContext,
 													note: also.length
 														? `also ${also.join(", ")}`
 														: undefined,

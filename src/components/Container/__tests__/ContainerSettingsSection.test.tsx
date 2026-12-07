@@ -251,3 +251,40 @@ describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () 
 		expect(rows[0].getAttribute("aria-checked")).toBe("true");
 	});
 });
+
+describe("ContainerSettingsSection: the container's context (ADR-0085)", () => {
+	const render = async () => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+	};
+	const row = () => container.querySelector("[data-docker-context]");
+
+	it("names the context and says new containers go elsewhere", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ dockerContext: "colima", contextInUse: "desktop" }),
+			},
+		});
+		await render();
+		expect(row()?.textContent).toContain("colima");
+		expect(row()?.textContent).toContain("new containers are made on desktop");
+	});
+
+	it("names only the context when it is the one in use", async () => {
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ dockerContext: "colima", contextInUse: "colima" }),
+			},
+		});
+		await render();
+		expect(row()?.textContent).toBe("colima");
+	});
+});

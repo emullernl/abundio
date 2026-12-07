@@ -56,7 +56,7 @@ With the container on, **Workspace settings ▸ Container** shows:
 - **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it.
 - **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside.
 - **Copy now** copies skills and MCP servers at once.
-- **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens. When a newer image is available, the tab says so; reset to use it.
+- **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens, on the Docker context in use. When a newer image is available, the tab says so; reset to use it.
 
 ## Network: what the container can reach
 
@@ -124,6 +124,10 @@ Several Workspaces of the same Profile can run in one container, for example a p
 By default, **Docker context** is **Automatic**: Abundio picks a Docker engine on this computer (`docker`'s current context if it is local, else `default`, else the first local one) and keeps using it. Switching contexts with `docker context use` outside Abundio does not move your containers to another engine. If the one it picked is removed, it picks again.
 
 To choose an engine yourself, pick it in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are listed but cannot be picked.
+
+**A container stays on the context it was made on.** The setting only decides where new containers are made, so changing it never starts your existing containers over. Settings says which containers stay on another context, and so do the **Docker** row in **Workspace settings ▸ Container**, the container icon's tooltip and the **Run in** list. To move a container to the context in use, **Reset container**: it is then made again there, empty.
+
+If a container's context is removed, or its engine isn't running, the Workspace doesn't start its container elsewhere: the Container panel says which context it needs, with **Retry** and **Reset container**.
 
 ## Things to know
 
