@@ -22,6 +22,8 @@ const setCopySkills =
 	vi.fn<(id: string, copy: boolean) => Promise<ContainerInfo>>();
 const setCopyMcp =
 	vi.fn<(id: string, copy: boolean) => Promise<ContainerInfo>>();
+const setSharedWith =
+	vi.fn<(id: string, owner: string | null) => Promise<ContainerInfo>>();
 vi.mock("../../lib/ipc", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../lib/ipc")>();
 	return {
@@ -31,6 +33,8 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 			setEnabled: (id: string, on: boolean) => setEnabled(id, on),
 			setCopySkills: (id: string, copy: boolean) => setCopySkills(id, copy),
 			setCopyMcp: (id: string, copy: boolean) => setCopyMcp(id, copy),
+			setSharedWith: (id: string, owner: string | null) =>
+				setSharedWith(id, owner),
 			dockerCheck: () => Promise.resolve({ installed: true, running: true }),
 		},
 	};
@@ -232,6 +236,83 @@ describe("WorkspaceSettingsDialog: Cancel", () => {
 				new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
 			);
 		});
+		expect(onClose).toHaveBeenCalled();
+	});
+});
+
+describe("WorkspaceSettingsDialog: Run in waits for Done (ADR-0084)", () => {
+	const button = (label: string) =>
+		[...document.querySelectorAll("button")].find(
+			(b) => b.textContent === label,
+		);
+
+	beforeEach(() => {
+		setSharedWith.mockReset();
+		setSharedWith.mockResolvedValue(
+			info({ enabled: true, ownerId: "ws-2", members: ["ws-2", "ws-1"] }),
+		);
+		useWorkspaceStore.setState({
+			workspaces: [
+				...useWorkspaceStore.getState().workspaces,
+				{
+					id: "ws-2",
+					name: "web",
+					rootFolder: "/src/web",
+					kind: "work",
+					tabs: [],
+				} as unknown as WorkspaceWithTabs,
+			],
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				// Not a Container workspace yet: opening the tab turns the
+				// switch on (a draft), which shows Run in.
+				"ws-1": info(),
+				"ws-2": info({
+					workspaceId: "ws-2",
+					enabled: true,
+					phase: "stopped",
+					container: "c-web",
+				}),
+			},
+		});
+	});
+
+	it("only drafts a choice, then asks and applies it on Done", async () => {
+		await openContainerTab();
+		const web = container.querySelector<HTMLButtonElement>(
+			'[data-run-in-value="ws-2"]',
+		);
+		await act(async () => {
+			web?.click();
+		});
+		expect(setSharedWith).not.toHaveBeenCalled();
+		expect(
+			container.querySelector("[data-run-in-pending]")?.textContent,
+		).toContain("web's container when you press Done");
+
+		await act(async () => {
+			button("Done")?.click();
+		});
+		expect(setSharedWith).not.toHaveBeenCalled();
+		await act(async () => {
+			button("Join container")?.click();
+		});
+		expect(setSharedWith).toHaveBeenCalledWith("ws-1", "ws-2");
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it("Cancel drops the choice", async () => {
+		await openContainerTab();
+		await act(async () => {
+			container
+				.querySelector<HTMLButtonElement>('[data-run-in-value="ws-2"]')
+				?.click();
+		});
+		await act(async () => {
+			button("Cancel")?.click();
+		});
+		expect(setSharedWith).not.toHaveBeenCalled();
 		expect(onClose).toHaveBeenCalled();
 	});
 });

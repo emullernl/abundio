@@ -13,7 +13,10 @@ import { useWorkspaceStore } from "../stores/workspaceStore";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
 	applyContainerSwitch,
+	applyRunIn,
 	ContainerSettingsSection,
+	RunInConfirm,
+	runInTarget,
 	switchConfirmText,
 } from "./Container/ContainerSettingsSection";
 import { secondaryButtonClass } from "./PromptActions/fieldStyles";
@@ -68,6 +71,9 @@ export function WorkspaceSettingsDialog({
 		!!containerInfo &&
 		copyMcpDraft !== undefined &&
 		copyMcpDraft !== (containerInfo.copyMcp ?? true);
+	// **Run in** (ADR-0084), applied on Done like the switch.
+	const [runInDraft, setRunInDraft] = useState<string | undefined>();
+	const [runInConfirm, setRunInConfirm] = useState(false);
 	const [switchConfirm, setSwitchConfirm] = useState<{
 		on: boolean;
 		count: number;
@@ -133,7 +139,7 @@ export function WorkspaceSettingsDialog({
 
 	/** Apply the container switch, if changed, then close. With terminals
 	 *  running it asks first; they restart in or out of the container. */
-	const finish = async (restartConfirmed = false) => {
+	const finish = async (restartConfirmed = false, runInConfirmed = false) => {
 		// First, so a container switched on now starts with the user's choice.
 		try {
 			setFinishError(null);
@@ -149,6 +155,23 @@ export function WorkspaceSettingsDialog({
 			}
 		} catch (e) {
 			setFinishError(String(e));
+			return;
+		}
+		// A Run in change (never while the switch is drafted off): joining
+		// also makes it a Container workspace, so the switch needs nothing.
+		if (runInDraft !== undefined && containerDraft !== false) {
+			if (!runInConfirmed) {
+				setRunInConfirm(true);
+				return;
+			}
+			try {
+				setFinishError(null);
+				await applyRunIn(workspaceId, runInTarget(runInDraft));
+			} catch (e) {
+				setFinishError(String(e));
+				return;
+			}
+			onClose();
 			return;
 		}
 		if (containerDirty && containerDraft !== undefined) {
@@ -289,7 +312,10 @@ export function WorkspaceSettingsDialog({
 									label="Container"
 									active={tab === "container"}
 									badge={
-										containerDirty || copySkillsDirty || copyMcpDirty
+										containerDirty ||
+										copySkillsDirty ||
+										copyMcpDirty ||
+										runInDraft !== undefined
 											? "•"
 											: undefined
 									}
@@ -396,7 +422,12 @@ export function WorkspaceSettingsDialog({
 									<ContainerSettingsSection
 										workspaceId={workspaceId}
 										draftEnabled={containerDraft}
-										onDraftEnabled={setContainerDraft}
+										onDraftEnabled={(on) => {
+											setContainerDraft(on);
+											if (!on) setRunInDraft(undefined);
+										}}
+										draftRunIn={runInDraft}
+										onDraftRunIn={setRunInDraft}
 										draftCopySkills={copySkillsDraft}
 										onDraftCopySkills={setCopySkillsDraft}
 										draftCopyMcp={copyMcpDraft}
@@ -492,6 +523,17 @@ export function WorkspaceSettingsDialog({
 					</div>
 				</motion.div>
 
+				{runInConfirm && runInDraft !== undefined && (
+					<RunInConfirm
+						workspaceId={workspaceId}
+						draft={runInDraft}
+						onConfirm={() => {
+							setRunInConfirm(false);
+							void finish(false, true);
+						}}
+						onCancel={() => setRunInConfirm(false)}
+					/>
+				)}
 				{switchConfirm && (
 					<ConfirmDialog
 						{...switchConfirmText(switchConfirm.count, switchConfirm.on)}
