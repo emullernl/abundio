@@ -17,7 +17,7 @@ Docker, installed and running on the Workspace's Host: Docker Desktop, Colima or
 
 ## One container for everything
 
-To put every Workspace of a Profile in a container in one step, open **Settings ▸ Containers** and turn on **Run all workspaces in one container** for that Profile. Each Profile on this computer (or on the Host you picked at the top of Settings) has its own switch, with how many Workspaces are in its container and whether it runs.
+To put every Workspace of a Profile in a container in one step, open **Settings ▸ Containers** and turn on **Run all workspaces in one container** for that Profile. You can also do it while making a Workspace: in the New Workspace dialog, turn on **Run in container** and click **Turn on…** in the line below it. Each Profile on this computer (or on the Host you picked at the top of Settings) has its own switch, with how many Workspaces are in its container and whether it runs.
 
 Before anything changes, Abundio lists the Workspaces that move and the terminals and Agents that restart. Then every Workspace of that Profile that is not in a container yet moves into one **Profile container**:
 

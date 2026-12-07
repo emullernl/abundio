@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	enableFailureText,
 	enableMessage,
 	leftOutLine,
 	moveLine,
@@ -68,6 +69,23 @@ describe("Profile container texts (ADR-0086)", () => {
 		);
 		expect(enableMessage({ moves: [], leftOut: [] })).toMatch(
 			/^No workspace moves now/,
+		);
+	});
+
+	it("names only the workspaces that failed beyond the plan", () => {
+		const planned = {
+			moves: [ws()],
+			leftOut: [ws({ workspaceId: "d", name: "docs", reason: "gone" })],
+		};
+		expect(enableFailureText(planned, planned)).toBeNull();
+		expect(enableFailureText(planned, null)).toBeNull();
+		expect(
+			enableFailureText(planned, {
+				moves: [],
+				leftOut: [...planned.leftOut, ws({ reason: "Docker is not running" })],
+			}),
+		).toBe(
+			"Some workspaces could not move and stay on the host: api: Docker is not running",
 		);
 	});
 });

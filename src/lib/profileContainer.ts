@@ -55,3 +55,18 @@ export function enableMessage(plan: ProfilePlan): string {
 			: `${n === 1 ? "1 workspace moves" : `${n} workspaces move`} into one Profile container. Their terminals restart there and their agents start fresh; sign in once inside it.`;
 	return `${moves} Workspaces that have their own container, or share one, stay as they are. New workspaces go into the Profile container by default.`;
 }
+
+/** After switching on: the Workspaces that were meant to move but could not,
+ *  as one line, or `null` when every planned move happened. */
+export function enableFailureText(
+	planned: ProfilePlan,
+	done: ProfilePlan | null | undefined,
+): string | null {
+	const expected = new Set(planned.leftOut.map((w) => w.workspaceId));
+	const failed = (done?.leftOut ?? []).filter(
+		(w) => !expected.has(w.workspaceId),
+	);
+	return failed.length
+		? `Some workspaces could not move and stay on the host: ${failed.map(leftOutLine).join("; ")}`
+		: null;
+}

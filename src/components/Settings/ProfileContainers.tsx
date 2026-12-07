@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { containersApi, profileContainersApi } from "../../lib/ipc";
 import {
-	enableMessage,
-	leftOutLine,
-	moveLine,
+	enableFailureText,
 	profileStateLine,
 } from "../../lib/profileContainer";
 import type {
@@ -14,6 +12,7 @@ import type {
 } from "../../lib/types";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { dockerNoteText } from "../Container/DockerNote";
+import { ProfileContainerEnableConfirm } from "../Container/ProfileContainerEnableConfirm";
 import { SectionLabel, Toggle } from "./primitives";
 
 /** How the block reaches its Host: this computer, or the picked one. */
@@ -32,15 +31,6 @@ export const localProfileContainerCalls: ProfileContainerCalls = {
 	disable: (id, mode) => profileContainersApi.disable(id, mode),
 	dockerCheck: (id) => containersApi.dockerCheck(id),
 };
-
-const listStyle = {
-	gap: 2,
-	marginTop: 8,
-	paddingLeft: 16,
-	fontSize: 12,
-	listStyle: "disc",
-	color: "var(--fg-secondary)",
-} as const;
 
 type Pending =
 	| { kind: "on"; profile: ProfileContainerState; plan: ProfilePlan }
@@ -103,18 +93,6 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 			await load();
 			if (note) setError(note);
 		}
-	};
-
-	/** Switch on, and say which Workspaces could not move after all. */
-	const enable = async (p: ProfileContainerState, planned: ProfilePlan) => {
-		const done = await calls.enable(p.profileId);
-		const expected = new Set(planned.leftOut.map((w) => w.workspaceId));
-		const failed = (done?.leftOut ?? []).filter(
-			(w) => !expected.has(w.workspaceId),
-		);
-		return failed.length
-			? `Some workspaces could not move and stay on the host: ${failed.map(leftOutLine).join("; ")}`
-			: null;
 	};
 
 	const flip = (p: ProfileContainerState, on: boolean) => {
@@ -206,42 +184,17 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 			)}
 
 			{pending?.kind === "on" && (
-				<ConfirmDialog
-					title={`Run all of ${pending.profile.profileName}'s workspaces in one container?`}
-					message={enableMessage(pending.plan)}
-					confirmLabel="Turn on"
+				<ProfileContainerEnableConfirm
+					profileName={pending.profile.profileName}
+					plan={pending.plan}
 					onCancel={() => setPending(null)}
 					onConfirm={() =>
-						void run(() => enable(pending.profile, pending.plan))
-					}
-					details={
-						<div data-profile-plan>
-							{pending.plan.moves.length > 0 && (
-								<ul className="flex flex-col" style={listStyle}>
-									{pending.plan.moves.map((w) => (
-										<li key={w.workspaceId}>{moveLine(w)}</li>
-									))}
-								</ul>
-							)}
-							{pending.plan.leftOut.length > 0 && (
-								<>
-									<p
-										style={{
-											fontSize: 12,
-											marginTop: 10,
-											color: "var(--fg-primary)",
-										}}
-									>
-										Left out, still on the host:
-									</p>
-									<ul className="flex flex-col" style={listStyle}>
-										{pending.plan.leftOut.map((w) => (
-											<li key={w.workspaceId}>{leftOutLine(w)}</li>
-										))}
-									</ul>
-								</>
-							)}
-						</div>
+						void run(async () =>
+							enableFailureText(
+								pending.plan,
+								await calls.enable(pending.profile.profileId),
+							),
+						)
 					}
 				/>
 			)}

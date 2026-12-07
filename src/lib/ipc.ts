@@ -806,11 +806,11 @@ export const profileContainersApi = {
 	/** Every Profile of this backend's Host (Settings ▸ Containers). */
 	list: () => invoke<ProfileContainerState[]>("profile_container_list"),
 	/** What switching on would move and leave out. */
-	plan: (profileId: string) =>
-		invoke<ProfilePlan>("profile_container_plan", { profileId }),
+	plan: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfilePlan>(hostId, "profile_container_plan", { profileId }),
 	/** Switch on: what moved and what was left out. */
-	enable: (profileId: string) =>
-		invoke<ProfilePlan>("profile_container_enable", { profileId }),
+	enable: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfilePlan>(hostId, "profile_container_enable", { profileId }),
 	/** Switch off: the Workspaces taken out of containers. */
 	disable: (profileId: string, mode: ProfileContainerOff) =>
 		invoke<string[]>("profile_container_disable", { profileId, mode }),
