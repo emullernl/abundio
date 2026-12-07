@@ -43,6 +43,9 @@ pub struct DockerContext {
     pub local: bool,
     /// `docker`'s own current context.
     pub current: bool,
+    /// The **Automatic context**: the one used while none is chosen.
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 /// An engine on this Host: a unix socket, or a Windows named pipe.
@@ -68,24 +71,26 @@ pub fn parse_contexts(text: &str) -> Vec<DockerContext> {
             name: l.name,
             endpoint: l.endpoint,
             current: l.current,
+            automatic: false,
         })
         .collect()
 }
 
-/// Which context to use: the one the Host setting names, else `docker`'s
-/// current one. Refused when it is unknown or not on this Host.
-pub fn pick_context(contexts: &[DockerContext], setting: Option<&str>) -> Result<DockerContext, String> {
-    let chosen = match setting {
-        Some(name) => contexts
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or_else(|| format!("the Docker context \u{201c}{name}\u{201d} no longer exists. Pick another in Settings \u{25B8} Containers."))?,
-        None => contexts
-            .iter()
-            .find(|c| c.current)
-            .or_else(|| contexts.iter().find(|c| c.name == "default"))
-            .ok_or_else(|| "Docker has no context to use.".to_string())?,
+/// Which context to use: the one the Host setting names, else the
+/// **Automatic context** (`automatic_context`). A named one is refused when
+/// it is unknown or not on this Host.
+pub fn pick_context(
+    contexts: &[DockerContext],
+    setting: Option<&str>,
+    remembered: Option<&str>,
+) -> Result<DockerContext, String> {
+    let Some(name) = setting else {
+        return automatic_context(contexts, remembered);
     };
+    let chosen = contexts
+        .iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("the Docker context \u{201c}{name}\u{201d} no longer exists. Pick another in Settings \u{25B8} Containers."))?;
     if !chosen.local {
         return Err(format!(
             "the Docker context \u{201c}{}\u{201d} runs on another machine ({}), which cannot mount this computer's folders. \
@@ -94,6 +99,26 @@ pub fn pick_context(contexts: &[DockerContext], setting: Option<&str>) -> Result
         ));
     }
     Ok(chosen.clone())
+}
+
+/// The **Automatic context**: a local one, kept once picked, so switching
+/// `docker`'s current context outside Abundio never moves its containers to
+/// another engine. The one picked before (`remembered`) while it is still
+/// there and local; else the current context if local, else `default`, else
+/// the first local one.
+pub fn automatic_context(contexts: &[DockerContext], remembered: Option<&str>) -> Result<DockerContext, String> {
+    let local = |c: &&DockerContext| c.local;
+    remembered
+        .and_then(|name| contexts.iter().filter(local).find(|c| c.name == name))
+        .or_else(|| contexts.iter().filter(local).find(|c| c.current))
+        .or_else(|| contexts.iter().filter(local).find(|c| c.name == "default"))
+        .or_else(|| contexts.iter().find(local))
+        .cloned()
+        .ok_or_else(|| {
+            "Docker has no context on this computer: every one runs on another machine, which cannot mount this computer's folders. \
+             Add a local one (Docker Desktop, Colima or OrbStack)."
+                .to_string()
+        })
 }
 
 /// What a Host does with Docker. `args` never include `--context`: the
@@ -343,26 +368,55 @@ not json
     }
 
     #[test]
-    fn a_remote_current_context_is_refused_with_a_pointer_to_the_setting() {
-        let err = pick_context(&parse_contexts(LS), None).unwrap_err();
-        assert!(err.contains("abundia-cloud"), "{err}");
-        assert!(err.contains("Settings"), "{err}");
+    fn automatic_skips_a_remote_current_context_for_a_local_one() {
+        assert_eq!(pick_context(&parse_contexts(LS), None, None).unwrap().name, "colima");
+    }
+
+    #[test]
+    fn automatic_keeps_the_one_it_picked_when_the_current_context_changes() {
+        let mut c = parse_contexts(LS);
+        for x in c.iter_mut() {
+            x.current = x.name == "desktop-linux";
+        }
+        assert_eq!(pick_context(&c, None, Some("colima")).unwrap().name, "colima");
+        // Without one remembered, it takes the (local) current one.
+        assert_eq!(pick_context(&c, None, None).unwrap().name, "desktop-linux");
+    }
+
+    #[test]
+    fn automatic_picks_again_when_the_remembered_one_is_gone() {
+        assert_eq!(pick_context(&parse_contexts(LS), None, Some("gone")).unwrap().name, "colima");
+    }
+
+    #[test]
+    fn automatic_refuses_when_no_context_is_local() {
+        let ctx = vec![DockerContext { name: "box".into(), endpoint: "ssh://box".into(), local: false, current: true, automatic: false }];
+        assert!(pick_context(&ctx, None, None).unwrap_err().contains("no context on this computer"));
     }
 
     #[test]
     fn the_setting_picks_a_local_context() {
-        assert_eq!(pick_context(&parse_contexts(LS), Some("colima")).unwrap().name, "colima");
+        assert_eq!(pick_context(&parse_contexts(LS), Some("colima"), None).unwrap().name, "colima");
+    }
+
+    #[test]
+    fn the_setting_refuses_a_remote_context() {
+        let err = pick_context(&parse_contexts(LS), Some("abundia-cloud"), None).unwrap_err();
+        assert!(err.contains("another machine"), "{err}");
     }
 
     #[test]
     fn an_unknown_context_in_the_setting_is_refused() {
-        assert!(pick_context(&parse_contexts(LS), Some("gone")).unwrap_err().contains("no longer exists"));
+        assert!(pick_context(&parse_contexts(LS), Some("gone"), None).unwrap_err().contains("no longer exists"));
     }
 
     #[test]
     fn without_a_current_one_default_is_used() {
-        let ctx = vec![DockerContext { name: "default".into(), endpoint: "unix:///var/run/docker.sock".into(), local: true, current: false }];
-        assert_eq!(pick_context(&ctx, None).unwrap().name, "default");
+        let ctx = vec![
+            DockerContext { name: "other".into(), endpoint: "unix:///o.sock".into(), local: true, current: false, automatic: false },
+            DockerContext { name: "default".into(), endpoint: "unix:///var/run/docker.sock".into(), local: true, current: false, automatic: false },
+        ];
+        assert_eq!(pick_context(&ctx, None, None).unwrap().name, "default");
     }
 
     #[test]

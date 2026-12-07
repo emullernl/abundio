@@ -92,7 +92,7 @@ export function containerPanelShown(info: ContainerInfo | undefined): boolean {
 }
 
 export interface ContextOption {
-	/** `""`: the current context. */
+	/** `""`: the **Automatic context**. */
 	value: string;
 	label: string;
 	disabled?: boolean;
@@ -102,19 +102,17 @@ export interface ContextOption {
 /** `REMOTE_CONTEXT_HINT`: why a context on another machine cannot be picked. */
 export const REMOTE_CONTEXT_HINT = "Remote engines can't mount your folders";
 
-/** The Docker context picker's choices: the current context first, then
- *  every context, a remote one shown but not selectable. */
+/** The Docker context picker's choices: Automatic first (a local context,
+ *  kept once picked, whatever `docker`'s current one becomes), then every
+ *  context, a remote one shown but not selectable. */
 export function dockerContextOptions(
 	contexts: DockerContext[],
 ): ContextOption[] {
-	const current = contexts.find((c) => c.current);
+	const auto = contexts.find((c) => c.automatic);
 	const out: ContextOption[] = [
 		{
 			value: "",
-			label: current ? `Current context (${current.name})` : "Current context",
-			...(current && !current.local
-				? { disabled: true, hint: REMOTE_CONTEXT_HINT }
-				: {}),
+			label: auto ? `Automatic (${auto.name})` : "Automatic",
 		},
 	];
 	for (const c of contexts) {

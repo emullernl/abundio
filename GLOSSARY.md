@@ -100,6 +100,9 @@ _Avoid_: container group, pod
 
 **Docker context**: The Docker engine a **Host** uses for its **Container workspaces**. Only an engine on that Host itself qualifies; a context that points at another machine is refused.
 
+**Automatic context**: The **Docker context** a **Host** uses while the user has chosen none: a local one, picked once and kept, so switching `docker`'s current context elsewhere never moves its containers to another engine.
+_Avoid_: current context, default context
+
 **Default image**: Abundio's own container image, used by a **Container workspace** whose project has no dev container setup. It holds common tools, not Agents.
 
 **Agent layer**: The built-in Agents turned on in Settings, installed on top of a **Container workspace**'s image (the **Default image** or the project's own) when its container is built.

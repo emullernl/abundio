@@ -12,7 +12,7 @@ import { SectionLabel } from "./primitives";
 
 /**
  * The **Docker context** picker (ABIO-16): which Docker engine this Host's
- * Container workspaces use. `null` is the current context. A context on
+ * Container workspaces use. `null` is the **Automatic context**. A context on
  * another machine is listed but cannot be picked.
  */
 export function DockerContextPicker({

@@ -26,13 +26,19 @@ const info = (over: Partial<ContainerInfo> = {}): ContainerInfo => ({
 
 describe("dockerContextOptions", () => {
 	const contexts: DockerContext[] = [
-		{ name: "colima", endpoint: "unix:///c.sock", local: true, current: true },
-		{ name: "box", endpoint: "ssh://box", local: false, current: false },
+		{
+			name: "colima",
+			endpoint: "unix:///c.sock",
+			local: true,
+			current: false,
+			automatic: true,
+		},
+		{ name: "box", endpoint: "ssh://box", local: false, current: true },
 	];
 
-	it("puts the current context first, by name", () => {
+	it("puts Automatic first, naming the local context it keeps", () => {
 		const opts = dockerContextOptions(contexts);
-		expect(opts[0]).toEqual({ value: "", label: "Current context (colima)" });
+		expect(opts[0]).toEqual({ value: "", label: "Automatic (colima)" });
 	});
 
 	it("lists a remote context but never lets it be picked", () => {
@@ -44,16 +50,9 @@ describe("dockerContextOptions", () => {
 		expect(colima?.disabled).toBeUndefined();
 	});
 
-	it("disables the current-context choice when that context is remote", () => {
-		const opts = dockerContextOptions([
-			{ name: "box", endpoint: "ssh://box", local: false, current: true },
-		]);
-		expect(opts[0]).toMatchObject({ value: "", disabled: true });
-	});
-
-	it("still offers the current context with nothing listed", () => {
+	it("still offers Automatic with nothing listed", () => {
 		expect(dockerContextOptions([])).toEqual([
-			{ value: "", label: "Current context" },
+			{ value: "", label: "Automatic" },
 		]);
 	});
 });

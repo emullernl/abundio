@@ -121,7 +121,9 @@ Several Workspaces of the same Profile can run in one container, for example a p
 
 ## Docker context
 
-If you have more than one Docker engine, pick the one to use in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are refused.
+By default, **Docker context** is **Automatic**: Abundio picks a Docker engine on this computer (`docker`'s current context if it is local, else `default`, else the first local one) and keeps using it. Switching contexts with `docker context use` outside Abundio does not move your containers to another engine. If the one it picked is removed, it picks again.
+
+To choose an engine yourself, pick it in **Settings ▸ Containers ▸ Docker context**. It must run on the Workspace's Host itself, because the container mounts the Workspace folder: engines on other machines are listed but cannot be picked.
 
 ## Things to know
 

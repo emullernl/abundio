@@ -53,7 +53,7 @@ pub struct HostSettings {
     #[serde(default)]
     pub declined_agents: Vec<String>,
     /// The **Docker context** this Host's Container workspaces use; `None`:
-    /// `docker`'s current one (refused when it is not on this Host).
+    /// the **Automatic context** (a local one, kept once picked).
     #[serde(default)]
     pub docker_context: Option<String>,
 }

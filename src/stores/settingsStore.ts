@@ -68,7 +68,7 @@ interface SettingsState {
 	terminalScrollback: number;
 	shellPath: string | null;
 	/** This computer's **Docker context** for Container workspaces (a Host
-	 *  setting, ADR-0064); `null`: the current context. */
+	 *  setting, ADR-0064); `null`: the **Automatic context**. */
 	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;
@@ -356,7 +356,7 @@ const PERSISTED_DEFAULTS: {
 	terminalScrollback: number;
 	shellPath: string | null;
 	/** This computer's **Docker context** for Container workspaces (a Host
-	 *  setting, ADR-0064); `null`: the current context. */
+	 *  setting, ADR-0064); `null`: the **Automatic context**. */
 	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;

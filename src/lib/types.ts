@@ -669,4 +669,7 @@ export interface DockerContext {
 	endpoint: string;
 	local: boolean;
 	current: boolean;
+	/** The **Automatic context**: the local one used while none is chosen,
+	 *  kept once picked. */
+	automatic?: boolean;
 }

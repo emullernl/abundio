@@ -72,7 +72,7 @@ At the bottom, **Add Custom Agent** adds any other command-line agent: a **Name*
 
 Settings for Workspaces that run [in a container](../features/containers.md):
 
-- **Docker context**: which Docker engine runs this computer's (or the chosen Host's) container Workspaces. It must run on the same machine, because the container uses the Workspace folder.
+- **Docker context**: which Docker engine runs this computer's (or the chosen Host's) container Workspaces. It must run on the same machine, because the container uses the Workspace folder. **Automatic** (the default) picks a local engine once and keeps it, whatever `docker context use` says later.
 - **Firewall**: what container Workspaces may reach on the internet. A Workspace can have its own in its Workspace settings. Changes reach running containers at once.
 - **Always on**: a reminder of what never changes. A container reaches Abundio, but no other program on its machine or local network unless its firewall opens a port, and agents sign in once inside each container.
 

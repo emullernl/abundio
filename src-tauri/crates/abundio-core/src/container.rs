@@ -26,6 +26,8 @@ use crate::event_sink::{Events, EventsExt};
 use crate::workspace_store::WorkspaceStore;
 
 /// Where Abundio's helpers sit inside every container (read-only).
+/// The Host setting that keeps the **Automatic context** once picked.
+const AUTOMATIC_CONTEXT_KEY: &str = "docker_context_automatic";
 pub const HELPERS: &str = "/opt/abundio";
 pub const INTEGRATION_DIR: &str = "/opt/abundio/shell-integration";
 pub const HOOKS_DIR: &str = "/opt/abundio/hooks";
@@ -945,8 +947,24 @@ impl Containers {
             .ok_or_else(|| "Docker is not installed on this computer (no `docker` command found).".to_string())?;
         let contexts = crate::docker::list_contexts(&bin)?;
         let setting = crate::host_settings::get(self.db()).ok().flatten().and_then(|s| s.docker_context);
-        let ctx = crate::docker::pick_context(&contexts, setting.as_deref())?;
+        let ctx = match setting {
+            Some(name) => crate::docker::pick_context(&contexts, Some(&name), None)?,
+            None => self.automatic_context(&contexts)?,
+        };
         Ok(Arc::new(DockerCli { bin, context: ctx.name }))
+    }
+
+    /// The **Automatic context**, remembered on this Host once picked
+    /// (`docker::automatic_context`).
+    fn automatic_context(&self, contexts: &[DockerContext]) -> Result<DockerContext, String> {
+        let remembered = self.db().get_setting(AUTOMATIC_CONTEXT_KEY).ok().flatten();
+        let ctx = crate::docker::automatic_context(contexts, remembered.as_deref())?;
+        if remembered.as_deref() != Some(ctx.name.as_str()) {
+            if let Err(e) = self.db().set_setting(AUTOMATIC_CONTEXT_KEY, &ctx.name) {
+                log::warn!("[container] cannot remember the Docker context: {e}");
+            }
+        }
+        Ok(ctx)
     }
 
     fn docker_installed(&self) -> bool {
@@ -978,10 +996,18 @@ impl Containers {
     }
 
     /// Every Docker context, for Settings ▸ Containers.
+    /// `automatic` marks the **Automatic context**, which is then remembered:
+    /// what the picker shows is what is used.
     pub fn docker_contexts(&self) -> Result<Vec<DockerContext>, AbundioError> {
         let bin = crate::docker::find_docker()
             .ok_or_else(|| AbundioError::NotFound("Docker is not installed on this computer".into()))?;
-        crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)
+        let mut contexts = crate::docker::list_contexts(&bin).map_err(AbundioError::InvalidOperation)?;
+        if let Ok(auto) = self.automatic_context(&contexts) {
+            for c in contexts.iter_mut() {
+                c.automatic = c.name == auto.name;
+            }
+        }
+        Ok(contexts)
     }
 
     /// The Dockerfiles the Workspace's container was built from, in build
@@ -3772,6 +3798,27 @@ mod tests {
         let c = Containers::new(db, sink, cfg);
         c.set_hook_port(4000);
         (c, ws)
+    }
+
+    #[test]
+    fn the_automatic_context_is_remembered_and_kept_when_docker_switches() {
+        let (c, _) = manager_cfg(Arc::new(FakeDocker::default()), |_| {});
+        let ctx = |current: &str| {
+            ["colima", "desktop-linux", "cloud"]
+                .iter()
+                .map(|n| DockerContext {
+                    name: n.to_string(),
+                    endpoint: if *n == "cloud" { "ssh://box".into() } else { format!("unix:///{n}.sock") },
+                    local: *n != "cloud",
+                    current: *n == current,
+                    automatic: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(c.automatic_context(&ctx("colima")).unwrap().name, "colima");
+        // `docker context use` elsewhere: Abundio stays where it was.
+        assert_eq!(c.automatic_context(&ctx("desktop-linux")).unwrap().name, "colima");
+        assert_eq!(c.automatic_context(&ctx("cloud")).unwrap().name, "colima");
     }
 
     /// The container counts as running, as `abundio-w`, user `abundio`.
