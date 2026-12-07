@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abundio"
-version = "4.2.2"
+version = "4.3.0"
 dependencies = [
  "abundio-core",
  "aes-gcm",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "abundio-core"
-version = "4.2.2"
+version = "4.3.0"
 dependencies = [
  "aes-gcm",
  "alacritty_terminal",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "abundio-server"
-version = "4.2.2"
+version = "4.3.0"
 dependencies = [
  "abundio-core",
  "chrono",
