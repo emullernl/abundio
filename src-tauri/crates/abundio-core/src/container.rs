@@ -626,6 +626,9 @@ pub struct ContainersConfig {
     pub bridge_listener: Box<dyn Fn(std::net::IpAddr) -> Result<u16, String> + Send + Sync>,
     /// Tests: this Docker instead of the `docker` command.
     pub docker: Option<Arc<dyn Docker>>,
+    /// Tests, with `docker`: the contexts it lists, so a container's
+    /// recorded context is still checked (ADR-0085).
+    pub contexts: Option<Vec<DockerContext>>,
     /// Tests: this file instead of `<data>/v3/containers/agents-updated`.
     pub agents_asked_file: Option<PathBuf>,
     /// Tests: this folder instead of `<data>/v3/containers/dns`, the fence
@@ -640,6 +643,7 @@ impl Default for ContainersConfig {
             server_binary: Box::new(|_| None),
             bridge_listener: Box::new(|_| Err("no bridge listener".into())),
             docker: None,
+            contexts: None,
             agents_asked_file: None,
             dns_dir: None,
         }
@@ -1027,6 +1031,9 @@ impl Containers {
     /// `record`: write what was found back to `owner`'s record.
     fn docker_on(&self, owner: &str, ctx: Option<String>, unknown: bool, record: bool) -> Result<Arc<dyn Docker>, String> {
         if let Some(d) = &self.inner.cfg.docker {
+            if let Some(list) = &self.inner.cfg.contexts {
+                self.context_for(owner, list, ctx, unknown, record, &|_| false)?;
+            }
             return Ok(d.clone());
         }
         let bin = crate::docker::find_docker()
@@ -2196,7 +2203,6 @@ impl Containers {
                 if ro { ",readonly" } else { "" }
             ));
         };
-        let _ = &path_map;
         let mut git_dirs: Vec<String> = Vec::new();
         for m in mounts {
             for (what, value) in [("Workspace folder", m.host_root.as_str()), ("Workspace path inside", m.container_root())] {
@@ -3458,6 +3464,17 @@ impl Containers {
         let mut row = self.row(workspace_id);
         // The Shared container it moves out of, if any.
         let old_owner = row.shares_with.clone();
+        // Its own Docker, asked before anything changes: a container it
+        // cannot reach (its context gone, or Docker stopped) would be lost
+        // once its key is cleared below, so the join is refused and Reset
+        // container deals with it first (ADR-0085).
+        let own_docker = (row.shares_with.is_none() && (row.enabled || row.container.is_some()))
+            .then(|| self.docker_for(workspace_id));
+        if let (Some(Err(m)), Some(_)) = (&own_docker, &row.container) {
+            return Err(AbundioError::ContainerUnavailable(format!(
+                "This workspace's own container cannot be removed: {m} Reset container first, then join."
+            )));
+        }
         let was_open = {
             let mut open = self.inner.open.lock().unwrap();
             let mut was = open.remove(workspace_id).is_some_and(|s| s.contains(workspace_id));
@@ -3470,11 +3487,13 @@ impl Containers {
             self.stop_now(workspace_id);
             // Also when no container was recorded: a failed build may have
             // left its network, home and builder.
-            if row.enabled || row.container.is_some() {
-                if let Ok(docker) = self.docker_for(workspace_id) {
+            match own_docker {
+                Some(Ok(docker)) => {
                     self.log(workspace_id, "Removing this Workspace's own container and its home folder…");
                     self.remove_docker_things(&*docker, &row);
                 }
+                Some(Err(m)) => self.log(workspace_id, &format!("Could not remove what a build left: {m}")),
+                None => {}
             }
             hook_tokens().retain(|_, w| w != workspace_id);
             let gone = self.inner.states.lock().unwrap().remove(workspace_id);
@@ -5563,6 +5582,29 @@ mod tests {
         // b leaves: its new container is made on the context in use.
         c.set_shared_with(&b, None).unwrap();
         assert_eq!(context_of(&c, &b, &ctxs("colima"), &[]).unwrap(), "desktop-linux");
+    }
+
+    #[test]
+    fn a_join_is_refused_while_the_joiners_own_container_cannot_be_reached() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager_cfg(d.clone(), |cfg| cfg.contexts = Some(ctxs("colima")));
+        let b = another(&c, "b");
+        c.set_enabled(&a, true).unwrap();
+        c.set_enabled(&b, true).unwrap();
+        let mut row = c.row(&b);
+        row.container = Some("abundio-b".into());
+        c.db().put_container_row(&row).unwrap();
+        c.db().set_container_context(&b, Some("gone")).unwrap();
+        let err = c.set_shared_with(&b, Some(&a)).unwrap_err().to_string();
+        assert!(err.contains("Reset container first"), "{err}");
+        // Nothing changed: still its own container, key and context.
+        assert_eq!(c.row(&b).shares_with, None);
+        assert_eq!(c.row(&b).container.as_deref(), Some("abundio-b"));
+        assert_eq!(c.db().container_context(&b).unwrap().0.as_deref(), Some("gone"));
+        // After a Reset it can join.
+        c.reset(&b).unwrap();
+        c.set_shared_with(&b, Some(&a)).unwrap();
+        assert_eq!(c.info(&b).owner_id, a);
     }
 
     #[test]

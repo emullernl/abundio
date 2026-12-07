@@ -1296,6 +1296,7 @@ pub fn run() {
                             )
                         }),
                         docker: None,
+                        contexts: None,
                         agents_asked_file: None,
                         dns_dir: None,
                     },

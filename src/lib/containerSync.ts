@@ -54,6 +54,17 @@ export function quietRemadePanes(workspaceId: string): void {
 	}
 }
 
+/** Whether `id`'s exited terminals are kept quiet: its Shared container is
+ *  being made again. Not once that failed: a later exit is then news. */
+function quieting(id: string, info: ContainerInfo | undefined): boolean {
+	return remade.has(id) && info?.phase !== "failed";
+}
+
+/** Test-only: whether `id` waits for its Shared container to run again. */
+export function __isRemadeForTests(id: string): boolean {
+	return remade.has(id);
+}
+
 /** Whether a container change removed the container and its home folder
  *  (Reset container): it had one and now has none. Pure. */
 export function homeRemoved(
@@ -73,7 +84,12 @@ export function takeContainerInfo(info: ContainerInfo): void {
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds.has(id);
 	const change = sharedContainerTransition(prev, info);
 	if (change === "stopped" && opened) remade.add(id);
-	if (remade.has(id)) quietRemadePanes(id);
+	// No longer waiting for it to run again here: closed in this Window,
+	// out of a container, or no longer shared (it left the group).
+	if (!opened || !info.enabled || (info.members?.length ?? 1) <= 1) {
+		remade.delete(id);
+	}
+	if (quieting(id, info)) quietRemadePanes(id);
 	// Its container was removed (a Reset, from any Workspace in it): the
 	// Agent sessions were in the home folder that went with it, so a
 	// relaunch here must not try to resume them.
@@ -212,7 +228,9 @@ export function startContainerSync(): () => void {
 		if (s.workspaces !== prev.workspaces) syncWorkspaces();
 		// A terminal can exit after the container said it stopped.
 		if (s.ptyStatuses !== prev.ptyStatuses) {
-			for (const id of remade) quietRemadePanes(id);
+			const infos = useContainerStore.getState().byWorkspace;
+			for (const id of remade)
+				if (quieting(id, infos[id])) quietRemadePanes(id);
 		}
 	});
 
@@ -223,6 +241,10 @@ export function startContainerSync(): () => void {
 		if (s.openedWorkspaceIds === prev.openedWorkspaceIds) return;
 		for (const id of s.openedWorkspaceIds) {
 			if (!prev.openedWorkspaceIds.has(id)) void onOpened(id);
+		}
+		// Closed here: nothing of it waits for its container any more.
+		for (const id of prev.openedWorkspaceIds) {
+			if (!s.openedWorkspaceIds.has(id)) remade.delete(id);
 		}
 	});
 

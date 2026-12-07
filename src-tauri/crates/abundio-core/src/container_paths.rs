@@ -291,6 +291,7 @@ fn join_unix(root: &str, rest: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     fn folder(root: &str, name: &str, git: bool) -> MemberFolder {
         MemberFolder { root: root.into(), name: name.into(), git }
@@ -331,7 +332,6 @@ mod tests {
         assert_eq!(m[1].container_root, "/workspace/app-2");
         assert_eq!(m[1].to_container(r"D:\b\app\src").as_deref(), Some("/workspace/app-2/src"));
     }
-    use super::*;
 
     #[test]
     fn unix_maps_to_the_same_path() {

@@ -11,7 +11,11 @@ import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useContainerStore } from "../../stores/containerStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { reportContainerFailure, takeContainerInfo } from "../containerSync";
+import {
+	__isRemadeForTests,
+	reportContainerFailure,
+	takeContainerInfo,
+} from "../containerSync";
 import { clearPaneSignals } from "../paneRestart";
 import type { ContainerInfo, WorkspaceWithTabs } from "../types";
 
@@ -96,6 +100,39 @@ describe("clearing a pane's signals (ABUNDIO-9)", () => {
 		takeContainerInfo(info("preparing"));
 		expect(signals().status).toBeDefined();
 		expect(signals().flag).toBeDefined();
+	});
+});
+
+describe("waiting for a Shared container to run again (ABUNDIO-9 review)", () => {
+	const exited = () =>
+		useWorkspaceStore.setState({
+			ptyStatuses: { "pty-1": { type: "exited", code: 1 } } as never,
+		});
+
+	it("stops keeping exits quiet once the container failed", () => {
+		takeContainerInfo(info("ready"));
+		takeContainerInfo(info("preparing"));
+		takeContainerInfo(info("failed"));
+		exited();
+		takeContainerInfo(info("failed"));
+		expect(signals().status).toBeDefined();
+		expect(signals().flag).toBeDefined();
+	});
+
+	it("stops waiting when the Workspace leaves the group", () => {
+		takeContainerInfo(info("ready"));
+		takeContainerInfo(info("preparing"));
+		expect(__isRemadeForTests("ws-a")).toBe(true);
+		takeContainerInfo({ ...info("preparing"), members: ["ws-a"] });
+		expect(__isRemadeForTests("ws-a")).toBe(false);
+	});
+
+	it("stops waiting when the Workspace is closed in this Window", () => {
+		takeContainerInfo(info("ready"));
+		takeContainerInfo(info("preparing"));
+		usePtyActivityStore.setState({ openedWorkspaceIds: new Set() });
+		takeContainerInfo(info("preparing"));
+		expect(__isRemadeForTests("ws-a")).toBe(false);
 	});
 });
 
