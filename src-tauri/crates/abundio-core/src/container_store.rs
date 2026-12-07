@@ -487,6 +487,30 @@ impl WorkspaceStore {
     }
 
     /// Write a Profile container record (made if missing).
+    /// Make `pc`'s record unless its Profile has one already: two switches
+    /// turned on at once keep the first record and its key.
+    pub fn create_profile_container(&self, pc: &ProfileContainer) -> Result<(), AbundioError> {
+        let ports = serde_json::to_string(&pc.ports).expect("serialisable");
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO profile_containers (profile_id, docker_key, parked, copy_skills, copy_mcp, ports)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(profile_id) DO NOTHING",
+                rusqlite::params![
+                    pc.profile_id,
+                    pc.docker_key,
+                    pc.parked as i64,
+                    pc.copy_skills as i64,
+                    pc.copy_mcp as i64,
+                    ports,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Save a Profile container's settings. Its key never changes while its
+    /// record exists, so it is not written here.
     pub fn put_profile_container(&self, pc: &ProfileContainer) -> Result<(), AbundioError> {
         let firewall = pc.firewall.as_ref().map(|f| serde_json::to_string(f).expect("serialisable"));
         let ports = serde_json::to_string(&pc.ports).expect("serialisable");
@@ -495,7 +519,7 @@ impl WorkspaceStore {
                 "INSERT INTO profile_containers (profile_id, docker_key, parked, copy_skills, copy_mcp, firewall, ports, docker_context, docker_context_unknown)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(profile_id) DO UPDATE SET
-                   docker_key = excluded.docker_key, parked = excluded.parked, copy_skills = excluded.copy_skills,
+                   parked = excluded.parked, copy_skills = excluded.copy_skills,
                    copy_mcp = excluded.copy_mcp, firewall = excluded.firewall, ports = excluded.ports,
                    docker_context = excluded.docker_context, docker_context_unknown = excluded.docker_context_unknown",
                 rusqlite::params![
@@ -596,5 +620,21 @@ mod tests {
         store.delete_profile_container(profile).unwrap();
         assert_eq!(store.profile_container(profile).unwrap(), None);
         assert!(!store.container_key_in_use(&pc.docker_key).unwrap());
+    }
+
+    #[test]
+    fn a_profile_containers_key_never_changes_once_made() {
+        let (store, _) = store();
+        let profile = "00000000-0000-0000-0000-000000000001";
+        let first = ProfileContainer::new(profile);
+        store.create_profile_container(&first).unwrap();
+        // A second switch turned on at the same moment, with its own key.
+        let mut second = ProfileContainer::new(profile);
+        second.parked = false;
+        store.create_profile_container(&second).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap(), Some(first.clone()));
+        // Saving settings never swaps the key either.
+        store.put_profile_container(&second).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap().unwrap().docker_key, first.docker_key);
     }
 }

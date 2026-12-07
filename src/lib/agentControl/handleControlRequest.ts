@@ -597,6 +597,7 @@ async function addWorkspaceFor(
 		return name;
 	};
 	let ws: WorkspaceWithTabs;
+	let leftOut: string | null = null;
 	try {
 		ws = await store.createWorkspace(
 			request.name ?? basename(request.folder),
@@ -604,7 +605,14 @@ async function addWorkspaceFor(
 			undefined,
 			joined,
 			// The Profile's switch puts it in the Profile container (ADR-0086).
-			{ background: true, nameFor, followProfileContainer: true },
+			{
+				background: true,
+				nameFor,
+				followProfileContainer: true,
+				onLeftOut: (reason) => {
+					leftOut = reason;
+				},
+			},
 		);
 	} catch (e) {
 		throw addError(e);
@@ -620,11 +628,15 @@ async function addWorkspaceFor(
 	return {
 		workspace: ws.name,
 		folder: ws.rootFolder,
-		...(waits
+		...(leftOut
 			? {
-					note: "it joined the running Profile container, which does not see its folder yet: its terminals start once the user restarts that container; ask the user",
+					note: `it runs on the host, not in the Profile container: ${leftOut}`,
 				}
-			: {}),
+			: waits
+				? {
+						note: "it joined the running Profile container, which does not see its folder yet: its terminals start once the user restarts that container; ask the user",
+					}
+				: {}),
 		...(request.otherProfiles.length > 0
 			? { otherProfiles: request.otherProfiles }
 			: {}),

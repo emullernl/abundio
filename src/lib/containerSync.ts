@@ -175,11 +175,16 @@ export async function takeProfileMove(moved: {
 		} catch (e) {
 			console.warn("[container] cannot read", id, e);
 		}
-		useWorkspaceStore.getState().forgetAgentSessions(id);
+		// Its Agents' sessions stay behind on the other side of the move. A
+		// fresh restart forgets them; a Workspace with nothing running, or
+		// not Opened here, forgets them now (as `homeRemoved` does): otherwise
+		// it would try to resume them when next opened.
+		const live =
+			usePtyActivityStore.getState().openedWorkspaceIds.has(id) &&
+			collectLivePanes(id).length > 0;
+		if (live) await restartWorkspacePtys(id, { fresh: true });
+		else useWorkspaceStore.getState().forgetAgentSessions(id);
 		if (!usePtyActivityStore.getState().openedWorkspaceIds.has(id)) continue;
-		if (collectLivePanes(id).length > 0) {
-			await restartWorkspacePtys(id, { fresh: true });
-		}
 		if (moved.into) await prepareIfNeeded(id);
 	}
 }

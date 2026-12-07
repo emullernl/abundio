@@ -253,8 +253,11 @@ interface WorkspaceState {
 			 *  (`PROFILE_CONTAINER`) in the **Profile container** (ADR-0086). */
 			containerOwner?: string | null;
 			/** With no `container` choice: go into the Profile container when
-			 *  the Profile's switch is on (Agent control's `workspace add`). */
+			 *  the Profile's switch is on (Agent control's `workspace add`).
+			 *  A folder it refuses stays on the Host, as switching on leaves
+			 *  it out, and `onLeftOut` hears why. */
 			followProfileContainer?: boolean;
+			onLeftOut?: (reason: string) => void;
 			background?: boolean;
 			nameFor?: (folder: string) => string;
 		},
@@ -928,7 +931,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// The Profile's switch decides when nothing else did (ADR-0086). A
 		// Host that cannot say leaves it on the Host, as before.
 		let intoProfile = opts?.containerOwner === PROFILE_CONTAINER;
-		if (opts?.container === undefined && opts?.followProfileContainer) {
+		const followed =
+			opts?.container === undefined && !!opts?.followProfileContainer;
+		if (followed) {
 			intoProfile = await profileContainersApi
 				.get(profileId, joined?.hostId ?? null)
 				.then((s) => s.enabled)
@@ -949,10 +954,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				}
 				useContainerStore.getState().apply(info);
 			} catch (e) {
-				await discardNewWorkspace(workspaceWithTabs.id);
-				throw new Error(
-					`The workspace was not created: its container could not be turned on (${String(e)}).`,
-				);
+				if (followed) {
+					// Only the Profile's default asked for it: it stays on the
+					// Host, like a Workspace the switch left out.
+					opts?.onLeftOut?.(String(e));
+				} else {
+					await discardNewWorkspace(workspaceWithTabs.id);
+					throw new Error(
+						`The workspace was not created: its container could not be turned on (${String(e)}).`,
+					);
+				}
 			}
 		}
 		usePtyActivityStore.getState().markWorkspaceOpened(workspaceWithTabs.id);

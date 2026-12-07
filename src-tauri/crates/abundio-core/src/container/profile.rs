@@ -306,9 +306,8 @@ impl Containers {
     /// without a restart. Answers what moved and what was left out; the
     /// Windows restart the moved Workspaces' panes (`profile-container-moved`).
     pub fn profile_enable(&self, profile_id: &str) -> Result<ProfilePlan, AbundioError> {
-        if self.db().profile_container(profile_id)?.is_none() {
-            self.db().put_profile_container(&ProfileContainer::new(profile_id))?;
-        }
+        // Atomic: a second enable at the same moment keeps the first key.
+        self.db().create_profile_container(&ProfileContainer::new(profile_id))?;
         let plan = self.profile_plan(profile_id)?;
         let mut done = ProfilePlan { moves: Vec::new(), left_out: plan.left_out };
         for w in plan.moves {

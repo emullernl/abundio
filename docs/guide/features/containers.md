@@ -23,7 +23,7 @@ Before anything changes, Abundio lists the Workspaces that move and the terminal
 
 - Agents sign in once, inside it, and every Workspace uses those logins. Tools you install and services you start in one Workspace are there for the others.
 - Its Agents start a fresh conversation, as on any move into a container. A Workspace that had a container of its own that was switched off loses that old container and its home folder; the list says so.
-- Workspaces that already have their own container, or share one, stay as they are. A Workspace whose folder is missing is left out and listed.
+- Workspaces that already have their own container, or share one, stay as they are. A Workspace whose folder is missing, or whose path cannot be mounted in a container, is left out and listed.
 - The Profile container always uses Abundio's **Default image**, with the Agents you turned on and the Host's default firewall. A project's own dev container setup is not used there; give such a project a container of its own.
 
 New Workspaces of that Profile go into the Profile container by default; the New Workspace dialog lets you pick a container of its own, another Workspace's container, or no container instead. A worktree's Workspace follows the Workspace it was made from. If the Profile container is running when a new Workspace joins, nothing restarts: the new Workspace shows **Restart the shared container**, and you press it when it suits you. Agents in the container resume their conversations after that restart.

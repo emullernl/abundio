@@ -14,6 +14,14 @@ export function useProfileContainer(
 	reload = 0,
 ): ProfileContainerState | null {
 	const [state, setState] = useState<ProfileContainerState | null>(null);
+	// Another Profile or Host: never show the last one's state meanwhile.
+	const key = `${hostId ?? ""}\u0000${profileId ?? ""}`;
+	const [shownKey, setShownKey] = useState(key);
+	const stale = shownKey !== key;
+	if (stale) {
+		setShownKey(key);
+		setState(null);
+	}
 	// biome-ignore lint/correctness/useExhaustiveDependencies: `reload` re-reads on purpose
 	useEffect(() => {
 		if (!profileId) {
@@ -36,5 +44,5 @@ export function useProfileContainer(
 		};
 		// `reload` only asks for a fresh read.
 	}, [profileId, hostId, reload]);
-	return state;
+	return stale ? null : state;
 }
