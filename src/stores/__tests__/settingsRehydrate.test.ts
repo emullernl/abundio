@@ -66,6 +66,7 @@ it("hands a stored mouse-reporting answer of false to terminalManager", async ()
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	await import("../settingsStore");
 
@@ -84,6 +85,7 @@ it("leaves mouse reporting unblocked on a fresh install", async () => {
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	const { useSettingsStore } = await import("../settingsStore");
 
@@ -114,6 +116,7 @@ it.each([
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	const { useSettingsStore } = await import("../settingsStore");
 
@@ -140,6 +143,7 @@ it("pushes GPU acceleration in both directions, not only when disabled", async (
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: (enabled) => calls.push(enabled),
 		setMouseReportingBlocked: () => {},
+		setTerminalsSolidBackground: () => {},
 	});
 	await import("../settingsStore");
 
@@ -162,6 +166,7 @@ it("queues pushes made before terminalManager registers, in order", async () => 
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (b) => seen.push(`mouse:${b}`),
+		setTerminalsSolidBackground: () => {},
 	});
 	expect(seen).toEqual(["size:12", "mouse:false"]);
 

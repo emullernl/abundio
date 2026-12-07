@@ -273,11 +273,25 @@
 		color-mix(in oklab, var(--accent) 5%, transparent) 42%,
 		transparent 80%
 	);
+	/* The blur behind a pop-up dialog's dimmed backdrop. A variable, not a
+	   class, because the dialogs set it in an inline style (inline beats any
+	   class); Reduce transparency turns it off below. */
+	--dialog-backdrop-filter: blur(6px);
 	--sidebar-width: 280px;
 	--statusbar-height: 34px;
 	--transition-fast: 120ms ease-out;
 	--git-panel-width: 360px;
 	--ui-font-size: 14px;
+}
+
+/* **Reduce transparency** (ADR-0087): no Ambient glow and no dialog blur.
+   `none` is a valid background layer, so every
+   `var(--ambient-glow), var(--bg-…)` background keeps working. Terminals get
+   their solid background from terminalManager, not from here. */
+:root[data-reduce-transparency] {
+	--ambient-glow: none;
+	--ambient-glow-top: none;
+	--dialog-backdrop-filter: none;
 }
 
 * {

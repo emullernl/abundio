@@ -5,6 +5,7 @@ import { ImageViewer } from "./components/FileViewer/ImageViewer";
 import { PdfView } from "./components/FileViewer/PdfView";
 import { RenderedMarkdownView } from "./components/FileViewer/RenderedMarkdownView";
 import { FileWindowToolbar } from "./components/FileWindow/FileWindowToolbar";
+import { useSystemReduceTransparency } from "./hooks/useSystemReduceTransparency";
 import "./components/FileWindow/FileWindow.css";
 import { DiffViewer } from "./components/GitChanges/DiffViewer";
 import { SaveConfirmDialog } from "./components/SaveConfirmDialog";
@@ -61,6 +62,7 @@ const dirOf = (path: string) => path.replace(/[\\/][^\\/]*$/, "");
  * (`file_window_info`), never from the URL.
  */
 export function FileWindowApp() {
+	useSystemReduceTransparency();
 	const [info, setInfo] = useState<FileWindowInfo | null>(null);
 	const [loadError, setLoadError] = useState<string | null>(null);
 

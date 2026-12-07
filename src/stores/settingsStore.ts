@@ -15,6 +15,14 @@ import { agentHooks, agentSkill, pr, updates } from "../lib/ipc";
 import { SYSTEM_UI_FONT } from "../lib/nerdFonts";
 import type { PreviewColorMode } from "../lib/previewColorMode";
 import { nextPreviewColorMode } from "../lib/previewColorMode";
+import {
+	applyReduceTransparencyAttribute,
+	effectiveReduceTransparency,
+	isReduceTransparencyChoice,
+	type ReduceTransparencyChoice,
+	readRememberedSystemValue,
+	rememberSystemValue,
+} from "../lib/reduceTransparency";
 import { RECENT_FOLDERS_MAX, withRecentFolder } from "../lib/remoteFolders";
 import {
 	DEFAULT_ISSUE_TEMPLATE,
@@ -128,6 +136,13 @@ interface SettingsState {
 	/** Whether a Pane plays the **Focus sweep** when it becomes the Focused
 	 *  pane. A look-and-feel preference, set in Settings ▸ Theme. */
 	focusSweep: boolean;
+	/** **Reduce transparency** (ADR-0087): System (follow the computer), On
+	 *  or Off. Set in Settings ▸ Theme. */
+	reduceTransparency: ReduceTransparencyChoice;
+	/** What the computer asks for, for the System choice: `null` until it
+	 *  has answered. Not persisted with the settings and never synced: each
+	 *  Window asks Rust itself. */
+	systemReduceTransparency: boolean | null;
 	/** Whether the app checks for updates on launch + periodically. */
 	autoCheckUpdatesEnabled: boolean;
 	/** Update version the user chose to skip; suppresses its prompt until a
@@ -222,6 +237,8 @@ interface SettingsState {
 	setResumeAgentSessions: (enabled: boolean) => void;
 	setReopenWorkspacesOnOpen: (enabled: boolean) => void;
 	setFocusSweep: (enabled: boolean) => void;
+	setReduceTransparency: (choice: ReduceTransparencyChoice) => void;
+	setSystemReduceTransparency: (reduce: boolean) => void;
 	setShowActionBar: (enabled: boolean) => void;
 	setAgentsListGrouped: (grouped: boolean) => void;
 	setGitChangesTreeView: (enabled: boolean) => void;
@@ -312,6 +329,7 @@ export const PERSISTED_KEYS = [
 	"agentsListGrouped",
 	"gitChangesTreeView",
 	"focusSweep",
+	"reduceTransparency",
 	"autoCheckUpdatesEnabled",
 	"skippedUpdateVersion",
 	"updateSnoozedUntil",
@@ -382,6 +400,7 @@ const PERSISTED_DEFAULTS: {
 	agentsListGrouped: boolean;
 	gitChangesTreeView: boolean;
 	focusSweep: boolean;
+	reduceTransparency: ReduceTransparencyChoice;
 	autoCheckUpdatesEnabled: boolean;
 	skippedUpdateVersion: string | null;
 	updateSnoozedUntil: number | null;
@@ -430,6 +449,7 @@ const PERSISTED_DEFAULTS: {
 		agentsListGrouped: true,
 		gitChangesTreeView: true,
 		focusSweep: true,
+		reduceTransparency: "system" as ReduceTransparencyChoice,
 		autoCheckUpdatesEnabled: true,
 		skippedUpdateVersion: null as string | null,
 		updateSnoozedUntil: null as number | null,
@@ -600,6 +620,9 @@ const PERSISTED_DEFAULTS: {
 					: defaults.gitChangesTreeView,
 			focusSweep:
 				typeof s.focusSweep === "boolean" ? s.focusSweep : defaults.focusSweep,
+			reduceTransparency: isReduceTransparencyChoice(s.reduceTransparency)
+				? s.reduceTransparency
+				: defaults.reduceTransparency,
 			autoCheckUpdatesEnabled:
 				typeof s.autoCheckUpdatesEnabled === "boolean"
 					? s.autoCheckUpdatesEnabled
@@ -798,6 +821,8 @@ export const useSettingsStore = create<SettingsState>()(
 			agentsListGrouped: PERSISTED_DEFAULTS.agentsListGrouped,
 			gitChangesTreeView: PERSISTED_DEFAULTS.gitChangesTreeView,
 			focusSweep: PERSISTED_DEFAULTS.focusSweep,
+			reduceTransparency: PERSISTED_DEFAULTS.reduceTransparency,
+			systemReduceTransparency: readRememberedSystemValue(),
 			autoCheckUpdatesEnabled: PERSISTED_DEFAULTS.autoCheckUpdatesEnabled,
 			skippedUpdateVersion: PERSISTED_DEFAULTS.skippedUpdateVersion,
 			updateSnoozedUntil: PERSISTED_DEFAULTS.updateSnoozedUntil,
@@ -1022,6 +1047,12 @@ export const useSettingsStore = create<SettingsState>()(
 			setGitChangesTreeView: (gitChangesTreeView) =>
 				set({ gitChangesTreeView }),
 			setFocusSweep: (focusSweep) => set({ focusSweep }),
+			setReduceTransparency: (reduceTransparency) =>
+				set({ reduceTransparency }),
+			setSystemReduceTransparency: (systemReduceTransparency) => {
+				rememberSystemValue(systemReduceTransparency);
+				set({ systemReduceTransparency });
+			},
 			setAutoCheckUpdatesEnabled: (autoCheckUpdatesEnabled) => {
 				// Rust holds the app-wide auto-check flag (the background loop
 				// reads it). Push the change immediately so any Window's toggle
@@ -1251,6 +1282,13 @@ export const useSettingsStore = create<SettingsState>()(
 					persistedState?.keybindingOverrides ??
 						currentState.keybindingOverrides,
 				),
+				reduceTransparency: isReduceTransparencyChoice(
+					persistedState?.reduceTransparency,
+				)
+					? persistedState.reduceTransparency
+					: currentState.reduceTransparency,
+				// Each Window's own answer from Rust, never another Window's.
+				systemReduceTransparency: currentState.systemReduceTransparency,
 			}),
 			onRehydrateStorage: () => (state, error) => {
 				if (error) {
@@ -1291,3 +1329,21 @@ document.documentElement.style.setProperty(
 	"--ui-font-size",
 	`${PERSISTED_DEFAULTS.uiFontSize}px`,
 );
+
+// **Reduce transparency** (ADR-0087): the one place its effect is applied.
+// A subscription rather than a push in each setter, because the effective
+// value changes from three directions — the user's choice, the computer's
+// answer, and another Window's choice arriving by rehydrate.
+let appliedReduceTransparency: boolean | null = null;
+function applyReduceTransparency(state: SettingsState): void {
+	const reduce = effectiveReduceTransparency(
+		state.reduceTransparency,
+		state.systemReduceTransparency,
+	);
+	if (reduce === appliedReduceTransparency) return;
+	appliedReduceTransparency = reduce;
+	applyReduceTransparencyAttribute(reduce);
+	withTerminalSettings((t) => t.setTerminalsSolidBackground(reduce));
+}
+applyReduceTransparency(useSettingsStore.getState());
+useSettingsStore.subscribe(applyReduceTransparency);

@@ -42,6 +42,7 @@ import { useGitDataSync } from "./hooks/useGitDataSync";
 import { useIncomingSync } from "./hooks/useIncomingSync";
 import { useMissingFolderRefresh } from "./hooks/useMissingFolderRefresh";
 import { useSplitPane } from "./hooks/useSplitPane";
+import { useSystemReduceTransparency } from "./hooks/useSystemReduceTransparency";
 import { useTerminalFileDrop } from "./hooks/useTerminalFileDrop";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { useWorktreeSync } from "./hooks/useWorktreeSync";
@@ -383,6 +384,7 @@ const TabContent = memo(function TabContent({
 
 export function App() {
 	useWorkspace();
+	useSystemReduceTransparency();
 	useMissingFolderRefresh();
 	useDemoBootstrap();
 	useFileReloadWatcher();
