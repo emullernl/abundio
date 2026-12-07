@@ -217,7 +217,7 @@ export function ProfileContainers({ calls }: { calls: ProfileContainerCalls }) {
 							role="radiogroup"
 							aria-label="What happens to the Profile container"
 							className="flex flex-col"
-							style={{ gap: 8, marginTop: 10, fontSize: 12 }}
+							style={{ gap: 8, marginTop: 18, width: "100%", fontSize: 12 }}
 						>
 							<OffChoice
 								checked={offMode === "keep"}
@@ -259,8 +259,8 @@ function OffChoice({
 			onClick={onChoose}
 			className="flex flex-col text-left rounded-md"
 			style={{
-				gap: 2,
-				padding: "8px 10px",
+				gap: 4,
+				padding: "10px 12px",
 				border: `1px solid ${checked ? "var(--accent)" : "var(--border)"}`,
 				backgroundColor: "var(--bg-primary)",
 			}}

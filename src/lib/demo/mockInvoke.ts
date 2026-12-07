@@ -771,6 +771,36 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "profile_container_list":
 			return [];
 		case "profile_container_plan":
+			return {
+				moves: [
+					{
+						workspaceId: "demo-plan-1",
+						name: "payments-api",
+						oldContainer: false,
+						reason: null,
+						terminals: 2,
+						agents: ["Copilot 1"],
+					},
+					{
+						workspaceId: "demo-plan-2",
+						name: "ml-pipeline",
+						oldContainer: true,
+						reason: null,
+						terminals: 1,
+						agents: [],
+					},
+				],
+				leftOut: [
+					{
+						workspaceId: "demo-plan-3",
+						name: "legacy-monolith",
+						oldContainer: false,
+						reason: "its folder is missing",
+						terminals: 0,
+						agents: [],
+					},
+				],
+			};
 		case "profile_container_enable":
 			return { moves: [], leftOut: [] };
 		case "profile_container_disable":

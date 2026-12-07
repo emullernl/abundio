@@ -6,11 +6,29 @@ import {
 import type { ProfilePlan } from "../../lib/types";
 import { ConfirmDialog } from "../ConfirmDialog";
 
-const listStyle = {
-	gap: 2,
-	marginTop: 8,
-	paddingLeft: 16,
+const panelStyle = {
+	gap: 14,
+	width: "100%",
+	marginTop: 18,
+	padding: "12px 14px",
+	textAlign: "left",
+	borderRadius: 8,
+	border: "1px solid var(--border)",
+	backgroundColor: "var(--bg-primary)",
+} as const;
+
+const headingStyle = {
 	fontSize: 12,
+	fontWeight: 600,
+	color: "var(--fg-primary)",
+} as const;
+
+const listStyle = {
+	gap: 6,
+	marginTop: 6,
+	paddingLeft: 18,
+	fontSize: 12,
+	lineHeight: 1.45,
 	listStyle: "disc",
 	color: "var(--fg-secondary)",
 } as const;
@@ -40,33 +58,30 @@ export function ProfileContainerEnableConfirm({
 			onCancel={onCancel}
 			onConfirm={onConfirm}
 			details={
-				<div data-profile-plan>
-					{plan.moves.length > 0 && (
-						<ul className="flex flex-col" style={listStyle}>
-							{plan.moves.map((w) => (
-								<li key={w.workspaceId}>{moveLine(w)}</li>
-							))}
-						</ul>
-					)}
-					{plan.leftOut.length > 0 && (
-						<>
-							<p
-								style={{
-									fontSize: 12,
-									marginTop: 10,
-									color: "var(--fg-primary)",
-								}}
-							>
-								Left out, still on the host:
-							</p>
-							<ul className="flex flex-col" style={listStyle}>
-								{plan.leftOut.map((w) => (
-									<li key={w.workspaceId}>{leftOutLine(w)}</li>
-								))}
-							</ul>
-						</>
-					)}
-				</div>
+				(plan.moves.length > 0 || plan.leftOut.length > 0) && (
+					<div data-profile-plan className="flex flex-col" style={panelStyle}>
+						{plan.moves.length > 0 && (
+							<div>
+								<p style={headingStyle}>Moves into the container</p>
+								<ul className="flex flex-col" style={listStyle}>
+									{plan.moves.map((w) => (
+										<li key={w.workspaceId}>{moveLine(w)}</li>
+									))}
+								</ul>
+							</div>
+						)}
+						{plan.leftOut.length > 0 && (
+							<div>
+								<p style={headingStyle}>Left out, still on the host</p>
+								<ul className="flex flex-col" style={listStyle}>
+									{plan.leftOut.map((w) => (
+										<li key={w.workspaceId}>{leftOutLine(w)}</li>
+									))}
+								</ul>
+							</div>
+						)}
+					</div>
+				)
 			}
 		/>
 	);
