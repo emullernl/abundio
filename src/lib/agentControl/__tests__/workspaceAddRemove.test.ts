@@ -8,6 +8,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const dirtyFileWindows = vi.fn(
 	async (_ids: string[]): Promise<{ filePath: string; label: string }[]> => [],
 );
+const joinProfile = vi.fn(async (..._a: unknown[]) => {
+	throw new Error(
+		"Invalid operation: this Workspace's folder is missing or its path cannot be mounted in a container",
+	);
+});
 const createWorkspace = vi.fn();
 const deleteWorkspace = vi.fn(async (_id: string) => {});
 const listWorktrees = vi.fn(async (_folder: string): Promise<unknown[]> => []);
@@ -29,7 +34,24 @@ vi.mock("../../ipc", () => ({
 		delete: (id: string) => deleteWorkspace(id),
 	},
 	worktrees: { list: (f: string) => listWorktrees(f) },
+	profileContainersApi: {
+		get: vi.fn(async (profileId: string) => ({
+			profileId,
+			profileName: "Default",
+			enabled: false,
+			members: [],
+			phase: null,
+			dockerContext: null,
+		})),
+		list: vi.fn(async () => []),
+		plan: vi.fn(async () => ({ moves: [], leftOut: [] })),
+		enable: vi.fn(async () => ({ moves: [], leftOut: [] })),
+		disable: vi.fn(async () => []),
+		onChanged: vi.fn(async () => () => {}),
+		onMoved: vi.fn(async () => () => {}),
+	},
 	containersApi: {
+		joinProfile: (...a: unknown[]) => joinProfile(...a),
 		inherit: async () => false,
 		get: async () => ({ enabled: false }),
 		stop: async () => {},
@@ -245,6 +267,30 @@ describe("workspace add", () => {
 		expect(
 			addError(new Error("Invalid operation: E_FOLDER_TAKEN:x: y already")),
 		).toMatchObject({ code: "folder_taken" });
+	});
+
+	it("keeps a folder the Profile container refuses on the host, and says why (ADR-0086)", async () => {
+		const { profileContainersApi } = await import("../../ipc");
+		vi.mocked(profileContainersApi.get).mockResolvedValueOnce({
+			profileId: "p",
+			profileName: "Default",
+			enabled: true,
+			members: [],
+			phase: null,
+			dockerContext: null,
+		});
+		const r = await runRequest(caller, add("/src/docs"), undefined, home);
+		expect(joinProfile).toHaveBeenCalledWith("new-docs", false);
+		expect(r).toEqual({
+			workspace: "docs",
+			folder: "/src/docs",
+			note: expect.stringContaining(
+				"it runs on the host, not in the Profile container: ",
+			),
+		});
+		expect(
+			useWorkspaceStore.getState().workspaces.some((w) => w.id === "new-docs"),
+		).toBe(true);
 	});
 
 	it("reads the Host's refusals by their codes", () => {

@@ -183,6 +183,11 @@ after their folders.
   (`folder_taken`: work in that one instead), and a name already in use
   (`name_taken`: pick another with `--name`), and the Orchestrator's own
   folder (`orchestrator_folder`: choose another folder).
+- When the user runs all of a Profile's Workspaces in one container, the
+  new Workspace goes into it too. If that container is running, its
+  terminals wait until the user restarts it: the answer's `note` says so.
+  Ask the user to restart it; never wait for it. A folder the container
+  cannot take stays on the host, and the `note` says why.
 
 `abundio workspace remove <name> [--force]` takes another Workspace off the
 list, as the user's Remove does: its terminals and agents stop, and no file

@@ -279,6 +279,8 @@ const HOST_EVENTS: &[&str] = &[
     "agent-control-request",
     "agent-hook-applied",
     "container-changed",
+    "profile-container-changed",
+    "profile-container-moved",
     "container-log",
     "container-port-answered",
     "container-port-ask",

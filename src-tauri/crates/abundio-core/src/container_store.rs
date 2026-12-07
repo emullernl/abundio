@@ -383,12 +383,14 @@ impl WorkspaceStore {
         Ok(all)
     }
 
-    /// Whether any record's container still carries Docker names from `key`.
+    /// Whether any record's container still carries Docker names from `key`
+    /// (a **Profile container**'s too, while no Workspace is in it).
     pub fn container_key_in_use(&self, key: &str) -> Result<bool, AbundioError> {
         with_conn(self, |conn| {
             Ok(conn
                 .query_row(
-                    "SELECT 1 FROM workspace_containers WHERE COALESCE(docker_key, workspace_id) = ?1 AND shares_with IS NULL LIMIT 1",
+                    "SELECT 1 FROM workspace_containers WHERE COALESCE(docker_key, workspace_id) = ?1 AND shares_with IS NULL
+                     UNION ALL SELECT 1 FROM profile_containers WHERE docker_key = ?1 LIMIT 1",
                     [key],
                     |_| Ok(()),
                 )
@@ -404,6 +406,155 @@ impl WorkspaceStore {
                 conn.prepare("SELECT workspace_id FROM workspace_containers WHERE made_by = ?1 AND enabled = 1")?;
             let ids = stmt.query_map([maker], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
             Ok(ids)
+        })
+    }
+}
+
+/// A Profile's **Profile container** record (ADR-0086): its switch is on
+/// while the record exists. While no Workspace is in it (`parked`), it holds
+/// what its owner's record would.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileContainer {
+    pub profile_id: String,
+    pub docker_key: String,
+    pub parked: bool,
+    pub copy_skills: bool,
+    pub copy_mcp: bool,
+    pub firewall: Option<crate::container_firewall::Firewall>,
+    pub ports: PortSettings,
+    pub docker_context: Option<String>,
+    pub docker_context_unknown: bool,
+}
+
+impl ProfileContainer {
+    /// A new one, empty: switched on just now.
+    pub fn new(profile_id: &str) -> Self {
+        ProfileContainer {
+            profile_id: profile_id.to_string(),
+            docker_key: uuid::Uuid::new_v4().to_string(),
+            parked: true,
+            copy_skills: true,
+            copy_mcp: true,
+            firewall: None,
+            // As for any Workspace switched to a container: Ask me.
+            ports: PortSettings { policy: PortPolicy::Ask, ..Default::default() },
+            docker_context: None,
+            docker_context_unknown: false,
+        }
+    }
+}
+
+const PC_COLUMNS: &str =
+    "profile_id, docker_key, parked, copy_skills, copy_mcp, firewall, ports, docker_context, docker_context_unknown";
+
+fn read_pc(row: &rusqlite::Row) -> rusqlite::Result<ProfileContainer> {
+    Ok(ProfileContainer {
+        profile_id: row.get(0)?,
+        docker_key: row.get(1)?,
+        parked: row.get::<_, i64>(2)? != 0,
+        copy_skills: row.get::<_, i64>(3)? != 0,
+        copy_mcp: row.get::<_, i64>(4)? != 0,
+        firewall: row.get::<_, Option<String>>(5)?.and_then(|t| serde_json::from_str(&t).ok()),
+        ports: row.get::<_, Option<String>>(6)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        docker_context: row.get(7)?,
+        docker_context_unknown: row.get::<_, i64>(8)? != 0,
+    })
+}
+
+impl WorkspaceStore {
+    /// A Profile's **Profile container** record; `None`: its switch is off.
+    pub fn profile_container(&self, profile_id: &str) -> Result<Option<ProfileContainer>, AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row(
+                &format!("SELECT {PC_COLUMNS} FROM profile_containers WHERE profile_id = ?1"),
+                [profile_id],
+                read_pc,
+            )
+            .optional()
+        })
+    }
+
+    /// The Profile container whose Docker names come from `key`, if any.
+    pub fn profile_container_by_key(&self, key: &str) -> Result<Option<ProfileContainer>, AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row(
+                &format!("SELECT {PC_COLUMNS} FROM profile_containers WHERE docker_key = ?1"),
+                [key],
+                read_pc,
+            )
+            .optional()
+        })
+    }
+
+    /// Write a Profile container record (made if missing).
+    /// Make `pc`'s record unless its Profile has one already: two switches
+    /// turned on at once keep the first record and its key.
+    pub fn create_profile_container(&self, pc: &ProfileContainer) -> Result<(), AbundioError> {
+        let ports = serde_json::to_string(&pc.ports).expect("serialisable");
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO profile_containers (profile_id, docker_key, parked, copy_skills, copy_mcp, ports)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(profile_id) DO NOTHING",
+                rusqlite::params![
+                    pc.profile_id,
+                    pc.docker_key,
+                    pc.parked as i64,
+                    pc.copy_skills as i64,
+                    pc.copy_mcp as i64,
+                    ports,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Save a Profile container's settings. Its key never changes while its
+    /// record exists, so it is not written here.
+    pub fn put_profile_container(&self, pc: &ProfileContainer) -> Result<(), AbundioError> {
+        let firewall = pc.firewall.as_ref().map(|f| serde_json::to_string(f).expect("serialisable"));
+        let ports = serde_json::to_string(&pc.ports).expect("serialisable");
+        with_conn(self, |conn| {
+            conn.execute(
+                "INSERT INTO profile_containers (profile_id, docker_key, parked, copy_skills, copy_mcp, firewall, ports, docker_context, docker_context_unknown)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(profile_id) DO UPDATE SET
+                   parked = excluded.parked, copy_skills = excluded.copy_skills,
+                   copy_mcp = excluded.copy_mcp, firewall = excluded.firewall, ports = excluded.ports,
+                   docker_context = excluded.docker_context, docker_context_unknown = excluded.docker_context_unknown",
+                rusqlite::params![
+                    pc.profile_id,
+                    pc.docker_key,
+                    pc.parked as i64,
+                    pc.copy_skills as i64,
+                    pc.copy_mcp as i64,
+                    firewall,
+                    ports,
+                    pc.docker_context,
+                    pc.docker_context_unknown as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Switch a Profile's Profile container off (its record goes).
+    pub fn delete_profile_container(&self, profile_id: &str) -> Result<(), AbundioError> {
+        with_conn(self, |conn| {
+            conn.execute("DELETE FROM profile_containers WHERE profile_id = ?1", [profile_id])?;
+            Ok(())
+        })
+    }
+
+    /// A Workspace's Profile and kind: `(profile_id, is_orchestrator)`.
+    pub fn workspace_profile(&self, workspace_id: &str) -> Result<Option<(String, bool)>, AbundioError> {
+        with_conn(self, |conn| {
+            conn.query_row(
+                "SELECT profile_id, kind = 'orchestrator' FROM workspaces WHERE id = ?1",
+                [workspace_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()
         })
     }
 }
@@ -452,5 +603,38 @@ mod tests {
         store.put_container_row(&ContainerRow { workspace_id: id.clone(), enabled: true, ..Default::default() }).unwrap();
         store.delete(&id).unwrap();
         assert_eq!(store.container_row(&id).unwrap(), None);
+    }
+    #[test]
+    fn a_profile_container_round_trips_and_keeps_its_key_in_use() {
+        let (store, _) = store();
+        let profile = "00000000-0000-0000-0000-000000000001";
+        assert_eq!(store.profile_container(profile).unwrap(), None);
+        let mut pc = ProfileContainer::new(profile);
+        store.put_profile_container(&pc).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap(), Some(pc.clone()));
+        assert!(store.container_key_in_use(&pc.docker_key).unwrap());
+        pc.parked = false;
+        pc.docker_context = Some("colima".into());
+        store.put_profile_container(&pc).unwrap();
+        assert_eq!(store.profile_container_by_key(&pc.docker_key).unwrap(), Some(pc.clone()));
+        store.delete_profile_container(profile).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap(), None);
+        assert!(!store.container_key_in_use(&pc.docker_key).unwrap());
+    }
+
+    #[test]
+    fn a_profile_containers_key_never_changes_once_made() {
+        let (store, _) = store();
+        let profile = "00000000-0000-0000-0000-000000000001";
+        let first = ProfileContainer::new(profile);
+        store.create_profile_container(&first).unwrap();
+        // A second switch turned on at the same moment, with its own key.
+        let mut second = ProfileContainer::new(profile);
+        second.parked = false;
+        store.create_profile_container(&second).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap(), Some(first.clone()));
+        // Saving settings never swaps the key either.
+        store.put_profile_container(&second).unwrap();
+        assert_eq!(store.profile_container(profile).unwrap().unwrap().docker_key, first.docker_key);
     }
 }

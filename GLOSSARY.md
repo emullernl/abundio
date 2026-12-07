@@ -90,13 +90,16 @@ _Avoid_: session restore (clashes with an Agent's **Session resume**)
 
 **Recent folders**: The parent folders of the last five Workspaces the user made with New Workspace on one machine, newest first. Kept per machine (this computer, or each Host) on this computer only. The **Folder picker** opens in the newest one that can still be listed, else the home folder.
 
-**Container workspace**: A **Workspace** whose panes run inside a Docker container on its Profile's **Host**, while its folder, layouts, explorer, git panel and notes stay on that Host. The container sees only the Workspace folder, its own home folder, and Abundio. By default each has a container of its own; it may instead run in a **Shared container**. A worktree of a Container workspace is a Container workspace too, in the same container when that one is shared, else with a container of its own.
+**Container workspace**: A **Workspace** whose panes run inside a Docker container on its Profile's **Host**, while its folder, layouts, explorer, git panel and notes stay on that Host. The container sees only the Workspace folder, its own home folder, and Abundio. By default each has a container of its own, unless its Profile's switch puts it in the **Profile container**; it may instead run in a **Shared container**. A worktree of a Container workspace is a Container workspace too, in the same container when that one is shared, else with a container of its own.
 _Avoid_: Docker workspace, sandbox, remote workspace
 
 **Shared container**: One container that several **Container workspaces** of one Profile run in, so they share its home folder, installs, sign-ins, running services, **Container firewall** and **Port forwards**. It sees every member's folder (and each one's default worktree folder); each pane starts in its own Workspace's folder. It runs while any member is open.
 _Avoid_: container group, pod
 
-**Container owner**: The member of a **Shared container** whose dev container setup it is built from. When the owner is deleted or leaves, ownership passes to the oldest remaining member and the container, with its home and settings, is kept.
+**Container owner**: The member of a **Shared container** whose dev container setup it is built from. When the owner is deleted or leaves, ownership passes to the oldest remaining member and the container, with its home and settings, is kept. A **Profile container** has no owner the user sees: its Profile owns it.
+
+**Profile container**: The one **Shared container** of a **Profile** that its Workspaces run in while **Run all Workspaces in one container** is on. New Workspaces of that Profile go into it by default. It belongs to the Profile, so it is kept with no members: its home folder, sign-ins and settings wait for the next Workspace. Always built from the **Default image**. Removed by turning the switch off with removal, or with its Profile; **Reset container** empties it.
+_Avoid_: common container, default container, global container
 
 **Docker context**: The Docker engine a **Host** uses for its **Container workspaces**. Only an engine on that Host itself qualifies; a context that points at another machine is refused.
 

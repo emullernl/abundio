@@ -20,6 +20,9 @@ export interface PaneRef {
 	agent: string | null;
 }
 
+/** The **Run in** value of the **Profile container** (ADR-0086). */
+export const PROFILE_CONTAINER = "profile";
+
 /** Whether a Workspace's container is shared with another Workspace. */
 export function isShared(info: ContainerInfo | undefined): boolean {
 	return !!info?.enabled && (info.members?.length ?? 1) > 1;
@@ -35,7 +38,8 @@ export function ownerOf(info: ContainerInfo): string {
  * of the same Profile that own their container (joining a member means
  * joining its owner, so only owners are listed), never itself. A Workspace
  * that owns a container others share cannot join one (they would be left
- * behind), so it gets none.
+ * behind), so it gets none. The **Profile container** is not listed by its
+ * owner: it is its own first entry (`PROFILE_CONTAINER`).
  */
 export function runInChoices(
 	selfId: string | null,
@@ -48,7 +52,7 @@ export function runInChoices(
 	return workspaces.filter((w) => {
 		if (w.id === selfId || w.profileId !== profileId) return false;
 		const info = infos[w.id];
-		return !!info?.enabled && ownerOf(info) === w.id;
+		return !!info?.enabled && ownerOf(info) === w.id && !info.profileContainer;
 	});
 }
 
@@ -63,6 +67,19 @@ export const GROUP_COLORS = [
 	"#c2507a",
 	"#4a8fd6",
 ] as const;
+
+/** Whether the **Run in** list offers the Profile container: its Profile's
+ *  switch is on (`profileOn`) and a Workspace that owns a container others
+ *  share is not asked to leave them. */
+export function offersProfileContainer(
+	selfId: string | null,
+	profileOn: boolean,
+	info: ContainerInfo | undefined,
+): boolean {
+	if (!profileOn) return false;
+	if (info?.profileContainer) return true;
+	return !(info && isShared(info) && ownerOf(info) === selfId);
+}
 
 /** A stable colour for a Shared container (its Docker key survives a
  *  hand-over); `null` for a container of its own, which keeps the plain

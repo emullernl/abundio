@@ -15,11 +15,12 @@ import { useContainerStore } from "../stores/containerStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { containerSpawnBlock } from "./containerUnavailable";
-import { containersApi } from "./ipc";
+import { containersApi, profileContainersApi } from "./ipc";
 import {
 	clearPaneSignals,
 	collectLivePanes,
 	restartExitedPanes,
+	restartWorkspacePtys,
 } from "./paneRestart";
 import { retryContainerRefusedPanes } from "./terminalManager";
 import type { ContainerInfo } from "./types";
@@ -153,6 +154,41 @@ export async function prepareContainer(workspaceId: string): Promise<void> {
 	}
 }
 
+/**
+ * Workspaces a Profile's **Run all Workspaces in one container** switch
+ * moved (ADR-0086): into the **Profile container** (`into`) or out of
+ * containers. Each Window restarts the terminals of those open in it,
+ * fresh (a session does not cross into or out of a container), and
+ * prepares the container of those that moved in.
+ */
+export async function takeProfileMove(moved: {
+	workspaceIds: string[];
+	into: boolean;
+}): Promise<void> {
+	const known = new Set(
+		useWorkspaceStore.getState().workspaces.map((w) => w.id),
+	);
+	for (const id of moved.workspaceIds) {
+		if (!known.has(id)) continue;
+		try {
+			takeContainerInfo(await containersApi.get(id));
+		} catch (e) {
+			console.warn("[container] cannot read", id, e);
+		}
+		// Its Agents' sessions stay behind on the other side of the move. A
+		// fresh restart forgets them; a Workspace with nothing running, or
+		// not Opened here, forgets them now (as `homeRemoved` does): otherwise
+		// it would try to resume them when next opened.
+		const live =
+			usePtyActivityStore.getState().openedWorkspaceIds.has(id) &&
+			collectLivePanes(id).length > 0;
+		if (live) await restartWorkspacePtys(id, { fresh: true });
+		else useWorkspaceStore.getState().forgetAgentSessions(id);
+		if (!usePtyActivityStore.getState().openedWorkspaceIds.has(id)) continue;
+		if (moved.into) await prepareIfNeeded(id);
+	}
+}
+
 export function startContainerSync(): () => void {
 	const asked = new Set<string>();
 	let stopped = false;
@@ -221,6 +257,7 @@ export function startContainerSync(): () => void {
 		containersApi.onPortAnswered(({ workspaceId, port }) =>
 			useContainerStore.getState().removeAsk({ workspaceId, port }),
 		),
+		profileContainersApi.onMoved((moved) => void takeProfileMove(moved)),
 	];
 
 	syncWorkspaces();

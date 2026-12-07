@@ -23,6 +23,9 @@ use crate::container_store::{ContainerRow, Source};
 use crate::docker::{s, Docker, DockerCli, DockerContext};
 use crate::error::AbundioError;
 use crate::event_sink::{Events, EventsExt};
+
+mod profile;
+pub use profile::{OffMode, PlanWorkspace, ProfileContainerState, ProfilePlan, PROFILE_CONTAINER_CHANGED, PROFILE_CONTAINER_MOVED};
 use crate::workspace_store::WorkspaceStore;
 
 /// Where Abundio's helpers sit inside every container (read-only).
@@ -206,6 +209,9 @@ pub struct ContainerInfo {
     /// The context a new container is made on, when known.
     #[serde(default)]
     pub context_in_use: Option<String>,
+    /// The container is its Profile's **Profile container** (ADR-0086).
+    #[serde(default)]
+    pub profile_container: bool,
 }
 
 /// Which containers are on which Docker context (`Containers::context_usage`).
@@ -1236,7 +1242,9 @@ impl Containers {
         let owner = members[0].clone();
         let workspace_id = owner.as_str();
         let row = if owner == member { own_row.clone() } else { self.row(workspace_id) };
-        let own_setup_unused = owner != member
+        // A Profile container is always built from the Default image.
+        let profile_container = own_row.enabled && self.profile_of_key(row.key()).is_some();
+        let own_setup_unused = (owner != member || profile_container)
             && self.folder_of(member).is_some_and(|root| crate::devcontainer::find(Path::new(&root)).is_some());
         let needs_restart = owner != member && !self.mounted_in_target(&owner, member);
         let own = self.db().container_firewall(workspace_id).ok().flatten();
@@ -1281,6 +1289,7 @@ impl Containers {
                 None
             },
             context_in_use: self.context_in_use_name(),
+            profile_container,
         }
     }
 
@@ -1531,6 +1540,11 @@ impl Containers {
         if !enabled && (row.shares_with.is_some() || !self.group(workspace_id)[1..].is_empty()) {
             self.leave(workspace_id)?;
             row = self.row(workspace_id);
+        } else if !enabled && self.lone_profile_owner(workspace_id) {
+            // The Profile container stays, parked, for the next Workspace
+            // (ADR-0086).
+            self.park(workspace_id, false)?;
+            row = self.row(workspace_id);
         }
         row.enabled = enabled;
         self.db().put_container_row(&row)?;
@@ -1631,7 +1645,8 @@ impl Containers {
         };
         // Its maker's (or primary's) container is shared: the worktree joins it.
         let owner = self.owner(source);
-        if self.db().container_enabled(&owner)? && self.group(&owner).len() > 1 {
+        let shared = self.group(&owner).len() > 1 || self.profile_of_key(self.row(&owner).key()).is_some();
+        if self.db().container_enabled(&owner)? && shared {
             if made_by.is_some() && !self.mounted_in_target(&owner, new_workspace_id) {
                 return Err(AbundioError::InvalidOperation(
                     "the worktree's folder is outside the folders its shared container sees, and adding it would restart that container: make the worktree in the default worktree folder, or ask the user".into(),
@@ -2038,8 +2053,14 @@ impl Containers {
         };
         let _ = std::fs::remove_file(build_dir.join(USED_DOCKERFILES));
 
-        // The base: the project's dev container setup, else the Default image.
-        let dc_path = crate::devcontainer::find(Path::new(&facts.root));
+        // The base: the project's dev container setup, else the Default
+        // image; a **Profile container** always uses the Default image
+        // (ADR-0086), whichever member owns it.
+        let dc_path = if self.profile_of_key(&key).is_some() {
+            None
+        } else {
+            crate::devcontainer::find(Path::new(&facts.root))
+        };
         let parsed = dc_path.as_ref().map(|p| {
             std::fs::read_to_string(p)
                 .map_err(|e| e.to_string())
@@ -3341,6 +3362,10 @@ impl Containers {
         if row.enabled && self.hand_over(&rec).is_some() {
             return;
         }
+        // A Profile container stays, parked, with no member (ADR-0086).
+        if row.enabled && self.park_from(&rec) {
+            return;
+        }
         let had = row.container.is_some();
         hook_tokens().retain(|_, w| w != workspace_id);
         self.inner.open.lock().unwrap().remove(workspace_id);
@@ -3531,9 +3556,21 @@ impl Containers {
     /// shared container again with the joiner's folder if it runs: the
     /// Window asked first, and restarts every open member's panes.
     pub fn set_shared_with(&self, workspace_id: &str, target: Option<&str>) -> Result<ContainerInfo, AbundioError> {
+        self.share_with(workspace_id, target, true)
+    }
+
+    /// `set_shared_with`; `restart: false` joins a running container
+    /// without making it again: the joiner waits for **Restart the shared
+    /// container** (a new Workspace joining its **Profile container**).
+    fn share_with(&self, workspace_id: &str, target: Option<&str>, restart: bool) -> Result<ContainerInfo, AbundioError> {
         let Some(target) = target else {
             if self.group(workspace_id).len() > 1 {
                 self.leave(workspace_id)?;
+            } else if self.lone_profile_owner(workspace_id) {
+                // Out of the Profile container, into one of its own: the
+                // Profile container waits, parked (ADR-0086).
+                self.park(workspace_id, true)?;
+                self.changed(workspace_id);
             }
             return Ok(self.info(workspace_id));
         };
@@ -3563,6 +3600,10 @@ impl Containers {
                     "other Workspaces run in this Workspace's container: they must leave it first".into(),
                 ));
             }
+        }
+        // The Profile container it owns alone waits, parked, rather than go.
+        if self.lone_profile_owner(workspace_id) {
+            self.park(workspace_id, true)?;
         }
         // Its own container, home, network and builder go (as Reset does).
         let mut row = self.row(workspace_id);
@@ -3634,7 +3675,7 @@ impl Containers {
             }
             self.changed(&old);
         }
-        if live {
+        if live && restart {
             self.log(&owner, &format!("{} joined: making the container again with its folder…", me.name));
             self.stop_now(&owner);
             self.prepare_owner(&owner)?;
@@ -5912,5 +5953,164 @@ mod tests {
         assert_eq!(t.path_map.container_root(), root_b);
         assert!(!c.info(&b).needs_restart);
         assert_eq!(c.host_path(&b, &format!("{root_b}/src")).as_deref(), Some(format!("{root_b}/src").as_str()));
+    }
+    // ── Profile containers (ADR-0086) ──
+
+    const PROFILE: &str = "00000000-0000-0000-0000-000000000001";
+
+    fn profile_key(c: &Containers) -> String {
+        c.db().profile_container(PROFILE).unwrap().expect("switched on").docker_key
+    }
+
+    #[test]
+    fn switching_on_moves_only_workspaces_with_no_container() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let own = another(&c, "own");
+        let member = another(&c, "member");
+        let off = another(&c, "off");
+        let missing = c.db().create("missing", "/nowhere/abundio-missing", PROFILE).unwrap().workspace.id;
+        let orch = another(&c, "orch");
+        c.db().conn.lock().unwrap().execute("UPDATE workspaces SET kind = 'orchestrator' WHERE id = ?1", [&orch]).unwrap();
+        c.set_enabled(&own, true).unwrap();
+        c.set_enabled(&member, true).unwrap();
+        c.set_shared_with(&member, Some(&own)).unwrap();
+        // Switched off earlier, its container still there.
+        c.set_enabled(&off, true).unwrap();
+        already_made(&c, &off);
+        c.set_enabled(&off, false).unwrap();
+
+        let plan = c.profile_plan(PROFILE).unwrap();
+        let ids = |v: &[PlanWorkspace]| v.iter().map(|w| w.workspace_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&plan.moves), vec![a.clone(), off.clone()]);
+        assert!(plan.moves.iter().find(|w| w.workspace_id == off).unwrap().old_container);
+        assert_eq!(ids(&plan.left_out), vec![missing.clone()]);
+
+        let done = c.profile_enable(PROFILE).unwrap();
+        assert_eq!(ids(&done.moves), vec![a.clone(), off.clone()]);
+        let key = profile_key(&c);
+        let info = c.info(&off);
+        assert!(info.profile_container && info.enabled);
+        assert_eq!(info.members, vec![a.clone(), off.clone()]);
+        assert_eq!(info.group_key, key);
+        // The old container and its home are gone.
+        assert!(d.called(&["rm", "-f", "project1"]), "{:?}", d.calls());
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&off)]));
+        // Own and shared ones, the missing folder and the Orchestrator stay.
+        assert_eq!(c.info(&own).members, vec![own.clone(), member.clone()]);
+        assert!(!c.info(&own).profile_container);
+        assert!(!c.db().container_enabled(&missing).unwrap());
+        assert!(!c.db().container_enabled(&orch).unwrap());
+        assert!(c.join_profile(&orch, false).is_err(), "never the Orchestrator");
+    }
+
+    #[test]
+    fn an_empty_profile_container_is_parked_and_taken_up_again() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        c.profile_enable(PROFILE).unwrap();
+        let key = profile_key(&c);
+        c.db().set_container_context(&a, Some("colima")).unwrap();
+        c.set_copy_skills(&a, false).unwrap();
+        // Its only member leaves: the container goes, its home stays.
+        c.set_enabled(&a, false).unwrap();
+        let pc = c.db().profile_container(PROFILE).unwrap().unwrap();
+        assert!(pc.parked && !pc.copy_skills);
+        assert_eq!(pc.docker_context.as_deref(), Some("colima"));
+        assert!(d.called(&["rm", "-f", &container_name(&key)]), "{:?}", d.calls());
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&key)]), "the home stays");
+        assert!(c.db().container_key_in_use(&key).unwrap(), "the orphan sweep keeps it");
+        assert!(!c.info(&a).enabled);
+        assert_ne!(c.row(&a).key(), key);
+        // The next Workspace takes it up, with what was kept.
+        let b = another(&c, "b");
+        let info = c.join_profile(&b, false).unwrap();
+        assert!(info.profile_container);
+        assert_eq!(c.row(&b).key(), key);
+        assert!(!c.row(&b).copy_skills);
+        assert_eq!(c.db().container_context(&b).unwrap().0.as_deref(), Some("colima"));
+        assert!(!c.db().profile_container(PROFILE).unwrap().unwrap().parked);
+    }
+
+    #[test]
+    fn the_last_member_deleted_or_moving_out_parks_it() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        c.profile_enable(PROFILE).unwrap();
+        let key = profile_key(&c);
+        let b = another(&c, "b");
+        // Out to a container of its own: a fresh key.
+        c.set_shared_with(&a, None).unwrap();
+        assert!(c.db().profile_container(PROFILE).unwrap().unwrap().parked);
+        assert!(c.info(&a).enabled && !c.info(&a).profile_container);
+        assert_ne!(c.row(&a).key(), key);
+        // B joins, then is deleted: parked again, the home kept.
+        c.join_profile(&b, true).unwrap();
+        assert_eq!(c.row(&b).key(), key);
+        let rows = c.rows_of([&b]);
+        c.db().delete(&b).unwrap();
+        for r in rows {
+            c.remove_row(r);
+        }
+        assert!(c.db().profile_container(PROFILE).unwrap().unwrap().parked);
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&key)]));
+    }
+
+    #[test]
+    fn a_new_workspace_joins_a_running_profile_container_without_a_restart() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        c.profile_enable(PROFILE).unwrap();
+        ready(&c, &a);
+        let n = another(&c, "n");
+        let info = c.join_profile(&n, false).unwrap();
+        assert!(info.needs_restart, "waits for Restart the shared container");
+        assert_eq!(info.owner_id, a);
+        assert!(!d.calls().iter().any(|x| x.first().map(String::as_str) == Some("stop")), "{:?}", d.calls());
+        // A member's worktree joins it too.
+        let wt = another(&c, "wt");
+        assert!(c.inherit(&wt, &a, None).unwrap());
+        assert_eq!(c.row(&wt).shares_with.as_deref(), Some(a.as_str()));
+    }
+
+    #[test]
+    fn switching_off_keeps_it_as_a_shared_container_or_removes_it_all() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        let b = another(&c, "b");
+        c.profile_enable(PROFILE).unwrap();
+        let key = profile_key(&c);
+        assert!(c.profile_disable(PROFILE, OffMode::Keep).unwrap().is_empty());
+        assert_eq!(c.db().profile_container(PROFILE).unwrap(), None);
+        let info = c.info(&b);
+        assert!(info.enabled && !info.profile_container);
+        assert_eq!(info.members, vec![a.clone(), b.clone()]);
+        assert_eq!(info.group_key, key);
+        assert!(!d.called(&["volume", "rm", "-f", &home_volume(&key)]), "nothing removed");
+
+        // On again (they are in a container: nothing moves), then all out.
+        let x = another(&c, "x");
+        c.profile_enable(PROFILE).unwrap();
+        let key2 = profile_key(&c);
+        assert_eq!(c.row(&x).key(), key2);
+        let out = c.profile_disable(PROFILE, OffMode::RemoveAll).unwrap();
+        assert_eq!(out, vec![x.clone()]);
+        assert!(!c.info(&x).enabled);
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&key2)]));
+        assert!(!c.db().container_key_in_use(&key2).unwrap());
+        // A and B's shared container is no Profile container: untouched.
+        assert!(c.info(&a).enabled);
+    }
+
+    #[test]
+    fn switching_off_an_empty_one_removes_its_home() {
+        let d = Arc::new(FakeDocker::default());
+        let (c, a) = manager(d.clone());
+        c.profile_enable(PROFILE).unwrap();
+        let key = profile_key(&c);
+        c.set_enabled(&a, false).unwrap();
+        c.profile_disable(PROFILE, OffMode::Keep).unwrap();
+        assert!(d.called(&["volume", "rm", "-f", &home_volume(&key)]));
+        assert_eq!(c.db().profile_container(PROFILE).unwrap(), None);
     }
 }

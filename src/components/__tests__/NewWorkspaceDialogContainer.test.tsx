@@ -44,6 +44,22 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 			roots: () => Promise.resolve(["/"]),
 			create: () => Promise.resolve(),
 		},
+		profileContainersApi: {
+			get: vi.fn(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			})),
+			list: vi.fn(async () => []),
+			plan: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			enable: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			disable: vi.fn(async () => []),
+			onChanged: vi.fn(async () => () => {}),
+			onMoved: vi.fn(async () => () => {}),
+		},
 		containersApi: {
 			...real.containersApi,
 			dockerCheck: vi.fn(() =>
@@ -277,5 +293,136 @@ describe("NewWorkspaceDialog: Run in container (ABIO-16)", () => {
 		expect(onSubmit).toHaveBeenCalledWith(
 			expect.objectContaining({ container: true }),
 		);
+	});
+
+	it("goes into the Profile container by default while its switch is on (ADR-0086)", async () => {
+		const { profileContainersApi } = await import("../../lib/ipc");
+		const get = vi.mocked(profileContainersApi.get);
+		get.mockResolvedValue({
+			profileId: "p",
+			profileName: "Default",
+			enabled: true,
+			members: ["api"],
+			phase: "ready",
+			dockerContext: null,
+		});
+		try {
+			const onSubmit = vi.fn();
+			await open(onSubmit);
+			await click(row("/home/dev/app"));
+			const toggle = container.querySelector<HTMLButtonElement>(
+				'[role="switch"][aria-label="Run in container"]',
+			);
+			expect(toggle?.getAttribute("aria-checked")).toBe("true");
+			const choices = [
+				...container.querySelectorAll<HTMLElement>(
+					'[data-run-in] [role="radio"]',
+				),
+			];
+			expect(choices[0]?.textContent).toContain("Profile container");
+			expect(choices[0]?.textContent).toContain("with api");
+			expect(choices[0]?.getAttribute("aria-checked")).toBe("true");
+			// Running: the user restarts it when it suits them.
+			expect(
+				container.querySelector("[data-profile-container-note]")?.textContent,
+			).toContain("restart it");
+			await click(button("Create"));
+			expect(onSubmit).toHaveBeenCalledWith(
+				expect.objectContaining({ container: true, containerOwner: "profile" }),
+			);
+		} finally {
+			get.mockReset();
+			get.mockImplementation(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			}));
+		}
+	});
+
+	it("offers to turn the Profile container on, asks first, then goes into it (ADR-0086)", async () => {
+		const { profileContainersApi } = await import("../../lib/ipc");
+		const get = vi.mocked(profileContainersApi.get);
+		const plan = vi.mocked(profileContainersApi.plan);
+		const enable = vi.mocked(profileContainersApi.enable);
+		const off = {
+			profileId: "p",
+			profileName: "Work",
+			enabled: false,
+			members: [],
+			phase: null,
+			dockerContext: null,
+		};
+		get.mockResolvedValue(off);
+		plan.mockResolvedValue({
+			moves: [
+				{
+					workspaceId: "w1",
+					name: "api",
+					oldContainer: false,
+					reason: null,
+					terminals: 1,
+					agents: [],
+				},
+			],
+			leftOut: [],
+		});
+		try {
+			const onSubmit = vi.fn();
+			await open(onSubmit);
+			await click(row("/home/dev/app"));
+			// Not while its terminals run on the host.
+			expect(
+				container.querySelector("[data-profile-container-offer]"),
+			).toBeNull();
+			await click(
+				container.querySelector<HTMLElement>(
+					'[role="switch"][aria-label="Run in container"]',
+				),
+			);
+			const offer = container.querySelector("[data-profile-container-offer]");
+			expect(offer?.textContent).toContain(
+				"Put every workspace of profile 'Work' in one container",
+			);
+			await click(button("Turn on…"));
+			expect(plan).toHaveBeenCalledWith("p", null);
+			expect(
+				document.querySelector("[data-profile-plan]")?.textContent,
+			).toContain("api: 1 terminal restart");
+			expect(enable).not.toHaveBeenCalled();
+
+			get.mockResolvedValue({ ...off, enabled: true, members: ["api"] });
+			const turnOn = [...document.querySelectorAll("button")].find(
+				(b) => b.textContent === "Turn on",
+			);
+			await click(turnOn);
+			await flush();
+			expect(enable).toHaveBeenCalledWith("p", null);
+			expect(
+				container.querySelector("[data-profile-container-offer]"),
+			).toBeNull();
+			const first = container.querySelector('[data-run-in] [role="radio"]');
+			expect(first?.textContent).toContain("Profile container");
+			expect(first?.getAttribute("aria-checked")).toBe("true");
+			await click(button("Create"));
+			expect(onSubmit).toHaveBeenCalledWith(
+				expect.objectContaining({ container: true, containerOwner: "profile" }),
+			);
+		} finally {
+			plan.mockReset();
+			enable.mockReset();
+			get.mockReset();
+			get.mockImplementation(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			}));
+		}
 	});
 });

@@ -15,6 +15,7 @@ import {
 	agentControl as agentControlApi,
 	containersApi,
 	fileWindows,
+	profileContainersApi,
 	pty,
 	tabs as tabsApi,
 	workspaces as workspacesApi,
@@ -51,6 +52,7 @@ import { workspaceForPath } from "../lib/pathOwner";
 import { setPendingAgent, setPendingTask } from "../lib/pendingAgentRegistry";
 import { perfMark } from "../lib/perfMarks";
 import { relaunchCommandForPane, terminalNodes } from "../lib/sessionResume";
+import { PROFILE_CONTAINER } from "../lib/sharedContainer";
 import { FIRST_TAB_NAME, nextTabName } from "../lib/tabName";
 import { detachTerminal, teardownTerminal } from "../lib/terminalManager";
 import type {
@@ -247,8 +249,15 @@ interface WorkspaceState {
 		 *  refuse before anything is made. */
 		opts?: {
 			container?: boolean;
-			/** Run in this Workspace's **Shared container** (ADR-0084). */
+			/** Run in this Workspace's **Shared container** (ADR-0084), or
+			 *  (`PROFILE_CONTAINER`) in the **Profile container** (ADR-0086). */
 			containerOwner?: string | null;
+			/** With no `container` choice: go into the Profile container when
+			 *  the Profile's switch is on (Agent control's `workspace add`).
+			 *  A folder it refuses stays on the Host, as switching on leaves
+			 *  it out, and `onLeftOut` hears why. */
+			followProfileContainer?: boolean;
+			onLeftOut?: (reason: string) => void;
 			background?: boolean;
 			nameFor?: (folder: string) => string;
 		},
@@ -919,10 +928,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// opening it below starts: that pane waits for the container.
 		// If it cannot be turned on, the Workspace is not made: opening it would
 		// start its panes (and its Agent) on the Host instead.
-		if (opts?.container) {
+		// The Profile's switch decides when nothing else did (ADR-0086). A
+		// Host that cannot say leaves it on the Host, as before.
+		let intoProfile = opts?.containerOwner === PROFILE_CONTAINER;
+		const followed =
+			opts?.container === undefined && !!opts?.followProfileContainer;
+		if (followed) {
+			intoProfile = await profileContainersApi
+				.get(profileId, joined?.hostId ?? null)
+				.then((s) => s.enabled)
+				.catch(() => false);
+		}
+		if (opts?.container || intoProfile) {
 			try {
-				let info = await containersApi.setEnabled(workspaceWithTabs.id, true);
-				if (opts.containerOwner) {
+				// Into the Profile container without a restart: a running one
+				// waits for the user's Restart the shared container.
+				let info = intoProfile
+					? await containersApi.joinProfile(workspaceWithTabs.id, false)
+					: await containersApi.setEnabled(workspaceWithTabs.id, true);
+				if (opts?.containerOwner && !intoProfile) {
 					info = await containersApi.setSharedWith(
 						workspaceWithTabs.id,
 						opts.containerOwner,
@@ -930,10 +954,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				}
 				useContainerStore.getState().apply(info);
 			} catch (e) {
-				await discardNewWorkspace(workspaceWithTabs.id);
-				throw new Error(
-					`The workspace was not created: its container could not be turned on (${String(e)}).`,
-				);
+				if (followed) {
+					// Only the Profile's default asked for it: it stays on the
+					// Host, like a Workspace the switch left out.
+					opts?.onLeftOut?.(String(e));
+				} else {
+					await discardNewWorkspace(workspaceWithTabs.id);
+					throw new Error(
+						`The workspace was not created: its container could not be turned on (${String(e)}).`,
+					);
+				}
 			}
 		}
 		usePtyActivityStore.getState().markWorkspaceOpened(workspaceWithTabs.id);

@@ -8,6 +8,11 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { FirewallEditor } from "../Container/FirewallEditor";
 import { Select } from "../PromptActions/Select";
 import { PerHostSection } from "./PerHostSection";
+import {
+	localProfileContainerCalls,
+	type ProfileContainerCalls,
+	ProfileContainers,
+} from "./ProfileContainers";
 import { SectionLabel } from "./primitives";
 
 /**
@@ -215,6 +220,7 @@ function LocalContainers() {
 	const setDockerContext = useSettingsStore((s) => s.setDockerContext);
 	return (
 		<div className="flex flex-col gap-4 flex-shrink-0">
+			<ProfileContainers calls={localProfileContainerCalls} />
 			<div className="flex-shrink-0">
 				<SectionLabel>Docker context</SectionLabel>
 				<Explanation />
@@ -236,11 +242,23 @@ const listOnHost = () =>
 const usageOnHost = () =>
 	useSettingsHostStore.getState().call<ContextUsage>("container_context_usage");
 
+const hostCall = <T,>(command: string, args?: Record<string, unknown>) =>
+	useSettingsHostStore.getState().call<T>(command, args);
+const hostProfileContainerCalls: ProfileContainerCalls = {
+	list: () => hostCall("profile_container_list"),
+	plan: (profileId) => hostCall("profile_container_plan", { profileId }),
+	enable: (profileId) => hostCall("profile_container_enable", { profileId }),
+	disable: (profileId, mode) =>
+		hostCall("profile_container_disable", { profileId, mode }),
+	dockerCheck: (profileId) => hostCall("docker_check", { profileId }),
+};
+
 function HostContainers() {
 	const settings = useSettingsHostStore((s) => s.settings);
 	if (!settings) return null;
 	return (
 		<div className="flex flex-col gap-4 flex-shrink-0">
+			<ProfileContainers calls={hostProfileContainerCalls} />
 			<div className="flex-shrink-0">
 				<SectionLabel>Docker context</SectionLabel>
 				<Explanation />

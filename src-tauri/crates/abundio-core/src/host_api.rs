@@ -405,6 +405,41 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, from_workspace_id: String, made_by: Option<String> });
             json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
         }
+        // **Profile containers** (ADR-0086).
+        "container_join_profile" => {
+            let a = a!(c, raw, { workspace_id: String, restart: bool });
+            json(host.containers.join_profile(&a.workspace_id, a.restart)?)?
+        }
+        "profile_container_get" => {
+            let id = a!(c, raw, { profile_id: String }).profile_id;
+            let name = host.profiles.list()?.into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or_default();
+            json(host.containers.profile_state(&id, &name)?)?
+        }
+        "profile_container_list" => {
+            let mut out = Vec::new();
+            for p in host.profiles.list()? {
+                out.push(host.containers.profile_state(&p.id, &p.name)?);
+            }
+            json(out)?
+        }
+        "profile_container_plan" => {
+            let id = a!(c, raw, { profile_id: String }).profile_id;
+            let mut plan = host.containers.profile_plan(&id)?;
+            let all = host.workspaces.list(&id)?;
+            for m in &mut plan.moves {
+                if let Some(w) = all.iter().find(|w| w.workspace.id == m.workspace_id) {
+                    (m.terminals, m.agents) = live_terminals(host, &w.tabs);
+                }
+            }
+            json(plan)?
+        }
+        "profile_container_enable" => {
+            json(host.containers.profile_enable(&a!(c, raw, { profile_id: String }).profile_id)?)?
+        }
+        "profile_container_disable" => {
+            let a = a!(c, raw, { profile_id: String, mode: crate::container::OffMode });
+            json(host.containers.profile_disable(&a.profile_id, a.mode)?)?
+        }
         "docker_contexts" => json(host.containers.docker_contexts()?)?,
         "container_context_usage" => json(host.containers.context_usage()?)?,
         "docker_check" => json(host.containers.docker_check())?,
@@ -847,9 +882,15 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             // Their containers go too, only once the delete is allowed (it is
             // refused for the last Profile). Their records go with the rows.
             let containers = host.containers.rows_of(&workspaces);
+            let profile_container = host.workspaces.profile_container(&id).ok().flatten();
             host.profiles.delete(&id)?;
             for row in containers {
                 host.containers.remove_row(row);
+            }
+            // Its **Profile container** goes with it (ADR-0086); one with
+            // members went with its owner's record above.
+            if let Some(pc) = profile_container.filter(|pc| pc.parked) {
+                host.containers.remove_parked(&pc);
             }
             for pty in host.ptys.ptys_of_workspaces(&workspaces) {
                 let _ = host.ptys.kill(&pty);
@@ -1047,6 +1088,32 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
     Ok(pty_id)
 }
 
+/// A Workspace's live terminals and the Agents running in them (the
+/// confirmation of a Profile container's switch, ADR-0086).
+fn live_terminals(host: &Host, tabs: &[crate::workspace_store::Tab]) -> (u32, Vec<String>) {
+    let mut terminals = 0;
+    let mut agents = Vec::new();
+    for pane in crate::control_local::workspace_panes(tabs) {
+        let Some(pty) = pane.pty_id() else { continue };
+        if host.ptys.alive(&[pty.to_string()]).is_empty() {
+            continue;
+        }
+        terminals += 1;
+        let agent = host.status.view(pty).is_some_and(|v| v.mode == crate::status_machine::Mode::Agent);
+        if agent {
+            let name = pane
+                .node
+                .get("agentHandle")
+                .or_else(|| pane.node.get("agentId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("an Agent");
+            agents.push(name.to_string());
+        }
+    }
+    (terminals, agents)
+}
+
 /// The commands that may block on the disk for long (a `stat` on a hung
 /// mount): the desktop runs them off its async runtime.
 pub fn may_block(command: &str) -> bool {
@@ -1074,6 +1141,7 @@ pub fn may_block(command: &str) -> bool {
         || command.starts_with("agents_")
         || command.starts_with("orchestrator_")
         || command.starts_with("container_")
+        || command.starts_with("profile_container_")
         || command == "docker_contexts"
         || command == "docker_check"
         || matches!(command, "ensure_agent_hooks" | "list_installed_agent_commands")
