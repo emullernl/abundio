@@ -88,6 +88,18 @@ export function takeContainerInfo(info: ContainerInfo): void {
 	}
 }
 
+/** A container change the Window made after its dialog closed failed: say
+ *  so where the Workspace shows its container (the Container panel and its
+ *  log), since nothing else is left on screen to say it. */
+export function reportContainerFailure(workspaceId: string, e: unknown): void {
+	const message = e instanceof Error ? e.message : String(e);
+	console.warn("[container] change failed", workspaceId, e);
+	const store = useContainerStore.getState();
+	store.appendLog(workspaceId, `Could not apply the change: ${message}`);
+	const info = store.byWorkspace[workspaceId];
+	if (info?.enabled) store.apply({ ...info, phase: "failed", message });
+}
+
 /** Phases from which opening a Workspace prepares its container. */
 const PREPARE_FROM = new Set<ContainerInfo["phase"]>([
 	"off",

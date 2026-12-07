@@ -1,7 +1,10 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
 import { hasOverlay } from "../hooks/useEscapeKey";
-import { takeContainerInfo } from "../lib/containerSync";
+import {
+	reportContainerFailure,
+	takeContainerInfo,
+} from "../lib/containerSync";
 import { containersApi } from "../lib/ipc";
 import { collectLivePanes } from "../lib/paneRestart";
 import { isOrchestrator } from "../lib/workspaceKind";
@@ -78,7 +81,6 @@ export function WorkspaceSettingsDialog({
 		on: boolean;
 		count: number;
 	} | null>(null);
-	const [finishError, setFinishError] = useState<string | null>(null);
 	const workspace = useWorkspaceStore((s) =>
 		s.workspaces.find((w) => w.id === workspaceId),
 	);
@@ -137,58 +139,50 @@ export function WorkspaceSettingsDialog({
 		(name.trim().length > 0 && name.trim() !== workspace.name) ||
 		(isMainWorktree && commands !== workspace.worktreeSetupCommands);
 
-	/** Apply the container switch, if changed, then close. With terminals
-	 *  running it asks first; they restart in or out of the container. */
+	/** Close, then apply the container changes, if any. What needs a confirm
+	 *  (terminals that restart, a Run in change) asks first, while the dialog
+	 *  is still open; the work itself runs after it closed, since a container
+	 *  can take a while. A failure shows on the Workspace's Container panel. */
 	const finish = async (restartConfirmed = false, runInConfirmed = false) => {
-		// First, so a container switched on now starts with the user's choice.
-		try {
-			setFinishError(null);
-			if (copySkillsDirty && copySkillsDraft !== undefined) {
-				takeContainerInfo(
-					await containersApi.setCopySkills(workspaceId, copySkillsDraft),
-				);
-			}
-			if (copyMcpDirty && copyMcpDraft !== undefined) {
-				takeContainerInfo(
-					await containersApi.setCopyMcp(workspaceId, copyMcpDraft),
-				);
-			}
-		} catch (e) {
-			setFinishError(String(e));
-			return;
-		}
 		// A Run in change (never while the switch is drafted off): joining
 		// also makes it a Container workspace, so the switch needs nothing.
-		if (runInDraft !== undefined && containerDraft !== false) {
-			if (!runInConfirmed) {
-				setRunInConfirm(true);
-				return;
-			}
-			try {
-				setFinishError(null);
-				await applyRunIn(workspaceId, runInTarget(runInDraft));
-			} catch (e) {
-				setFinishError(String(e));
-				return;
-			}
-			onClose();
+		const runIn =
+			runInDraft !== undefined && containerDraft !== false
+				? runInTarget(runInDraft)
+				: undefined;
+		if (runIn !== undefined && !runInConfirmed) {
+			setRunInConfirm(true);
 			return;
 		}
-		if (containerDirty && containerDraft !== undefined) {
-			const count = collectLivePanes(workspaceId).length;
-			if (count > 0 && !restartConfirmed) {
-				setSwitchConfirm({ on: containerDraft, count });
-				return;
-			}
-			try {
-				setFinishError(null);
-				await applyContainerSwitch(workspaceId, containerDraft, count > 0);
-			} catch (e) {
-				setFinishError(String(e));
-				return;
-			}
+		const switchTo =
+			runIn === undefined && containerDirty && containerDraft !== undefined
+				? containerDraft
+				: undefined;
+		const count = collectLivePanes(workspaceId).length;
+		if (switchTo !== undefined && count > 0 && !restartConfirmed) {
+			setSwitchConfirm({ on: switchTo, count });
+			return;
 		}
+		const copySkills = copySkillsDirty ? copySkillsDraft : undefined;
+		const copyMcp = copyMcpDirty ? copyMcpDraft : undefined;
 		onClose();
+		try {
+			// First, so a container switched on now starts with the choice.
+			if (copySkills !== undefined) {
+				takeContainerInfo(
+					await containersApi.setCopySkills(workspaceId, copySkills),
+				);
+			}
+			if (copyMcp !== undefined) {
+				takeContainerInfo(await containersApi.setCopyMcp(workspaceId, copyMcp));
+			}
+			if (runIn !== undefined) await applyRunIn(workspaceId, runIn);
+			else if (switchTo !== undefined) {
+				await applyContainerSwitch(workspaceId, switchTo, count > 0);
+			}
+		} catch (e) {
+			reportContainerFailure(workspaceId, e);
+		}
 	};
 
 	const save = () => {
@@ -463,26 +457,15 @@ export function WorkspaceSettingsDialog({
 							fontSize: 11,
 						}}
 					>
-						{finishError ? (
-							<span
-								role="alert"
-								className="min-w-0 truncate"
-								style={{ color: "var(--error)" }}
-								title={finishError}
-							>
-								{finishError}
-							</span>
-						) : (
-							<span>
-								{tab === "general"
-									? "Esc to cancel"
-									: tab === "container"
-										? "Switches apply when you press Done. Esc to cancel"
-										: envView === "usage"
-											? "Click any command to copy it"
-											: "Changes are saved as you make them"}
-							</span>
-						)}
+						<span>
+							{tab === "general"
+								? "Esc to cancel"
+								: tab === "container"
+									? "Switches apply when you press Done. Esc to cancel"
+									: envView === "usage"
+										? "Click any command to copy it"
+										: "Changes are saved as you make them"}
+						</span>
 						{/* The Environment tab saves as it goes: nothing to cancel. */}
 						{tab !== "environment" && (
 							<button

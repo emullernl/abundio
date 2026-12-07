@@ -302,6 +302,24 @@ describe("WorkspaceSettingsDialog: Run in waits for Done (ADR-0084)", () => {
 		expect(onClose).toHaveBeenCalled();
 	});
 
+	it("closes at once on Done, before the join has finished", async () => {
+		setSharedWith.mockReturnValue(new Promise(() => {}));
+		await openContainerTab();
+		await act(async () => {
+			container
+				.querySelector<HTMLButtonElement>('[data-run-in-value="ws-2"]')
+				?.click();
+		});
+		await act(async () => {
+			button("Done")?.click();
+		});
+		await act(async () => {
+			button("Join container")?.click();
+		});
+		expect(setSharedWith).toHaveBeenCalledWith("ws-1", "ws-2");
+		expect(onClose).toHaveBeenCalled();
+	});
+
 	it("Cancel drops the choice", async () => {
 		await openContainerTab();
 		await act(async () => {

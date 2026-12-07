@@ -11,7 +11,7 @@ import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useContainerStore } from "../../stores/containerStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { takeContainerInfo } from "../containerSync";
+import { reportContainerFailure, takeContainerInfo } from "../containerSync";
 import { clearPaneSignals } from "../paneRestart";
 import type { ContainerInfo, WorkspaceWithTabs } from "../types";
 
@@ -96,5 +96,21 @@ describe("clearing a pane's signals (ABUNDIO-9)", () => {
 		takeContainerInfo(info("preparing"));
 		expect(signals().status).toBeDefined();
 		expect(signals().flag).toBeDefined();
+	});
+});
+
+describe("reportContainerFailure", () => {
+	it("shows a failed change on the Workspace's Container panel and log", () => {
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		useContainerStore.getState().apply(info("ready"));
+		reportContainerFailure("ws-a", new Error("folder is gone"));
+		const shown = useContainerStore.getState().byWorkspace["ws-a"];
+		expect(shown.phase).toBe("failed");
+		expect(shown.message).toBe("folder is gone");
+		expect(
+			useContainerStore.getState().logs["ws-a"]?.[
+				useContainerStore.getState().logs["ws-a"].length - 1
+			],
+		).toContain("folder is gone");
 	});
 });
