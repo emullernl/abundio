@@ -77,6 +77,14 @@ struct Moved<'a> {
     into: bool,
 }
 
+/// The `changed` event's payload: an object, so a remote Host's can say
+/// where it came from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Changed<'a> {
+    profile_id: &'a str,
+}
+
 /// The event every Window and Settings hear when a Profile's switch or its
 /// Profile container's members change.
 pub const PROFILE_CONTAINER_CHANGED: &str = "profile-container-changed";
@@ -150,7 +158,7 @@ impl Containers {
             Err(m) => log::warn!("[container] cannot remove the Profile container while parking it: {m}"),
         }
         log::info!("[container] the Profile container of {} waits with no Workspace", pc.profile_id);
-        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, &pc.profile_id);
+        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, Changed { profile_id: &pc.profile_id });
         true
     }
 
@@ -265,7 +273,7 @@ impl Containers {
         pc.parked = false;
         self.db().put_profile_container(&pc)?;
         self.set_phase(ws, Phase::Stopped, None);
-        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, &pc.profile_id);
+        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, Changed { profile_id: &pc.profile_id });
         Ok(())
     }
 
@@ -327,7 +335,7 @@ impl Containers {
             self.changed(first);
         }
         self.inner.events.broadcast(PROFILE_CONTAINER_MOVED, Moved { profile_id, workspace_ids: &ids, into: true });
-        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, profile_id);
+        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, Changed { profile_id });
         Ok(done)
     }
 
@@ -384,7 +392,7 @@ impl Containers {
                 );
             }
         }
-        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, profile_id);
+        self.inner.events.broadcast(PROFILE_CONTAINER_CHANGED, Changed { profile_id });
         Ok(out)
     }
 
