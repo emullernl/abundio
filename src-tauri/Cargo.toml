@@ -142,11 +142,13 @@ nix = { version = "0.30", default-features = false, features = ["signal"] }
 # is downloaded.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSApplicationScripting", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWindowRestoration"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCoder", "NSData", "NSError", "NSKeyedArchiver", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSApplicationScripting", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWindowRestoration", "NSAccessibility", "NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCoder", "NSData", "NSError", "NSKeyedArchiver", "NSObject", "NSNotification", "NSOperation", "NSString", "block2"] }
+# The Reduce transparency change notification (system_appearance.rs).
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

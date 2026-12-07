@@ -71,6 +71,7 @@ pub mod window_management;
 pub mod window_persistence;
 pub mod window_placement;
 pub mod window_frame;
+pub mod system_appearance;
 pub mod window_background;
 pub mod control_forward;
 pub mod desktop;
@@ -1126,6 +1127,8 @@ pub fn run() {
             // summed at quit time to drive the quit confirmation. See ADR-0016.
             app.manage(profile_store::BusyCountsState::default());
             app.manage(app_badge::AttentionCountsState::default());
+            // Reduce transparency's System choice follows macOS live (ADR-0087).
+            system_appearance::watch(app.handle());
             app.manage(unsaved_edits::UnsavedFilesState::default());
             // Guards against stacking quit-confirmation dialogs on a repeated
             // Cmd+Q (the native dialog is non-blocking). See ADR-0016.
@@ -1803,6 +1806,7 @@ pub fn run() {
             dev_environments::list_dev_environments,
             dev_environments::launch_dev_environment,
             window_background::window_background_set,
+            system_appearance::system_reduce_transparency,
             prompt_attachments::prompt_attachment_from_clipboard,
             file_windows::file_window_open,
             file_windows::file_window_info,
