@@ -864,6 +864,10 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "hosts_list":
 			return [];
 
+		// The demo's computer never asks to reduce transparency.
+		case "system_reduce_transparency":
+			return false;
+
 		default:
 			console.warn(`[demo] unmocked command: ${cmd}`);
 			return undefined;

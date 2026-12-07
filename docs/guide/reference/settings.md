@@ -18,6 +18,10 @@ Once you have added a [Host](../features/remote-hosts.md), a **Host settings for
 ## Theme
 
 - **Dark** and **Light**: click a theme to use it. It changes the whole app, terminals included. There are twenty built-in themes, such as Abundio Dark, Dracula, Tokyo Night, Nord and Solarized Dark, and on the light side Abundio Light, Catppuccin Latte, Solarized Light and GitHub Light.
+- **Transparency** ▸ **Reduce transparency**: shows solid backgrounds instead of the see-through effects, with any theme. While it is in effect, the soft accent-coloured glow behind the sidebars and the main area is gone, terminals paint the theme's plain background, and dialogs still dim the app behind them but no longer blur it. This is lighter on the graphics card, which helps on slower computers. Animations do not change. Three choices:
+  - **System** (the default) follows your computer: **Reduce transparency** in macOS (System Settings ▸ Accessibility ▸ Display), or **Transparency effects** switched off in Windows (Settings ▸ Personalization ▸ Colors). Abundio follows a change while it runs: on macOS at once, on Windows as soon as you come back to an Abundio window. Linux has no such option, so there System means Off. The line under the choices says what your computer currently asks for.
+  - **On** always shows solid backgrounds.
+  - **Off** always shows the effects, even when your computer asks for less transparency.
 - **Focus Sweep**: when a pane gains focus in a Tab with more than one pane, a short arc of colour runs once around its border, so you can see where focus went. With reduced motion turned on in your system settings, the border lights up and fades instead. On by default.
 
 ## Fonts

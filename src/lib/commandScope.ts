@@ -27,6 +27,8 @@ const DESKTOP = [
 	"set_settings_accelerator",
 	// The User guide opens in this computer's browser.
 	"open_docs",
+	// Reduce transparency follows this computer's own option.
+	"system_reduce_transparency",
 	// File windows: the window bookkeeping. Their file content is read and
 	// written with `fs_*`, which are host commands.
 	"file_window_focus",

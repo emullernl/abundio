@@ -1452,7 +1452,7 @@ export async function createTerminal(
 		// light-theme text weight, the contrast floor and any Dim slot override —
 		// in one spread, so this site and setAllTerminalsTheme cannot drift.
 		// See ADR-0035.
-		...terminalThemeFor(options.theme),
+		...terminalThemeFor(options.theme, solidBackground),
 	});
 
 	// Open a URL in the OS browser — unless the foreground app is reporting
@@ -2833,9 +2833,26 @@ export function clearGlyphCaches(): void {
 	}
 }
 
+/** The theme last pushed to every terminal, so a **Reduce transparency**
+ *  change can re-derive it. */
+let lastTerminalTheme: ITheme | null = null;
+/** **Reduce transparency** (ADR-0087): terminals paint the theme's solid
+ *  background. `allowTransparency` stays on either way, so a change never
+ *  rebuilds a WebGL renderer. */
+let solidBackground = false;
+
+/** Turn the theme's solid terminal background on or off for every terminal,
+ *  and for every terminal made from now on. */
+export function setTerminalsSolidBackground(solid: boolean): void {
+	if (solid === solidBackground) return;
+	solidBackground = solid;
+	if (lastTerminalTheme) setAllTerminalsTheme(lastTerminalTheme);
+}
+
 /** Update theme on all terminal instances */
 export function setAllTerminalsTheme(theme: ITheme): void {
-	const derived = terminalThemeFor(theme);
+	lastTerminalTheme = theme;
+	const derived = terminalThemeFor(theme, solidBackground);
 	for (const managed of instances.values()) {
 		applyDerivedThemeOptions(managed.term.options, derived);
 		// WebGL caches rasterized glyphs in a texture atlas with the old fg/bg
@@ -3169,4 +3186,5 @@ registerTerminalSettings({
 	setActivityByteThreshold,
 	setWebglEnabled,
 	setMouseReportingBlocked,
+	setTerminalsSolidBackground,
 });

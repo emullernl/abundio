@@ -122,6 +122,18 @@ export const userGuide = {
 	open: (): Promise<void> => invoke<void>("open_docs"),
 };
 
+/** The computer's own **Reduce transparency** option (ADR-0087), read on
+ *  this computer whatever the Profile's Host. macOS also sends
+ *  `SYSTEM_REDUCE_TRANSPARENCY_CHANGED` when it changes. */
+export const systemAppearance = {
+	reduceTransparency: (): Promise<boolean> =>
+		invoke<boolean>("system_reduce_transparency"),
+};
+/** Must equal Rust's `system_appearance::CHANGED_EVENT` (a Rust test
+ *  checks it). */
+export const SYSTEM_REDUCE_TRANSPARENCY_CHANGED =
+	"system-reduce-transparency-changed";
+
 /** The Settings window: its own OS window, never a modal (CLAUDE.md). */
 export const settingsWindow = {
 	/** Open it, or focus it, optionally at one section. */

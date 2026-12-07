@@ -457,8 +457,8 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 				transition={{ duration: 0.15 }}
 				style={{
 					backgroundColor: "rgba(0,0,0,0.55)",
-					backdropFilter: "blur(6px)",
-					WebkitBackdropFilter: "blur(6px)",
+					backdropFilter: "var(--dialog-backdrop-filter)",
+					WebkitBackdropFilter: "var(--dialog-backdrop-filter)",
 				}}
 				onClick={close}
 			>

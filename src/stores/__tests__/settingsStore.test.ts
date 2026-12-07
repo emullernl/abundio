@@ -32,6 +32,7 @@ registerTerminalSettings({
 	setActivityByteThreshold: mockSetActivityByteThreshold,
 	setWebglEnabled: mockSetWebglEnabled,
 	setMouseReportingBlocked: vi.fn(),
+	setTerminalsSolidBackground: vi.fn(),
 });
 
 beforeEach(() => {
