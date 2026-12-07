@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useProfileContainer } from "../hooks/useProfileContainer";
 import { useWorkWorkspaces } from "../hooks/useWorkWorkspaces";
 import {
 	FallbackAgentIcon,
@@ -9,7 +10,11 @@ import {
 } from "../lib/agentIcons";
 import { type FolderCheck, workspaces as workspacesApi } from "../lib/ipc";
 import { LOCAL_MACHINE, lastPart, usedFolderNames } from "../lib/remoteFolders";
-import { groupColor, runInChoices } from "../lib/sharedContainer";
+import {
+	groupColor,
+	PROFILE_CONTAINER,
+	runInChoices,
+} from "../lib/sharedContainer";
 import type { CodingAgent } from "../lib/types";
 import { folderVerdict } from "../lib/workspaceFolder";
 import { isOrchestrator } from "../lib/workspaceKind";
@@ -145,6 +150,30 @@ export function NewWorkspaceDialog({
 	);
 	const joining = runIn.find((w) => w.id === containerOwner) ?? null;
 	const joiningInfo = joining ? containerInfos[joining.id] : undefined;
+	// **Profile container** (ADR-0086): while its Profile's switch is on, a
+	// new Workspace goes into it unless the user picks otherwise.
+	const profileState = useProfileContainer(
+		isOpen ? (location?.remoteProfileId ?? fallbackProfileId()) : null,
+		location?.hostId ?? null,
+	);
+	const profileOn = !!profileState?.enabled;
+	const intoProfile = profileOn && containerOwner === PROFILE_CONTAINER;
+	// Whether the user changed the container choice: then the default no
+	// longer follows the Profile's switch.
+	const containerTouchedRef = useRef(false);
+	useEffect(() => {
+		if (!isOpen || containerTouchedRef.current) return;
+		setContainer(profileOn);
+		setContainerOwner(profileOn ? PROFILE_CONTAINER : "");
+	}, [isOpen, profileOn]);
+	const chooseContainer = (on: boolean) => {
+		containerTouchedRef.current = true;
+		setContainer(on);
+	};
+	const chooseContainerOwner = (value: string) => {
+		containerTouchedRef.current = true;
+		setContainerOwner(value);
+	};
 	// Asked once the switch is on: whether this Host can run containers.
 	const docker = useDockerCheck(
 		location?.remoteProfileId ?? fallbackProfileId(),
@@ -182,6 +211,7 @@ export function NewWorkspaceDialog({
 			setSelectedIndex(0);
 			setContainer(false);
 			setContainerOwner("");
+			containerTouchedRef.current = false;
 			setLocationHost("");
 			nameDirtyRef.current = false;
 			// With a Location to ask, it takes focus; else the Folder picker
@@ -214,7 +244,12 @@ export function NewWorkspaceDialog({
 				? { hostId: location.hostId, profileId: location.remoteProfileId }
 				: null,
 			container,
-			containerOwner: container && joining ? joining.id : null,
+			containerOwner:
+				container && intoProfile
+					? PROFILE_CONTAINER
+					: container && joining
+						? joining.id
+						: null,
 			machine,
 		});
 		onClose();
@@ -437,7 +472,7 @@ export function NewWorkspaceDialog({
 							>
 								<Toggle
 									checked={container}
-									onChange={setContainer}
+									onChange={chooseContainer}
 									ariaLabel="Run in container"
 								/>
 								<div className="flex flex-col min-w-0" style={{ gap: 2 }}>
@@ -458,13 +493,32 @@ export function NewWorkspaceDialog({
 								</div>
 							</div>
 
-							{container && runIn.length > 0 && (
+							{container && (runIn.length > 0 || profileOn) && (
 								<div data-run-in className="flex flex-col" style={{ gap: 6 }}>
 									<span style={fieldLabelStyle}>Run in</span>
 									<RunInPicker
-										value={joining ? joining.id : ""}
-										onChange={setContainerOwner}
+										value={
+											intoProfile
+												? PROFILE_CONTAINER
+												: joining
+													? joining.id
+													: ""
+										}
+										onChange={chooseContainerOwner}
 										choices={[
+											...(profileOn
+												? [
+														{
+															value: PROFILE_CONTAINER,
+															title: "Profile container",
+															container: null,
+															context: profileState?.dockerContext,
+															note: profileState?.members.length
+																? `with ${profileState.members.join(", ")}`
+																: "every workspace of this profile by default",
+														},
+													]
+												: []),
 											{
 												value: "",
 												title: "A container of its own",
@@ -492,7 +546,21 @@ export function NewWorkspaceDialog({
 											}),
 										]}
 									/>
-									{joining && (
+									{intoProfile && (
+										<span
+											data-profile-container-note
+											style={{
+												fontSize: 11,
+												lineHeight: 1.4,
+												color: "var(--fg-secondary)",
+											}}
+										>
+											{profileState?.phase === "ready"
+												? "It shares the Profile container's tools, sign-ins and services. That container is running: restart it from this workspace's panel to add this folder."
+												: "It shares the Profile container's tools, sign-ins and services, and sees this folder too."}
+										</span>
+									)}
+									{joining && !intoProfile && (
 										<span
 											style={{
 												fontSize: 11,

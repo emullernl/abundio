@@ -44,6 +44,22 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
 			roots: () => Promise.resolve(["/"]),
 			create: () => Promise.resolve(),
 		},
+		profileContainersApi: {
+			get: vi.fn(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			})),
+			list: vi.fn(async () => []),
+			plan: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			enable: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			disable: vi.fn(async () => []),
+			onChanged: vi.fn(async () => () => {}),
+			onMoved: vi.fn(async () => () => {}),
+		},
 		containersApi: {
 			...real.containersApi,
 			dockerCheck: vi.fn(() =>
@@ -277,5 +293,53 @@ describe("NewWorkspaceDialog: Run in container (ABIO-16)", () => {
 		expect(onSubmit).toHaveBeenCalledWith(
 			expect.objectContaining({ container: true }),
 		);
+	});
+
+	it("goes into the Profile container by default while its switch is on (ADR-0086)", async () => {
+		const { profileContainersApi } = await import("../../lib/ipc");
+		const get = vi.mocked(profileContainersApi.get);
+		get.mockResolvedValue({
+			profileId: "p",
+			profileName: "Default",
+			enabled: true,
+			members: ["api"],
+			phase: "ready",
+			dockerContext: null,
+		});
+		try {
+			const onSubmit = vi.fn();
+			await open(onSubmit);
+			await click(row("/home/dev/app"));
+			const toggle = container.querySelector<HTMLButtonElement>(
+				'[role="switch"][aria-label="Run in container"]',
+			);
+			expect(toggle?.getAttribute("aria-checked")).toBe("true");
+			const choices = [
+				...container.querySelectorAll<HTMLElement>(
+					'[data-run-in] [role="radio"]',
+				),
+			];
+			expect(choices[0]?.textContent).toContain("Profile container");
+			expect(choices[0]?.textContent).toContain("with api");
+			expect(choices[0]?.getAttribute("aria-checked")).toBe("true");
+			// Running: the user restarts it when it suits them.
+			expect(
+				container.querySelector("[data-profile-container-note]")?.textContent,
+			).toContain("restart it");
+			await click(button("Create"));
+			expect(onSubmit).toHaveBeenCalledWith(
+				expect.objectContaining({ container: true, containerOwner: "profile" }),
+			);
+		} finally {
+			get.mockReset();
+			get.mockImplementation(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			}));
+		}
 	});
 });

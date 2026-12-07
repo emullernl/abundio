@@ -9,6 +9,22 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../../lib/ipc")>();
 	return {
 		...real,
+		profileContainersApi: {
+			get: vi.fn(async (profileId: string) => ({
+				profileId,
+				profileName: "Default",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			})),
+			list: vi.fn(async () => []),
+			plan: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			enable: vi.fn(async () => ({ moves: [], leftOut: [] })),
+			disable: vi.fn(async () => []),
+			onChanged: vi.fn(async () => () => {}),
+			onMoved: vi.fn(async () => () => {}),
+		},
 		containersApi: {
 			...real.containersApi,
 			setCopySkills: (id: string, copy: boolean) => setCopySkills(id, copy),
@@ -247,6 +263,83 @@ describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () 
 		expect(rows.map((r) => r.textContent)).toEqual([
 			"Its own containerabundio-web",
 			"api's containerabundio-api",
+		]);
+		expect(rows[0].getAttribute("aria-checked")).toBe("true");
+	});
+
+	const profileOn = async (members: string[]) => {
+		const { profileContainersApi } = await import("../../../lib/ipc");
+		vi.mocked(profileContainersApi.get).mockResolvedValue({
+			profileId: "p",
+			profileName: "Default",
+			enabled: true,
+			members,
+			phase: "ready",
+			dockerContext: null,
+		});
+	};
+	const renderWs1 = async () => {
+		await act(async () => {
+			root.render(
+				<ContainerSettingsSection
+					workspaceId="ws-1"
+					onDraftEnabled={() => {}}
+					onDraftCopySkills={() => {}}
+					onDraftCopyMcp={() => {}}
+				/>,
+			);
+		});
+		return [...container.querySelectorAll('[data-run-in] [role="radio"]')];
+	};
+
+	it("lists the Profile container first, by that name, not by its owner (ADR-0086)", async () => {
+		await profileOn(["api", "docs"]);
+		useWorkspaceStore.setState({
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p" },
+				{ id: "ws-2", name: "api", profileId: "p" },
+				{ id: "ws-3", name: "docs", profileId: "p" },
+			] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({ container: "abundio-web" }),
+				"ws-2": info({
+					workspaceId: "ws-2",
+					container: "abundio-api",
+					ownerId: "ws-2",
+					members: ["ws-2", "ws-3"],
+					profileContainer: true,
+				}),
+			},
+		});
+		const rows = await renderWs1();
+		expect(rows.map((r) => r.textContent)).toEqual([
+			"Profile containerabundio-api · with api, docs",
+			"Its own containerabundio-web",
+		]);
+		expect(rows[1].getAttribute("aria-checked")).toBe("true");
+	});
+
+	it("marks the Profile container chosen for a member, and offers a container of its own", async () => {
+		await profileOn(["web"]);
+		useWorkspaceStore.setState({
+			workspaces: [{ id: "ws-1", name: "web", profileId: "p" }] as never,
+		});
+		useContainerStore.setState({
+			byWorkspace: {
+				"ws-1": info({
+					container: "abundio-p",
+					ownerId: "ws-1",
+					members: ["ws-1"],
+					profileContainer: true,
+				}),
+			},
+		});
+		const rows = await renderWs1();
+		expect(rows.map((r) => r.textContent)).toEqual([
+			"Profile containerabundio-p · every workspace of this profile by default",
+			"A container of its ownA new container, built when it starts",
 		]);
 		expect(rows[0].getAttribute("aria-checked")).toBe("true");
 	});

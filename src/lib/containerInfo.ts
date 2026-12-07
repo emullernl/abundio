@@ -66,7 +66,7 @@ export function containerTooltip(
 	others: string[] = [],
 ): string {
 	const lines = [
-		`Container${info.container ? `: ${info.container}` : ""}`,
+		`${info.profileContainer ? "Profile container" : "Container"}${info.container ? `: ${info.container}` : ""}`,
 		phaseLabel(info.phase),
 	];
 	if (others.length > 0) lines.push(`Shared with ${others.join(", ")}`);

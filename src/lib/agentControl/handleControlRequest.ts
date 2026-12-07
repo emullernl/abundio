@@ -602,7 +602,8 @@ async function addWorkspaceFor(
 			request.folder,
 			undefined,
 			joined,
-			{ background: true, nameFor },
+			// The Profile's switch puts it in the Profile container (ADR-0086).
+			{ background: true, nameFor, followProfileContainer: true },
 		);
 	} catch (e) {
 		throw addError(e);

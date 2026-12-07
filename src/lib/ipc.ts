@@ -49,6 +49,9 @@ import type {
 	PortPolicy,
 	PrChange,
 	Profile,
+	ProfileContainerOff,
+	ProfileContainerState,
+	ProfilePlan,
 	ProfileUpdate,
 	PromptActionCreate,
 	PromptActionRow,
@@ -794,6 +797,45 @@ export const CONTAINER_UNAVAILABLE_PREFIX = "Container not ready: ";
 
 /** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
  *  host commands, run where the Workspace's PTYs run. */
+/** **Run all Workspaces in one container** (ADR-0086), per Profile, on the
+ *  Profile's Host. */
+export const profileContainersApi = {
+	/** One Profile's switch. `hostId`: in a Joined profile, on its Host. */
+	get: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfileContainerState>(hostId, "profile_container_get", {
+			profileId,
+		}),
+	/** Every Profile of this backend's Host (Settings ▸ Containers). */
+	list: () => invoke<ProfileContainerState[]>("profile_container_list"),
+	/** What switching on would move and leave out. */
+	plan: (profileId: string) =>
+		invoke<ProfilePlan>("profile_container_plan", { profileId }),
+	/** Switch on: what moved and what was left out. */
+	enable: (profileId: string) =>
+		invoke<ProfilePlan>("profile_container_enable", { profileId }),
+	/** Switch off: the Workspaces taken out of containers. */
+	disable: (profileId: string, mode: ProfileContainerOff) =>
+		invoke<string[]>("profile_container_disable", { profileId, mode }),
+	/** A Profile's switch or its Profile container's members changed. */
+	onChanged: (cb: (profileId: string) => void): Promise<UnlistenFn> =>
+		listen<{ profileId: string }>("profile-container-changed", (e) =>
+			cb(e.payload.profileId),
+		),
+	/** Workspaces moved into the Profile container (`into`) or out of
+	 *  containers: each Window restarts its own of them. */
+	onMoved: (
+		cb: (moved: {
+			profileId: string;
+			workspaceIds: string[];
+			into: boolean;
+		}) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ profileId: string; workspaceIds: string[]; into: boolean }>(
+			"profile-container-moved",
+			(e) => cb(e.payload),
+		),
+};
+
 export const containersApi = {
 	get: (workspaceId: string) =>
 		invoke<ContainerInfo>("container_get", { workspaceId }),
@@ -834,6 +876,11 @@ export const containersApi = {
 			workspaceId,
 			ownerWorkspaceId,
 		}),
+	/** Into its Profile's **Profile container** (ADR-0086). `restart`: a
+	 *  running one is made again at once (a **Run in** move); else the
+	 *  Workspace waits for **Restart the shared container**. */
+	joinProfile: (workspaceId: string, restart: boolean) =>
+		invoke<ContainerInfo>("container_join_profile", { workspaceId, restart }),
 	/** **Copy now**: the user's skills, and the MCP servers while that
 	 *  switch is on. */
 	copyNow: (workspaceId: string) =>

@@ -6,6 +6,7 @@ import {
 	GROUP_COLORS,
 	groupColor,
 	impactLine,
+	offersProfileContainer,
 	otherMemberNames,
 	restartImpact,
 	runInChoices,
@@ -157,5 +158,35 @@ describe("homeRemoved", () => {
 		expect(
 			homeRemoved(info("a"), info("a", { enabled: false, container: null })),
 		).toBe(false);
+	});
+});
+
+describe("Run in and the Profile container (ADR-0086)", () => {
+	const refs = [
+		{ id: "a", name: "a", profileId: "p" },
+		{ id: "b", name: "b", profileId: "p" },
+	];
+
+	it("never lists the Profile container by its owner", () => {
+		const infos = {
+			a: info("a", { profileContainer: true }),
+			b: info("b"),
+		};
+		expect(runInChoices("x", "p", refs, infos).map((w) => w.id)).toEqual(["b"]);
+	});
+
+	it("offers it while the switch is on, except to an owner others share with", () => {
+		expect(offersProfileContainer("a", false, info("a"))).toBe(false);
+		expect(offersProfileContainer("a", true, undefined)).toBe(true);
+		expect(offersProfileContainer("a", true, info("a"))).toBe(true);
+		const owner = info("a", { members: ["a", "b"] });
+		expect(offersProfileContainer("a", true, owner)).toBe(false);
+		expect(
+			offersProfileContainer(
+				"a",
+				true,
+				info("a", { members: ["a", "b"], profileContainer: true }),
+			),
+		).toBe(true);
 	});
 });

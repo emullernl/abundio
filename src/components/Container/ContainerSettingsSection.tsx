@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useProfileContainer } from "../../hooks/useProfileContainer";
 import { useWorkWorkspaces } from "../../hooks/useWorkWorkspaces";
 import {
 	contextElsewhere,
@@ -12,8 +13,10 @@ import { collectLivePanes, restartWorkspacePtys } from "../../lib/paneRestart";
 import {
 	groupColor,
 	isShared,
+	offersProfileContainer,
 	otherMemberNames,
 	ownerOf,
+	PROFILE_CONTAINER,
 	runInChoices,
 } from "../../lib/sharedContainer";
 import type { ContainerInfo, McpReport } from "../../lib/types";
@@ -77,7 +80,11 @@ export async function applyRunIn(
 	workspaceId: string,
 	ownerId: string | null,
 ): Promise<void> {
-	takeContainerInfo(await containersApi.setSharedWith(workspaceId, ownerId));
+	takeContainerInfo(
+		ownerId === PROFILE_CONTAINER
+			? await containersApi.joinProfile(workspaceId, true)
+			: await containersApi.setSharedWith(workspaceId, ownerId),
+	);
 	// Its sessions were in a home folder it no longer uses.
 	useWorkspaceStore.getState().forgetAgentSessions(workspaceId);
 	const opened = usePtyActivityStore
@@ -197,7 +204,19 @@ export function ContainerSettingsSection({
 			.map((w) => ({ id: w.id, name: w.name, profileId: w.profileId ?? "" })),
 		infos,
 	);
-	const runInCurrent = shared && !isOwner ? owner : "";
+	// **Profile container** (ADR-0086): listed first, by that name.
+	const profileState = useProfileContainer(profileId, hostId);
+	const inProfile = !!info?.profileContainer;
+	const offerProfile = offersProfileContainer(
+		workspaceId,
+		!!profileState?.enabled,
+		info,
+	);
+	const runInCurrent = inProfile
+		? PROFILE_CONTAINER
+		: shared && !isOwner
+			? owner
+			: "";
 	const runInValue = draftRunIn ?? runInCurrent;
 	// Who else is in a container, for its line in the picker.
 	const membersNote = (i: ContainerInfo | undefined, except: string) => {
@@ -207,8 +226,35 @@ export function ContainerSettingsSection({
 		return names_.length ? `also ${names_.join(", ")}` : undefined;
 	};
 	const newContainer = { container: null, color: null };
+	// Its owner's info, when this Window shows that Workspace.
+	const profileOwnerInfo = inProfile
+		? info
+		: Object.values(infos).find(
+				(i) =>
+					i.profileContainer &&
+					ownerOf(i) === i.workspaceId &&
+					work.some((w) => w.id === i.workspaceId && w.profileId === profileId),
+			);
+	const profileMembers = (profileState?.members ?? []).filter(
+		(n) => n !== names[workspaceId],
+	);
 	const runInOptions: RunInChoice[] = [
-		...(shared && !isOwner
+		...(offerProfile
+			? [
+					{
+						value: PROFILE_CONTAINER,
+						title: "Profile container",
+						container: profileOwnerInfo?.container ?? null,
+						context:
+							profileOwnerInfo?.dockerContext ?? profileState?.dockerContext,
+						note: profileMembers.length
+							? `with ${profileMembers.join(", ")}`
+							: "every workspace of this profile by default",
+						color: groupColor(profileOwnerInfo),
+					},
+				]
+			: []),
+		...(shared && !isOwner && !inProfile
 			? [
 					{
 						value: owner,
@@ -222,24 +268,26 @@ export function ContainerSettingsSection({
 			: []),
 		{
 			value: "",
-			...(shared && isOwner
-				? {
-						title: "Its own container, shared",
-						container: info?.container ?? null,
-						context: info?.dockerContext,
-						note: `with ${others.join(", ")}`,
-						color: groupColor(info),
-					}
-				: shared || !enabled
-					? { title: "A container of its own", ...newContainer }
-					: {
-							title: "Its own container",
+			...(inProfile
+				? { title: "A container of its own", ...newContainer }
+				: shared && isOwner
+					? {
+							title: "Its own container, shared",
 							container: info?.container ?? null,
 							context: info?.dockerContext,
-							color: null,
-						}),
+							note: `with ${others.join(", ")}`,
+							color: groupColor(info),
+						}
+					: shared || !enabled
+						? { title: "A container of its own", ...newContainer }
+						: {
+								title: "Its own container",
+								container: info?.container ?? null,
+								context: info?.dockerContext,
+								color: null,
+							}),
 		},
-		...(shared && isOwner
+		...(shared && isOwner && !inProfile
 			? [
 					{
 						value: "leave",
@@ -265,8 +313,10 @@ export function ContainerSettingsSection({
 		draftRunIn === undefined
 			? null
 			: runInTarget(draftRunIn) === null
-				? "The workspace leaves the shared container when you press Done."
-				: `The workspace moves into ${names[draftRunIn] ?? "that workspace"}'s container when you press Done.`;
+				? `The workspace leaves the ${inProfile ? "Profile" : "shared"} container when you press Done.`
+				: draftRunIn === PROFILE_CONTAINER
+					? "The workspace moves into the Profile container when you press Done."
+					: `The workspace moves into ${names[draftRunIn] ?? "that workspace"}'s container when you press Done.`;
 
 	const copyNow = () =>
 		run(async () => {
@@ -332,8 +382,9 @@ export function ContainerSettingsSection({
 								color: "var(--fg-secondary)",
 							}}
 						>
-							Shared with {others.join(", ")}. Its firewall, port forwards and
-							copy switches apply to all of them, from any of their settings.
+							{inProfile ? "In the Profile container with" : "Shared with"}{" "}
+							{others.join(", ")}. Its firewall, port forwards and copy switches
+							apply to all of them, from any of their settings.
 							{info.ownSetupUnused &&
 								" This workspace's own dev container setup is not used while it shares."}
 						</span>
@@ -725,15 +776,31 @@ export function RunInConfirm({
 	for (const w of work) names[w.id] = w.name;
 	const enabled = !!info?.enabled;
 	const shared = isShared(info);
-	const ownerId = runInTarget(draft);
+	const target = runInTarget(draft);
+	// The Profile container's owner, when this Window knows it.
+	const profileOwner =
+		target === PROFILE_CONTAINER
+			? (Object.values(infos).find(
+					(i) => i.profileContainer && ownerOf(i) === i.workspaceId,
+				)?.workspaceId ?? null)
+			: null;
+	const ownerId = target === PROFILE_CONTAINER ? profileOwner : target;
 
-	if (ownerId === null) {
+	if (target === null) {
 		const isOwner = info ? ownerOf(info) === workspaceId : true;
 		const others = info ? otherMemberNames(info, names) : [];
+		const which = info?.profileContainer ? "Profile" : "shared";
+		const passesOn = info?.profileContainer
+			? others.length
+				? ""
+				: ", which waits for the next workspace"
+			: isOwner
+				? `, which passes on to ${others[0] ?? "the others"}`
+				: "";
 		return (
 			<SharedRestartConfirm
-				title="Leave the shared container?"
-				message={`This workspace gets a new container of its own, built when it next starts, with the same firewall and port forwards. Its terminals restart there and its agents start fresh: their sessions and sign-ins stay in the shared container${isOwner ? `, which passes on to ${others[0] ?? "the others"}` : ""}. The others keep running.`}
+				title={`Leave the ${which} container?`}
+				message={`This workspace gets a new container of its own, built when it next starts, with the same firewall and port forwards. Its terminals restart there and its agents start fresh: their sessions and sign-ins stay in the ${which} container${passesOn}. The others keep running.`}
 				confirmLabel="Leave container"
 				workspaceIds={[workspaceId]}
 				names={names}
@@ -743,8 +810,11 @@ export function RunInConfirm({
 		);
 	}
 
-	const name = names[ownerId] ?? "that workspace";
-	const ownerInfo = infos[ownerId];
+	const name =
+		target === PROFILE_CONTAINER
+			? "the Profile"
+			: (names[ownerId ?? ""] ?? "that workspace");
+	const ownerInfo = ownerId ? infos[ownerId] : undefined;
 	const firewallDiffers =
 		enabled &&
 		!!ownerInfo &&
@@ -753,12 +823,16 @@ export function RunInConfirm({
 	const remade = ownerInfo?.phase === "ready";
 	return (
 		<SharedRestartConfirm
-			title={`Run in ${name}'s container?`}
+			title={
+				target === PROFILE_CONTAINER
+					? "Run in the Profile container?"
+					: `Run in ${name}'s container?`
+			}
 			message={[
 				enabled && !shared
 					? "This workspace's own container and its home folder are deleted: anything installed there, sign-ins and agent sessions."
 					: null,
-				`Its terminals then run in ${name}'s container${ownerInfo?.container ? ` (${ownerInfo.container})` : ""}, which sees this folder too.`,
+				`Its terminals then run in ${target === PROFILE_CONTAINER ? "the Profile container" : `${name}'s container`}${ownerInfo?.container ? ` (${ownerInfo.container})` : ""}, which sees this folder too.`,
 				firewallDiffers
 					? `It uses ${name}'s firewall and port forwards instead of its own.`
 					: null,
@@ -772,7 +846,9 @@ export function RunInConfirm({
 			confirmVariant={enabled && !shared ? "danger" : "default"}
 			workspaceIds={[
 				workspaceId,
-				...(remade ? (ownerInfo.members ?? [ownerId]) : []),
+				...(remade && ownerInfo
+					? (ownerInfo.members ?? [ownerInfo.workspaceId])
+					: []),
 			]}
 			names={names}
 			onConfirm={onConfirm}

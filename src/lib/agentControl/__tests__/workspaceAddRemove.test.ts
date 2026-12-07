@@ -29,6 +29,22 @@ vi.mock("../../ipc", () => ({
 		delete: (id: string) => deleteWorkspace(id),
 	},
 	worktrees: { list: (f: string) => listWorktrees(f) },
+	profileContainersApi: {
+		get: vi.fn(async (profileId: string) => ({
+			profileId,
+			profileName: "Default",
+			enabled: false,
+			members: [],
+			phase: null,
+			dockerContext: null,
+		})),
+		list: vi.fn(async () => []),
+		plan: vi.fn(async () => ({ moves: [], leftOut: [] })),
+		enable: vi.fn(async () => ({ moves: [], leftOut: [] })),
+		disable: vi.fn(async () => []),
+		onChanged: vi.fn(async () => () => {}),
+		onMoved: vi.fn(async () => () => {}),
+	},
 	containersApi: {
 		inherit: async () => false,
 		get: async () => ({ enabled: false }),

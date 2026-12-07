@@ -759,8 +759,25 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				image: "abundio/default:demo",
 			};
 		}
+		case "profile_container_get":
+			return {
+				profileId: String(args?.profileId),
+				profileName: "Demo",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			};
+		case "profile_container_list":
+			return [];
+		case "profile_container_plan":
+		case "profile_container_enable":
+			return { moves: [], leftOut: [] };
+		case "profile_container_disable":
+			return [];
 		case "container_restart":
 		case "container_set_shared_with":
+		case "container_join_profile":
 			return {
 				...fixtures.containerInfo(String(args?.workspaceId)),
 				enabled: true,

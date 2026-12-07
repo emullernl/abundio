@@ -619,7 +619,46 @@ export interface ContainerInfo {
 	dockerContext?: string | null;
 	/** The context a new container is made on, when known. */
 	contextInUse?: string | null;
+	/** The container is its Profile's **Profile container** (ADR-0086). */
+	profileContainer?: boolean;
 }
+
+/** A Profile's **Run all Workspaces in one container** switch and its
+ *  **Profile container** (ADR-0086). */
+export interface ProfileContainerState {
+	profileId: string;
+	profileName: string;
+	enabled: boolean;
+	/** Its members' names, oldest first; empty while it waits for one. */
+	members: string[];
+	/** The container's phase; null while it has no member. */
+	phase: ContainerPhase | null;
+	dockerContext: string | null;
+}
+
+/** A Workspace a switch-on moves into the Profile container, or leaves out. */
+export interface ProfilePlanWorkspace {
+	workspaceId: string;
+	name: string;
+	/** Its old container (switched off) and home folder are deleted. */
+	oldContainer: boolean;
+	/** Why it is left out; null: it moves. */
+	reason: string | null;
+	/** Its live terminals, which restart in the container. */
+	terminals: number;
+	/** The Agents running in them. */
+	agents: string[];
+}
+
+/** What turning a Profile's switch on does (its confirmation). */
+export interface ProfilePlan {
+	moves: ProfilePlanWorkspace[];
+	leftOut: ProfilePlanWorkspace[];
+}
+
+/** Turning the switch off: keep it as an ordinary Shared container, or take
+ *  every Workspace out of containers and delete it. */
+export type ProfileContainerOff = "keep" | "removeAll";
 
 /** How the **Container firewall** treats the internet. */
 export type FirewallMode = "open" | "block" | "allow";
