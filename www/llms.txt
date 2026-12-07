@@ -25,9 +25,41 @@
 - **Markdown & notes**: Live side-by-side markdown preview with Mermaid diagrams, plus a per-workspace notes editor for capturing ideas and context.
 - **Full-text search**: Search across every file in the project with cancellation support, then jump straight to files and definitions from the results.
 
+## Docs
+
+- [Abundio User guide](https://emullernl.github.io/abundio/docs/): What Abundio is, and where to find help on installing it, its building blocks and its features.
+- [Install Abundio](https://emullernl.github.io/abundio/docs/get-started/install/): Download Abundio for macOS, Windows or Linux, open it for the first time, and keep it up to date.
+- [Your first Workspace](https://emullernl.github.io/abundio/docs/get-started/first-workspace/): Add a project folder as a Workspace, open it, and find your way around the Abundio window.
+- [Your first Agent](https://emullernl.github.io/abundio/docs/get-started/first-agent/): Start an AI coding agent in a pane, read its status icon, and get notified when it needs you.
+- [Workspaces and Profiles](https://emullernl.github.io/abundio/docs/basics/workspaces-and-profiles/): How Workspaces hold your projects, which ones are open, and how Profiles and Windows keep separate bodies of work apart.
+- [Panes and tabs](https://emullernl.github.io/abundio/docs/basics/panes-and-tabs/): Split a Workspace into panes, organise them in Tabs, and move between them with the mouse or keyboard.
+- [Agents and status icons](https://emullernl.github.io/abundio/docs/basics/agents-and-status-icons/): What each status icon means, how Abundio counts agents that need you, Agent handles, the Agents list, and what happens to agents when you restart.
+- [Fleet Console](https://emullernl.github.io/abundio/docs/features/fleet-console/): See every running Agent in the Window as a grid of live terminals, answer the ones that need you, and start new ones.
+- [Orchestrator](https://emullernl.github.io/abundio/docs/features/orchestrator/): One Agent per Profile that you can ask what every other Agent is doing, who needs you, or to pass a message along.
+- [New task](https://emullernl.github.io/abundio/docs/features/new-task/): Start an Agent with a task as its first prompt, from your own words or a GitHub issue, in a new Tab, a new worktree or an Agent that is already running.
+- [Prompt actions](https://emullernl.github.io/abundio/docs/features/prompt-actions/): Save prompts you send often as buttons under each Agent pane, with optional fields to fill in, and send them with one click or a shortcut.
+- [Navigator and Command palette](https://emullernl.github.io/abundio/docs/features/navigator-and-command-palette/): Jump to any Workspace, Tab, pane or Agent with the Navigator, run actions from the Command palette, and open files by name with quick open.
+- [Notes](https://emullernl.github.io/abundio/docs/features/notes/): Keep one note per Workspace, with text and checklists, that you and your Agents can both read and add to.
+- [Search](https://emullernl.github.io/abundio/docs/features/search/): Search the text of every file in a Workspace, and find text in a terminal's output.
+- [Git changes and worktrees](https://emullernl.github.io/abundio/docs/features/git-changes-and-worktrees/): See what changed in a Workspace, read diffs and commits, pull new commits, and work on several branches at once with git worktrees.
+- [Pull requests](https://emullernl.github.io/abundio/docs/features/pull-requests/): See the GitHub pull requests waiting for your review and your own open pull requests, with their review and CI state.
+- [Files and the editor](https://emullernl.github.io/abundio/docs/features/files-and-editor/): Browse a Workspace's files, edit them in the built-in editor, read markdown, images and PDFs, pop a file out into its own window, or open the Workspace in your own IDE.
+- [Environment variables](https://emullernl.github.io/abundio/docs/features/environment-variables/): Keep a Workspace's API keys and other settings in encrypted Environment Bundles, put one in every terminal, and hand the others to a single command.
+- [Remote hosts](https://emullernl.github.io/abundio/docs/features/remote-hosts/): Run your Workspaces and Agents on another machine over SSH, keep them running while your laptop is closed, and see them in Abundio like local ones.
+- [Containers](https://emullernl.github.io/abundio/docs/features/containers/): Run a Workspace's terminals and Agents inside a Docker container that sees only the Workspace folder, with a firewall you control and ports forwarded to your computer.
+- [Keyboard shortcuts](https://emullernl.github.io/abundio/docs/reference/keyboard-shortcuts/): Every default keyboard shortcut in Abundio, on macOS and on Windows and Linux.
+- [Supported agents](https://emullernl.github.io/abundio/docs/reference/supported-agents/): The AI coding agents Abundio knows, and what it does for each.
+- [Settings](https://emullernl.github.io/abundio/docs/reference/settings/): Every section of the Settings window and what each option changes, plus the settings of a single Workspace.
+
 ## Links
 
 - [Abundio website](https://emullernl.github.io/abundio/)
 - [GitHub repository](https://github.com/emullernl/abundio)
 - [Download (GitHub Releases)](https://github.com/emullernl/abundio/releases)
+- [Download for Windows: Installer (.msi, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio_4.3.0_x64_en-US.msi)
+- [Download for Windows: Setup (.exe, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio_4.3.0_x64-setup.exe)
+- [Download for macOS: Apple Silicon and Intel (.dmg, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio_4.3.0_universal.dmg)
+- [Download for Linux: Any distribution (.AppImage, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio_4.3.0_amd64.AppImage)
+- [Download for Linux: Debian, Ubuntu (.deb, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio_4.3.0_amd64.deb)
+- [Download for Linux: Fedora, openSUSE (.rpm, v4.3.0)](https://github.com/emullernl/abundio/releases/download/v4.3.0/Abundio-4.3.0-1.x86_64.rpm)
 - [Privacy](https://emullernl.github.io/abundio/privacy/)
