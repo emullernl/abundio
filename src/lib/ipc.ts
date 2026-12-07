@@ -129,6 +129,8 @@ export const systemAppearance = {
 	reduceTransparency: (): Promise<boolean> =>
 		invoke<boolean>("system_reduce_transparency"),
 };
+/** Must equal Rust's `system_appearance::CHANGED_EVENT` (a Rust test
+ *  checks it). */
 export const SYSTEM_REDUCE_TRANSPARENCY_CHANGED =
 	"system-reduce-transparency-changed";
 

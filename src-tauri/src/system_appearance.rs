@@ -13,7 +13,8 @@ use crate::error::AbundioError;
 use tauri::{AppHandle, Runtime};
 
 /// Sent to every window when the macOS option changes; payload is the new
-/// `bool`.
+/// `bool`. Must equal `SYSTEM_REDUCE_TRANSPARENCY_CHANGED` in `src/lib/ipc.ts`
+/// (checked by a test below).
 pub const CHANGED_EVENT: &str = "system-reduce-transparency-changed";
 
 /// Whether the computer asks apps to reduce transparency.
@@ -128,6 +129,20 @@ mod tests {
         assert!(reduce_from_enable_transparency(Some(0)));
         assert!(!reduce_from_enable_transparency(Some(1)));
         assert!(!reduce_from_enable_transparency(None));
+    }
+
+    #[test]
+    fn the_change_event_name_matches_the_frontend() {
+        let ipc = include_str!("../../src/lib/ipc.ts");
+        let decl = ipc
+            .split("SYSTEM_REDUCE_TRANSPARENCY_CHANGED =")
+            .nth(1)
+            .expect("ipc.ts declares SYSTEM_REDUCE_TRANSPARENCY_CHANGED");
+        assert!(
+            decl.trim_start()
+                .starts_with(&format!("\"{CHANGED_EVENT}\"")),
+            "ipc.ts and system_appearance.rs disagree on the event name"
+        );
     }
 
     #[cfg(target_os = "linux")]
