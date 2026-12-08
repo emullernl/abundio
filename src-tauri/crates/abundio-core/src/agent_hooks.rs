@@ -1028,6 +1028,8 @@ const AGY_HOOK_NAME: &str = "abundio";
 /// The only tool Antigravity's tool hooks are scoped to: its question tool.
 /// Anchored, though Antigravity already matches the whole name (tested on
 /// 1.5.23: `read_fil` does not match `read_file`).
+/// Not on Windows (see `AGY_EVENTS`).
+#[cfg(not(windows))]
 const AGY_TOOL_MATCHER: &str = "^ask_question$";
 
 /// Antigravity hook events Abundio registers, as shown in Settings.
