@@ -163,13 +163,15 @@ fn test_items(code: &str) -> Vec<Range<usize>> {
                     break;
                 }
             }
-            // The item ends at `;` (or a field's `,`) before any brace, at
-            // its matching `}`, or at the `}` of the block around it.
+            // The item ends at `;` before any brace, at its matching `}`, or
+            // at the `}` of the block around it. A field, variant or argument
+            // also ends at `,`; an item (`fn f<A, B>()`) never does.
+            let ends_at_comma = !is_item(&code[i..]);
             let (mut depth, mut parens) = (0usize, 0usize);
             while i < b.len() {
                 match b[i] {
                     b';' if depth == 0 => break,
-                    b',' if depth == 0 && parens == 0 => break,
+                    b',' if ends_at_comma && depth == 0 && parens == 0 => break,
                     b'(' | b'[' => parens += 1,
                     b')' | b']' => parens = parens.saturating_sub(1),
                     b'{' => depth += 1,
@@ -190,18 +192,58 @@ fn test_items(code: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// Production `Command::new` calls not passed through `no_window`, as
-/// `(line number, line)`.
-fn unhidden_spawns(text: &str) -> (usize, Vec<(usize, String)>) {
+/// Whether the code after an attribute starts an item (`fn`, `mod`, …)
+/// rather than a field, variant, argument or statement.
+fn is_item(code: &str) -> bool {
+    let mut rest = code.trim_start();
+    // Visibility and qualifiers come before the keyword.
+    loop {
+        if let Some(r) = rest.strip_prefix("pub") {
+            rest = r.trim_start();
+            if rest.starts_with('(') {
+                rest = rest.split_once(')').map_or("", |(_, r)| r).trim_start();
+            }
+            continue;
+        }
+        match ["async ", "unsafe ", "extern ", "const fn "]
+            .iter()
+            .find_map(|q| rest.strip_prefix(q))
+        {
+            Some(r) if !r.starts_with('{') => rest = r.trim_start(),
+            _ => break,
+        }
+    }
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    matches!(
+        word.as_str(),
+        "fn" | "mod" | "impl" | "use" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "macro_rules"
+    )
+}
+
+/// What `scan` found in one file.
+struct Scan {
+    /// Production `Command::new` calls.
+    seen: usize,
+    /// Those not passed through `no_window` nor allowed: `(line number, line)`.
+    bad: Vec<(usize, String)>,
+    /// For each allowed piece, how many spawns it excused.
+    allowed: Vec<usize>,
+}
+
+/// Scan one file. A spawn whose line holds one of `allowed` is excused
+/// before any `no_window` is looked for, so it never takes another
+/// spawn's. Each `no_window(` covers one spawn: first the spawn's own (on
+/// its line, or naming the variable it is bound to), then the nearest free
+/// one within `REACH` lines.
+fn scan(text: &str, allowed: &[&str]) -> Scan {
     let code = code_only(text);
     let tests = test_items(&code);
     let lines: Vec<&str> = code.lines().collect();
     let originals: Vec<&str> = text.lines().collect();
-    let mut seen = 0;
-    let mut bad = Vec::new();
+    let mut result = Scan { seen: 0, bad: Vec::new(), allowed: vec![0; allowed.len()] };
+
+    let mut spawns = Vec::new();
     let mut offset = 0;
-    // Each `no_window(` covers one spawn: (line, column) of those taken.
-    let mut taken: Vec<(usize, usize)> = Vec::new();
     for (n, line) in lines.iter().enumerate() {
         let mut from = 0;
         while let Some(p) = line[from..].find("Command::new") {
@@ -210,24 +252,51 @@ fn unhidden_spawns(text: &str) -> (usize, Vec<(usize, String)>) {
             if tests.iter().any(|r| r.contains(&at)) {
                 continue;
             }
-            seen += 1;
-            let mut hidden = false;
-            'search: for (k, l) in lines.iter().enumerate().take((n + 1 + REACH).min(lines.len())).skip(n) {
-                for (col, _) in l.match_indices("no_window(") {
-                    if !taken.contains(&(k, col)) {
-                        taken.push((k, col));
-                        hidden = true;
-                        break 'search;
-                    }
-                }
-            }
-            if !hidden {
-                bad.push((n + 1, originals[n].trim().to_string()));
+            result.seen += 1;
+            match allowed.iter().position(|piece| originals[n].contains(piece)) {
+                Some(k) => result.allowed[k] += 1,
+                None => spawns.push(n),
             }
         }
         offset += line.len() + 1;
     }
-    (seen, bad)
+
+    let reach = |n: usize| n..(n + 1 + REACH).min(lines.len());
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    let take = |k: usize, needle: &str, taken: &mut Vec<(usize, usize)>| -> bool {
+        for (col, _) in lines[k].match_indices(needle) {
+            if !taken.contains(&(k, col)) {
+                taken.push((k, col));
+                return true;
+            }
+        }
+        false
+    };
+    // First pass: each spawn's own `no_window`.
+    let mut open = Vec::new();
+    for &n in &spawns {
+        let own_line = take(n, "no_window(", &mut taken);
+        let own_var = !own_line
+            && bound_variable(lines[n])
+                .is_some_and(|v| reach(n).any(|k| take(k, &format!("no_window(&mut {v})"), &mut taken)));
+        if !own_line && !own_var {
+            open.push(n);
+        }
+    }
+    // Second pass: the nearest one still free.
+    for n in open {
+        if !reach(n).any(|k| take(k, "no_window(", &mut taken)) {
+            result.bad.push((n + 1, originals[n].trim().to_string()));
+        }
+    }
+    result
+}
+
+/// `x` in `let mut x = …Command::new(…)`.
+fn bound_variable(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("let mut ")?;
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    Some(&rest[..end]).filter(|v| !v.is_empty())
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -258,13 +327,15 @@ fn every_background_spawn_hides_its_console_window() {
     for file in files {
         let rel = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(&file).unwrap();
-        let (n, bad) = unhidden_spawns(&text);
-        seen += n;
-        for (line, src) in bad {
-            match ALLOWED.iter().position(|(f, piece, _)| *f == rel && src.contains(piece)) {
-                Some(k) => allowed_used[k] += 1,
-                None => failures.push(format!("{rel}:{line}: {src}")),
-            }
+        let mine: Vec<usize> = (0..ALLOWED.len()).filter(|&k| ALLOWED[k].0 == rel).collect();
+        let pieces: Vec<&str> = mine.iter().map(|&k| ALLOWED[k].1).collect();
+        let found = scan(&text, &pieces);
+        seen += found.seen;
+        for (j, &k) in mine.iter().enumerate() {
+            allowed_used[k] += found.allowed[j];
+        }
+        for (line, src) in found.bad {
+            failures.push(format!("{rel}:{line}: {src}"));
         }
     }
     assert!(
@@ -294,6 +365,13 @@ mod tests {
 }
 #[cfg(test)]
 fn helper() { Command::new("test helper"); }
+#[cfg(test)]
+fn generic<A, B>(a: A, b: B) -> Vec<(A, B)> { Command::new("generic test helper"); vec![] }
+fn allowed() {
+    let mut c = Command::new("allowed");
+
+    hide(&mut c);
+}
 fn prod() {
     Command::new("visible");
 }
@@ -307,11 +385,13 @@ fn shared() {
     no_window(&mut b);
 }
 "####;
-    let (seen, bad) = unhidden_spawns(text);
-    assert_eq!(seen, 4);
-    let names: Vec<&str> = bad.iter().map(|(_, l)| l.as_str()).collect();
-    assert_eq!(bad.len(), 2, "{names:?}");
+    let found = scan(text, &["Command::new(\"allowed\")"]);
+    assert_eq!(found.seen, 5);
+    assert_eq!(found.allowed, vec![1]);
+    let names: Vec<&str> = found.bad.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
     assert!(names[0].contains("visible"), "{names:?}");
-    // One `no_window` covers one spawn: the first takes it, the second has none.
-    assert!(names[1].contains("second"), "{names:?}");
+    // One `no_window` covers one spawn, and the failure names the spawn
+    // without one, not the one whose variable it hides.
+    assert!(names[1].contains("first"), "{names:?}");
 }
