@@ -73,6 +73,7 @@ impl HostTarget {
             }
             HostTarget::Direct { server, data_dir } => {
                 let mut c = Command::new(server);
+                crate::shell_env::no_window(&mut c);
                 c.arg("connect");
                 if let Some(d) = data_dir {
                     c.args(["--data-dir", d]);
@@ -96,6 +97,7 @@ impl HostTarget {
             }
             HostTarget::Direct { .. } => {
                 let mut c = Command::new("sh");
+                crate::shell_env::no_window(&mut c);
                 c.args(["-s", "--"]);
                 c
             }
@@ -124,6 +126,7 @@ impl HostTarget {
             }
             HostTarget::Direct { .. } => {
                 let mut c = Command::new("sh");
+                crate::shell_env::no_window(&mut c);
                 c.args(["-c", script, "abundio-setup"]).args(args);
                 c
             }
@@ -162,8 +165,13 @@ fn ssh(mode: &ConnectMode) -> Command {
     c.args(["-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10"]);
     match mode {
         ConnectMode::Batch => {
+            // Nothing is ever asked, so no console window (ADR-0088).
+            crate::shell_env::no_window(&mut c);
             c.args(["-o", "BatchMode=yes"]);
         }
+        // Keeps its console on Windows: the askpass helper is a `sh` script
+        // Windows cannot run, and Windows' own OpenSSH may ignore
+        // SSH_ASKPASS_REQUIRE, so ssh asks there, in its console window.
         ConnectMode::Interactive(env) => {
             c.envs(env.iter().map(|(k, v)| (k, v)));
         }

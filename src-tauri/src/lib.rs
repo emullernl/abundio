@@ -1852,6 +1852,9 @@ pub fn run() {
 }
 
 #[cfg(test)]
+mod background_spawn_scan;
+
+#[cfg(test)]
 mod window_state_file_tests {
     #[test]
     fn the_bundle_identifier_matches_tauri_conf() {

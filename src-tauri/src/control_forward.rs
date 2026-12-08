@@ -37,7 +37,7 @@ pub fn computer_name() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         let run = |cmd: &str, args: &[&str]| {
-            std::process::Command::new(cmd)
+            crate::shell_env::no_window(&mut std::process::Command::new(cmd))
                 .args(args)
                 .output()
                 .ok()

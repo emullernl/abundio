@@ -8,8 +8,6 @@
 //! response parser. All-vs-Repo filtering happens client-side. See ADR-0019.
 
 use crate::error::AbundioError;
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::RwLock;
@@ -49,14 +47,13 @@ pub struct PullRequest {
 /// shell's PATH so `gh` resolves the same way it would in a terminal.
 pub fn run_gh(cwd: &str, args: &[&str]) -> Result<String, AbundioError> {
 	let mut cmd = Command::new("gh");
+	crate::shell_env::no_window(&mut cmd);
 	cmd.args(args).env("PATH", crate::shell_env::shell_path());
 	if cwd.is_empty() {
 		cmd.current_dir(dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")));
 	} else {
 		cmd.current_dir(cwd);
 	}
-	#[cfg(target_os = "windows")]
-	cmd.creation_flags(crate::shell_env::CREATE_NO_WINDOW);
 	let output = cmd
 		.output()
 		.map_err(|e| AbundioError::Git(format!("Failed to run gh: {}", e)))?;
@@ -130,16 +127,14 @@ fn check_gh_auth() -> (bool, bool) {
 	let path = crate::shell_env::shell_path();
 	let mut cmd = Command::new("gh");
 	cmd.arg("--version").env("PATH", &path);
-	#[cfg(target_os = "windows")]
-	cmd.creation_flags(crate::shell_env::CREATE_NO_WINDOW);
+	crate::shell_env::no_window(&mut cmd);
 	let available = cmd.output().map(|o| o.status.success()).unwrap_or(false);
 	if !available {
 		return (false, false);
 	}
 	let mut cmd = Command::new("gh");
 	cmd.args(["auth", "status"]).env("PATH", &path);
-	#[cfg(target_os = "windows")]
-	cmd.creation_flags(crate::shell_env::CREATE_NO_WINDOW);
+	crate::shell_env::no_window(&mut cmd);
 	let authenticated = cmd.output().map(|o| o.status.success()).unwrap_or(false);
 	(available, authenticated)
 }

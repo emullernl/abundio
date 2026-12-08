@@ -169,7 +169,7 @@ pub fn find_docker() -> Option<PathBuf> {
 
 /// Every context the `docker` at `bin` knows.
 pub fn list_contexts(bin: &std::path::Path) -> Result<Vec<DockerContext>, String> {
-    let out = Command::new(bin)
+    let out = crate::shell_env::no_window(&mut Command::new(bin))
         .args(["context", "ls", "--format", "{{json .}}"])
         .env("PATH", crate::shell_env::shell_path())
         .stdin(Stdio::null())
@@ -190,17 +190,13 @@ impl DockerCli {
 
     fn command(&self, args: &[String], env: &[(String, String)]) -> Command {
         let mut cmd = Command::new(&self.bin);
+        crate::shell_env::no_window(&mut cmd);
         cmd.args(self.full_args(args));
         for (k, v) in self.base_env() {
             cmd.env(k, v);
         }
         for (k, v) in env {
             cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         cmd
     }
