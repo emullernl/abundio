@@ -3829,7 +3829,7 @@ impl Containers {
                 if !parent.join("skills").is_dir() {
                     continue;
                 }
-                let tar = std::process::Command::new("tar")
+                let tar = crate::shell_env::no_window(&mut std::process::Command::new("tar"))
                     .args(["-h", "-c", "-f", "-", "--exclude", "skills/abundio", "skills"])
                     .current_dir(&parent)
                     .output();
@@ -3866,6 +3866,7 @@ impl crate::port_forward::StreamOpener for Containers {
 fn run_raw(bin: &Path, args: &[String], env: &[(String, String)], stdin: Option<&[u8]>) -> crate::docker::Output {
     use std::io::Write;
     let mut cmd = std::process::Command::new(bin);
+    crate::shell_env::no_window(&mut cmd);
     cmd.args(args).envs(env.iter().cloned());
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     cmd.stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
@@ -3944,7 +3945,7 @@ fn host_ids() -> (u32, u32) {
     #[cfg(unix)]
     {
         let read = |flag: &str| {
-            std::process::Command::new("id")
+            crate::shell_env::no_window(&mut std::process::Command::new("id"))
                 .arg(flag)
                 .output()
                 .ok()

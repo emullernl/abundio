@@ -227,7 +227,7 @@ pub struct Iptables {
 impl Iptables {
     pub fn detect() -> Result<Iptables, String> {
         for bin in ["iptables", "iptables-legacy"] {
-            let ok = std::process::Command::new(bin)
+            let ok = crate::shell_env::no_window(&mut std::process::Command::new(bin))
                 .args(["-S", "DOCKER-USER"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -241,7 +241,7 @@ impl Iptables {
     }
 
     fn run(&self, args: &[&str]) -> bool {
-        std::process::Command::new(&self.bin)
+        crate::shell_env::no_window(&mut std::process::Command::new(&self.bin))
             .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

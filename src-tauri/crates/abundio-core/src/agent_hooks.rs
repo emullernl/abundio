@@ -775,17 +775,12 @@ fn opencode_major() -> OpenCodeMajor {
 
     let probe = || -> Option<OpenCodeMajor> {
         let mut cmd = std::process::Command::new(&bin);
+        crate::shell_env::no_window(&mut cmd);
         cmd.arg("--version")
             .env("PATH", crate::shell_env::shell_path())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        // A GUI process spawning a console program flashes a console window.
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::shell_env::CREATE_NO_WINDOW);
-        }
         let mut child = cmd.spawn().ok()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -918,7 +913,7 @@ const CURL_MISSING_WARNING: &str = "`curl` was not found on PATH — Agent statu
 /// installs (Debian/Ubuntu minimal, Alpine, base Arch) ship without it.
 #[cfg(not(windows))]
 fn curl_available() -> bool {
-    Command::new("sh")
+    crate::shell_env::no_window(&mut Command::new("sh"))
         .args(["-c", "command -v curl >/dev/null 2>&1"])
         .status()
         .map(|s| s.success())

@@ -407,7 +407,7 @@ impl DockerExecOpener {
     /// Start the program for `port`, as a stream.
     pub fn spawn(&self, port: u16) -> Result<Halves, String> {
         let (program, args) = self.argv.split_first().ok_or("no program to run")?;
-        let mut child = Command::new(program)
+        let mut child = crate::shell_env::no_window(&mut Command::new(program))
             .args(args)
             .arg(port.to_string())
             .envs(self.env.iter().map(|(k, v)| (k, v)))
@@ -497,7 +497,7 @@ fn start_watch(
     stopped: Arc<AtomicBool>,
 ) -> Result<Arc<Mutex<Child>>, String> {
     let (program, args) = argv.split_first().ok_or("no program to run")?;
-    let mut child = Command::new(program)
+    let mut child = crate::shell_env::no_window(&mut Command::new(program))
         .args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())

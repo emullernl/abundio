@@ -176,6 +176,7 @@ fn list_range(
 /// has no terminal, so a prompt would either fail or hang until the timeout.
 fn quiet_git(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
+    crate::shell_env::no_window(&mut cmd);
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         // Nothing reads stdout; a hook may print a lot to it.

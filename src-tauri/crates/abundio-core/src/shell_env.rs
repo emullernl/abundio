@@ -13,6 +13,17 @@ use serde::Serialize;
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Start `cmd` without a console window. On Windows a console program
+/// (`git.exe`, `ssh.exe`, …) started from a GUI app otherwise flashes a
+/// black window of its own; elsewhere this does nothing. Every process
+/// Abundio starts itself goes through here (ADR-0088), which
+/// `background_spawn_scan` checks.
+pub fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 /// Returns the user's default shell.
 /// On Windows, prefers Git Bash (bash.exe) for shell integration support.
 pub fn default_shell() -> String {
@@ -28,11 +39,7 @@ pub fn default_shell() -> String {
         }
         // Check PATH for bash
         let mut cmd = std::process::Command::new("where");
-        cmd.arg("bash.exe");
-        // `#[cfg]` (not `cfg!()`) needed — `cfg!()` compiles both branches
-        // but CommandExt::creation_flags doesn't exist on non-Windows
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        no_window(cmd.arg("bash.exe"));
         if let Ok(output) = cmd.output()
         {
             if output.status.success() {
@@ -171,7 +178,7 @@ const SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 fn capture_login_shell_path(shell: &str) -> Option<String> {
     use std::io::Read;
 
-    let mut child = Command::new(shell)
+    let mut child = no_window(&mut Command::new(shell))
         .args([
             "-l",
             "-i",
@@ -350,9 +357,7 @@ fn find_powershell(name: &str) -> Option<String> {
 
 fn where_command(exe: &str) -> Option<String> {
     let mut cmd = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" });
-    cmd.arg(exe);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    no_window(cmd.arg(exe));
     let output = cmd.output().ok()?;
     if output.status.success() {
         let path = String::from_utf8_lossy(&output.stdout)

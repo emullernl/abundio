@@ -81,7 +81,7 @@ fn set_clipboard_png_macos(img: &image::DynamicImage) -> Result<(), AbundioError
         .replace('"', "\\\"");
     let script =
         format!("set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)");
-    let status = std::process::Command::new("osascript")
+    let status = crate::shell_env::no_window(&mut std::process::Command::new("osascript"))
         .arg("-e")
         .arg(&script)
         .status();
