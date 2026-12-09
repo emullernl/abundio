@@ -320,6 +320,14 @@ export function webglContextCount(): number {
 	return liveWebglContexts;
 }
 
+/** How many times this Window has computed the WebGL budget, for the debug
+ *  overlay: it should grow by a handful per switch, not on every keystroke,
+ *  status change or divider move. */
+let budgetRecomputes = 0;
+export function webglBudgetRecomputeCount(): number {
+	return budgetRecomputes;
+}
+
 /** Logged once per session, not per refusal: at the cap this fires on every
  *  reconcile, and the interesting part is that the ceiling was reached at all
  *  — chiefly to check whether MAX_WEBGL_CONTEXTS is right for WKWebView, whose
@@ -1293,6 +1301,7 @@ function budgetWorkspaces(
  *  live in `webglBudget.ts` / ADR-0080; panes outside it render on xterm's DOM
  *  renderer. */
 function computeWebglBudget(): Set<string> {
+	budgetRecomputes++;
 	const state = useWorkspaceStore.getState();
 	const { activeWorkspaceId, activeTabByWorkspace } = state;
 	const tabId = activeWorkspaceId
