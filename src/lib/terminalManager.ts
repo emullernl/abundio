@@ -108,13 +108,16 @@ import { terminalThemeFor } from "./themeUtils";
 import { typedLine } from "./typedLine";
 import type { PaneNode } from "./types";
 import {
+	type BudgetTabs,
 	budgetInputsChanged,
 	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
+	mayRetryWebgl,
 	noteContextLoss,
 	noteViewedTab,
 	panesToFreeFor,
 	pickWebglBudget,
+	sameBudgetTabs,
 	type TabRef,
 	webglLoadStep,
 	webglReconcilePlan,
@@ -429,8 +432,13 @@ export function ensureWebglLoaded(paneId: string): void {
 	// is left to the reconcile, after the paint.
 	scheduleWebglReconcile();
 	if (!webglBudget.has(paneId)) return;
-	// A new projection tries again even after a failure.
+	// A new projection tries again even after a failure, and after giving
+	// up once the losses have stopped for a while.
 	managed.webglFailed = false;
+	if (managed.webglGaveUp && mayRetryWebgl(managed.webglLosses, Date.now())) {
+		managed.webglGaveUp = false;
+		managed.webglLosses = [];
+	}
 	// The panes being left still hold the cap until the deferred reconcile:
 	// free them now, or this visible pane is refused and drawn on the DOM
 	// renderer first (ADR-0080).
@@ -478,6 +486,8 @@ export function unloadWebgl(paneId: string, { hide = true } = {}): void {
  * addon's private renderer (as Orca and Dash do); if that ever moves, this
  * degrades to a plain dispose.
  */
+let loggedNoGlHandle = false;
+
 function releaseWebglAddon(addon: WebglAddon): void {
 	let gl: WebGL2RenderingContext | undefined;
 	try {
@@ -485,6 +495,12 @@ function releaseWebglAddon(addon: WebglAddon): void {
 			._renderer?._gl;
 	} catch {
 		// No context to free; dispose still detaches the canvas.
+	}
+	if (!gl && !loggedNoGlHandle) {
+		loggedNoGlHandle = true;
+		console.debug(
+			"[abundio] WebGL addon has no `_renderer._gl`; disposed contexts now wait for garbage collection. Check releaseWebglAddon after an @xterm/addon-webgl upgrade.",
+		);
 	}
 	addon.dispose();
 	try {
@@ -1098,6 +1114,16 @@ setTimeout(() => {
 		// PTY statuses, focus and search change far more often than anything
 		// the budget reads.
 		if (!budgetInputsChanged(state, prev)) return;
+		// Only the Workspace list changed: skip it unless a Tab or its pane
+		// ids did. A divider drag replaces the list on every move.
+		if (
+			state.activeWorkspaceId === prev.activeWorkspaceId &&
+			state.activeTabByWorkspace === prev.activeTabByWorkspace &&
+			lastBudgetTabs &&
+			sameBudgetTabs(budgetWorkspaces(state.workspaces), lastBudgetTabs)
+		) {
+			return;
+		}
 		webglBudget = computeWebglBudget();
 		holdOnScreenWithoutWebgl();
 
@@ -1274,6 +1300,9 @@ const tabPaneIds = createTabPaneIdsCache((layoutJson) => {
 });
 
 /** Every Workspace's Tabs with their pane ids, for the budget. */
+/** The Tabs the budget was last computed from (`sameBudgetTabs`). */
+let lastBudgetTabs: BudgetTabs[] | null = null;
+
 function budgetWorkspaces(
 	workspaces: ReturnType<typeof useWorkspaceStore.getState>["workspaces"],
 ) {
@@ -1329,8 +1358,9 @@ function computeWebglBudget(): Set<string> {
 		}
 		fleetConsole = { spotlightPaneId: ui.spotlightTileId, tilePaneIds };
 	}
+	lastBudgetTabs = budgetWorkspaces(state.workspaces);
 	const budget = pickWebglBudget({
-		workspaces: budgetWorkspaces(state.workspaces),
+		workspaces: lastBudgetTabs,
 		openedWorkspaceIds: act.openedWorkspaceIds,
 		activeWorkspaceId,
 		activeTabByWorkspace,

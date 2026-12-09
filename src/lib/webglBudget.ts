@@ -34,7 +34,7 @@ export const RECENT_TABS_KEPT = 64;
 interface TabLike {
 	id: string;
 	/** Pane ids of this tab's layout, in tree order. */
-	paneIds: string[];
+	paneIds: readonly string[];
 }
 
 interface WorkspaceLike {
@@ -286,7 +286,9 @@ export function webglLoadStep(
 
 export interface TabPaneIdsCache {
 	/** The pane ids of a Tab's layout, parsed again only when `layoutJson`
-	 *  differs from the last call for the same Tab. */
+	 *  differs from the last call for the same Tab. The same array comes back
+	 *  while the ids are unchanged (a split ratio edit), so callers can
+	 *  compare by reference. */
 	get(tabId: string, layoutJson: string): string[];
 	/** Forget every Tab not in `tabIds`. */
 	retain(tabIds: ReadonlySet<string>): void;
@@ -306,7 +308,9 @@ export function createTabPaneIdsCache(
 		get(tabId, layoutJson) {
 			const hit = entries.get(tabId);
 			if (hit && hit.json === layoutJson) return hit.paneIds;
-			const paneIds = paneIdsOf(layoutJson);
+			const parsed = paneIdsOf(layoutJson);
+			const paneIds =
+				hit && sameIds(hit.paneIds, parsed) ? hit.paneIds : parsed;
 			entries.set(tabId, { json: layoutJson, paneIds });
 			return paneIds;
 		},
@@ -316,6 +320,53 @@ export function createTabPaneIdsCache(
 			}
 		},
 	};
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+export interface BudgetTabs {
+	id: string;
+	tabs: { id: string; paneIds: readonly string[] }[];
+}
+
+/**
+ * Whether two lists of Workspaces have the same Tabs with the same pane ids,
+ * pane-id arrays compared by reference (`TabPaneIdsCache` keeps them stable).
+ * A divider drag replaces the Workspace list on every move but changes only a
+ * ratio, which the budget never reads.
+ */
+export function sameBudgetTabs(
+	a: readonly BudgetTabs[],
+	b: readonly BudgetTabs[],
+): boolean {
+	if (a.length !== b.length) return false;
+	return a.every((ws, i) => {
+		const other = b[i];
+		if (ws.id !== other.id || ws.tabs.length !== other.tabs.length) {
+			return false;
+		}
+		return ws.tabs.every(
+			(tab, j) =>
+				tab.id === other.tabs[j].id && tab.paneIds === other.tabs[j].paneIds,
+		);
+	});
+}
+
+/**
+ * Whether a pane that gave up on WebGL (`noteContextLoss`) may try again: a
+ * full loss window has passed since its last loss. A burst of losses (a GPU
+ * switch, a driver reset after sleep) then does not keep a long-lived pane on
+ * the DOM renderer for good, while a pane still losing its context stays off.
+ */
+export function mayRetryWebgl(
+	losses: readonly number[],
+	now: number,
+	windowMs = LOSS_WINDOW_MS,
+): boolean {
+	const last = losses[losses.length - 1];
+	return last === undefined || now - last >= windowMs;
 }
 
 /** The parts of the Workspace store the budget reads. */

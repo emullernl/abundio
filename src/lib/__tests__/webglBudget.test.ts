@@ -3,11 +3,13 @@ import {
 	budgetInputsChanged,
 	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
+	mayRetryWebgl,
 	noteContextLoss,
 	noteViewedTab,
 	panesToFreeFor,
 	pickWebglBudget,
 	pickWebglPanes,
+	sameBudgetTabs,
 	type WebglBudgetInput,
 	webglLoadStep,
 	webglReconcilePlan,
@@ -465,5 +467,53 @@ describe("noteContextLoss", () => {
 		const r = noteContextLoss([0, 10_000], 70_001);
 		expect(r.losses).toEqual([70_001]);
 		expect(r.giveUp).toBe(false);
+	});
+});
+
+describe("createTabPaneIdsCache keeps arrays stable", () => {
+	it("returns the same array when only a ratio changed", () => {
+		const cache = createTabPaneIdsCache(() => ["a", "b"]);
+		const first = cache.get("t1", '{"ratio":0.5}');
+		expect(cache.get("t1", '{"ratio":0.6}')).toBe(first);
+	});
+
+	it("returns a new array when the pane ids changed", () => {
+		let ids = ["a"];
+		const cache = createTabPaneIdsCache(() => ids);
+		const first = cache.get("t1", "1");
+		ids = ["a", "b"];
+		expect(cache.get("t1", "2")).not.toBe(first);
+	});
+});
+
+describe("sameBudgetTabs", () => {
+	const ids = ["a", "b"];
+	const ws = [{ id: "w1", tabs: [{ id: "t1", paneIds: ids }] }];
+
+	it("is true for a new list with the same Tabs and pane-id arrays", () => {
+		expect(
+			sameBudgetTabs([{ id: "w1", tabs: [{ id: "t1", paneIds: ids }] }], ws),
+		).toBe(true);
+	});
+
+	it("is false when a Tab, a Workspace or a pane-id array differs", () => {
+		expect(
+			sameBudgetTabs(
+				[{ id: "w1", tabs: [{ id: "t1", paneIds: ["a", "b"] }] }],
+				ws,
+			),
+		).toBe(false);
+		expect(
+			sameBudgetTabs([{ id: "w1", tabs: [{ id: "t2", paneIds: ids }] }], ws),
+		).toBe(false);
+		expect(sameBudgetTabs([...ws, { id: "w2", tabs: [] }], ws)).toBe(false);
+	});
+});
+
+describe("mayRetryWebgl", () => {
+	it("waits a full loss window after the last loss", () => {
+		expect(mayRetryWebgl([0, 10_000], 69_999)).toBe(false);
+		expect(mayRetryWebgl([0, 10_000], 70_000)).toBe(true);
+		expect(mayRetryWebgl([], 0)).toBe(true);
 	});
 });
