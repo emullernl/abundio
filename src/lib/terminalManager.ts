@@ -109,7 +109,10 @@ import { typedLine } from "./typedLine";
 import type { PaneNode } from "./types";
 import { createWarmWindowGate } from "./warmWindow";
 import {
+	budgetInputsChanged,
+	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
+	noteContextLoss,
 	noteViewedTab,
 	panesToFreeFor,
 	pickWebglBudget,
@@ -189,7 +192,7 @@ const CSS_GENERIC_FAMILIES =
  *  hidden canvas. On silent fall-through xterm keeps its DOM renderer, which
  *  has different glyph metrics and looks like the wrong font. */
 function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
-	if (managed.webglAddon || retries <= 0) return;
+	if (managed.webglAddon || managed.webglGaveUp || retries <= 0) return;
 	if (liveWebglContexts >= MAX_WEBGL_CONTEXTS) {
 		if (!loggedWebglCap) {
 			loggedWebglCap = true;
@@ -205,11 +208,23 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 			// A loss on an addon this pane no longer holds was already counted
 			// out by whoever dropped it.
 			if (managed.webglAddon !== webgl) return;
-			webgl.dispose();
+			releaseWebglAddon(webgl);
 			managed.webglAddon = null;
 			liveWebglContexts--;
 			// Now on the DOM renderer: hidden until it has drawn (ADR-0080).
 			holdUntilRendered(managed.reveal, managed.term);
+			const { losses, giveUp } = noteContextLoss(
+				managed.webglLosses,
+				Date.now(),
+			);
+			managed.webglLosses = losses;
+			if (giveUp) {
+				managed.webglGaveUp = true;
+				console.warn(
+					`[abundio] WebGL context lost ${losses.length} times within a minute; pane ${managed.paneId} stays on the DOM renderer.`,
+				);
+				return;
+			}
 			// Only retry for a pane that is still supposed to hold a context.
 			// A loss usually means the browser evicted us to satisfy someone
 			// else's request, and retrying then just evicts them back — the two
@@ -260,6 +275,7 @@ function holdOnScreenWithoutWebgl(): void {
 			!managed ||
 			managed.webglAddon ||
 			managed.webglFailed ||
+			managed.webglGaveUp ||
 			managed.pendingLoad
 		) {
 			continue;
@@ -341,7 +357,9 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 		toLoad,
 		(paneId) => {
 			const managed = instances.get(paneId);
-			return managed !== undefined && !managed.webglAddon;
+			return (
+				managed !== undefined && !managed.webglAddon && !managed.webglGaveUp
+			);
 		},
 		maxLoads,
 		webglEnabled ? webglOnScreen : new Set(),
@@ -376,7 +394,11 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 export function setWebglEnabled(enabled: boolean): void {
 	if (webglEnabled === enabled) return;
 	webglEnabled = enabled;
-	for (const managed of instances.values()) managed.webglFailed = false;
+	for (const managed of instances.values()) {
+		managed.webglFailed = false;
+		managed.webglGaveUp = false;
+		managed.webglLosses = [];
+	}
 	reconcileWebgl();
 }
 
@@ -433,8 +455,36 @@ export function unloadWebgl(paneId: string, { hide = true } = {}): void {
 	// out a second time.
 	managed.webglAddon = null;
 	liveWebglContexts--;
-	addon.dispose();
+	releaseWebglAddon(addon);
 	if (hide) holdUntilRendered(managed.reveal, managed.term);
+}
+
+/**
+ * Dispose a WebGL addon and give its context back to the browser at once.
+ *
+ * `dispose()` only removes the canvas: the browser keeps counting its context
+ * against its own limit (16 in WebKit) until garbage collection, so after a
+ * few switches it can count more than `liveWebglContexts` does, and drop the
+ * oldest — possibly a visible pane's. Losing the context explicitly frees the
+ * slot now. In that order: after `dispose()` the addon's own context-loss
+ * listener is gone, so this is not mistaken for a loss. Reaches into the
+ * addon's private renderer (as Orca and Dash do); if that ever moves, this
+ * degrades to a plain dispose.
+ */
+function releaseWebglAddon(addon: WebglAddon): void {
+	let gl: WebGL2RenderingContext | undefined;
+	try {
+		gl = (addon as unknown as { _renderer?: { _gl?: WebGL2RenderingContext } })
+			._renderer?._gl;
+	} catch {
+		// No context to free; dispose still detaches the canvas.
+	}
+	addon.dispose();
+	try {
+		gl?.getExtension("WEBGL_lose_context")?.loseContext();
+	} catch {
+		// Already lost.
+	}
 }
 
 /** Hide a terminal until the returned release is called (projection holds it
@@ -517,6 +567,11 @@ export interface ManagedTerminal {
 	/** The last attempt to load WebGL threw; such a pane is not hidden while
 	 *  it waits for a context (`holdOnScreenWithoutWebgl`). */
 	webglFailed: boolean;
+	/** When this pane lost its WebGL context recently (`noteContextLoss`). */
+	webglLosses: number[];
+	/** Lost its context too often: stays on the DOM renderer until the GPU
+	 *  setting is toggled. */
+	webglGaveUp: boolean;
 	ptyId: string;
 	cleanup: (() => void) | null;
 	/** Scrollback data loaded from disk, waiting to be written. For new PTYs this
@@ -1033,16 +1088,18 @@ addWindowFocusListener((focused) => {
 // timer fires (e.g. in the Vitest jsdom environment after a test finishes).
 setTimeout(() => {
 	if (!useWorkspaceStore?.subscribe || !useWindowUiStore?.subscribe) return;
-	useWorkspaceStore.subscribe((state) => {
+	useWorkspaceStore.subscribe((state, prev) => {
 		// No early return when no workspace is active: terminals can still be
 		// live — a Workspace opened from the Fleet Console before any was
 		// activated — and they need their activity entries (the Overview bar,
 		// status icons and the Console's agent-mode membership all read them)
 		// and a WebGL budget like any other.
-		void state;
+		syncFocusFlags();
+		// PTY statuses, focus and search change far more often than anything
+		// the budget reads.
+		if (!budgetInputsChanged(state, prev)) return;
 		webglBudget = computeWebglBudget();
 		holdOnScreenWithoutWebgl();
-		syncFocusFlags();
 
 		// Then WebGL, in its own pass. Panes that lost their place in the budget
 		// give their contexts up before the panes that gained one ask for them,
@@ -1055,6 +1112,14 @@ setTimeout(() => {
 		// measured ~85 ms for one, ~260 ms for eight), and doing it in the
 		// store update held the new Workspace or Tab off the screen until every
 		// context was ready. Meanwhile those panes draw with the DOM renderer.
+		scheduleWebglReconcile();
+	});
+	// The budget only counts Opened workspaces, and opening or closing one
+	// may not touch the Workspace store at all.
+	usePtyActivityStore?.subscribe?.((state, prev) => {
+		if (state.openedWorkspaceIds === prev.openedWorkspaceIds) return;
+		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 		scheduleWebglReconcile();
 	});
 	// The focus flags follow the Focused tile while the Console is on screen
@@ -1203,6 +1268,27 @@ function agentTilePaneIds(
 	return paneIds;
 }
 
+const tabPaneIds = createTabPaneIdsCache((layoutJson) => {
+	const layout = parseTabLayout(layoutJson);
+	return layout ? collectPaneIds(layout) : [];
+});
+
+/** Every Workspace's Tabs with their pane ids, for the budget. */
+function budgetWorkspaces(
+	workspaces: ReturnType<typeof useWorkspaceStore.getState>["workspaces"],
+) {
+	const live = new Set<string>();
+	const result = workspaces.map((workspace) => ({
+		id: workspace.id,
+		tabs: workspace.tabs.map((tab) => {
+			live.add(tab.id);
+			return { id: tab.id, paneIds: tabPaneIds.get(tab.id, tab.layoutJson) };
+		}),
+	}));
+	tabPaneIds.retain(live);
+	return result;
+}
+
 /** Which panes should hold a WebGL context right now. Policy and its reasons
  *  live in `webglBudget.ts` / ADR-0080; panes outside it render on xterm's DOM
  *  renderer. */
@@ -1243,13 +1329,7 @@ function computeWebglBudget(): Set<string> {
 		fleetConsole = { spotlightPaneId: ui.spotlightTileId, tilePaneIds };
 	}
 	const budget = pickWebglBudget({
-		workspaces: state.workspaces.map((workspace) => ({
-			id: workspace.id,
-			tabs: workspace.tabs.map((tab) => {
-				const layout = parseTabLayout(tab.layoutJson);
-				return { id: tab.id, paneIds: layout ? collectPaneIds(layout) : [] };
-			}),
-		})),
+		workspaces: budgetWorkspaces(state.workspaces),
 		openedWorkspaceIds: act.openedWorkspaceIds,
 		activeWorkspaceId,
 		activeTabByWorkspace,
@@ -1525,6 +1605,8 @@ export async function createTerminal(
 		),
 		pendingLoad: null,
 		webglFailed: false,
+		webglLosses: [],
+		webglGaveUp: false,
 		ptyId: initialPtyId,
 		cleanup: null,
 		restoreData: null,
@@ -2854,10 +2936,10 @@ export function setAllTerminalsTheme(theme: ITheme): void {
 	lastTerminalTheme = theme;
 	const derived = terminalThemeFor(theme, solidBackground);
 	for (const managed of instances.values()) {
+		// No atlas clear: the colours are part of the WebGL glyph atlas's key,
+		// so xterm acquires a fresh one on the theme change by itself. Clearing
+		// it here would only empty that new, shared atlas once per terminal.
 		applyDerivedThemeOptions(managed.term.options, derived);
-		// WebGL caches rasterized glyphs in a texture atlas with the old fg/bg
-		// colors baked in — clear it so refresh() rebuilds against the new theme.
-		managed.webglAddon?.clearTextureAtlas();
 		managed.term.refresh(0, managed.term.rows - 1);
 	}
 }
@@ -2887,11 +2969,9 @@ export async function setAllTerminalsFontFamily(
 	}
 
 	for (const managed of instances.values()) {
+		// No atlas clear: the font family is part of the WebGL glyph atlas's
+		// key, so xterm acquires a fresh one for the new font by itself.
 		managed.term.options.fontFamily = fontFamily;
-		// WebGL caches rasterized glyphs in a texture atlas — refresh() alone
-		// re-renders from the existing atlas and won't pick up the new font.
-		// Clearing the atlas forces glyphs to be re-rasterized on next paint.
-		managed.webglAddon?.clearTextureAtlas();
 		managed.term.refresh(0, managed.term.rows - 1);
 		managed.fitAddon.fit();
 		if (managed.ptyId) resizePtyToTerminal(managed);

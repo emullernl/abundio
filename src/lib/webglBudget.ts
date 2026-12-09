@@ -288,3 +288,82 @@ export function webglLoadStep(
 	const now = [...urgent, ...rest.slice(0, maxLoads)];
 	return { now, more: rest.length > maxLoads };
 }
+
+export interface TabPaneIdsCache {
+	/** The pane ids of a Tab's layout, parsed again only when `layoutJson`
+	 *  differs from the last call for the same Tab. */
+	get(tabId: string, layoutJson: string): string[];
+	/** Forget every Tab not in `tabIds`. */
+	retain(tabIds: ReadonlySet<string>): void;
+}
+
+/**
+ * Pane ids per Tab, kept while the Tab's layout text is unchanged. The budget
+ * is computed on every relevant store change, every projection and every
+ * reconcile step, and needs every Tab's pane ids each time; parsing every
+ * layout for that is the bulk of its cost.
+ */
+export function createTabPaneIdsCache(
+	paneIdsOf: (layoutJson: string) => string[],
+): TabPaneIdsCache {
+	const entries = new Map<string, { json: string; paneIds: string[] }>();
+	return {
+		get(tabId, layoutJson) {
+			const hit = entries.get(tabId);
+			if (hit && hit.json === layoutJson) return hit.paneIds;
+			const paneIds = paneIdsOf(layoutJson);
+			entries.set(tabId, { json: layoutJson, paneIds });
+			return paneIds;
+		},
+		retain(tabIds) {
+			for (const tabId of entries.keys()) {
+				if (!tabIds.has(tabId)) entries.delete(tabId);
+			}
+		},
+	};
+}
+
+/** The parts of the Workspace store the budget reads. */
+export interface BudgetStoreSlice {
+	workspaces: unknown;
+	activeWorkspaceId: string | null;
+	activeTabByWorkspace: unknown;
+}
+
+/**
+ * Whether a Workspace store change can move the budget. The store also holds
+ * PTY statuses, the Focused pane and the search pane, which change far more
+ * often and never affect it. Compared by reference: the store replaces these
+ * objects whenever their contents change.
+ */
+export function budgetInputsChanged(
+	next: BudgetStoreSlice,
+	prev: BudgetStoreSlice,
+): boolean {
+	return (
+		next.workspaces !== prev.workspaces ||
+		next.activeWorkspaceId !== prev.activeWorkspaceId ||
+		next.activeTabByWorkspace !== prev.activeTabByWorkspace
+	);
+}
+
+/** A pane that loses its context this many times within `LOSS_WINDOW_MS`
+ *  stays on the DOM renderer. */
+export const MAX_CONTEXT_LOSSES = 3;
+export const LOSS_WINDOW_MS = 60_000;
+
+/**
+ * Record a context loss. A pane whose context keeps being taken away (a GPU
+ * under pressure from other apps, a driver reset loop) would otherwise be
+ * given a new one on every projection and reconcile, and lose it again,
+ * forever. Returns the losses still inside the window and whether to stop.
+ */
+export function noteContextLoss(
+	losses: readonly number[],
+	now: number,
+	windowMs = LOSS_WINDOW_MS,
+	max = MAX_CONTEXT_LOSSES,
+): { losses: number[]; giveUp: boolean } {
+	const recent = [...losses.filter((t) => now - t < windowMs), now];
+	return { losses: recent, giveUp: recent.length >= max };
+}

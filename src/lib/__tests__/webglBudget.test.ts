@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+	budgetInputsChanged,
+	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
+	noteContextLoss,
 	noteViewedTab,
 	panesToFreeFor,
 	pickWebglBudget,
@@ -404,5 +407,75 @@ describe("webglLoadStep", () => {
 		expect(
 			webglLoadStep(["t1", "file", "t2"], canLoad, Number.POSITIVE_INFINITY),
 		).toEqual({ now: ["t1", "t2"], more: false });
+	});
+});
+
+describe("createTabPaneIdsCache", () => {
+	it("parses a Tab's layout once while its text is unchanged", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		expect(cache.get("t1", '["a","b"]')).toEqual(["a", "b"]);
+		expect(cache.get("t1", '["a","b"]')).toEqual(["a", "b"]);
+		expect(parse).toHaveBeenCalledTimes(1);
+	});
+
+	it("parses again when the layout text changes", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		cache.get("t1", '["a"]');
+		expect(cache.get("t1", '["a","c"]')).toEqual(["a", "c"]);
+		expect(parse).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps Tabs apart and forgets those not retained", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		cache.get("t1", '["a"]');
+		cache.get("t2", '["b"]');
+		cache.retain(new Set(["t2"]));
+		cache.get("t2", '["b"]');
+		expect(parse).toHaveBeenCalledTimes(2);
+		cache.get("t1", '["a"]');
+		expect(parse).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("budgetInputsChanged", () => {
+	const base = {
+		workspaces: [],
+		activeWorkspaceId: "w1",
+		activeTabByWorkspace: {},
+	};
+
+	it("ignores changes to anything the budget does not read", () => {
+		expect(budgetInputsChanged({ ...base }, base)).toBe(false);
+	});
+
+	it("sees a new Workspace list, Active workspace or active Tab map", () => {
+		expect(budgetInputsChanged({ ...base, workspaces: [] }, base)).toBe(true);
+		expect(
+			budgetInputsChanged({ ...base, activeWorkspaceId: "w2" }, base),
+		).toBe(true);
+		expect(
+			budgetInputsChanged({ ...base, activeTabByWorkspace: {} }, base),
+		).toBe(true);
+	});
+});
+
+describe("noteContextLoss", () => {
+	it("gives up on the third loss within the window", () => {
+		let losses: number[] = [];
+		const steps = [0, 10_000, 20_000].map((t) => {
+			const r = noteContextLoss(losses, t);
+			losses = r.losses;
+			return r.giveUp;
+		});
+		expect(steps).toEqual([false, false, true]);
+	});
+
+	it("forgets losses older than the window", () => {
+		const r = noteContextLoss([0, 10_000], 70_001);
+		expect(r.losses).toEqual([70_001]);
+		expect(r.giveUp).toBe(false);
 	});
 });
