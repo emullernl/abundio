@@ -34,7 +34,7 @@ export const RECENT_TABS_KEPT = 64;
 interface TabLike {
 	id: string;
 	/** Pane ids of this tab's layout, in tree order. */
-	paneIds: string[];
+	paneIds: readonly string[];
 }
 
 interface WorkspaceLike {
@@ -66,10 +66,6 @@ export interface WebglBudgetInput {
 		spotlightPaneId: string | null;
 		tilePaneIds: ReadonlySet<string>;
 	} | null;
-	/** Whether the recent Tabs are kept warm at all. False while the Window
-	 *  is not focused: the cap is per Window but the browser's limit may be
-	 *  shared by every Window, so only the Window being used keeps Warm Tabs. */
-	warm?: boolean;
 	/** The peeked pane, while the Orchestrator view is on screen. */
 	peekPaneId?: string | null;
 	/** Defaults to MAX_WEBGL_CONTEXTS; injectable for tests. */
@@ -131,7 +127,6 @@ export function pickWebglBudget(input: WebglBudgetInput): WebglBudget {
 		activeWorkspaceId,
 		activeTabByWorkspace,
 		recentTabs = [],
-		warm = true,
 		fleetConsole,
 		peekPaneId,
 		cap = MAX_WEBGL_CONTEXTS,
@@ -170,7 +165,7 @@ export function pickWebglBudget(input: WebglBudgetInput): WebglBudget {
 			visibleTabFirst = true;
 		}
 	}
-	for (const ref of warm ? recentTabs : []) {
+	for (const ref of recentTabs) {
 		const tab = findTab(ref.workspaceId, ref.tabId);
 		if (tab && !tabs.includes(tab)) tabs.push(tab);
 	}
@@ -287,4 +282,134 @@ export function webglLoadStep(
 	const rest = pending.filter((id) => !onScreen.has(id));
 	const now = [...urgent, ...rest.slice(0, maxLoads)];
 	return { now, more: rest.length > maxLoads };
+}
+
+export interface TabPaneIdsCache {
+	/** The pane ids of a Tab's layout, parsed again only when `layoutJson`
+	 *  differs from the last call for the same Tab. The same array comes back
+	 *  while the ids are unchanged (a split ratio edit), so callers can
+	 *  compare by reference. */
+	get(tabId: string, layoutJson: string): string[];
+	/** Forget every Tab not in `tabIds`. */
+	retain(tabIds: ReadonlySet<string>): void;
+}
+
+/**
+ * Pane ids per Tab, kept while the Tab's layout text is unchanged. The budget
+ * is computed on every relevant store change, every projection and every
+ * reconcile step, and needs every Tab's pane ids each time; parsing every
+ * layout for that is the bulk of its cost.
+ */
+export function createTabPaneIdsCache(
+	paneIdsOf: (layoutJson: string) => string[],
+): TabPaneIdsCache {
+	const entries = new Map<string, { json: string; paneIds: string[] }>();
+	return {
+		get(tabId, layoutJson) {
+			const hit = entries.get(tabId);
+			if (hit && hit.json === layoutJson) return hit.paneIds;
+			const parsed = paneIdsOf(layoutJson);
+			const paneIds =
+				hit && sameIds(hit.paneIds, parsed) ? hit.paneIds : parsed;
+			entries.set(tabId, { json: layoutJson, paneIds });
+			return paneIds;
+		},
+		retain(tabIds) {
+			for (const tabId of entries.keys()) {
+				if (!tabIds.has(tabId)) entries.delete(tabId);
+			}
+		},
+	};
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+export interface BudgetTabs {
+	id: string;
+	tabs: { id: string; paneIds: readonly string[] }[];
+}
+
+/**
+ * Whether two lists of Workspaces have the same Tabs with the same pane ids,
+ * pane-id arrays compared by reference (`TabPaneIdsCache` keeps them stable).
+ * A divider drag replaces the Workspace list on every move but changes only a
+ * ratio, which the budget never reads.
+ */
+export function sameBudgetTabs(
+	a: readonly BudgetTabs[],
+	b: readonly BudgetTabs[],
+): boolean {
+	if (a.length !== b.length) return false;
+	return a.every((ws, i) => {
+		const other = b[i];
+		if (ws.id !== other.id || ws.tabs.length !== other.tabs.length) {
+			return false;
+		}
+		return ws.tabs.every(
+			(tab, j) =>
+				tab.id === other.tabs[j].id && tab.paneIds === other.tabs[j].paneIds,
+		);
+	});
+}
+
+/**
+ * Whether a pane that gave up on WebGL (`noteContextLoss`) may try again: a
+ * full loss window has passed since its last loss. A burst of losses (a GPU
+ * switch, a driver reset after sleep) then does not keep a long-lived pane on
+ * the DOM renderer for good, while a pane still losing its context stays off.
+ */
+export function mayRetryWebgl(
+	losses: readonly number[],
+	now: number,
+	windowMs = LOSS_WINDOW_MS,
+): boolean {
+	const last = losses[losses.length - 1];
+	return last === undefined || now - last >= windowMs;
+}
+
+/** The parts of the Workspace store the budget reads. */
+export interface BudgetStoreSlice {
+	workspaces: unknown;
+	activeWorkspaceId: string | null;
+	activeTabByWorkspace: unknown;
+}
+
+/**
+ * Whether a Workspace store change can move the budget. The store also holds
+ * PTY statuses, the Focused pane and the search pane, which change far more
+ * often and never affect it. Compared by reference: the store replaces these
+ * objects whenever their contents change.
+ */
+export function budgetInputsChanged(
+	next: BudgetStoreSlice,
+	prev: BudgetStoreSlice,
+): boolean {
+	return (
+		next.workspaces !== prev.workspaces ||
+		next.activeWorkspaceId !== prev.activeWorkspaceId ||
+		next.activeTabByWorkspace !== prev.activeTabByWorkspace
+	);
+}
+
+/** A pane that loses its context this many times within `LOSS_WINDOW_MS`
+ *  stays on the DOM renderer. */
+export const MAX_CONTEXT_LOSSES = 3;
+export const LOSS_WINDOW_MS = 60_000;
+
+/**
+ * Record a context loss. A pane whose context keeps being taken away (a GPU
+ * under pressure from other apps, a driver reset loop) would otherwise be
+ * given a new one on every projection and reconcile, and lose it again,
+ * forever. Returns the losses still inside the window and whether to stop.
+ */
+export function noteContextLoss(
+	losses: readonly number[],
+	now: number,
+	windowMs = LOSS_WINDOW_MS,
+	max = MAX_CONTEXT_LOSSES,
+): { losses: number[]; giveUp: boolean } {
+	const recent = [...losses.filter((t) => now - t < windowMs), now];
+	return { losses: recent, giveUp: recent.length >= max };
 }

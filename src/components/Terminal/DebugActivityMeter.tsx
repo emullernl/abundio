@@ -8,7 +8,10 @@ import {
 	getTerminal,
 	INACTIVITY_RESET_MS,
 	INPUT_GATE_MS,
+	webglBudgetRecomputeCount,
+	webglContextCount,
 } from "../../lib/terminalManager";
+import { MAX_WEBGL_CONTEXTS } from "../../lib/webglBudget";
 import {
 	getLastOutputAt,
 	IDLE_THRESHOLD_MS,
@@ -28,6 +31,12 @@ interface DebugSnapshot {
 	waitingRatio: number;
 	hitCount: number;
 	hitsRequired: number;
+	/** This pane draws with WebGL (else xterm's DOM renderer). */
+	gpu: boolean;
+	/** Live WebGL contexts in this Window. */
+	contexts: number;
+	/** WebGL budget computations in this Window since it started. */
+	budgetRecomputes: number;
 }
 
 function lerp(a: string, b: string, t: number): string {
@@ -101,6 +110,9 @@ export function DebugActivityMeter({ paneId }: Props) {
 				waitingRatio,
 				hitCount: liveHits,
 				hitsRequired: ACTIVITY_HIT_COUNT,
+				gpu: managed.webglAddon !== null,
+				contexts: webglContextCount(),
+				budgetRecomputes: webglBudgetRecomputeCount(),
 			});
 
 			// Keep input in sync unless user is editing
@@ -291,6 +303,15 @@ export function DebugActivityMeter({ paneId }: Props) {
 					/>
 				</div>
 			)}
+
+			{/* Renderer: this pane's, the Window's live contexts, budget runs */}
+			<span
+				title={`Renderer: ${snap.gpu ? "WebGL" : "DOM"} · live WebGL contexts in this Window · WebGL budget computations`}
+				style={{ color: snap.gpu ? "#22c55e" : "var(--fg-secondary)" }}
+			>
+				{snap.gpu ? "GL" : "DOM"} {snap.contexts}/{MAX_WEBGL_CONTEXTS} ·{" "}
+				{snap.budgetRecomputes}
+			</span>
 
 			{/* Threshold input */}
 			<input
