@@ -66,10 +66,6 @@ export interface WebglBudgetInput {
 		spotlightPaneId: string | null;
 		tilePaneIds: ReadonlySet<string>;
 	} | null;
-	/** Whether the recent Tabs are kept warm at all. False while the Window
-	 *  is not focused: the cap is per Window but the browser's limit may be
-	 *  shared by every Window, so only the Window being used keeps Warm Tabs. */
-	warm?: boolean;
 	/** The peeked pane, while the Orchestrator view is on screen. */
 	peekPaneId?: string | null;
 	/** Defaults to MAX_WEBGL_CONTEXTS; injectable for tests. */
@@ -131,7 +127,6 @@ export function pickWebglBudget(input: WebglBudgetInput): WebglBudget {
 		activeWorkspaceId,
 		activeTabByWorkspace,
 		recentTabs = [],
-		warm = true,
 		fleetConsole,
 		peekPaneId,
 		cap = MAX_WEBGL_CONTEXTS,
@@ -170,7 +165,7 @@ export function pickWebglBudget(input: WebglBudgetInput): WebglBudget {
 			visibleTabFirst = true;
 		}
 	}
-	for (const ref of warm ? recentTabs : []) {
+	for (const ref of recentTabs) {
 		const tab = findTab(ref.workspaceId, ref.tabId);
 		if (tab && !tabs.includes(tab)) tabs.push(tab);
 	}

@@ -178,18 +178,6 @@ describe("pickWebglPanes", () => {
 		expect([...picked]).toEqual(["ws1-t0-p1"]);
 	});
 
-	it("keeps no Tab warm when told not to (an unfocused Window)", () => {
-		const picked = pick({
-			workspaces: two,
-			openedWorkspaceIds: opened,
-			activeWorkspaceId: "ws1",
-			activeTabByWorkspace: { ws1: "ws1-t0" },
-			recentTabs: [ref("ws2", "ws2-t0")],
-			warm: false,
-		});
-		expect([...picked]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
-	});
-
 	it("in the Orchestrator view, the Peek first", () => {
 		const picked = pick({
 			workspaces: two,

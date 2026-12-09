@@ -17,7 +17,8 @@ Follow-up to ADR-0080. The budget policy stays; this cuts repeated work around i
 5. **Stop retrying after repeated losses.** A pane that loses its context 3 times within 60 s stays on the DOM renderer until the GPU setting is toggled or the app restarts. Today every projection or reconcile starts a fresh retry chain, so a GPU under pressure from other apps can loop lose → load forever. Pure rule in `webglBudget.ts`.
 6. **Budget recompute counter** beside the live context count in `DebugActivityMeter`.
 7. **Measure whether Windows share one context limit (macOS).** A dev-only command creates WebGL contexts in one Profile window until the other Window's terminals report `contextlost`, or a set number is reached without any loss. Result and method go into ADR-0080; the command is removed afterwards.
-8. **Warm-drop rule, from the measurement, on every platform:**
+   **Result (2026-12-09): not shared.** Window A held 13 contexts while Window B made 24; B lost its own oldest from the 17th, A lost none. The command ran itself at startup in the dev build (computer use cannot drive an app named Abundio from a session inside Abundio) and reported through a dev-server endpoint; both are removed.
+8. **Warm-drop rule, from the measurement, on every platform** (done: the drop is removed):
    - **Not shared**: remove the drop. Every Window keeps its Warm Tabs while unfocused. Amend ADR-0080 and the Glossary's **Warm Tab** entry.
    - **Shared**: drop only when another **Profile window** gains focus (File windows and Settings hold no contexts and don't count). Rust tells each Window which Profile window has focus. Amend ADR-0080.
 

@@ -289,7 +289,7 @@ _Avoid_: dim colour (collides with the DOM-layer dimming in `abundio-side-dim`),
 **Tab**: A named pane layout within a Workspace. Each tab has its own root `PaneNode`.
 _Avoid_: view, screen
 
-**Warm Tab**: A **Tab** not on screen whose terminals are kept ready to draw with the GPU, so switching to it shows its text at once and in place. The Tabs the user viewed most recently are warm, as many as the GPU's limit allows, in the **Window** the user is in; a Tab viewed long ago is not, and its terminals appear a moment later instead. A **Fleet tile** is never drawn with the GPU in the grid, even when its Tab is warm. See ADR-0080.
+**Warm Tab**: A **Tab** not on screen whose terminals are kept ready to draw with the GPU, so switching to it shows its text at once and in place. The Tabs the user viewed most recently are warm, as many as the GPU's limit allows, in every **Window**, focused or not; a Tab viewed long ago is not, and its terminals appear a moment later instead. A **Fleet tile** is never drawn with the GPU in the grid, even when its Tab is warm. See ADR-0080.
 _Avoid_: cached Tab, preloaded Tab
 
 **Note**: A single per-Workspace rich-text scratchpad (free text + checklists), edited in the right sidebar's Notes tab and stored as TipTap JSON. Exactly one per Workspace; autosaved. See ADR-0012.

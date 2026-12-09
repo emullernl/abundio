@@ -107,7 +107,6 @@ import { modifiedNavKeySequence } from "./terminalWordJump";
 import { terminalThemeFor } from "./themeUtils";
 import { typedLine } from "./typedLine";
 import type { PaneNode } from "./types";
-import { createWarmWindowGate } from "./warmWindow";
 import {
 	budgetInputsChanged,
 	createTabPaneIdsCache,
@@ -120,7 +119,7 @@ import {
 	webglLoadStep,
 	webglReconcilePlan,
 } from "./webglBudget";
-import { addWindowFocusListener, isAppWindowFocused } from "./windowFocus";
+import { addWindowFocusListener } from "./windowFocus";
 import { inheritSourceWorkspaceId } from "./worktreeGrouping";
 import { createWriteBatcher, type WriteBatcher } from "./writeBatcher";
 
@@ -1055,13 +1054,6 @@ function altScreenBeforeChunk(managed: ManagedTerminal): boolean {
 // Only terminal panes are in `instances`, so file/preview/diff panes are
 // naturally skipped — we don't yank focus toward the terminal from a
 // non-terminal pane the user was actually editing in.
-// Only a Window in use keeps Warm Tabs (ADR-0080): the browser's context
-// limit may be shared by every Window. A short trip away keeps them.
-const warmWindow = createWarmWindowGate(isAppWindowFocused(), () =>
-	scheduleWebglReconcile(),
-);
-addWindowFocusListener((focused) => warmWindow.focusChanged(focused));
-
 addWindowFocusListener((focused) => {
 	if (!focused) return;
 	// Don't steal focus from a modal/input the user is actively typing in
@@ -1343,7 +1335,6 @@ function computeWebglBudget(): Set<string> {
 		activeWorkspaceId,
 		activeTabByWorkspace,
 		recentTabs,
-		warm: warmWindow.warm(),
 		fleetConsole,
 		peekPaneId:
 			!fleetShowing && orchestratorViewShowing()
