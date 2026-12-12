@@ -14,6 +14,7 @@ import {
 } from "../stores/ptyActivityStore";
 import { orchestratorPane } from "./orchestrator";
 import { collectTerminals, parseTabLayout } from "./paneTree";
+import { subagentsRunning } from "./subagentCount";
 import type { Tab } from "./types";
 
 /** One agent-mode pane of the Orchestrator workspace. */
@@ -22,11 +23,15 @@ export interface BadgeAgent {
 	tabId: string;
 	status: DotStatus;
 	isOrchestrator: boolean;
+	/** Its **Subagent count**; absent when it runs none. */
+	subagents?: number;
 }
 
 export interface OrchestratorBadge {
 	/** The rollup: the most urgent state among them. */
 	status: DotStatus;
+	/** Every Subagent they run, together. */
+	subagents: number;
 	/** The tooltip, one line each: the Orchestrator, then its helpers. */
 	tooltip: string;
 	/** The pane to focus when the view opens: the one that wants the user
@@ -50,6 +55,7 @@ export function badgeAgents(
 	tabs: readonly Tab[],
 	panePtyMap: Record<string, string>,
 	activities: Record<string, PtyActivityEntry>,
+	subagentCounts: Record<string, { count: number }> = {},
 ): BadgeAgent[] {
 	const own = orchestratorPane(tabs)?.paneId ?? null;
 	const out: BadgeAgent[] = [];
@@ -59,11 +65,13 @@ export function badgeAgents(
 		for (const t of collectTerminals(layout)) {
 			const ptyId = panePtyMap[t.id] || t.ptyId;
 			if (!ptyId || activities[ptyId]?.detectionMode !== "agent") continue;
+			const subagents = subagentCounts[ptyId]?.count ?? 0;
 			out.push({
 				paneId: t.id,
 				tabId: tab.id,
 				status: computePtyDotStatus(ptyId, activities),
 				isOrchestrator: t.id === own,
+				...(subagents > 0 ? { subagents } : {}),
 			});
 		}
 	}
@@ -103,6 +111,9 @@ export function orchestratorBadge(
 		lines.push(`Helpers · ${parts.join(", ")}`);
 	}
 
+	const subagents = agents.reduce((n, a) => n + (a.subagents ?? 0), 0);
+	if (subagents > 0) lines.push(subagentsRunning(subagents));
+
 	// Waiting before Ready; within one state the Orchestrator, then the
 	// helpers in Tab and pane order.
 	const wanting = ["skyblue", "purple"] as DotStatus[];
@@ -116,5 +127,5 @@ export function orchestratorBadge(
 			break;
 		}
 	}
-	return { status, tooltip: lines.join("\n"), focus };
+	return { status, subagents, tooltip: lines.join("\n"), focus };
 }

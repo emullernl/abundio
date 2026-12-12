@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import { usePaneSubagents } from "../../hooks/usePaneStatus";
 import {
 	shortcutLabelFor,
 	useKeybindingOverrides,
@@ -742,11 +743,21 @@ function PaneLine({
 	row: Extract<NavRow, { kind: "pane" }>;
 	status: DotStatus | null;
 }) {
+	const subagents = usePaneSubagents(row.paneId);
 	const AgentIcon =
 		(row.agentId && getAgentIconComponent(row.agentId)) || undefined;
 	return (
 		<>
-			{status && <AgentStatusIcon status={status} size={12} />}
+			{status && (
+				<span className="flex flex-shrink-0" title={subagents.tooltip}>
+					<AgentStatusIcon
+						status={status}
+						size={12}
+						subagents={row.paneKind === "agent" ? subagents.count : 0}
+						held={subagents.held}
+					/>
+				</span>
+			)}
 			<span
 				className="flex items-center flex-shrink-0"
 				style={{ color: "var(--fg-secondary)" }}

@@ -468,7 +468,7 @@ body,
 }
 
 /* The **Subagent count** of an Agent that is done while its Subagents still
-   run: the ring stands still, so the number is what moves. */
+   run: the ring turns as ever, and the number pulses. */
 .subagent-count-held {
 	animation: shell-running-breathe 1.6s ease-in-out infinite;
 }

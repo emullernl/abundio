@@ -29,17 +29,19 @@ Only **Watched** agents are recognised. You choose which agents are watched in *
 
 #### Subagents
 
-Some agents hand parts of their work to **subagents**. While they run, a small number at the corner of the agent's status icon says how many there are (**9+** from ten). Hover over the icon for the exact count.
+Some agents hand parts of their work to **subagents**. While they run, a small white number at the corner of the agent's status icon (dark on a light theme) says how many there are (**9+** from ten). Hover over the icon for the exact count.
 
 ![The Agents list with a number beside the status icons of agents that run subagents](../images/subagents.png)
 
 | Icon | Meaning |
 | ---- | ------- |
-| Turning amber rings with a number | The agent is working, and so are its subagents. |
-| Still amber rings with a pulsing number | The agent itself is done and waits for its subagents. It turns **Ready** when the last one finishes. |
+| Amber rings with a steady number | The agent is working, and so are its subagents. |
+| Amber rings with a pulsing number | The agent itself is done and waits for its subagents. It turns **Ready** when the last one finishes. |
 | Any other icon with a number | The agent is in that state (waiting for you, for example) while its subagents go on. |
 
-You see the number in the pane's title bar, in the Agents list, on the tiles of the [Fleet Console](../features/fleet-console.md) and in the [Orchestrator](../features/orchestrator.md) graph. Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Copilot counts subagents by name only, so several with the same name count as one.
+You see the number in the pane's title bar, in the Agents list, on the tiles of the [Fleet Console](../features/fleet-console.md) and in the [Orchestrator](../features/orchestrator.md) graph. Tabs, Workspaces, the [Navigator](../features/navigator-and-command-palette.md) and the Orchestrator button show the total of all their agents, and each Agents tile in the bar at the top shows the total for the agents in that state.
+
+Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Copilot counts subagents by name only, so several with the same name count as one.
 
 If a number stays after the subagents are done, choose **Forget Running Subagents** in the pane menu (**⋯**) or in the agent's right-click menu in the Agents list. This only clears the number; it does not stop anything. Abundio also stops counting a subagent 30 minutes after it started, even if it still runs, so an agent with a very long subagent can show **Ready** early.
 

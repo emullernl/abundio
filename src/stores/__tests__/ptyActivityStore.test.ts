@@ -8,6 +8,7 @@ import {
 	computeTabRollups,
 	computeWorkspaceRollups,
 	decodeRollups,
+	decodeSubagentsByState,
 	dotStatusLabel,
 	encodeRollups,
 	getLastOutputAt,
@@ -24,6 +25,7 @@ import {
 	selectIdleAgentCount,
 	selectIdleShellCount,
 	selectReadyAgentCount,
+	selectSubagentsByState,
 	selectWaitingAgentCount,
 	selectWorkingAgentCount,
 	selectWorkingShellCount,
@@ -606,6 +608,31 @@ describe("computeTabRollups", () => {
 		});
 		expect(r.agent?.status).toBe("purple");
 		expect(r.terminal?.status).toBe("red");
+	});
+
+	it("sums its Agents' Subagents into the Agent rollup", () => {
+		const layout = splitOf(splitOf(pane("a"), pane("b")), pane("c"));
+		const r = computeTabRollups(
+			makeTab(JSON.stringify(layout)),
+			{
+				a: rollupEntry("active", "agent"),
+				b: rollupEntry("waiting", "agent"),
+				c: rollupEntry("active", "shell"),
+			},
+			undefined,
+			{
+				a: { count: 2, held: false },
+				b: { count: 3, held: true },
+				other: { count: 9, held: false },
+			},
+		);
+		expect(r.agent?.subagents).toBe(5);
+		expect(r.terminal?.subagents).toBeUndefined();
+		expect(decodeRollups(encodeRollups(r)).agent).toEqual(r.agent);
+		expect(mergeRollups([r, r]).agent?.subagents).toBe(10);
+		expect(rollupTooltip("agent", r.agent?.counts as StatusCounts, 5)).toBe(
+			"Agents: 1 Waiting · 1 Working · 5 subagents running",
+		);
 	});
 
 	it("has only a Terminal rollup when no Agent runs in the tab", () => {
@@ -1724,5 +1751,31 @@ describe("dotStatusLabel", () => {
 		expect(dotStatusLabel("cyan")).toBe("Shell running");
 		expect(dotStatusLabel("green")).toBe("Idle");
 		expect(dotStatusLabel("grey")).toBe("Not opened");
+	});
+});
+
+describe("selectSubagentsByState", () => {
+	it("sums Subagents by their Agent's state", () => {
+		const key = selectSubagentsByState({
+			agentPtyIds: new Set(["a", "b", "c"]),
+			activities: {
+				a: rollupEntry("active", "agent"),
+				b: rollupEntry("active", "agent"),
+				c: rollupEntry("waiting", "agent"),
+			},
+			subagentCounts: {
+				a: { count: 2, held: false },
+				b: { count: 1, held: true },
+				c: { count: 4, held: false },
+				gone: { count: 7, held: false },
+			},
+		});
+		expect(decodeSubagentsByState(key)).toEqual({
+			error: 0,
+			waiting: 4,
+			ready: 0,
+			working: 3,
+			idle: 0,
+		});
 	});
 });

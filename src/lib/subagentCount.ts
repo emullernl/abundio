@@ -7,6 +7,12 @@ export function subagentCountLabel(count: number): string {
 	return count > 9 ? "9+" : String(count);
 }
 
+/** "1 subagent running", "3 subagents running"; "" with none. */
+export function subagentsRunning(count: number): string {
+	if (count <= 0) return "";
+	return `${count} ${count === 1 ? "subagent" : "subagents"} running`;
+}
+
 /** The tooltip's line, or "" with no Subagents: "Working · 2 subagents
  *  running", or "Waiting on 2 subagents" once the Agent itself is done. */
 export function subagentTooltip(
@@ -14,6 +20,6 @@ export function subagentTooltip(
 	{ count, held }: { count: number; held: boolean },
 ): string {
 	if (count <= 0) return "";
-	const what = `${count} ${count === 1 ? "subagent" : "subagents"}`;
-	return held ? `Waiting on ${what}` : `${statusLabel} · ${what} running`;
+	if (!held) return `${statusLabel} · ${subagentsRunning(count)}`;
+	return `Waiting on ${count} ${count === 1 ? "subagent" : "subagents"}`;
 }

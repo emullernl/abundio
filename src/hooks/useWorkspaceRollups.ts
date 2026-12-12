@@ -52,6 +52,7 @@ export function useWorkspaceRollups(
 				s.activities,
 				s.openedWorkspaceIds,
 				s.panePtyMap,
+				s.subagentCounts,
 			),
 		),
 	);
@@ -61,7 +62,9 @@ export function useWorkspaceRollups(
 /** A Tab's **Agent rollup** and **Terminal rollup**. */
 export function useTabRollups(tab: Tab): Rollups {
 	const key = usePtyActivityStore((s: StoreState) =>
-		encodeRollups(computeTabRollups(tab, s.activities, s.panePtyMap)),
+		encodeRollups(
+			computeTabRollups(tab, s.activities, s.panePtyMap, s.subagentCounts),
+		),
 	);
 	return useMemo(() => {
 		const { agent, terminal } = decodeRollups(key);
@@ -124,6 +127,7 @@ export function useHiddenRollup(
 						s.activities,
 						s.openedWorkspaceIds,
 						s.panePtyMap,
+						s.subagentCounts,
 					),
 				),
 			)

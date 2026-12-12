@@ -163,11 +163,13 @@ import {
 } from "./stores/promptActionStore";
 import { profilePrCounts, usePrStore } from "./stores/prStore";
 import {
+	decodeSubagentsByState,
 	selectErrorAgentCount,
 	selectErrorShellCount,
 	selectIdleAgentCount,
 	selectIdleShellCount,
 	selectReadyAgentCount,
+	selectSubagentsByState,
 	selectWaitingAgentCount,
 	selectWorkingAgentCount,
 	selectWorkingShellCount,
@@ -255,6 +257,11 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 	const waitingAgents = usePtyActivityStore(selectWaitingAgentCount);
 	const readyAgents = usePtyActivityStore(selectReadyAgentCount);
 	const errorAgents = usePtyActivityStore(selectErrorAgentCount);
+	const subagentsKey = usePtyActivityStore(selectSubagentsByState);
+	const subagentsByState = useMemo(
+		() => decodeSubagentsByState(subagentsKey),
+		[subagentsKey],
+	);
 	const idleShells = usePtyActivityStore(selectIdleShellCount);
 	const workingShells = usePtyActivityStore(selectWorkingShellCount);
 	const errorShells = usePtyActivityStore(selectErrorShellCount);
@@ -292,6 +299,7 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 			totalWorkspaces={totalWorkspaces}
 			idleAgents={idleAgents}
 			workingAgents={workingAgents}
+			subagentsByState={subagentsByState}
 			waitingAgents={waitingAgents}
 			readyAgents={readyAgents}
 			errorAgents={errorAgents}

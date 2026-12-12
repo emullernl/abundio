@@ -34,12 +34,13 @@ describe("AgentStatusIcon — Subagent count", () => {
 	it("turns the ring while the Agent works, with a steady number", () => {
 		const el = html(<AgentStatusIcon status="amber" subagents={2} />);
 		expect(spins(el)).toBe(true);
+		expect(count(el)?.getAttribute("style")).toContain("--subagent-count");
 		expect(count(el)?.className).not.toContain("subagent-count-held");
 	});
 
-	it("stops the ring and pulses the number when held", () => {
+	it("keeps the ring turning and pulses the number when held", () => {
 		const el = html(<AgentStatusIcon status="amber" subagents={2} held />);
-		expect(spins(el)).toBe(false);
+		expect(spins(el)).toBe(true);
 		expect(count(el)?.className).toContain("subagent-count-held");
 	});
 });
