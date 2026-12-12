@@ -27,6 +27,22 @@ Only **Watched** agents are recognised. You choose which agents are watched in *
 
 **Ready** and **Error** are like unread messages. They turn **Idle** when you click into the pane or type in it.
 
+#### Subagents
+
+Some agents hand parts of their work to **subagents**. While they run, a small number at the corner of the agent's status icon says how many there are (**9+** from ten). Hover over the icon for the exact count.
+
+![The Agents list with a number beside the status icons of agents that run subagents](../images/subagents.png)
+
+| Icon | Meaning |
+| ---- | ------- |
+| Turning amber rings with a number | The agent is working, and so are its subagents. |
+| Still amber rings with a pulsing number | The agent itself is done and waits for its subagents. It turns **Ready** when the last one finishes. |
+| Any other icon with a number | The agent is in that state (waiting for you, for example) while its subagents go on. |
+
+You see the number in the pane's title bar, in the Agents list, on the tiles of the [Fleet Console](../features/fleet-console.md) and in the [Orchestrator](../features/orchestrator.md) graph. Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Copilot counts subagents by name only, so several with the same name count as one.
+
+If a number stays after the subagents are done, choose **Forget Running Subagents** in the pane menu (**⋯**) or in the agent's right-click menu in the Agents list. This only clears the number; it does not stop anything. Abundio also stops counting a subagent 30 minutes after it started, even if it still runs, so an agent with a very long subagent can show **Ready** early.
+
 ### For a plain terminal
 
 A terminal without an agent has only three states:
@@ -75,7 +91,7 @@ Every agent gets a short name, its **Agent handle**, such as "Claude 1" or "Code
 The **Agents list** sits in the left sidebar, under your Workspaces. It has a row for every agent running in this Window's Opened workspaces. Each row shows the status icon, the agent's handle and, underneath, what the agent is doing (its own terminal title, or a progress line it set).
 
 - **Click a row** to go to that agent: Abundio switches to its Workspace and Tab and focuses its pane.
-- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**.
+- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Forget Running Subagents** (only while the agent has [subagents](#subagents)), **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**.
 - The button in the list's header switches between **grouped by Workspace** (the default) and one flat list sorted by handle.
 - Drag the line above the list to give it more or less room, or click its header to collapse it.
 

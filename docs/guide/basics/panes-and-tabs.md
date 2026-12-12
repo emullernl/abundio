@@ -60,6 +60,7 @@ Each pane's title bar shows its title, its status icon and, for an agent, its **
 - **Clear Terminal** and **Reset Terminal**.
 - **Agents**: start an agent in this pane.
 - **Name Agent…** / **Rename Agent…** and **Add Prompt Action…**, in a pane running an agent. See [Prompt actions](../features/prompt-actions.md).
+- **Forget Running Subagents**, while the pane's agent has [subagents](agents-and-status-icons.md#subagents).
 - **Split Right**, **Split Down** and **Close Pane**.
 
 ## Working in a terminal

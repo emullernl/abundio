@@ -31,7 +31,8 @@ const SETTLE_MS = 2500;
  * `actions` are app action ids fired through the Keymap's `triggerAction`,
  * the same path a shortcut takes, so a shot never depends on the key.
  * `run` is then run in the page, `until` is waited for (an expression in
- * the page), and `wait` overrides how long the view then settles.
+ * the page), and `wait` overrides how long the view then settles. `clip`
+ * returns the part of the page to keep, for a picture of a detail.
  */
 const noText = (text) => `!document.body.innerText.toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`;
 const SHOTS = [
@@ -46,6 +47,24 @@ const SHOTS = [
 		actions: ["toggle-orchestrator-view"],
 		run: async () => (await import("/src/lib/orchestratorSession.ts")).pickOrchestratorAgent("claude"),
 		wait: 8000,
+	},
+	{
+		name: "subagents",
+		actions: [],
+		clip: () => {
+			const rows = [...document.querySelectorAll('[data-testid="agent-row"]')]
+				.slice(0, 3)
+				.map((e) => e.getBoundingClientRect());
+			const x = Math.min(...rows.map((r) => r.left)) - 8;
+			// From the Workspace name above the first row.
+			const y = rows[0].top - 20;
+			return {
+				x,
+				y,
+				width: Math.max(...rows.map((r) => r.right)) + 8 - x,
+				height: rows[rows.length - 1].bottom + 8 - y,
+			};
+		},
 	},
 	{ name: "git-changes", actions: ["toggle-right-sidebar-git"] },
 	{ name: "navigator", actions: ["open-navigator"] },
@@ -85,7 +104,7 @@ function startDemo() {
 
 async function openApp(page) {
 	try {
-		await page.goto(URL, { waitUntil: "load" });
+		await page.goto(URL, { waitUntil: "load", timeout: 120_000 });
 	} catch (e) {
 		// Vite reloads the page once when it has optimised a new dependency;
 		// that reload is the navigation we wanted, so wait for it instead.
@@ -147,7 +166,8 @@ async function main() {
 			if (shot.until) await page.waitForFunction(shot.until, null, { timeout: 120_000 });
 			await page.waitForTimeout(shot.wait ?? SETTLE_MS);
 			const file = join(OUT, `${shot.name}.png`);
-			await page.screenshot({ path: file });
+			const clip = shot.clip ? await page.evaluate(shot.clip) : undefined;
+			await page.screenshot({ path: file, clip });
 			console.log(`saved ${file.slice(ROOT.length + 1)}`);
 			await context.close();
 		}
