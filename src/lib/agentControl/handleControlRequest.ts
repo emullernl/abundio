@@ -259,6 +259,7 @@ function liveFacts(pane: WorkspacePane): PaneLiveFacts {
 		title: act.titles[pane.node.id] || null,
 		runningCommand: (ptyId && act.runningCommands[ptyId]) || null,
 		progress: useAgentSignalsStore.getState().progress[pane.node.id] ?? null,
+		subagents: act.subagentCounts[ptyId]?.count ?? 0,
 	};
 }
 

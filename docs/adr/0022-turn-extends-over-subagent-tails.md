@@ -79,3 +79,31 @@ delegated work is the truthful number.
   exception to "a Subagent signal or nothing", a child's `permission.asked` or
   `form.created` puts the pane in **Waiting**, because the user must answer it
   either way. The replies resume the pane.
+
+## Amendment (2026-12-12): the Subagent count, a 30-minute prune, and forgetting
+
+Until now a held pane looked exactly like a Working one, and nothing said how many
+Subagents ran (ABUNDIO-37). Still no new state and no change to notifications, the
+Attention count or Turn telemetry, but:
+
+- **A number on the status icon.** The **Subagent count** sits at the icon's
+  lower-right corner in the state's colour, from 1 up, `9+` from ten, in whatever
+  state the pane is. It replaces this ADR's plan of "no new glyph". Orbiting dots,
+  one per Subagent, were considered and dropped: a number reads faster and needs one
+  rule instead of two.
+- **A held pane looks held.** The ring stands still and the number pulses. The colour
+  stays amber, so unfinished work is never taken for Ready.
+- **`SUBAGENT_STALE_MS` is 30 minutes** (the code had drifted to 2 hours), and the
+  prune runs in every state, since the count is on screen in Waiting and Error too.
+  Trade-off: a real Subagent that runs longer than that is dropped and the pane may
+  turn Ready early. Only a repeated start of the same Subagent restarts its clock.
+- **Forget running subagents** (the pane menu and the Agent menu) empties the set at
+  once. It settles the pane as a real last stop would.
+- **The next prompt does not clear the set**, whatever the consequences above say: it
+  clears only the hold, so survivors still hold the next Stop. And **only** a new
+  prompt clears the hold. A Working that does not start a Turn (an answer to a
+  Subagent's permission prompt) keeps it, or the pane would spin as if the Agent were
+  back at work and reach Ready only through the 30 s idle backstop.
+- **Accepted: OpenCode 1.x.** It tells a child session's events apart by the child
+  being in the set. A child that was pruned or forgotten while it still ran has its
+  events read as the pane's own, so the pane can turn Ready or Error early.

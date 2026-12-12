@@ -50,7 +50,8 @@ const lastOutputTimestamps = new Map<string, number>();
 // Live Subagents + the "Stop held" flag per PTY (ADR-0022,
 // docs/plans/subagent-aware-status.md). Stored outside Zustand like the maps
 // above: per-Start/Stop churn must not re-render — only the resulting state
-// flips do. The Stage-2 dispatcher absorbs this map with the others.
+// flips and the `subagentCounts` slice (the **Subagent count**) do. Change it
+// through `setSubagentState`, which keeps the two in step.
 const subagentState = new Map<
 	string,
 	{
@@ -58,6 +59,42 @@ const subagentState = new Map<
 		stopHeld: boolean;
 	}
 >();
+
+/** How many Subagents a PTY's Agent runs, for the **Subagent count**. */
+export interface SubagentCount {
+	count: number;
+	/** The Agent's own Turn has ended; only its Subagents still run. */
+	held: boolean;
+}
+
+/** Keep a PTY's Subagents, and publish their count when it (or the hold)
+ *  changed. No Subagents and no hold means no entry in either. */
+function setSubagentState(
+	ptyId: string,
+	subagents: ReadonlyArray<{ id: string; startedAt: number }>,
+	stopHeld: boolean,
+): void {
+	if (subagents.length > 0 || stopHeld) {
+		subagentState.set(ptyId, { subagents, stopHeld });
+	} else {
+		subagentState.delete(ptyId);
+	}
+	const { subagentCounts } = usePtyActivityStore.getState();
+	const shown = subagentCounts[ptyId];
+	const count = subagents.length;
+	if (count === 0) {
+		if (!shown) return;
+		const { [ptyId]: _, ...rest } = subagentCounts;
+		usePtyActivityStore.setState({ subagentCounts: rest });
+	} else if (shown?.count !== count || shown.held !== stopHeld) {
+		usePtyActivityStore.setState({
+			subagentCounts: {
+				...subagentCounts,
+				[ptyId]: { count, held: stopHeld },
+			},
+		});
+	}
+}
 
 // What a PTY was doing when a **Mid-turn failure** turned it red (ADR-0026).
 // Out-of-band like the maps above rather than a `PtyActivityEntry` field: it is
@@ -144,6 +181,8 @@ interface PtyActivityState_Store {
 	openedWorkspaceIds: Set<string>;
 	agentPtyIds: Set<string>;
 	detectedAgentIds: Record<string, string>; // ptyId → agentId detected via command_start
+	/** ptyId → its running Subagents; no entry when there are none. */
+	subagentCounts: Record<string, SubagentCount>;
 
 	initPty: (ptyId: string, mode?: PtyDetectionMode) => void;
 	recordOutput: (ptyId: string) => void;
@@ -181,6 +220,9 @@ interface PtyActivityState_Store {
 	cancelKey: (ptyId: string) => void;
 	subagentStarted: (ptyId: string, agentId: string) => void;
 	subagentStopped: (ptyId: string, agentId: string) => void;
+	/** **Forget running subagents**: drop them all, and let a held pane
+	 *  reach Ready. */
+	forgetSubagents: (ptyId: string) => void;
 	setAgentPty: (ptyId: string, agentId?: string) => void;
 	/** `setAgentPty` without its status half: Rust applied that (a hook it
 	 *  routed, phase 6d). Records which Agent runs in the PTY. */
@@ -277,19 +319,6 @@ function syncCancelCheck(ptyId: string, after: StatusState): void {
 		cancelChecks.set(ptyId, after.cancelCheckSince);
 	} else {
 		cancelChecks.delete(ptyId);
-	}
-}
-
-/** Sync the out-of-band Subagent map from a reducer result (delete on the
- *  trivial empty+unheld state — mirrors `shellCommandRunning` hygiene). */
-function syncSubagentState(ptyId: string, after: StatusState): void {
-	if (after.activeSubagents.length > 0 || after.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: after.activeSubagents,
-			stopHeld: after.stopHeldForSubagents,
-		});
-	} else {
-		subagentState.delete(ptyId);
 	}
 }
 
@@ -399,7 +428,7 @@ function applyStatusEvent(
 	if (after.lastActivityAt !== null) {
 		lastOutputTimestamps.set(ptyId, after.lastActivityAt);
 	}
-	syncSubagentState(ptyId, after);
+	setSubagentState(ptyId, after.activeSubagents, after.stopHeldForSubagents);
 	if (after.preErrorState !== null) {
 		preErrorStates.set(ptyId, after.preErrorState);
 	} else {
@@ -536,6 +565,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		openedWorkspaceIds: new Set(),
 		agentPtyIds: new Set(),
 		detectedAgentIds: {},
+		subagentCounts: {},
 
 		initPty: (ptyId, mode) => {
 			// Tracked again (a Host's PTY that ran on while it was away).
@@ -652,6 +682,11 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 				agentId,
 				now: Date.now(),
 			});
+		},
+
+		forgetSubagents: (ptyId) => {
+			if (!get().subagentCounts[ptyId]) return;
+			applyStatusEvent(ptyId, { kind: "subagentsForgotten" });
 		},
 
 		recordExitSuccess: (ptyId) => {
@@ -789,7 +824,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			noteRemoved(ptyId);
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
-			subagentState.delete(ptyId);
+			setSubagentState(ptyId, [], false);
 			preErrorStates.delete(ptyId);
 			titleHeldPtys.delete(ptyId);
 			cancelChecks.delete(ptyId);
@@ -864,7 +899,11 @@ function scanForIdle(): void {
 		// The stale-Subagent prune can shrink the set WITHOUT a state flip — sync
 		// the out-of-band map before the equal-state early-continue (ADR-0022).
 		if (after.activeSubagents !== before.activeSubagents) {
-			syncSubagentState(ptyId, after);
+			setSubagentState(
+				ptyId,
+				after.activeSubagents,
+				after.stopHeldForSubagents,
+			);
 		}
 		if (after.state === before.state) continue;
 		syncCancelCheck(ptyId, after);
@@ -937,14 +976,7 @@ function viewsEqual(a: StatusView | null, b: StatusView | null): boolean {
 function writeView(ptyId: string, v: StatusView): void {
 	if (v.lastActivityAt !== null)
 		lastOutputTimestamps.set(ptyId, v.lastActivityAt);
-	if (v.activeSubagents.length > 0 || v.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: v.activeSubagents,
-			stopHeld: v.stopHeldForSubagents,
-		});
-	} else {
-		subagentState.delete(ptyId);
-	}
+	setSubagentState(ptyId, v.activeSubagents, v.stopHeldForSubagents);
 	if (v.preErrorState !== null) preErrorStates.set(ptyId, v.preErrorState);
 	else preErrorStates.delete(ptyId);
 	if (v.titleHeld) titleHeldPtys.add(ptyId);

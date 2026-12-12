@@ -27,8 +27,9 @@ pane has a **Pane number** (`p1`, `p2`, …), and every agent has a name, its
 **Agent handle** ("Claude 1" or "Codex 2" by default, or one the user chose,
 like "Reviewer"). Address a pane by either; a name is matched ignoring case, so
 `reviewer` finds "Reviewer". Quote a name with spaces: `"Claude 2"`.
-`"self": true` is you. `abundio agent rename "<name>"` names you, if the user
-asks.
+`"self": true` is you. `"subagents"` is how many subagents an agent is running;
+0 can also mean it does not report them, and Copilot's can be too low.
+`abundio agent rename "<name>"` names you, if the user asks.
 
 ## Talk to another agent
 

@@ -129,7 +129,8 @@ pub const INPUT_GATE_MS: i64 = 2000;
 pub const INACTIVITY_RESET_MS: i64 = 3000;
 /// A **Cancel check**'s quiet window (ADR-0069).
 pub const CANCEL_QUIET_MS: i64 = 3000;
-pub const SUBAGENT_STALE_MS: i64 = 2 * 60 * 60_000;
+/// When a Subagent whose stop was lost is dropped, in every state (ADR-0022).
+pub const SUBAGENT_STALE_MS: i64 = 30 * 60_000;
 pub const ACTIVITY_HIT_COUNT: usize = 5;
 pub const ACTIVITY_HIT_WINDOW_MS: i64 = 5_000;
 pub const SHELL_USER_STOP_CODES: [i64; 2] = [130, 143];
@@ -168,6 +169,8 @@ pub enum StatusEvent {
         agent_id: String,
         now: i64,
     },
+    /// The user dropped every tracked Subagent (**Forget running subagents**).
+    SubagentsForgotten,
     Title {
         status: TitleStatus,
         now: i64,
@@ -263,8 +266,11 @@ fn record_activity(mut s: StatusState, now: i64) -> StatusState {
     s
 }
 
+/// The work is over, with the process: its Subagents went with it.
 fn record_error(mut s: StatusState) -> StatusState {
     s.state = DotState::Error;
+    s.active_subagents = Vec::new();
+    s.stop_held_for_subagents = false;
     s.pre_error_state = None;
     s
 }
@@ -275,6 +281,8 @@ fn record_exit_success(mut s: StatusState) -> StatusState {
     } else {
         DotState::Idle
     };
+    s.active_subagents = Vec::new();
+    s.stop_held_for_subagents = false;
     s.pre_error_state = None;
     s
 }
@@ -329,13 +337,13 @@ fn clear_active(mut s: StatusState) -> StatusState {
 }
 
 /// Hooks win: whatever the Agent says ends a running **Cancel check**.
-fn apply_hook(s: StatusState, transition: Transition, now: i64) -> StatusState {
-    let mut s = apply_hook_inner(s, transition, now);
+fn apply_hook(s: StatusState, transition: Transition, now: i64, starts_turn: bool) -> StatusState {
+    let mut s = apply_hook_inner(s, transition, now, starts_turn);
     s.cancel_check_since = None;
     s
 }
 
-fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64) -> StatusState {
+fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64, starts_turn: bool) -> StatusState {
     match transition {
         Transition::Attach => {
             s.hook_driven = true;
@@ -355,7 +363,9 @@ fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64) -> Sta
             s.hook_driven = true;
             s.working_since = Some(now);
             s.last_activity_at = Some(now);
-            s.stop_held_for_subagents = false;
+            // A new prompt clears a held Stop; an answer keeps it (ADR-0022).
+            s.stop_held_for_subagents =
+                !starts_turn && s.stop_held_for_subagents && !s.active_subagents.is_empty();
             s.pre_error_state = None;
             s
         }
@@ -434,18 +444,20 @@ fn subagent_started(mut s: StatusState, id: &str, now: i64) -> StatusState {
     s
 }
 
-fn subagent_stopped(mut s: StatusState, id: &str) -> StatusState {
+/// Shrink the Subagent set to those `keep` accepts (`keepSubagents`): a stop,
+/// the stale prune, or the user forgetting them. Emptying it releases a held
+/// Stop on a Working pane. Whether anything left the set.
+fn keep_subagents(s: &mut StatusState, keep: impl Fn(&Subagent) -> bool) -> bool {
     let before = s.active_subagents.len();
-    s.active_subagents.retain(|a| a.id != id);
+    s.active_subagents.retain(keep);
     if s.active_subagents.len() == before {
-        return s;
+        return false;
     }
-    if s.active_subagents.is_empty() && s.stop_held_for_subagents && s.state == DotState::Working
-    {
+    if s.active_subagents.is_empty() && s.stop_held_for_subagents && s.state == DotState::Working {
         s.stop_held_for_subagents = false;
-        s.state = DotState::Ready;
+        s.state = if s.mode == Mode::Agent { DotState::Ready } else { DotState::Idle };
     }
-    s
+    true
 }
 
 // ── Compound handlers ──
@@ -547,7 +559,7 @@ fn reduce_keystroke(s: StatusState, key: Key, now: i64) -> StatusState {
 
     if base.state == DotState::Waiting && base.mode == Mode::Agent {
         return match key {
-            Key::Answer => apply_hook(base, Transition::Working, now),
+            Key::Answer => apply_hook(base, Transition::Working, now, false),
             _ => base,
         };
     }
@@ -563,6 +575,10 @@ fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
     if let Some(settled) = settle_cancel_check(&s, now) {
         return settled;
     }
+    // A lost stop ages out in every state (`reduceTick`).
+    if keep_subagents(&mut s, |a| now - a.started_at <= SUBAGENT_STALE_MS) {
+        return s;
+    }
     // While it runs, the check decides (`reduceTick`).
     if s.cancel_check_since.is_some() {
         return s;
@@ -571,20 +587,6 @@ fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
         return s;
     }
     if !s.active_subagents.is_empty() {
-        let before = s.active_subagents.len();
-        s.active_subagents
-            .retain(|a| now - a.started_at <= SUBAGENT_STALE_MS);
-        if s.active_subagents.len() == before {
-            return s;
-        }
-        if s.active_subagents.is_empty() && s.stop_held_for_subagents {
-            s.stop_held_for_subagents = false;
-            s.state = if s.mode == Mode::Agent {
-                DotState::Ready
-            } else {
-                DotState::Idle
-            };
-        }
         return s;
     }
     let Some(last) = s.last_activity_at.or(s.working_since) else {
@@ -658,11 +660,13 @@ pub fn reduce(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> StatusS
 
 fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> StatusState {
     match e {
-        StatusEvent::Hook { transition, now, .. } => apply_hook(s, *transition, *now),
+        StatusEvent::Hook { transition, now, starts_turn } => {
+            apply_hook(s, *transition, *now, starts_turn.unwrap_or(false))
+        }
         StatusEvent::Title { status, now, .. } => reduce_title(s, *status, *now),
         StatusEvent::TitleTurnEnded { now } => {
             if s.mode == Mode::Agent && matches!(s.state, DotState::Working | DotState::Waiting) {
-                apply_hook(s, Transition::Idle, *now)
+                apply_hook(s, Transition::Idle, *now, false)
             } else {
                 s
             }
@@ -709,7 +713,16 @@ fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> Statu
         StatusEvent::Output { bytes, now } => reduce_output(s, *bytes, *now, config),
         StatusEvent::Keystroke { key, now } => reduce_keystroke(s, *key, *now),
         StatusEvent::SubagentStarted { agent_id, now } => subagent_started(s, agent_id, *now),
-        StatusEvent::SubagentStopped { agent_id, .. } => subagent_stopped(s, agent_id),
+        StatusEvent::SubagentStopped { agent_id, .. } => {
+            let mut s = s;
+            keep_subagents(&mut s, |a| a.id != *agent_id);
+            s
+        }
+        StatusEvent::SubagentsForgotten => {
+            let mut s = s;
+            keep_subagents(&mut s, |_| false);
+            s
+        }
         StatusEvent::PtyExited { code } => {
             let mut s = s;
             s.active_subagents = Vec::new();
@@ -774,6 +787,60 @@ mod tests {
             &StatusConfig::default(),
         );
         assert_eq!(s.state, DotState::Ready);
+    }
+
+    fn started(id: &str, now: i64) -> StatusEvent {
+        StatusEvent::SubagentStarted { agent_id: id.into(), now }
+    }
+
+    #[test]
+    fn a_lost_stop_ages_out_after_thirty_minutes_in_every_state() {
+        let late = SUBAGENT_STALE_MS + 1;
+        assert_eq!(SUBAGENT_STALE_MS, 30 * 60_000);
+        let held = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1)]);
+        let c = StatusConfig::default();
+        assert_eq!(reduce(held.clone(), &tick(SUBAGENT_STALE_MS), &c).active_subagents.len(), 1);
+        assert_eq!(reduce(held, &tick(late), &c).state, DotState::Ready);
+        for (t, state) in [(Transition::Waiting, DotState::Waiting), (Transition::Error, DotState::Error)] {
+            let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(t, 1), tick(late)]);
+            assert_eq!(s.state, state);
+            assert!(s.active_subagents.is_empty());
+        }
+    }
+
+    #[test]
+    fn forgetting_subagents_releases_a_held_stop_only() {
+        let forget = StatusEvent::SubagentsForgotten;
+        let held = [hook(Transition::Working, 0), started("a", 0), started("b", 0), hook(Transition::Ready, 1)];
+        let s = reduce(run(Mode::Agent, &held), &forget, &StatusConfig::default());
+        assert_eq!(s.state, DotState::Ready);
+        assert!(s.active_subagents.is_empty() && !s.stop_held_for_subagents);
+        let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), forget.clone()]);
+        assert_eq!(s.state, DotState::Working, "the Agent itself is still at work");
+        let s = run(Mode::Agent, &[hook(Transition::Working, 0)]);
+        assert_eq!(reduce(s.clone(), &forget, &StatusConfig::default()), s);
+    }
+
+    #[test]
+    fn an_exit_takes_the_subagents_with_it() {
+        for exit in [StatusEvent::RecordError, StatusEvent::RecordExitSuccess] {
+            let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1), exit]);
+            assert!(s.active_subagents.is_empty() && !s.stop_held_for_subagents);
+        }
+    }
+
+    #[test]
+    fn an_answer_keeps_the_hold_and_a_new_prompt_clears_it() {
+        let asked = run(
+            Mode::Agent,
+            &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1), hook(Transition::Waiting, 2)],
+        );
+        let c = StatusConfig::default();
+        let s = reduce(asked.clone(), &StatusEvent::Keystroke { key: Key::Answer, now: 3 }, &c);
+        assert_eq!(s.state, DotState::Working);
+        assert!(s.stop_held_for_subagents);
+        let prompt = StatusEvent::Hook { transition: Transition::Working, now: 3, starts_turn: Some(true) };
+        assert!(!reduce(asked, &prompt, &c).stop_held_for_subagents);
     }
 
     #[test]

@@ -934,6 +934,7 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 			kind: "hook",
 			transition: "working",
 			now: 2,
+			startsTurn: true,
 		});
 		expect(s.state).toBe("working");
 		expect(s.stopHeldForSubagents).toBe(false);
@@ -943,9 +944,62 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		expect(s.stopHeldForSubagents).toBe(true);
 	});
 
+	it("answering a Subagent's question keeps the hold", () => {
+		const asked = run(
+			mk({ state: "working" }, "agent"),
+			start("a", 0),
+			mainStop(1),
+			{ kind: "hook", transition: "waiting", now: 2 },
+		);
+		for (const answer of [
+			{ kind: "keystroke", key: "answer", now: 3 },
+			{ kind: "hook", transition: "working", now: 3, startsTurn: false },
+			{ kind: "hook", transition: "resume", now: 3 },
+		] as StatusEvent[]) {
+			const s = statusReducer(asked, answer);
+			expect(s.state).toBe("working");
+			expect(s.stopHeldForSubagents).toBe(true);
+			expect(statusReducer(s, stop("a")).state).toBe("ready");
+		}
+	});
+
+	it("the stale prune takes 30 minutes and runs in Waiting and Error too", () => {
+		expect(SUBAGENT_STALE_MS).toBe(30 * 60_000);
+		for (const transition of ["waiting", "error"] as const) {
+			const s = run(
+				mk({ state: "working" }, "agent"),
+				start("a", 0),
+				start("b", 10),
+				{ kind: "hook", transition, now: 11 },
+				{ kind: "tick", now: SUBAGENT_STALE_MS + 1 },
+			);
+			expect(s.state).toBe(transition);
+			expect(s.activeSubagents.map((a) => a.id)).toEqual(["b"]);
+		}
+	});
+
+	it("forgetting Subagents empties the set and releases a held Stop", () => {
+		const forget: StatusEvent = { kind: "subagentsForgotten" };
+		const busy = run(
+			mk({ state: "working" }, "agent"),
+			start("a", 0),
+			start("b", 0),
+		);
+		const mid = statusReducer(busy, forget);
+		expect(mid.state).toBe("working");
+		expect(mid.activeSubagents).toHaveLength(0);
+
+		const done = run(busy, mainStop(1), forget);
+		expect(done.state).toBe("ready");
+		expect(done.stopHeldForSubagents).toBe(false);
+
+		const none = mk({ state: "working" }, "agent");
+		expect(statusReducer(none, forget)).toBe(none);
+	});
+
 	it("acknowledging a Turn failure clears set and hold (ADR-0022/0026)", () => {
 		// A failed Turn has no tail worth tracking, and an orphaned set would
-		// hold the NEXT Turn's Stop as Working until SUBAGENT_STALE_MS (2h).
+		// hold the NEXT Turn's Stop as Working until SUBAGENT_STALE_MS.
 		const failed = run(mk({ state: "working" }, "agent"), start("a", 0), {
 			kind: "hook",
 			transition: "error",
@@ -969,6 +1023,20 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		const acked = statusReducer(s, { kind: "clearError" });
 		expect(acked.state).toBe("working");
 		expect(acked.activeSubagents).toHaveLength(1);
+	});
+
+	it("a real PTY exit (recordError / recordExitSuccess) clears set and hold", () => {
+		for (const kind of ["recordError", "recordExitSuccess"] as const) {
+			const s = run(
+				mk({ state: "working" }, "agent"),
+				start("a", 0),
+				mainStop(1),
+				{ kind },
+			);
+			expect(s.state).toBe(kind === "recordError" ? "error" : "ready");
+			expect(s.activeSubagents).toHaveLength(0);
+			expect(s.stopHeldForSubagents).toBe(false);
+		}
 	});
 
 	it("agentExited / ptyExited / ESC-cancel clear set and hold", () => {

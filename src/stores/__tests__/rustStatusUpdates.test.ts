@@ -51,6 +51,67 @@ function workingAgent(now: number): void {
 	void now;
 }
 
+describe("the Subagent count", () => {
+	const s = () => usePtyActivityStore.getState();
+	const shown = () => s().subagentCounts.p;
+
+	beforeEach(() => {
+		s().removePty("p");
+		pending.ids.clear();
+		workingAgent(0);
+	});
+
+	it("follows starts, the hold and stops", () => {
+		expect(shown()).toBeUndefined();
+		s().subagentStarted("p", "a");
+		s().subagentStarted("p", "b");
+		expect(shown()).toEqual({ count: 2, held: false });
+		s().applyHookEvent("p", "ready");
+		expect(shown()).toEqual({ count: 2, held: true });
+		s().subagentStopped("p", "a");
+		expect(shown()).toEqual({ count: 1, held: true });
+		s().subagentStopped("p", "b");
+		expect(shown()).toBeUndefined();
+		expect(s().activities.p.state).toBe("ready");
+	});
+
+	it("follows Rust's view", () => {
+		const view = __statusViewForTests("p") as StatusView;
+		applyRustUpdate(
+			update("p", {
+				...view,
+				activeSubagents: [{ id: "a", startedAt: 1 }],
+				stopHeldForSubagents: true,
+			}),
+			true,
+		);
+		expect(shown()).toEqual({ count: 1, held: true });
+		applyRustUpdate(update("p", view), true);
+		expect(shown()).toBeUndefined();
+	});
+
+	it("keeps the same slice when neither the count nor the hold changed", () => {
+		s().subagentStarted("p", "a");
+		const before = s().subagentCounts;
+		s().subagentStarted("p", "a");
+		expect(s().subagentCounts).toBe(before);
+	});
+
+	it("forgets them, releasing a held pane to Ready", () => {
+		s().subagentStarted("p", "a");
+		s().applyHookEvent("p", "ready");
+		s().forgetSubagents("p");
+		expect(shown()).toBeUndefined();
+		expect(s().activities.p.state).toBe("ready");
+	});
+
+	it("goes with the PTY", () => {
+		s().subagentStarted("p", "a");
+		s().removePty("p");
+		expect(shown()).toBeUndefined();
+	});
+});
+
 describe("applying Rust's status updates", () => {
 	let changes: StatusChange[];
 	let unsubscribe: () => void;

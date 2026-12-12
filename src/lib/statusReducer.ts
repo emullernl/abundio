@@ -133,17 +133,18 @@ export const INACTIVITY_RESET_MS = 3000; // reset byte counter after an output g
 // this long after the Cancel key means the Agent carried on (ADR-0069).
 export const CANCEL_QUIET_MS = 3000;
 // Wedge-breaker for a lost SubagentStop (the relay is fire-and-forget): prune
-// on Tick, generous because Subagents legitimately run many minutes. Session
-// end / PTY exit / a settled Cancel check / the next prompt clear the set
-// instantly (ADR-0022).
-export const SUBAGENT_STALE_MS = 2 * 60 * 60_000;
+// on Tick, in every state, generous because Subagents legitimately run many
+// minutes. Session end / PTY exit / a settled Cancel check / the user
+// forgetting them clear the set instantly (ADR-0022).
+export const SUBAGENT_STALE_MS = 30 * 60_000;
 
 export type StatusEvent =
 	// Hook-driven transition (the translator resolved it via `mapHookEvent`).
 	// `startsTurn` marks the events that may open a **Turn** (`isTurnStartEvent`),
 	// which is narrower than `transition === "working"` — permission replies and
-	// token streaming also resolve to Working mid-Turn. The reducer ignores it;
-	// it exists for Turn telemetry, which rides this cause. See ADR-0027.
+	// token streaming also resolve to Working mid-Turn. Turn telemetry rides it
+	// (ADR-0027), and the reducer reads it to tell a new prompt, which clears a
+	// held Stop, from an answer, which keeps it (ADR-0022).
 	| {
 			kind: "hook";
 			transition: StatusTransition;
@@ -169,6 +170,9 @@ export type StatusEvent =
 	// `mapHookEvent` because they carry an id, not a transition). ADR-0022.
 	| { kind: "subagentStarted"; agentId: string; now: number }
 	| { kind: "subagentStopped"; agentId: string; now: number }
+	// The user dropped every tracked Subagent (**Forget running subagents**),
+	// because a lost stop left the count stuck. ADR-0022.
+	| { kind: "subagentsForgotten" }
 	// The Agent's terminal title changed its **Title status** (ADR-0047).
 	// `startsTurn` as on the hook event: the title's Working is the only
 	// turn-start signal an Agent like Mistral Vibe gives.
@@ -261,18 +265,27 @@ function recordActivity(s: StatusState, now: number): StatusState {
 /** `recordError`: → Error, preserving `hookDriven` (a shell/exit error, unlike a
  *  hook error, doesn't assert hook-drivenness). Always a **Turn failure** — its
  *  producers are a PTY exit and a shell `command_end`, both of which mean the
- *  work is over — so it records no `preErrorState`. */
+ *  work is over — so it records no `preErrorState`, and any Subagent went with
+ *  the process (ADR-0022). */
 function recordError(s: StatusState): StatusState {
-	return { ...s, state: "error", preErrorState: null };
+	return {
+		...s,
+		state: "error",
+		preErrorState: null,
+		activeSubagents: NO_SUBAGENTS,
+		stopHeldForSubagents: false,
+	};
 }
 
 /** `recordExitSuccess`: agents take the Ready hop (notification); shells skip it
- *  straight to Idle (ADR-0009). */
+ *  straight to Idle (ADR-0009). Subagents went with the process, as above. */
 function recordExitSuccess(s: StatusState): StatusState {
 	return {
 		...s,
 		state: s.mode === "agent" ? "ready" : "idle",
 		preErrorState: null,
+		activeSubagents: NO_SUBAGENTS,
+		stopHeldForSubagents: false,
 	};
 }
 
@@ -344,16 +357,18 @@ function clearActive(s: StatusState): StatusState {
  *
  *  Subagent interplay (ADR-0022): a "ready" (turn-finished) with live Subagents
  *  is HELD — the pane stays Working and owes a Ready once the set drains. A
- *  "working" (prompt submit) clears the hold but keeps the set (survivors must
- *  hold the next Stop too). An "error" clears the hold — an errored turn must
+ *  "working" that starts a Turn (prompt submit) clears the hold but keeps the
+ *  set (survivors must hold the next Stop too); any other "working" (an answer
+ *  to a Subagent's question) keeps both. An "error" clears the hold — an errored turn must
  *  not flip to Ready later when the set drains. */
 function applyHook(
 	s: StatusState,
 	transition: StatusTransition,
 	now: number,
+	startsTurn = false,
 ): StatusState {
 	// Hooks win: whatever the Agent says ends a running **Cancel check**.
-	const after = applyHookInner(s, transition, now);
+	const after = applyHookInner(s, transition, now, startsTurn);
 	return after.cancelCheckSince === null
 		? after
 		: { ...after, cancelCheckSince: null };
@@ -363,6 +378,7 @@ function applyHookInner(
 	s: StatusState,
 	transition: StatusTransition,
 	now: number,
+	startsTurn: boolean,
 ): StatusState {
 	if (transition === "attach") {
 		// Session-start marker: the hooks pipeline is provably wired, so the
@@ -394,7 +410,8 @@ function applyHookInner(
 			hookDriven: true,
 			workingSince: now,
 			lastActivityAt: now,
-			stopHeldForSubagents: false,
+			stopHeldForSubagents:
+				!startsTurn && s.stopHeldForSubagents && s.activeSubagents.length > 0,
 			preErrorState: null,
 		};
 	}
@@ -496,22 +513,29 @@ function subagentStarted(s: StatusState, id: string, now: number): StatusState {
  *  mid-session provisioning and post-clear stragglers). The last stop releases
  *  a held turn-finished → Ready; it never mutates Waiting or Error. */
 function subagentStopped(s: StatusState, id: string): StatusState {
-	const kept = s.activeSubagents.filter((a) => a.id !== id);
+	return keepSubagents(s, (a) => a.id !== id);
+}
+
+/** Shrink the Subagent set to those `keep` accepts, however they left it: a
+ *  stop, the stale prune, or the user forgetting them. Emptying it releases a
+ *  held turn-finished on a Working pane (agent → Ready; shell → Idle,
+ *  ADR-0009), and never touches Waiting or Error. */
+function keepSubagents(
+	s: StatusState,
+	keep: (a: { id: string; startedAt: number }) => boolean,
+): StatusState {
+	const kept = s.activeSubagents.filter(keep);
 	if (kept.length === s.activeSubagents.length) return s;
-	const activeSubagents = kept.length === 0 ? NO_SUBAGENTS : kept;
-	if (
-		activeSubagents.length === 0 &&
-		s.stopHeldForSubagents &&
-		s.state === "working"
-	) {
+	if (kept.length > 0) return { ...s, activeSubagents: kept };
+	if (s.stopHeldForSubagents && s.state === "working") {
 		return {
 			...s,
-			activeSubagents,
+			activeSubagents: NO_SUBAGENTS,
 			stopHeldForSubagents: false,
-			state: "ready",
+			state: s.mode === "agent" ? "ready" : "idle",
 		};
 	}
-	return { ...s, activeSubagents };
+	return { ...s, activeSubagents: NO_SUBAGENTS };
 }
 
 // ── Compound event handlers ──
@@ -653,6 +677,13 @@ function reduceTick(s: StatusState, now: number): StatusState {
 	// it, because the cancel aborts them.
 	const settled = settleCancelCheck(s, now);
 	if (settled) return settled;
+	// A lost SubagentStop ages out in every state: the count is on screen in
+	// Waiting and Error too (ADR-0022).
+	const pruned = keepSubagents(
+		s,
+		(a) => now - a.startedAt <= SUBAGENT_STALE_MS,
+	);
+	if (pruned !== s) return pruned;
 	// While it runs, the check decides: the heuristic's 2 s backstop would
 	// otherwise beat it and show a cancelled Agent as Ready.
 	if (s.cancelCheckSince !== null) return s;
@@ -662,25 +693,7 @@ function reduceTick(s: StatusState, now: number): StatusState {
 	if (s.titleHeld) return s;
 	// Live Subagents hold Working and SUPPRESS the idle backstop — background
 	// Subagents produce no pane output, so quietness proves nothing (ADR-0022).
-	// Only the stale prune (a lost SubagentStop) can shrink the set here.
-	if (s.activeSubagents.length > 0) {
-		const kept = s.activeSubagents.filter(
-			(a) => now - a.startedAt <= SUBAGENT_STALE_MS,
-		);
-		if (kept.length === s.activeSubagents.length) return s;
-		if (kept.length === 0 && s.stopHeldForSubagents) {
-			return {
-				...s,
-				activeSubagents: NO_SUBAGENTS,
-				stopHeldForSubagents: false,
-				state: s.mode === "agent" ? "ready" : "idle",
-			};
-		}
-		return {
-			...s,
-			activeSubagents: kept.length === 0 ? NO_SUBAGENTS : kept,
-		};
-	}
+	if (s.activeSubagents.length > 0) return s;
 	const last = s.lastActivityAt ?? s.workingSince;
 	if (last === null) return s;
 	const threshold = s.hookDriven ? HOOK_IDLE_BACKSTOP_MS : IDLE_THRESHOLD_MS;
@@ -756,7 +769,7 @@ function reduceEvent(
 ): StatusState {
 	switch (e.kind) {
 		case "hook":
-			return applyHook(s, e.transition, e.now);
+			return applyHook(s, e.transition, e.now, e.startsTurn);
 		case "title":
 			return reduceTitle(s, e.status, e.now);
 		case "titleTurnEnded":
@@ -799,6 +812,8 @@ function reduceEvent(
 			return subagentStarted(s, e.agentId, e.now);
 		case "subagentStopped":
 			return subagentStopped(s, e.agentId);
+		case "subagentsForgotten":
+			return keepSubagents(s, () => false);
 		case "ptyExited": {
 			// The process died — any Subagent bookkeeping died with it (ADR-0022).
 			const cleared: StatusState = {
