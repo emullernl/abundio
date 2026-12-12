@@ -87,13 +87,13 @@ Subagents ran (ABUNDIO-37). Still no new state and no change to notifications, t
 Attention count or Turn telemetry, but:
 
 - **A number on the status icon.** The **Subagent count** sits at the icon's
-  lower-right corner in white (the text colour on a light theme), from 1 up, `9+` from ten, in whatever
-  state the pane is. It replaces this ADR's plan of "no new glyph". Orbiting dots,
+  upper-right corner in white (the text colour on a light theme), from 1 up, `9+` from ten, in whatever
+  state the pane is. Always the upper one: the lower one belongs to the Status badge
+  on a Tab or Workspace (ADR-0033), and one place everywhere is easier to learn. It replaces this ADR's plan of "no new glyph". Orbiting dots,
   one per Subagent, were considered and dropped: a number reads faster and needs one
   rule instead of two.
 - **It rolls up.** A Tab, a Workspace, the Navigator and the Orchestrator badge show
-  the sum over their Agents, at the upper-right corner where the lower one belongs to
-  the Status badge (ADR-0033). An Overview bar tile shows the sum over the Agents in
+  the sum over their Agents. An Overview bar tile shows the sum over the Agents in
   its state.
 - **A held pane looks held.** The number pulses. The ring keeps turning and stays
   amber: work is still going on, and it is never taken for Ready. A ring standing

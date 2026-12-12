@@ -31,6 +31,13 @@ describe("AgentStatusIcon — Subagent count", () => {
 		expect(count(many)?.querySelectorAll("path")).toHaveLength(2);
 	});
 
+	it("sits at the upper corner", () => {
+		const el = html(<AgentStatusIcon status="amber" subagents={2} />);
+		const style = (count(el) as HTMLElement).style;
+		expect(style.top).not.toBe("");
+		expect(style.bottom).toBe("");
+	});
+
 	it("turns the ring while the Agent works, with a steady number", () => {
 		const el = html(<AgentStatusIcon status="amber" subagents={2} />);
 		expect(spins(el)).toBe(true);

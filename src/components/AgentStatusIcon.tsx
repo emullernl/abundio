@@ -61,7 +61,8 @@ export const AgentStatusIcon = memo(function AgentStatusIcon({
 	);
 });
 
-/** The **Subagent count** over a status icon's corner; the caller is the
+/** The **Subagent count** over a status icon's upper-right corner (the lower
+ *  one is the Status badge's in a **Status composite**); the caller is the
  *  icon's `relative` box. Outside the glyph, mostly: two overlapping outlines
  *  read as neither (ADR-0033). Absolute, so nothing moves as it comes and
  *  goes; every place that shows it has a gap there. */
@@ -69,15 +70,11 @@ export function SubagentCount({
 	count,
 	size,
 	held = false,
-	corner = "bottom",
 }: {
 	count: number;
 	/** The icon's size. */
 	size: number;
 	held?: boolean;
-	/** `top` in a **Status composite**, whose lower corner is the Status
-	 *  badge's. */
-	corner?: "top" | "bottom";
 }) {
 	if (count <= 0) return null;
 	const label = subagentCountLabel(count);
@@ -88,7 +85,7 @@ export function SubagentCount({
 		<span
 			className={`absolute flex pointer-events-none ${held ? "subagent-count-held" : ""}`}
 			data-subagent-count={count}
-			style={{ left, [corner]: -4, color: "var(--subagent-count, #ffffff)" }}
+			style={{ left, top: -4, color: "var(--subagent-count, #ffffff)" }}
 		>
 			<SevenSegment text={label} height={8} />
 		</span>

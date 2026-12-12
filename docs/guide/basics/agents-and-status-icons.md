@@ -29,7 +29,7 @@ Only **Watched** agents are recognised. You choose which agents are watched in *
 
 #### Subagents
 
-Some agents hand parts of their work to **subagents**. While they run, a small white number at the corner of the agent's status icon (dark on a light theme) says how many there are (**9+** from ten). Hover over the icon for the exact count.
+Some agents hand parts of their work to **subagents**. While they run, a small white number at the upper-right corner of the agent's status icon (dark on a light theme) says how many there are (**9+** from ten). Hover over the icon for the exact count.
 
 ![The Agents list with a number beside the status icons of agents that run subagents](../images/subagents.png)
 

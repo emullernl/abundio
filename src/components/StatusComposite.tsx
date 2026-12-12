@@ -120,11 +120,7 @@ export const StatusComposite = memo(function StatusComposite({
 					)
 				)}
 				{!notOpened && primary && (
-					<SubagentCount
-						count={primary.rollup.subagents ?? 0}
-						size={size}
-						corner="top"
-					/>
+					<SubagentCount count={primary.rollup.subagents ?? 0} size={size} />
 				)}
 				{badge && (
 					<span
