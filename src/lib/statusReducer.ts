@@ -137,6 +137,9 @@ export const CANCEL_QUIET_MS = 3000;
 // minutes. Session end / PTY exit / a settled Cancel check / the user
 // forgetting them clear the set instantly (ADR-0022).
 export const SUBAGENT_STALE_MS = 30 * 60_000;
+// The same for a pane whose Stop is held: the last one out turns it Ready, and
+// saying "done" while a long Subagent still runs is worse than a late Ready.
+export const SUBAGENT_HELD_STALE_MS = 2 * 60 * 60_000;
 
 export type StatusEvent =
 	// Hook-driven transition (the translator resolved it via `mapHookEvent`).
@@ -679,10 +682,10 @@ function reduceTick(s: StatusState, now: number): StatusState {
 	if (settled) return settled;
 	// A lost SubagentStop ages out in every state: the count is on screen in
 	// Waiting and Error too (ADR-0022).
-	const pruned = keepSubagents(
-		s,
-		(a) => now - a.startedAt <= SUBAGENT_STALE_MS,
-	);
+	const limit = s.stopHeldForSubagents
+		? SUBAGENT_HELD_STALE_MS
+		: SUBAGENT_STALE_MS;
+	const pruned = keepSubagents(s, (a) => now - a.startedAt <= limit);
 	if (pruned !== s) return pruned;
 	// While it runs, the check decides: the heuristic's 2 s backstop would
 	// otherwise beat it and show a cancelled Agent as Ready.

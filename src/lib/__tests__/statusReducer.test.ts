@@ -9,6 +9,7 @@ import {
 	type StatusEvent,
 	type StatusMode,
 	type StatusState,
+	SUBAGENT_HELD_STALE_MS,
 	SUBAGENT_STALE_MS,
 	statusReducer,
 } from "../statusReducer";
@@ -884,7 +885,7 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 			start("a", 0),
 			mainStop(1),
 		);
-		// Way past HOOK_IDLE_BACKSTOP_MS but before SUBAGENT_STALE_MS: still held.
+		// Way past HOOK_IDLE_BACKSTOP_MS but before SUBAGENT_HELD_STALE_MS: still held.
 		const s = statusReducer(held, {
 			kind: "tick",
 			now: HOOK_IDLE_BACKSTOP_MS * 10,
@@ -898,7 +899,19 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 			start("a", 0),
 			mainStop(1),
 		);
-		const s = statusReducer(held, { kind: "tick", now: SUBAGENT_STALE_MS + 1 });
+		// A held pane waits longer than any other: a long Subagent must not
+		// make it look done.
+		expect(SUBAGENT_HELD_STALE_MS).toBe(2 * 60 * 60_000);
+		const waiting = statusReducer(held, {
+			kind: "tick",
+			now: SUBAGENT_HELD_STALE_MS,
+		});
+		expect(waiting.state).toBe("working");
+		expect(waiting.activeSubagents).toHaveLength(1);
+		const s = statusReducer(held, {
+			kind: "tick",
+			now: SUBAGENT_HELD_STALE_MS + 1,
+		});
 		expect(s.state).toBe("ready");
 		expect(s.activeSubagents).toHaveLength(0);
 		expect(s.stopHeldForSubagents).toBe(false);

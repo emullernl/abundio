@@ -131,6 +131,8 @@ pub const INACTIVITY_RESET_MS: i64 = 3000;
 pub const CANCEL_QUIET_MS: i64 = 3000;
 /// When a Subagent whose stop was lost is dropped, in every state (ADR-0022).
 pub const SUBAGENT_STALE_MS: i64 = 30 * 60_000;
+/// The same while the pane's Stop is held for its Subagents (`statusReducer.ts`).
+pub const SUBAGENT_HELD_STALE_MS: i64 = 2 * 60 * 60_000;
 pub const ACTIVITY_HIT_COUNT: usize = 5;
 pub const ACTIVITY_HIT_WINDOW_MS: i64 = 5_000;
 pub const SHELL_USER_STOP_CODES: [i64; 2] = [130, 143];
@@ -576,7 +578,8 @@ fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
         return settled;
     }
     // A lost stop ages out in every state (`reduceTick`).
-    if keep_subagents(&mut s, |a| now - a.started_at <= SUBAGENT_STALE_MS) {
+    let limit = if s.stop_held_for_subagents { SUBAGENT_HELD_STALE_MS } else { SUBAGENT_STALE_MS };
+    if keep_subagents(&mut s, |a| now - a.started_at <= limit) {
         return s;
     }
     // While it runs, the check decides (`reduceTick`).
@@ -794,13 +797,15 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_stop_ages_out_after_thirty_minutes_in_every_state() {
+    fn a_lost_stop_ages_out_in_every_state_later_while_held() {
         let late = SUBAGENT_STALE_MS + 1;
         assert_eq!(SUBAGENT_STALE_MS, 30 * 60_000);
+        assert_eq!(SUBAGENT_HELD_STALE_MS, 120 * 60_000);
         let held = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1)]);
         let c = StatusConfig::default();
-        assert_eq!(reduce(held.clone(), &tick(SUBAGENT_STALE_MS), &c).active_subagents.len(), 1);
-        assert_eq!(reduce(held, &tick(late), &c).state, DotState::Ready);
+        let waiting = reduce(held.clone(), &tick(SUBAGENT_HELD_STALE_MS), &c);
+        assert_eq!((waiting.state, waiting.active_subagents.len()), (DotState::Working, 1));
+        assert_eq!(reduce(held, &tick(SUBAGENT_HELD_STALE_MS + 1), &c).state, DotState::Ready);
         for (t, state) in [(Transition::Waiting, DotState::Waiting), (Transition::Error, DotState::Error)] {
             let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(t, 1), tick(late)]);
             assert_eq!(s.state, state);
