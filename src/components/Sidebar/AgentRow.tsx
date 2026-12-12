@@ -1,6 +1,6 @@
 import { BellRing } from "lucide-react";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
-import { usePaneStatus } from "../../hooks/usePaneStatus";
+import { usePaneStatus, usePaneSubagents } from "../../hooks/usePaneStatus";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
 import { agentRowText } from "../../lib/agentRowTitle";
 import type { FleetTile } from "../../lib/fleetConsole";
@@ -34,6 +34,7 @@ export function AgentRow({
 	const grouped = variant === "grouped";
 	const { paneId, ptyId, workspaceId, tabName } = tile;
 	const status = usePaneStatus(paneId);
+	const subagents = usePaneSubagents(paneId);
 	const xtermTitle = usePtyActivityStore((s) => s.titles[paneId] ?? "");
 	const ownHandle = useAgentHandle(paneId);
 	// A Joined profile's Agent whose handle one of another backend shares
@@ -70,6 +71,7 @@ export function AgentRow({
 		handle,
 		progress,
 		flagMessage: flag?.message,
+		subagents: subagents.tooltip,
 		workspaceName,
 		tabName,
 	});
@@ -112,7 +114,12 @@ export function AgentRow({
 					className="flex items-center flex-shrink-0 gap-1.5"
 					style={{ height: 18 }}
 				>
-					<AgentStatusIcon status={status} size={12} />
+					<AgentStatusIcon
+						status={status}
+						size={12}
+						subagents={subagents.count}
+						held={subagents.held}
+					/>
 					<span
 						className="flex items-center"
 						style={{ color: "var(--fg-secondary)" }}

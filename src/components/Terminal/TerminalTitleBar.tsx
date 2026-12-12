@@ -13,7 +13,11 @@ import {
 import { useCallback, useSyncExternalStore } from "react";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
 import { usePaneDrag } from "../../hooks/usePaneDrag";
-import { usePaneStatus } from "../../hooks/usePaneStatus";
+import {
+	type PaneSubagents,
+	usePaneStatus,
+	usePaneSubagents,
+} from "../../hooks/usePaneStatus";
 import { useShortcutLabel, withShortcut } from "../../hooks/useShortcutLabel";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
 import {
@@ -292,6 +296,7 @@ export function TerminalTitleBar({
 		ptyId ? s.detectedAgentIds[ptyId] : undefined,
 	);
 	const dotStatus = usePaneStatus(paneId);
+	const subagents = usePaneSubagents(paneId);
 	const handle = useAgentHandle(paneId);
 
 	// Only show agent identity while the agent is actively running (detectedAgentId set).
@@ -327,6 +332,7 @@ export function TerminalTitleBar({
 					AgentIcon ? <AgentIcon size={14} /> : <FallbackAgentIcon size={13} />
 				}
 				dotStatus={dotStatus}
+				subagents={subagents}
 				onClose={onClose}
 				onOpenMenu={onOpenMenu}
 			/>
@@ -351,8 +357,17 @@ export function TerminalTitleBar({
 		>
 			{/* Status icon first, as in a Fleet tile's bar: it is what the eye
 			    looks for when scanning panes. */}
-			<div className="shrink-0 flex items-center" style={{ marginRight: 6 }}>
-				<AgentStatusIcon status={dotStatus} size={12} />
+			<div
+				className="shrink-0 flex items-center"
+				style={{ marginRight: 6 }}
+				title={subagents.tooltip || undefined}
+			>
+				<AgentStatusIcon
+					status={dotStatus}
+					size={12}
+					subagents={subagents.count}
+					held={subagents.held}
+				/>
 			</div>
 			{/* Left icon */}
 			<span
@@ -422,6 +437,7 @@ function FleetTitleBar({
 	title,
 	agentIcon,
 	dotStatus,
+	subagents,
 	onClose,
 	onOpenMenu,
 }: {
@@ -430,6 +446,7 @@ function FleetTitleBar({
 	title: string;
 	agentIcon: React.ReactNode;
 	dotStatus: DotStatus;
+	subagents: PaneSubagents;
 	onClose: () => void;
 	onOpenMenu: (anchor: { x: number; y: number }) => void;
 }) {
@@ -438,7 +455,7 @@ function FleetTitleBar({
 		// biome-ignore lint/a11y/noStaticElementInteractions: double-click is a shortcut for the Switch to button beside it
 		<div
 			className="flex items-center shrink-0 select-none"
-			title={title}
+			title={[title, subagents.tooltip].filter(Boolean).join("\n")}
 			onDoubleClick={fleet.onToggleSpotlight}
 			style={{
 				height: 26,
@@ -450,7 +467,12 @@ function FleetTitleBar({
 			}}
 		>
 			<span className="shrink-0 flex items-center">
-				<AgentStatusIcon status={dotStatus} size={12} />
+				<AgentStatusIcon
+					status={dotStatus}
+					size={12}
+					subagents={subagents.count}
+					held={subagents.held}
+				/>
 			</span>
 			<span
 				className="shrink-0 flex items-center"

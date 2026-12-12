@@ -23,7 +23,7 @@ import {
 } from "react";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
 import { useConfirmCloseWorkspace } from "../../hooks/useConfirmCloseWorkspace";
-import { usePaneStatus } from "../../hooks/usePaneStatus";
+import { usePaneStatus, usePaneSubagents } from "../../hooks/usePaneStatus";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
 import { FADE_MS } from "../../lib/callStreams";
 import { openNewTask } from "../../lib/openNewTask";
@@ -557,6 +557,7 @@ const OrchestratorNode = memo(function OrchestratorNode() {
 		[tabs],
 	);
 	const status = usePaneStatus(paneId);
+	const subagents = usePaneSubagents(paneId);
 	const running = paneId !== "";
 	const receiving = useCallStreamsStore(selectReceiving(paneId || null));
 	return (
@@ -586,7 +587,14 @@ const OrchestratorNode = memo(function OrchestratorNode() {
 				</span>
 			</div>
 			{running ? (
-				<AgentStatusIcon status={status} size={14} />
+				<span className="flex" title={subagents.tooltip || undefined}>
+					<AgentStatusIcon
+						status={status}
+						size={14}
+						subagents={subagents.count}
+						held={subagents.held}
+					/>
+				</span>
 			) : (
 				phase === "ready" && (
 					<button
@@ -637,6 +645,7 @@ const AgentNode = memo(function AgentNode({
 }: NodeProps<Node<AgentData>>) {
 	const { agent, workspaceName, fresh } = data;
 	const status = usePaneStatus(agent.paneId);
+	const subagents = usePaneSubagents(agent.paneId);
 	const receiving = useCallStreamsStore(selectReceiving(agent.paneId));
 	const liveHandle = useAgentHandle(agent.paneId);
 	const handle = liveHandle ?? agent.handle;
@@ -703,6 +712,7 @@ const AgentNode = memo(function AgentNode({
 					name,
 					`${agentName} · ${workspaceName} · ${agent.tabName}`,
 					progress,
+					subagents.tooltip,
 					flag ? `Wants you: ${flag.message}` : "",
 				]
 					.filter(Boolean)
@@ -714,7 +724,12 @@ const AgentNode = memo(function AgentNode({
 				}}
 			>
 				<HiddenHandles />
-				<AgentStatusIcon status={status} size={12} />
+				<AgentStatusIcon
+					status={status}
+					size={12}
+					subagents={subagents.count}
+					held={subagents.held}
+				/>
 				<span style={{ color: "var(--fg-secondary)", display: "flex" }}>
 					{Icon ? <Icon size={14} /> : <FallbackAgentIcon size={13} />}
 				</span>

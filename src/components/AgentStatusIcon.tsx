@@ -1,6 +1,8 @@
 import { AlertTriangle, Check, Circle, HelpCircle, Moon } from "lucide-react";
 import { memo } from "react";
+import { subagentCountLabel } from "../lib/subagentCount";
 import type { DotStatus } from "../stores/ptyActivityStore";
+import { SevenSegment } from "./SevenSegment";
 
 /**
  * The colour each status is drawn in, as a CSS value — the same palette the
@@ -37,12 +39,51 @@ export const DOT_STATUS_ANIMATED: Record<DotStatus, boolean> = {
 interface AgentStatusIconProps {
 	status: DotStatus;
 	size?: number;
+	/** The **Subagent count**: how many Subagents the Agent is running. */
+	subagents?: number;
+	/** The Agent itself is done and only its Subagents still run: the ring
+	 *  stands still and the count pulses. */
+	held?: boolean;
 }
 
 export const AgentStatusIcon = memo(function AgentStatusIcon({
 	status,
 	size = 14,
+	subagents = 0,
+	held = false,
 }: AgentStatusIconProps) {
+	if (subagents <= 0) return <StatusGlyph status={status} size={size} />;
+	const label = subagentCountLabel(subagents);
+	// The gap beside the icon is 6 px in the tightest place: "9+" starts a
+	// little earlier so it ends before what comes next.
+	const left = size - (label.length > 1 ? 3 : 1);
+	return (
+		<span className="relative flex flex-shrink-0">
+			<StatusGlyph status={status} size={size} still={held} />
+			{/* Outside the glyph's box, mostly: two overlapping outlines read as
+			    neither (ADR-0033). Absolute, so nothing moves as it comes and
+			    goes; every place that shows it has a gap there. */}
+			<span
+				className={`absolute flex pointer-events-none ${held ? "subagent-count-held" : ""}`}
+				data-subagent-count={subagents}
+				style={{ left, bottom: -4, color: DOT_STATUS_COLOR[status] }}
+			>
+				<SevenSegment text={label} height={8} />
+			</span>
+		</span>
+	);
+});
+
+function StatusGlyph({
+	status,
+	size,
+	still = false,
+}: {
+	status: DotStatus;
+	size: number;
+	/** Draw the Working ring without its turn. */
+	still?: boolean;
+}) {
 	switch (status) {
 		case "grey":
 			return (
@@ -68,7 +109,9 @@ export const AgentStatusIcon = memo(function AgentStatusIcon({
 						fill="none"
 						aria-hidden="true"
 						style={{
-							animation: "agent-amber-spin 1.5s linear infinite",
+							animation: still
+								? undefined
+								: "agent-amber-spin 1.5s linear infinite",
 							transformOrigin: "center",
 						}}
 					>
@@ -143,7 +186,7 @@ export const AgentStatusIcon = memo(function AgentStatusIcon({
 				</div>
 			);
 	}
-});
+}
 
 /** Three rightward chevrons in a tight horizontal stack — the "running a
  *  command" glyph for a shell-mode PTY. The outer span animates opacity for

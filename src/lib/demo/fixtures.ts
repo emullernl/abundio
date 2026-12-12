@@ -79,8 +79,20 @@ export const appReleaseNote = {
 
 type AgentState = "active" | "ready" | "waiting" | "error" | "idle";
 
+/** The Subagents a demo Agent runs; `held`: its own Turn is over. */
+interface DemoSubagents {
+	count: number;
+	held?: boolean;
+}
+
 type PaneDef =
-	| { t: "agent"; agent: string; st: AgentState; tx: string }
+	| {
+			t: "agent";
+			agent: string;
+			st: AgentState;
+			tx: string;
+			sub?: DemoSubagents;
+	  }
 	| { t: "shell"; st: Exclude<AgentState, "ready">; tx: string }
 	| { t: "file"; path: string }
 	| { t: "h" | "v"; r: number; a: PaneDef; b: PaneDef };
@@ -109,11 +121,17 @@ interface WsDef {
 	root?: string;
 }
 
-const a = (agent: string, st: AgentState, tx: string): PaneDef => ({
+const a = (
+	agent: string,
+	st: AgentState,
+	tx: string,
+	sub?: DemoSubagents,
+): PaneDef => ({
 	t: "agent",
 	agent,
 	st,
 	tx,
+	sub,
 });
 const sh = (st: Exclude<AgentState, "ready">, tx: string): PaneDef => ({
 	t: "shell",
@@ -136,7 +154,7 @@ const v = (r: number, x: PaneDef, y: PaneDef): PaneDef => ({
 const one = (name: string, pane: PaneDef): TabDef[] => [{ name, pane }];
 
 // Pane DSL legend — the terse helpers above keep each `WS_DEFS` row to one line:
-//   a(agent, state, transcript)  — agent pane
+//   a(agent, state, transcript, subagents?) — agent pane
 //   sh(state, transcript)        — shell pane
 //   fl(path)                     — file pane
 //   h(ratio, left, right)        — horizontal split
@@ -151,7 +169,10 @@ const WS_DEFS: WsDef[] = [
 		base: "main",
 		branch: "feature/checkout-redesign",
 		tabs: [
-			{ name: "Agent", pane: a("claude", "active", "claudeSession") },
+			{
+				name: "Agent",
+				pane: a("claude", "active", "claudeSession", { count: 2 }),
+			},
 			{
 				name: "Dev",
 				pane: h(0.55, sh("active", "devServer"), sh("idle", "idleShell")),
@@ -177,7 +198,7 @@ const WS_DEFS: WsDef[] = [
 		name: "payments-api",
 		base: "develop",
 		branch: "main",
-		tabs: one("Agent", a("copilot", "waiting", "copilotSession")),
+		tabs: one("Agent", a("copilot", "waiting", "copilotSession", { count: 1 })),
 		git: [["src/webhooks/stripe.ts", "M", 34, 6, "against_base"]],
 		branches: ["feature/webhook-retries"],
 	},
@@ -283,7 +304,7 @@ const WS_DEFS: WsDef[] = [
 			"Refactor",
 			h(
 				0.5,
-				a("claude", "active", "claudeSession"),
+				a("claude", "active", "claudeSession", { count: 12 }),
 				v(
 					0.6,
 					a("copilot", "waiting", "copilotSession"),
@@ -370,7 +391,10 @@ const WS_DEFS: WsDef[] = [
 		base: "main",
 		branch: "feature/charts-revamp",
 		tabs: [
-			{ name: "Agent", pane: a("claude", "active", "claudeSession") },
+			{
+				name: "Agent",
+				pane: a("claude", "active", "claudeSession", { count: 3, held: true }),
+			},
 			{
 				name: "Dev",
 				pane: h(0.5, sh("active", "devServer"), sh("idle", "scratchShell")),
@@ -623,6 +647,7 @@ export interface DemoPaneSpec {
 	agentId?: string;
 	state: AgentState;
 	transcript: string;
+	subagents?: DemoSubagents;
 }
 
 export const agentPanes: Record<string, DemoPaneSpec> = {};
@@ -649,6 +674,7 @@ function buildPane(
 				agentId: def.agent,
 				state: def.st,
 				transcript: def.tx,
+				subagents: def.sub,
 			};
 			recordPane();
 			return { type: "terminal", id, ptyId: "", agentId: def.agent, cwd: root };
