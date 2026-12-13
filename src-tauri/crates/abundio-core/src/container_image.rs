@@ -28,8 +28,8 @@
 //! | copilot | `npm install -g @github/copilot` (Node 22+) | npm prefix | high |
 //! | gemini | `npm install -g @google/gemini-cli` (Node 20+) | npm prefix | high |
 //! | codex | `npm install -g @openai/codex` | npm prefix | high |
-//! | opencode | `curl -fsSL https://opencode.ai/install \| bash` | `~/.opencode/bin/opencode` | high |
-//! | qwen | `npm install -g @qwen-code/qwen-code` (Node 20+) | npm prefix | high |
+//! | opencode | `curl -fsSL https://opencode.ai/v2/install \| bash` (OpenCode 2; `/install` is 1.x) | `~/.opencode/bin/opencode` | high |
+//! | qwen | `npm install -g @qwen-code/qwen-code` (Node 22+) | npm prefix | high |
 //! | kimi | `curl -fsSL https://code.kimi.com/kimi-code/install.sh \| bash` (glibc only; npm needs Node 24) | `~/.kimi-code/bin/kimi` | medium |
 //! | grok | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `~/.grok/bin/grok` | medium |
 //! | vibe | `curl -LsSf https://mistral.ai/vibe/install.sh \| bash` (installs uv, then `uv tool install mistral-vibe`) | `~/.local/bin/vibe` | medium |
@@ -251,28 +251,36 @@ enum How {
     Npm(&'static str),
     /// An install script piped to bash as the container's user. `bin` is
     /// where it leaves the command, relative to the home folder; `env` is
-    /// put before `bash` (`NAME=value`, may be empty).
-    Script { url: &'static str, curl_flags: &'static str, env: &'static str, bin: &'static str },
+    /// put before `bash` (`NAME=value`, may be empty); `args` is given to
+    /// the script (may be empty).
+    Script { url: &'static str, curl_flags: &'static str, env: &'static str, args: &'static str, bin: &'static str },
 }
 
 /// The install table: one row per built-in Agent (`BUILTIN_AGENT_IDS`).
 fn how(agent: &str) -> Option<How> {
     Some(match agent {
-        "claude" => How::Script { url: "https://claude.ai/install.sh", curl_flags: "-fsSL", env: "", bin: ".local/bin/claude" },
+        "claude" => How::Script { url: "https://claude.ai/install.sh", curl_flags: "-fsSL", env: "", args: "", bin: ".local/bin/claude" },
         "copilot" => How::Npm("@github/copilot"),
         "gemini" => How::Npm("@google/gemini-cli"),
         "codex" => How::Npm("@openai/codex"),
-        "opencode" => How::Script { url: "https://opencode.ai/install", curl_flags: "-fsSL", env: "", bin: ".opencode/bin/opencode" },
+        "opencode" => How::Script {
+            url: "https://opencode.ai/v2/install",
+            curl_flags: "-fsSL",
+            env: "",
+            args: "--no-modify-path",
+            bin: ".opencode/bin/opencode",
+        },
         "qwen" => How::Npm("@qwen-code/qwen-code"),
         "kimi" => How::Script {
             url: "https://code.kimi.com/kimi-code/install.sh",
             curl_flags: "-fsSL",
             env: "KIMI_NO_MODIFY_PATH=1",
+            args: "",
             bin: ".kimi-code/bin/kimi",
         },
-        "grok" => How::Script { url: "https://x.ai/cli/install.sh", curl_flags: "-fsSL", env: "", bin: ".grok/bin/grok" },
-        "vibe" => How::Script { url: "https://mistral.ai/vibe/install.sh", curl_flags: "-LsSf", env: "", bin: ".local/bin/vibe" },
-        "agy" => How::Script { url: "https://antigravity.google/cli/install.sh", curl_flags: "-fsSL", env: "", bin: ".local/bin/agy" },
+        "grok" => How::Script { url: "https://x.ai/cli/install.sh", curl_flags: "-fsSL", env: "", args: "", bin: ".grok/bin/grok" },
+        "vibe" => How::Script { url: "https://mistral.ai/vibe/install.sh", curl_flags: "-LsSf", env: "", args: "", bin: ".local/bin/vibe" },
+        "agy" => How::Script { url: "https://antigravity.google/cli/install.sh", curl_flags: "-fsSL", env: "", args: "", bin: ".local/bin/agy" },
         _ => return None,
     })
 }
@@ -295,10 +303,11 @@ pub fn install_line(agent: &str, arch: Arch) -> Option<String> {
         How::Npm(package) => format!(
             "if command -v npm >/dev/null 2>&1; then npm install -g --no-fund --no-audit {package} || echo \"abundio: {agent} install failed\"; else echo \"abundio: {agent} skipped: npm is not installed\"; fi"
         ),
-        How::Script { url, curl_flags, env, .. } => {
+        How::Script { url, curl_flags, env, args, .. } => {
             let env = if env.is_empty() { String::new() } else { format!("{env} ") };
+            let args = if args.is_empty() { String::new() } else { format!(" -s -- {args}") };
             format!(
-                "if command -v curl >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then curl {curl_flags} {url} | {env}bash || echo \"abundio: {agent} install failed\"; else echo \"abundio: {agent} skipped: curl or bash is not installed\"; fi"
+                "if command -v curl >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then curl {curl_flags} {url} | {env}bash{args} || echo \"abundio: {agent} install failed\"; else echo \"abundio: {agent} skipped: curl or bash is not installed\"; fi"
             )
         }
     })
@@ -651,6 +660,9 @@ mod tests {
         let line = install_line("claude", Arch::Amd64).unwrap();
         assert!(line.starts_with("if command -v curl >/dev/null 2>&1 && command -v bash"));
         assert!(line.contains("https://claude.ai/install.sh | bash"));
+        let opencode = install_line("opencode", Arch::Amd64).unwrap();
+        assert!(opencode.contains("curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path ||"), "{opencode}");
+        assert!(link_line("opencode", "/home/u").unwrap().contains("ln -sf /home/u/.opencode/bin/opencode /usr/local/bin/opencode"));
         assert!(install_line("kimi", Arch::Amd64).unwrap().contains("| KIMI_NO_MODIFY_PATH=1 bash"));
     }
 
