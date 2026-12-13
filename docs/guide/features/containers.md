@@ -60,6 +60,8 @@ Which image is used:
 
 On top of the image, Abundio installs the built-in Agents you turned on in **Settings ▸ Agents**, at their newest release. Click **View the Dockerfiles** in the build panel, or **View** in the Container tab, to see exactly how the container is built.
 
+OpenCode is installed as OpenCode 2. A container made earlier with OpenCode 1 keeps it until you click **Update Agents** or **Reset container** in the Container tab. After moving to OpenCode 2, an earlier OpenCode 1 session may not resume.
+
 A container icon after the Workspace's name and in each pane's title bar marks a Container workspace. Hover it for the container's name, its state and its forwarded ports.
 
 If the container cannot start, the panel says why, with **Retry**. Abundio stops a Workspace's container when you close the Workspace, and starts it again when you open it.
@@ -73,7 +75,7 @@ Your Agents' logins on your computer are never copied into a container, and logi
 With the container on, **Workspace settings ▸ Container** shows:
 
 - **State**, the container's name, where its image comes from, and its Dockerfiles.
-- **Agents**: each Agent's version while the container runs. **Update Agents** installs their newest releases.
+- **Agents**: each Agent's version while the container runs. **Update Agents** installs their newest releases in the running container and keeps their status icons working, without a restart. An Agent that is already open keeps its old version until you start it again.
 - **Firewall** and **Ports** (see below).
 - **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it.
 - **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside.
@@ -93,6 +95,8 @@ The **Container firewall** decides which internet sites the container may reach.
 | **Open** (the default) | any site. |
 | **Block list** | every site except the ones you list. A program can get around this, so use Allow list to keep a container in. |
 | **Allow list** | only the sites you list, the Agents' own sites, and the groups you tick under **Also allow**: GitHub, npm, PyPI, crates.io, Debian and Ubuntu packages, Docker Hub. |
+
+An Agent's own sites are allowed only while that Agent is turned on in **Settings ▸ Agents**. Mistral Vibe also brings the sites it is installed and updated from: GitHub, astral.sh and PyPI. GitHub Copilot brings GitHub.
 
 A rule is a domain, which also covers its subdomains (`github.com`), a single name with `=` in front (`=api.example.com`), or an address range (`140.82.112.0/20`).
 
