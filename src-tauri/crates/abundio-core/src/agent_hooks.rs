@@ -513,12 +513,15 @@ fn codex_config(relay: &Path) -> Result<String, AbundioError> {
 /// `permissionRequest` (which fired per permission-gated tool even on autopilot
 /// and needed a 1500ms debounce). `preToolUse` is kept *only* for the two tools
 /// whose execution IS a prompt blocking on the user — `exit_plan_mode` and
-/// `ask_user`, which emit no `notification`. See ADR-0015. A second
-/// `preToolUse` hook has no matcher: a Subagent's tool calls are its signs of
-/// life (ADR-0022). Copilot waits for it. The `sh` relay answers at once and
-/// sends in the background; the PowerShell one answers after it has sent (at
-/// most once a minute for each Subagent, 2 s at most).
-fn copilot_config(relay: &RelayPaths) -> Result<String, AbundioError> {
+/// `ask_user`, which emit no `notification`. See ADR-0015.
+///
+/// Which Subagents still run is read from Copilot's session file
+/// (`copilot_log.rs`, ADR-0022). Where that cannot be read (`signs`: inside a
+/// container), a second `preToolUse` hook with no matcher takes a Subagent's
+/// tool calls for its signs of life. Copilot waits for its hooks, so nowhere
+/// else: on Windows each one starts PowerShell. A container runs the `sh`
+/// relay, which answers at once and sends in the background.
+fn copilot_config(relay: &RelayPaths, signs: bool) -> Result<String, AbundioError> {
     let bash = |event: &str| format!("sh \"{}\" {} copilot", relay.sh.to_string_lossy(), event);
     let powershell = |event: &str| {
         format!(
@@ -543,6 +546,9 @@ fn copilot_config(relay: &RelayPaths) -> Result<String, AbundioError> {
         ("errorOccurred", None, ""),
         ("sessionEnd", None, ""),
     ] {
+        if mode == " sign" && !signs {
+            continue;
+        }
         let mut entry = json!({
             "type": "command",
             "bash": bash(event) + mode,
@@ -1593,7 +1599,7 @@ fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescript
 fn owned_content(machine: Machine, agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioError> {
     match agent_id {
         "codex" => codex_config(relay.primary()),
-        "copilot" => copilot_config(relay),
+        "copilot" => copilot_config(relay, matches!(machine, Machine::Container(_))),
         "opencode" => Ok(match machine.opencode() {
             OpenCodeMajor::V1 => opencode_plugin(),
             OpenCodeMajor::V2 => opencode_tui_plugin(),
@@ -2004,6 +2010,27 @@ mod tests {
         }
     }
 
+    /// Its session file cannot be read from outside (`copilot_log.rs`).
+    #[test]
+    fn only_a_containers_copilot_gets_the_hook_on_every_tool_call() {
+        let pre_tool_use = |home: &Path| -> Vec<Value> {
+            let text = fs::read_to_string(home.join(".copilot/hooks/abundio.json")).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            v["hooks"]["preToolUse"].as_array().unwrap().clone()
+        };
+        let container = tempfile::tempdir().unwrap();
+        provision_container_home(container.path(), &relay(), &["copilot".to_string()], inside(OpenCodeMajor::V2)).unwrap();
+        let pre = pre_tool_use(container.path());
+        assert_eq!(pre.len(), 2);
+        assert!(pre[1].get("matcher").is_none());
+        assert!(pre[1]["bash"].as_str().unwrap().ends_with(" preToolUse copilot sign"));
+
+        let host = tempfile::tempdir().unwrap();
+        let paths = RelayPaths { sh: relay(), ps1: relay() };
+        provision_agent_in(Machine::Host, host.path(), &paths, "copilot", true, true).unwrap();
+        assert_eq!(pre_tool_use(host.path()).len(), 1);
+    }
+
     fn relay() -> PathBuf {
         PathBuf::from("/tmp/abundio/hooks/abundio-hook.sh")
     }
@@ -2208,7 +2235,7 @@ mod tests {
         assert!(!matcher.is_match("Bash"));
         assert!(closed["hooks"][0]["command"].as_str().unwrap().ends_with(" PostToolUse codex"));
 
-        let copilot: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let copilot: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
         for event in ["subagentStart", "subagentStop"] {
             assert!(copilot["hooks"][event].is_array(), "{event} missing");
             assert!(copilot["hooks"][event][0].get("matcher").is_none());
@@ -2468,7 +2495,7 @@ mod tests {
             sh: dir.path().join("abundio-hook.sh"),
             ps1: dir.path().join("abundio-hook.ps1"),
         };
-        let v: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
         let hooks = v["hooks"].as_object().unwrap();
 
         // notification is the permission-block signal, scoped to permission_prompt.
@@ -2479,17 +2506,12 @@ mod tests {
             .unwrap()
             .contains("notification copilot"));
 
-        // preToolUse drives the status for the two prompt-tools only. The one
-        // for every tool carries a Subagent's signs of life (ADR-0022), on
-        // Windows too.
+        // preToolUse drives the status for the two prompt-tools only: Copilot
+        // waits for every hook, so none runs on every tool call.
         let pre = hooks["preToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2);
+        assert_eq!(pre.len(), 1);
         assert_eq!(pre[0]["matcher"], "exit_plan_mode|ask_user");
         assert!(pre[0]["bash"].as_str().unwrap().ends_with(" preToolUse copilot"));
-        assert!(pre[1].get("matcher").is_none());
-        for shell in ["bash", "powershell"] {
-            assert!(pre[1][shell].as_str().unwrap().ends_with(" preToolUse copilot sign"), "{shell}");
-        }
 
         // The noisy per-tool hooks are gone — Waiting no longer comes from them
         // (see ADR-0015).
@@ -2639,7 +2661,7 @@ mod tests {
             sh: dir.path().join("abundio-hook.sh"),
             ps1: dir.path().join("abundio-hook.ps1"),
         };
-        let v: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
 
         let anchored = |event: &str| -> regex::Regex {
             let m = v["hooks"][event][0]["matcher"].as_str().unwrap();

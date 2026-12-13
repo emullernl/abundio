@@ -143,13 +143,22 @@ at the top is no longer true: four Agents do say which Subagents still run.
   names it or leaves it out again.
 - **Elsewhere one limit: 2 hours without a sign of life** (`SUBAGENT_SILENCE_MS`). It
   replaces the two limits on age. Any message from a Subagent's own session restarts
-  its clock. For Codex and Copilot that took a hook on every tool call, so the relay
-  passes on only a Subagent's, at most one a minute for each, without making the Agent
-  wait. Codex asks the user once to review the new hooks. Kimi Code gives no sign of
-  life, so there it is 2 hours after the start.
-- **Copilot** Subagents are counted by `agentId` (by name on versions without it). A
-  failed one sends no stop. Copilot tells its main Agent by a name the hooks do not
-  carry, so the one whose last message was an error is dropped, if exactly one fits.
+  its clock. For Codex that took a hook on every tool call, so the relay passes on only
+  a Subagent's, at most one a minute for each, without making the Agent wait. Codex asks
+  the user once to review the new hooks. Kimi Code gives no sign of life, so there it is
+  2 hours after the start.
+- **Copilot** Subagents are counted by `agentId` (by name on versions without it). Its
+  hooks say nothing of one that failed or that the user stopped, but the session file it
+  names in `subagentStart` (`events.jsonl`) does. While Subagents run, Abundio reads what
+  was added to that file every 2 seconds (`copilot_log.rs`): an end there drops the
+  Subagent, and one that still runs has no time limit. A hook on every tool call was
+  built first and dropped: Copilot waits for its hooks, and on Windows each one starts
+  PowerShell. The file is not an official interface, so it never adds a Subagent, and
+  without it the 2 hours apply.
+- **Copilot in a container** keeps the hook on every tool call, since its file cannot be
+  read from outside, and the relay there is the shell one. There a failed Subagent is
+  known only from what Copilot tells its main Agent, by a name the hooks do not carry, so
+  the one whose last message was an error is dropped, if exactly one fits.
 - **Codex** sends no stop for a Subagent that is closed or that failed. A closed one is
   read from the tool call that closed it; a failed one waits for the limit. One that is
   given more work after it stopped sends no new start, so its prompt counts as one.

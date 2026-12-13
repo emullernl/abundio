@@ -141,6 +141,11 @@ pub fn apply(
             }
         }
     }
+    if agent == "copilot" && event == "subagentStart" && status.has(pty_id) {
+        if let Some(path) = crate::copilot_log::log_path(&payload) {
+            status.set_subagent_log(pty_id, path);
+        }
+    }
     // Last: entering agent mode above starts the pane's session facts afresh.
     if adopted && agent == "vibe" && event == "session_start" {
         status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));

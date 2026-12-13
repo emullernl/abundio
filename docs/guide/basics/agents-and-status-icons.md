@@ -48,7 +48,8 @@ If a number stays after the subagents are done, choose **Forget Running Subagent
 How Abundio knows that a subagent is done depends on the agent:
 
 - **Claude Code, Grok Build, OpenCode 2 and Qwen Code** say themselves which subagents still run. The number follows that, however long they take.
-- **Codex, Copilot and OpenCode 1** report when a subagent starts and stops. If a stop never arrives, Abundio stops counting the subagent after 2 hours without any sign that it still runs.
+- **Copilot** keeps a record of each session in its own folder. While subagents run, Abundio reads there which of them are done, also when one failed or you stopped it. The number follows that, however long they take. In a [container](../features/containers.md) Abundio cannot read that record, so Copilot follows the 2-hour rule below.
+- **Codex and OpenCode 1** report when a subagent starts and stops. If a stop never arrives, Abundio stops counting the subagent after 2 hours without any sign that it still runs.
 - **Kimi Code** reports starts and stops only, so there a subagent counts for at most 2 hours.
 
 Older versions of Claude Code, Grok Build and Qwen Code that do not send a list follow the 2-hour rule too.

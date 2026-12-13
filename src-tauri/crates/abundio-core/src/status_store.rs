@@ -64,6 +64,9 @@ pub struct StatusStore {
     /// PTYs whose Waiting a prompt on the screen set, and only the screen
     /// may lift.
     screen_waits: dashmap::DashSet<String>,
+    /// The session file Copilot keeps in each PTY, as its last Subagent start
+    /// named it (`copilot_log.rs`).
+    subagent_logs: DashMap<String, std::path::PathBuf>,
     /// Held while the screen checks a pane's state and applies its change,
     /// and while a hook is applied (`hook_apply::apply`), so a hook that
     /// lands between the two (a `Stop`) is never overwritten by the screen.
@@ -248,6 +251,7 @@ impl StatusStore {
         self.by_pty.remove(pty_id);
         self.touched.remove(pty_id);
         self.owners.remove(pty_id);
+        self.subagent_logs.remove(pty_id);
     }
 
     pub fn view(&self, pty_id: &str) -> Option<StoreView> {
@@ -483,6 +487,15 @@ impl StatusStore {
 
     pub fn forget_screen_wait(&self, pty_id: &str) {
         self.screen_waits.remove(pty_id);
+    }
+
+    /// The files that tell which Subagents of a PTY still run.
+    pub fn subagent_logs(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.subagent_logs.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
+    }
+
+    pub fn set_subagent_log(&self, pty_id: &str, path: std::path::PathBuf) {
+        self.subagent_logs.insert(pty_id.to_string(), path);
     }
 
     pub fn title_status_seen(&self, pty_id: &str) -> bool {
