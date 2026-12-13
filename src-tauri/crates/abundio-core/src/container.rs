@@ -809,7 +809,7 @@ struct Inner {
     forwards: crate::port_forward::PortForwards,
     /// Held while Abundio edits files in a container home (Shared MCP
     /// servers), so two edits never overwrite each other's change.
-    home_files: Mutex<()>,
+    home_files: DashMap<String, Arc<Mutex<()>>>,
     /// Held while any fence is set (prepare's, or a running container's
     /// again), so they run one at a time and the last reads the newest rules.
     refence: Mutex<()>,
@@ -848,7 +848,7 @@ impl Containers {
                 hook_port: Mutex::new(None),
                 bridge_port: Mutex::new(None),
                 forwards,
-                home_files: Mutex::new(()),
+                home_files: DashMap::new(),
                 refence: Mutex::new(()),
                 open: Mutex::new(HashMap::new()),
                 holders: Mutex::new(HashMap::new()),
@@ -2909,7 +2909,8 @@ impl Containers {
         if !home.starts_with('/') || home.contains(|c: char| c.is_whitespace() || c == ';' || c == '\'' || c == '"') {
             return Err("cannot find the container user's home folder".into());
         }
-        let install = img::agent_install(&self.agents_in_order(), img::Arch::from_docker(&arch.stdout), home);
+        let agents = self.agents_in_order();
+        let install = img::agent_install(&agents, img::Arch::from_docker(&arch.stdout), home);
         for (agent, why) in &install.skipped {
             self.log(ws, &format!("abundio: {agent} is skipped: {why}"));
         }
@@ -2918,6 +2919,29 @@ impl Containers {
             return Ok(());
         }
         self.log(ws, "Updating the Agents…");
+        let updated = self.run_installs(ws, &*docker, target, &install, home);
+        // Also after an update that stopped: OpenCode may have gone from 1.x
+        // to 2.x before it did, and each needs its own plugin (ADR-0045).
+        let files = ExecFiles { docker: docker.clone(), container: target.container.clone(), user: target.user.clone() };
+        let hooks = self.provision(ws, &files, home, &agents);
+        if let Err(e) = &hooks {
+            self.log(ws, &format!("abundio: could not write Agent hooks inside: {e}"));
+        }
+        updated?;
+        // Shown after "Update Agents failed: ".
+        self.log(ws, "Agents updated.");
+        hooks.map_err(|e| format!("the new versions are installed, but the Agents' status hooks could not be written: {e}"))
+    }
+
+    /// Run Update Agents' install scripts in the container, one after another.
+    fn run_installs(
+        &self,
+        ws: &str,
+        docker: &dyn Docker,
+        target: &ExecTarget,
+        install: &crate::container_image::AgentInstall,
+        home: &str,
+    ) -> Result<(), String> {
         for (user, script) in [
             ("root", install.npm_script()),
             (target.user.as_str(), install.user_script(home)),
@@ -2930,7 +2954,6 @@ impl Containers {
                 return Err(format!("the update stopped: {}", first_line(&out.stderr)));
             }
         }
-        self.log(ws, "Agents updated.");
         Ok(())
     }
 
@@ -2938,45 +2961,125 @@ impl Containers {
         crate::host_settings::get(self.db()).ok().flatten().map(|s| s.enabled_builtins()).unwrap_or_default()
     }
 
-    /// Agent hooks and the Abundio skill, inside the container's home.
+    /// The major version of the OpenCode in the container, if it says.
+    fn opencode_inside(&self, files: &ExecFiles) -> Option<crate::agent_hooks::OpenCodeMajor> {
+        let agents = s(&["opencode"]);
+        let out = files.docker.run(
+            &s(&["exec", "-u", &files.user, &files.container, "sh", "-c", &versions_script(&agents)]),
+            &[],
+            None,
+        );
+        let version = parse_versions(&agents, &out.stdout).into_iter().find_map(|v| v.version)?;
+        crate::agent_hooks::parse_opencode_major(&version)
+    }
+
+    /// Agent hooks and the Abundio skill, inside the container's home: when
+    /// it starts and after Update Agents.
     fn provision(&self, ws: &str, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
-        let staging = build_dir_of(&self.key_of(ws)).join("home");
-        let _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         let hooks_on = crate::host_settings::get(self.db()).ok().flatten().map(|s| s.agent_hooks_enabled).unwrap_or(true);
-        let mut written: Vec<PathBuf> = Vec::new();
-        if hooks_on {
-            let rels = crate::agent_hooks::container_config_files(agents);
-            for rel in &rels {
-                let inside = format!("{home}/{}", rel.to_string_lossy().replace('\\', "/"));
-                if let Ok(Some(bytes)) = files.read_bytes(&inside) {
-                    let local = staging.join(rel);
-                    if let Some(p) = local.parent() {
-                        let _ = std::fs::create_dir_all(p);
-                    }
-                    let _ = std::fs::write(&local, bytes);
-                }
+        let mut opencode = None;
+        // Asked before the lock: OpenCode's first answer can take seconds.
+        if hooks_on && agents.iter().any(|a| a == "opencode") {
+            opencode = self.opencode_inside(files);
+            if opencode.is_none() {
+                self.log(ws, "abundio: cannot read OpenCode's version in the container; keeping the status plugin it has.");
             }
-            crate::agent_hooks::provision_container_home(&staging, Path::new(RELAY_SH), agents).map_err(|e| e.to_string())?;
-            written.extend(rels);
+        }
+        // Copying MCP servers rewrites some of the same files.
+        let lock = self.home_lock(ws);
+        let _files = lock.lock().unwrap();
+        // After Update Agents, Agents run beside this and save their own
+        // settings: start over when one did meanwhile.
+        for _ in 0..3 {
+            if self.provision_once(ws, files, home, agents, hooks_on, opencode)? {
+                return Ok(());
+            }
+        }
+        Err("an Agent keeps changing its settings file".into())
+    }
+
+    /// One try at `provision`; `false` when an Agent changed a file between
+    /// the read and the write, which then was not written.
+    fn provision_once(
+        &self,
+        ws: &str,
+        files: &ExecFiles,
+        home: &str,
+        agents: &[String],
+        hooks_on: bool,
+        opencode: Option<crate::agent_hooks::OpenCodeMajor>,
+    ) -> Result<bool, String> {
+        use crate::agent_hooks as hooks;
+        // Config files can hold keys: never left behind on the Host.
+        struct Staging(PathBuf);
+        impl Drop for Staging {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let staging = Staging(build_dir_of(&self.key_of(ws)).join("home"));
+        let staging = &staging.0;
+        let _ = std::fs::remove_dir_all(staging);
+        std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+        let inside = |rel: &Path| format!("{home}/{}", rel.to_string_lossy().replace('\\', "/"));
+
+        let only_opencode: Vec<String> = agents.iter().filter(|a| *a == "opencode").cloned().collect();
+        let rels = hooks::container_config_files(if hooks_on { agents } else { &only_opencode });
+        let mut before: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+        for rel in &rels {
+            let bytes = files.read_bytes(&inside(rel)).ok().flatten();
+            if let Some(bytes) = &bytes {
+                let local = staging.join(rel);
+                if let Some(p) = local.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::write(&local, bytes);
+            }
+            before.insert(rel.clone(), bytes);
+        }
+        // One Agent's broken config does not keep the others from theirs.
+        let written = if hooks_on {
+            // Unreadable: the plugin already there, else 2.x (1.x ignores
+            // the 2.x plugin, 2.x rejects the 1.x one).
+            let opencode = opencode.unwrap_or_else(|| hooks::opencode_major_on_disk(staging));
+            hooks::provision_container_home(staging, Path::new(RELAY_SH), agents, opencode)
+        } else {
+            hooks::strip_container_opencode(staging)
+        };
+        for rel in &rels {
+            let old = &before[rel];
+            let new = std::fs::read(staging.join(rel)).ok();
+            if new == *old {
+                continue;
+            }
+            let path = inside(rel);
+            if files.read_bytes(&path).ok().flatten() != *old {
+                return Ok(false);
+            }
+            match new {
+                Some(bytes) => files.write_bytes(&path, &bytes, false)?,
+                // Abundio's plugin for the other OpenCode.
+                None => files.remove_plugin(&path)?,
+            }
         }
         // The Abundio skill, always (ADR-0071), as plain copies.
-        let skill_dirs = [".agents/skills/abundio", ".claude/skills/abundio"];
-        for dir in skill_dirs {
+        for dir in [".agents/skills/abundio", ".claude/skills/abundio"] {
             crate::agent_skills::write_skill_copy(&staging.join(dir)).map_err(|e| e.to_string())?;
             for name in ["SKILL.md", crate::agent_skills::MARKER] {
-                written.push(PathBuf::from(dir).join(name));
+                let rel = Path::new(dir).join(name);
+                if let Ok(bytes) = std::fs::read(staging.join(&rel)) {
+                    files.write_bytes(&inside(&rel), &bytes, false)?;
+                }
             }
         }
-        for rel in written {
-            let local = staging.join(&rel);
-            if let Ok(bytes) = std::fs::read(&local) {
-                let inside = format!("{home}/{}", rel.to_string_lossy().replace('\\', "/"));
-                files.write_bytes(&inside, &bytes, false)?;
-            }
-        }
-        let _ = std::fs::remove_dir_all(&staging);
-        Ok(())
+        written.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Held while Abundio changes the Agents' config files in a container.
+    /// One per container, so a slow one never holds up another.
+    fn home_lock(&self, ws: &str) -> Arc<Mutex<()>> {
+        self.inner.home_files.entry(self.key_of(ws)).or_default().clone()
     }
 
     // ── Port forwards ──
@@ -3213,6 +3316,8 @@ impl Containers {
         };
         drop(runners);
         let key = row.key();
+        // Unless someone holds it: two locks for one container would be none.
+        self.inner.home_files.remove_if(key, |_, lock| Arc::strong_count(lock) == 1);
         // Found by its label, whatever it is called; then by its recorded
         // name and the name of containers made before (`abundio-<id>`).
         let labelled = docker.run(
@@ -3782,7 +3887,8 @@ impl Containers {
     /// copied (switch off). Runs docker exec: never on a command's thread.
     fn share_mcp(&self, ws: &str) {
         let Some((files, probe, home, map)) = self.mcp_sides(ws) else { return };
-        let _files = self.inner.home_files.lock().unwrap();
+        let lock = self.home_lock(ws);
+        let _files = lock.lock().unwrap();
         if self.row(ws).copy_mcp {
             let host = crate::container_files::HostHome::for_user();
             let report = crate::shared_mcp::copy_servers(&self.enabled_agents(), &host, &files, &probe, &home, &map);
@@ -3991,6 +4097,14 @@ impl ExecFiles {
         if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
     }
 
+    /// Delete one of Abundio's OpenCode plugins. The 2.x one has a folder of
+    /// its own (`plugins/abundio`), which goes too once empty; the 1.x one
+    /// sits in the user's `plugin` folder, which stays.
+    fn remove_plugin(&self, path: &str) -> Result<(), String> {
+        let script = "rm -f \"$1\" || exit 1; d=$(dirname \"$1\"); case \"$d\" in */plugins/abundio) rmdir \"$d\" 2>/dev/null ;; esac; true";
+        let out = self.docker.run(&s(&["exec", "-u", &self.user, &self.container, "sh", "-c", script, "sh", path]), &[], None);
+        if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
+    }
 }
 
 /// Asks a running container what exists, in its user's login shell (the
@@ -4404,6 +4518,173 @@ mod tests {
         assert!(c.log_lines(&ws).iter().any(|l| l == "Agents updated."));
     }
 
+    /// A ready container with OpenCode on, whose `opencode --version` says
+    /// `version` and whose home holds `files` (path, text).
+    fn with_opencode(version: &str, files: &[(&str, &str)]) -> (Arc<FakeDocker>, Containers, String) {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", "printf %s \"$HOME\""], true, "/home/abundio");
+        d.answer(&["exec", "-u", "root", "abundio-w", "sh", "-c", "uname -m"], true, "x86_64\n");
+        let ask = versions_script(&s(&["opencode"]));
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", &ask], true, &format!("opencode\t{version}\n"));
+        let cat = "[ -f \"$1\" ] || exit 3; cat \"$1\"";
+        for (path, text) in files {
+            d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", cat, "sh", path], true, text);
+        }
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", cat], false, "");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &["opencode"]);
+        ready(&c, &ws);
+        (d, c, ws)
+    }
+
+    fn wait_updated(c: &Containers, ws: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while c.info(ws).agents_updating {
+            assert!(std::time::Instant::now() < deadline, "the update never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The paths written in, and the paths deleted, inside the container.
+    fn files_touched(d: &FakeDocker) -> (Vec<String>, Vec<String>) {
+        let calls = d.calls();
+        let last = |has: &str| -> Vec<String> {
+            calls.iter().filter(|a| a.iter().any(|x| x.contains(has))).filter_map(|a| a.last().cloned()).collect()
+        };
+        (last(".abundio-tmp"), last("rm -f \"$1\""))
+    }
+
+    const OC1: &str = "/home/abundio/.config/opencode/plugin/abundio.ts";
+    const OC2: &str = "/home/abundio/.config/opencode/plugins/abundio/tui.ts";
+
+    /// Abundio's own 1.x plugin, as a container on OpenCode 1 holds it.
+    fn opencode_1_plugin() -> String {
+        let home = tempfile::tempdir().unwrap();
+        let on = s(&["opencode"]);
+        crate::agent_hooks::provision_container_home(home.path(), Path::new(RELAY_SH), &on, crate::agent_hooks::OpenCodeMajor::V1).unwrap();
+        std::fs::read_to_string(home.path().join(".config/opencode/plugin/abundio.ts")).unwrap()
+    }
+
+    #[test]
+    fn update_agents_writes_the_hooks_of_the_opencode_now_inside() {
+        let (d, c, ws) = with_opencode("opencode v2.5.1", &[(OC1, &opencode_1_plugin())]);
+        c.update_agents(&ws).unwrap();
+        wait_updated(&c, &ws);
+        assert_eq!(c.info(&ws).agents_message, None);
+        let (written, removed) = files_touched(&d);
+        assert!(written.iter().any(|p| p == OC2), "{written:?}");
+        assert!(!written.iter().any(|p| p == OC1), "{written:?}");
+        assert_eq!(removed, [OC1]);
+        // After the install, not before it.
+        let calls = d.calls();
+        let at = |has: &str| calls.iter().position(|a| a.iter().any(|x| x.contains(has))).unwrap();
+        assert!(at("opencode.ai/v2/install") < at(".abundio-tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_abundios_own_plugin_folder_is_removed() {
+        // The script FakeDocker was asked to run, run on real folders.
+        let d = Arc::new(FakeDocker::default());
+        let files = ExecFiles { docker: d.clone(), container: "c".into(), user: "u".into() };
+        let home = tempfile::tempdir().unwrap();
+        for (rel, folder_stays) in [("plugin/abundio.ts", true), ("plugins/abundio/tui.ts", false)] {
+            let file = home.path().join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "x").unwrap();
+            files.remove_plugin(&file.to_string_lossy()).unwrap();
+            let call = d.calls().pop().unwrap();
+            assert!(std::process::Command::new("sh").args(&call[5..]).status().unwrap().success());
+            assert!(!file.exists());
+            assert_eq!(file.parent().unwrap().exists(), folder_stays, "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_removed_containers_lock_goes_with_it_unless_held() {
+        let (d, c, ws) = with_opencode("opencode v2.5.1", &[]);
+        let held = c.home_lock(&ws);
+        let row = c.row(&ws);
+        c.remove_docker_things(&*d, &row);
+        assert_eq!(c.inner.home_files.len(), 1, "held");
+        drop(held);
+        c.remove_docker_things(&*d, &row);
+        assert!(c.inner.home_files.is_empty());
+    }
+
+    #[test]
+    fn a_container_on_opencode_1_keeps_its_plugin() {
+        let (d, c, ws) = with_opencode("1.19.6", &[]);
+        let files = ExecFiles { docker: d.clone(), container: "abundio-w".into(), user: "abundio".into() };
+        c.provision(&ws, &files, "/home/abundio", &s(&["opencode"])).unwrap();
+        let (written, removed) = files_touched(&d);
+        assert!(written.iter().any(|p| p == OC1) && !written.iter().any(|p| p == OC2), "{written:?}");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn an_unreadable_opencode_gets_the_2x_plugin_and_a_users_own_file_stays() {
+        let (d, c, ws) = with_opencode("", &[(OC1, "// my own plugin\n")]);
+        let files = ExecFiles { docker: d.clone(), container: "abundio-w".into(), user: "abundio".into() };
+        c.provision(&ws, &files, "/home/abundio", &s(&["opencode"])).unwrap();
+        let (written, removed) = files_touched(&d);
+        assert!(written.iter().any(|p| p == OC2) && !written.iter().any(|p| p == OC1), "{written:?}");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn an_unreadable_opencode_1_keeps_its_plugin() {
+        let (d, c, ws) = with_opencode("", &[(OC1, &opencode_1_plugin())]);
+        let files = ExecFiles { docker: d.clone(), container: "abundio-w".into(), user: "abundio".into() };
+        c.provision(&ws, &files, "/home/abundio", &s(&["opencode"])).unwrap();
+        let (written, removed) = files_touched(&d);
+        assert!(!written.iter().any(|p| p == OC1 || p == OC2), "{written:?}");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn with_hooks_off_an_update_still_clears_the_1x_plugin() {
+        let (d, c, ws) = with_opencode("opencode v2.5.1", &[(OC1, &opencode_1_plugin())]);
+        let mut settings = crate::host_settings::get(c.db()).unwrap().unwrap();
+        settings.agent_hooks_enabled = false;
+        crate::host_settings::set(c.db(), &settings).unwrap();
+        c.update_agents(&ws).unwrap();
+        wait_updated(&c, &ws);
+        let (written, removed) = files_touched(&d);
+        assert_eq!(removed, [OC1]);
+        assert!(!written.iter().any(|p| p == OC2), "{written:?}");
+    }
+
+    #[test]
+    fn one_agents_broken_config_does_not_stop_the_others() {
+        let (d, c, ws) = with_opencode(
+            "opencode v2.5.1",
+            &[(OC1, &opencode_1_plugin()), ("/home/abundio/.claude/settings.json", "{ not json")],
+        );
+        let files = ExecFiles { docker: d.clone(), container: "abundio-w".into(), user: "abundio".into() };
+        let err = c.provision(&ws, &files, "/home/abundio", &s(&["claude", "opencode"])).unwrap_err();
+        assert!(err.contains("claude"), "{err}");
+        let (written, removed) = files_touched(&d);
+        assert!(written.iter().any(|p| p == OC2), "{written:?}");
+        assert!(written.iter().any(|p| p.ends_with("SKILL.md")), "{written:?}");
+        assert!(!written.iter().any(|p| p.ends_with("settings.json")), "the user's file is left as it is");
+        assert_eq!(removed, [OC1]);
+        assert!(!build_dir_of(&c.key_of(&ws)).join("home").exists(), "no copy stays on the Host");
+    }
+
+    #[test]
+    fn hooks_that_cannot_be_written_after_an_update_are_shown() {
+        let (d, c, ws) = with_opencode("opencode v2.5.1", &[]);
+        d.answer(&["exec", "-i", "-u", "abundio", "abundio-w"], false, "read-only file system");
+        c.update_agents(&ws).unwrap();
+        wait_updated(&c, &ws);
+        assert_eq!(
+            c.info(&ws).agents_message.as_deref(),
+            Some("the new versions are installed, but the Agents' status hooks could not be written: read-only file system")
+        );
+    }
+
     #[test]
     fn a_failed_update_says_why() {
         let d = Arc::new(FakeDocker::default());
@@ -4422,6 +4703,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(c.info(&ws).agents_message.as_deref(), Some("the update stopped: npm: network unreachable"));
+        // What did get installed still has its hooks written.
+        assert!(files_touched(&d).0.iter().any(|p| p.ends_with("/.codex/hooks.json")), "{:?}", files_touched(&d));
     }
 
     #[test]
@@ -5351,6 +5634,101 @@ mod tests {
         }));
         if outcome.is_err() && std::env::var("ABUNDIO_KEEP").is_ok() {
             eprintln!("kept {} and {}", dir.display(), ws);
+        } else {
+            c.remove(&ws);
+            let _ = docker.run(&s(&["rm", "-f", &resolver_name(&dir.join("dns").to_string_lossy())]), &[], None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        if let Err(p) = outcome {
+            std::panic::resume_unwind(p);
+        }
+    }
+
+    /// OpenCode and Vibe in a container behind an Allow list, on a real
+    /// Docker (opt-in, as `real_docker_firewall`): a new container gets
+    /// OpenCode 2 and its plugin; one on OpenCode 1 gets the 1.x plugin
+    /// whatever the Host runs; Update Agents brings OpenCode 2, swaps the
+    /// plugin and reaches every site Vibe's installer needs.
+    #[test]
+    #[ignore]
+    fn real_docker_opencode_and_vibe() {
+        use crate::container_firewall::{Firewall, FirewallMode};
+        let Ok(context) = std::env::var("ABUNDIO_DOCKER_TEST") else { return };
+        let server = PathBuf::from(std::env::var("ABUNDIO_SERVER_LINUX").expect("ABUNDIO_SERVER_LINUX"));
+        let bin = crate::docker::find_docker().expect("docker");
+        let docker: Arc<dyn Docker> = Arc::new(DockerCli { bin, context });
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let db = WorkspaceStore::new(conn);
+        let dir = dirs::home_dir().unwrap().join(format!(".abundio-oc-{}", short_id(&uuid::Uuid::new_v4().to_string())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = db.create("oc", &dir.to_string_lossy(), "00000000-0000-0000-0000-000000000001").unwrap().workspace.id;
+        let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        let c = Containers::new(
+            db,
+            sink,
+            ContainersConfig {
+                docker: Some(docker.clone()),
+                agents_asked_file: Some(dir.join("agents-updated")),
+                dns_dir: Some(dir.join("dns")),
+                server_binary: Box::new(move |_| Some(server.clone())),
+                ..Default::default()
+            },
+        );
+        let hooks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook_port = hooks.local_addr().unwrap().port();
+        c.set_hook_port(hook_port);
+        c.set_enabled(&ws, true).unwrap();
+        turn_on_agents(&c, &["opencode", "vibe"]);
+        c.set_firewall(&ws, Some(Firewall { mode: FirewallMode::Allow, ..Default::default() })).unwrap();
+
+        let result = c.prepare_now(&ws, 0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(result.is_ok(), "prepare failed: {}", match result { Err(f) => f.message(), _ => String::new() });
+            let target = c.exec_target(&ws).unwrap().expect("a ready target");
+            let run = |cmd: &str| docker.run(&s(&["exec", "-u", &target.user, &target.container, "sh", "-c", cmd]), &[], None);
+            let plugins = || {
+                let has = |p: &str| run(&format!("test -f \"$HOME/.config/opencode/{p}\"")).ok;
+                (has("plugin/abundio.ts"), has("plugins/abundio/tui.ts"))
+            };
+            assert!(run("opencode --version").stdout.starts_with("opencode v2."), "{:?}", run("opencode --version"));
+            assert_eq!(plugins(), (false, true), "OpenCode 2 has the 2.x plugin only");
+            assert!(!run("grep -q opencode \"$HOME/.zshrc\"").ok, "its installer leaves the shell files alone");
+            let reach = |port: u16| run(&format!("timeout 4 bash -c 'exec 3<>/dev/tcp/host.docker.internal/{port}'")).ok;
+            assert!(reach(hook_port), "status hooks reach Abundio behind an Allow list");
+            assert!(!reach(other.local_addr().unwrap().port()), "and nothing else on the Host");
+
+            // An older container: OpenCode 1, after its next start. Its
+            // binary comes from GitHub, which Vibe has opened.
+            let old = run("curl -fsSL https://opencode.ai/install | bash");
+            assert!(old.ok, "{}", old.stderr);
+            assert!(run("opencode --version").stdout.starts_with("1."), "{:?}", run("opencode --version"));
+            let files = ExecFiles { docker: docker.clone(), container: target.container.clone(), user: target.user.clone() };
+            let home = run("printf %s \"$HOME\"").stdout;
+            c.provision(&ws, &files, &home, &c.enabled_agents()).unwrap();
+            assert_eq!(plugins(), (true, false), "OpenCode 1 has the 1.x plugin only");
+
+            // Vibe from nothing, so its installer needs every site again.
+            assert!(run("rm -rf \"$HOME/.local/share/uv\" \"$HOME/.cache/uv\" \"$HOME\"/.local/bin/*").ok);
+            c.update_agents(&ws).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(600);
+            while c.info(&ws).agents_updating {
+                assert!(std::time::Instant::now() < deadline, "Update Agents never finished");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            assert_eq!(c.info(&ws).agents_message, None);
+            assert!(run("opencode --version").stdout.starts_with("opencode v2."));
+            assert_eq!(plugins(), (false, true), "the plugin moved with OpenCode");
+            assert!(run("vibe --version").ok, "Vibe is installed again");
+            assert_eq!(c.blocked_sites(&ws).iter().map(|b| b.name.clone()).collect::<Vec<_>>(), Vec::<String>::new());
+        }));
+        for line in c.log_lines(&ws) {
+            eprintln!("  | {line}");
+        }
+        if std::env::var("ABUNDIO_KEEP").is_ok() {
+            eprintln!("kept {} and {ws}, hook port {hook_port}, container {:?}", dir.display(), c.row(&ws).container);
         } else {
             c.remove(&ws);
             let _ = docker.run(&s(&["rm", "-f", &resolver_name(&dir.join("dns").to_string_lossy())]), &[], None);

@@ -60,6 +60,21 @@ describe("Container firewall rules (ADR-0077)", () => {
 		expect(agentSites(["claude"])).toContain("anthropic.com");
 	});
 
+	it("allow Vibe's install sites only while Vibe is on", () => {
+		const sites = [
+			"mistral.ai",
+			"astral.sh",
+			"github.com",
+			"githubusercontent.com",
+			"pypi.org",
+			"pythonhosted.org",
+		];
+		expect(agentSites(["claude", "vibe"])).toEqual(
+			expect.arrayContaining(sites),
+		);
+		for (const s of sites) expect(agentSites(["claude"])).not.toContain(s);
+	});
+
 	it("take Host exceptions as host:port or address:port", () => {
 		expect(parseException("host:5432")).toEqual({
 			address: "host",
