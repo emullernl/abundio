@@ -2961,29 +2961,32 @@ impl Containers {
         crate::host_settings::get(self.db()).ok().flatten().map(|s| s.enabled_builtins()).unwrap_or_default()
     }
 
-    /// The major version of the OpenCode in the container, if it says.
-    fn opencode_inside(&self, files: &ExecFiles) -> Option<crate::agent_hooks::OpenCodeMajor> {
-        let agents = s(&["opencode"]);
+    /// What `--version` prints for these Agents in the container, by Agent
+    /// id; one that does not say is left out.
+    fn versions_inside(&self, files: &ExecFiles, agents: &[String]) -> HashMap<String, String> {
         let out = files.docker.run(
-            &s(&["exec", "-u", &files.user, &files.container, "sh", "-c", &versions_script(&agents)]),
+            &s(&["exec", "-u", &files.user, &files.container, "sh", "-c", &versions_script(agents)]),
             &[],
             None,
         );
-        let version = parse_versions(&agents, &out.stdout).into_iter().find_map(|v| v.version)?;
-        crate::agent_hooks::parse_opencode_major(&version)
+        parse_versions(agents, &out.stdout).into_iter().filter_map(|v| Some((v.agent, v.version?))).collect()
     }
 
     /// Agent hooks and the Abundio skill, inside the container's home: when
     /// it starts and after Update Agents.
     fn provision(&self, ws: &str, files: &ExecFiles, home: &str, agents: &[String]) -> Result<(), String> {
         let hooks_on = crate::host_settings::get(self.db()).ok().flatten().map(|s| s.agent_hooks_enabled).unwrap_or(true);
-        let mut opencode = None;
-        // Asked before the lock: OpenCode's first answer can take seconds.
-        if hooks_on && agents.iter().any(|a| a == "opencode") {
-            opencode = self.opencode_inside(files);
-            if opencode.is_none() {
-                self.log(ws, "abundio: cannot read OpenCode's version in the container; keeping the status plugin it has.");
-            }
+        // The Agents whose hooks depend on their version. Asked before the
+        // lock: OpenCode's first answer can take seconds.
+        let ask: Vec<String> = agents.iter().filter(|a| *a == "opencode" || *a == "vibe").cloned().collect();
+        let versions = if hooks_on && !ask.is_empty() { self.versions_inside(files, &ask) } else { HashMap::new() };
+        let opencode = versions.get("opencode").and_then(|v| crate::agent_hooks::parse_opencode_major(v));
+        if hooks_on && opencode.is_none() && ask.iter().any(|a| a == "opencode") {
+            self.log(ws, "abundio: cannot read OpenCode's version in the container; keeping the status plugin it has.");
+        }
+        let vibe = versions.get("vibe").map(|v| crate::agent_hooks::VibeHooks::for_version(v));
+        if hooks_on && vibe.is_none() && ask.iter().any(|a| a == "vibe") {
+            self.log(ws, "abundio: cannot read Vibe's version in the container; keeping the status hooks it has.");
         }
         // Copying MCP servers rewrites some of the same files.
         let lock = self.home_lock(ws);
@@ -2991,7 +2994,7 @@ impl Containers {
         // After Update Agents, Agents run beside this and save their own
         // settings: start over when one did meanwhile.
         for _ in 0..3 {
-            if self.provision_once(ws, files, home, agents, hooks_on, opencode)? {
+            if self.provision_once(ws, files, home, agents, hooks_on, opencode, vibe)? {
                 return Ok(());
             }
         }
@@ -3000,6 +3003,7 @@ impl Containers {
 
     /// One try at `provision`; `false` when an Agent changed a file between
     /// the read and the write, which then was not written.
+    #[allow(clippy::too_many_arguments)]
     fn provision_once(
         &self,
         ws: &str,
@@ -3008,6 +3012,7 @@ impl Containers {
         agents: &[String],
         hooks_on: bool,
         opencode: Option<crate::agent_hooks::OpenCodeMajor>,
+        vibe: Option<crate::agent_hooks::VibeHooks>,
     ) -> Result<bool, String> {
         use crate::agent_hooks as hooks;
         // Config files can hold keys: never left behind on the Host.
@@ -3042,7 +3047,8 @@ impl Containers {
             // Unreadable: the plugin already there, else 2.x (1.x ignores
             // the 2.x plugin, 2.x rejects the 1.x one).
             let opencode = opencode.unwrap_or_else(|| hooks::opencode_major_on_disk(staging));
-            hooks::provision_container_home(staging, Path::new(RELAY_SH), agents, opencode)
+            let vibe = vibe.unwrap_or_else(|| hooks::VibeHooks::on_disk(&staging.join(".vibe")));
+            hooks::provision_container_home(staging, Path::new(RELAY_SH), agents, hooks::ContainerVersions { opencode, vibe })
         } else {
             hooks::strip_container_opencode(staging)
         };
@@ -4562,7 +4568,11 @@ mod tests {
     fn opencode_1_plugin() -> String {
         let home = tempfile::tempdir().unwrap();
         let on = s(&["opencode"]);
-        crate::agent_hooks::provision_container_home(home.path(), Path::new(RELAY_SH), &on, crate::agent_hooks::OpenCodeMajor::V1).unwrap();
+        let inside = crate::agent_hooks::ContainerVersions {
+            opencode: crate::agent_hooks::OpenCodeMajor::V1,
+            vibe: crate::agent_hooks::VibeHooks::TurnEnd,
+        };
+        crate::agent_hooks::provision_container_home(home.path(), Path::new(RELAY_SH), &on, inside).unwrap();
         std::fs::read_to_string(home.path().join(".config/opencode/plugin/abundio.ts")).unwrap()
     }
 
@@ -4580,6 +4590,17 @@ mod tests {
         let calls = d.calls();
         let at = |has: &str| calls.iter().position(|a| a.iter().any(|x| x.contains(has))).unwrap();
         assert!(at("opencode.ai/v2/install") < at(".abundio-tmp"));
+    }
+
+    #[test]
+    fn a_containers_own_vibe_is_asked_for_its_version() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", &versions_script(&s(&["opencode", "vibe"]))], true, "opencode\t\nvibe\tvibe 3.0.4\n");
+        let (c, _) = manager(d.clone());
+        let files = ExecFiles { docker: d, container: "abundio-w".into(), user: "abundio".into() };
+        let versions = c.versions_inside(&files, &s(&["opencode", "vibe"]));
+        assert_eq!(versions.get("vibe").map(String::as_str), Some("vibe 3.0.4"));
+        assert_eq!(versions.len(), 1, "one that does not say is left out");
     }
 
     #[cfg(unix)]

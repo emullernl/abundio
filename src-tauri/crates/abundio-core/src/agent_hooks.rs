@@ -320,13 +320,22 @@ fn provision_merge_settings(
 /// by the relay path inside `command` — Kimi's strict loader forbids any
 /// marker key (only event/matcher/command/timeout are legal; an unknown key
 /// makes kimi reject its whole hooks section, silencing the user's own hooks).
+///
+/// Several Abundio installs may share Vibe's file (the desktop app and a local
+/// Abundio server), and Vibe drops and reports a duplicate `name`. So for Vibe
+/// an enable also replaces the other install's entries, whose relay does the
+/// same for a PTY of either; a disable strips only this install's own.
 fn provision_merge_toml_hooks(
     path: &Path,
     enabled: bool,
-    agent: &str,
+    hooks_of: TomlHooks,
     relay: &Path,
 ) -> Result<(), AbundioError> {
     let relay_marker = relay.to_string_lossy().into_owned();
+    let strip = |t: &dyn toml_edit::TableLike| {
+        toml_str(t, "command").is_some_and(|c| c.contains(relay_marker.as_str()))
+            || (enabled && matches!(hooks_of, TomlHooks::Vibe(_)) && is_abundio_vibe_entry(t))
+    };
 
     let mut doc: toml_edit::DocumentMut = if path.exists() {
         let text = fs::read_to_string(path)?;
@@ -349,20 +358,9 @@ fn provision_merge_toml_hooks(
     // inline tables) — both are handled, keeping whichever form the user wrote.
     if let Some(item) = doc.get_mut("hooks") {
         if let Some(hooks) = item.as_array_of_tables_mut() {
-            hooks.retain(|t| {
-                !t.get("command")
-                    .and_then(|c| c.as_str())
-                    .map(|c| c.contains(relay_marker.as_str()))
-                    .unwrap_or(false)
-            });
+            hooks.retain(|t| !strip(t));
         } else if let Some(arr) = item.as_value_mut().and_then(|v| v.as_array_mut()) {
-            arr.retain(|v| {
-                !v.as_inline_table()
-                    .and_then(|t| t.get("command"))
-                    .and_then(|c| c.as_str())
-                    .map(|c| c.contains(relay_marker.as_str()))
-                    .unwrap_or(false)
-            });
+            arr.retain(|v| !v.as_inline_table().is_some_and(|t| strip(t)));
         }
     }
 
@@ -371,9 +369,9 @@ fn provision_merge_toml_hooks(
             .entry("hooks")
             .or_insert(toml_edit::Item::ArrayOfTables(Default::default()));
         if let Some(hooks) = item.as_array_of_tables_mut() {
-            for event in toml_hook_schema(agent).events {
+            for event in hooks_of.events() {
                 let mut t = toml_edit::Table::new();
-                for (key, value) in toml_hook_entry(agent, event, relay) {
+                for (key, value) in hooks_of.entry(event, relay) {
                     t[key] = toml_edit::value(value);
                 }
                 hooks.push(t);
@@ -381,9 +379,9 @@ fn provision_merge_toml_hooks(
         } else if let Some(arr) = item.as_value_mut().and_then(|v| v.as_array_mut()) {
             // The user keeps their hooks in the inline form — append matching
             // inline tables rather than forcing a format change on their file.
-            for event in toml_hook_schema(agent).events {
+            for event in hooks_of.events() {
                 let mut t = toml_edit::InlineTable::new();
-                for (key, value) in toml_hook_entry(agent, event, relay) {
+                for (key, value) in hooks_of.entry(event, relay) {
                     t.insert(key, value.into());
                 }
                 arr.push(toml_edit::Value::InlineTable(t));
@@ -701,14 +699,26 @@ pub enum OpenCodeMajor {
     V2,
 }
 
-/// Parse `opencode --version` output: `opencode v2.0.18` (2.x) or `1.18.21`
-/// (1.x). `None` when no version number is found.
-pub fn parse_opencode_major(output: &str) -> Option<OpenCodeMajor> {
+/// The first version number in what a program's `--version` printed, as
+/// (major, minor, patch); parts missing or not a number are 0.
+fn parse_version(output: &str) -> Option<(u32, u32, u32)> {
     let token = output
         .split_whitespace()
         .map(|t| t.trim_start_matches('v'))
         .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-    let major: u32 = token.split('.').next()?.parse().ok()?;
+    let mut parts = token.split('.').map(|p| {
+        let digits = p.len() - p.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        p[..digits].parse::<u32>().ok()
+    });
+    let major = parts.next()??;
+    let mut rest = || parts.next().flatten().unwrap_or(0);
+    Some((major, rest(), rest()))
+}
+
+/// Parse `opencode --version` output: `opencode v2.0.18` (2.x) or `1.18.21`
+/// (1.x). `None` when no version number is found.
+pub fn parse_opencode_major(output: &str) -> Option<OpenCodeMajor> {
+    let (major, _, _) = parse_version(output)?;
     Some(if major >= 2 {
         OpenCodeMajor::V2
     } else {
@@ -716,64 +726,54 @@ pub fn parse_opencode_major(output: &str) -> Option<OpenCodeMajor> {
     })
 }
 
-/// The installed OpenCode's major version.
+/// What `<name> --version` prints for the installed Agent, or `None` when it
+/// is not found or cannot be asked.
 ///
-/// Runs `opencode --version`, which takes ~1.8 s on 2.x, so the answer is
-/// cached per resolved binary path and modification time: an upgrade replaces
-/// the binary and is picked up on the next call. Startup provisioning fills the
-/// cache, so the launch path (`ensure_agent_hooks`, capped at 2 s by the
-/// frontend) normally hits it.
-///
-/// Without a readable version it keeps the plugin layout already on disk
-/// (`opencode_major_on_disk`), whose own default is 2.x: 1.x ignores the 2.x
-/// plugin folder, while 2.x rejects the 1.x file with a user-visible error.
-/// That includes a binary `shell_path()` cannot find — it may sit on a PATH
-/// entry only an interactive shell sets up.
-///
-/// A failed probe (timeout, spawn error, unreadable output) is never cached as
-/// an answer — a slow first run on 1.x must not delete a working 1.x plugin
-/// for the rest of the session. It falls back to `opencode_major_on_disk`, and
-/// the probe is retried after `RETRY_AFTER` rather than on every call (one
-/// provisioning pass asks several times).
+/// The answer is cached per resolved binary path and modification time: an
+/// upgrade replaces the binary and is picked up on the next call. Startup
+/// provisioning fills the cache, so the launch path (`ensure_agent_hooks`,
+/// capped at 2 s by the frontend) normally hits it. A failed probe (timeout,
+/// spawn error, unreadable output) is never cached as an answer, but retried
+/// after `RETRY_AFTER` rather than on every call (one provisioning pass asks
+/// several times).
 #[cfg(not(test))]
-fn opencode_major() -> OpenCodeMajor {
-    use std::sync::Mutex;
+fn program_version(name: &'static str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
 
     type Key = (PathBuf, Option<SystemTime>);
     enum Cached {
-        Read(OpenCodeMajor),
+        Read(String),
         Failed(Instant),
     }
-    static CACHE: Mutex<Option<(Key, Cached)>> = Mutex::new(None);
+    type Slot = Arc<Mutex<Option<(Key, Cached)>>>;
+    static CACHE: Mutex<Option<HashMap<&'static str, Slot>>> = Mutex::new(None);
     const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-    let home = dirs::home_dir();
-    let fallback = || match &home {
-        Some(h) => opencode_major_on_disk(h),
-        None => OpenCodeMajor::V2,
-    };
-
-    let Some(bin) = find_opencode_binary() else {
-        return fallback();
-    };
+    let bin = find_agent_binary(name)?;
     let key: Key = (
         bin.clone(),
         fs::metadata(&bin).and_then(|m| m.modified()).ok(),
     );
-    // Held across the probe so concurrent callers wait for one run.
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_key, cached)) = cache.as_ref() {
+    let slot = {
+        let mut all = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_default().entry(name).or_default().clone()
+    };
+    // Held across the probe so concurrent callers for one Agent wait for one
+    // run, and those for another do not.
+    let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_key, answer)) = cached.as_ref() {
         if *cached_key == key {
-            match cached {
-                Cached::Read(major) => return *major,
-                Cached::Failed(at) if at.elapsed() < RETRY_AFTER => return fallback(),
+            match answer {
+                Cached::Read(version) => return Some(version.clone()),
+                Cached::Failed(at) if at.elapsed() < RETRY_AFTER => return None,
                 Cached::Failed(_) => {}
             }
         }
     }
 
-    let probe = || -> Option<OpenCodeMajor> {
+    let probe = || -> Option<String> {
         let mut cmd = std::process::Command::new(&bin);
         crate::shell_env::no_window(&mut cmd);
         cmd.arg("--version")
@@ -798,38 +798,50 @@ fn opencode_major() -> OpenCodeMajor {
         }
         let mut out = String::new();
         std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
-        parse_opencode_major(&out)
+        parse_version(&out).is_some().then_some(out)
     };
-    match probe() {
-        Some(major) => {
-            eprintln!("[abundio] opencode at {} is {major:?}", bin.display());
-            *cache = Some((key, Cached::Read(major)));
-            major
-        }
-        None => {
-            let major = fallback();
-            eprintln!(
-                "[abundio] could not read the version of opencode at {}; assuming {major:?} from its plugin folder",
-                bin.display()
-            );
-            *cache = Some((key, Cached::Failed(Instant::now())));
-            major
-        }
+    let version = probe();
+    match &version {
+        Some(v) => eprintln!("[abundio] {name} at {} says {:?}", bin.display(), v.trim()),
+        None => eprintln!("[abundio] could not read the version of {name} at {}", bin.display()),
     }
+    let answer = version.clone().map_or_else(|| Cached::Failed(Instant::now()), Cached::Read);
+    *cached = Some((key, answer));
+    version
 }
 
-/// The `opencode` binary to probe. On Windows, npm installs an extensionless
+/// The Agent's binary to probe. On Windows, npm installs an extensionless
 /// shell script next to `opencode.cmd`; Windows cannot run the script, so the
 /// runnable forms are tried first.
 #[cfg(not(test))]
-fn find_opencode_binary() -> Option<PathBuf> {
+fn find_agent_binary(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
-    for name in ["opencode.exe", "opencode.cmd", "opencode.bat"] {
-        if let Some(path) = crate::shell_env::find_in_path(name) {
+    for ext in ["exe", "cmd", "bat"] {
+        if let Some(path) = crate::shell_env::find_in_path(&format!("{name}.{ext}")) {
             return Some(path);
         }
     }
-    crate::shell_env::find_in_path("opencode")
+    crate::shell_env::find_in_path(name)
+}
+
+/// The installed OpenCode's major version (`program_version`; its probe takes
+/// ~1.8 s on 2.x).
+///
+/// Without a readable version it keeps the plugin layout already on disk
+/// (`opencode_major_on_disk`), whose own default is 2.x: 1.x ignores the 2.x
+/// plugin folder, while 2.x rejects the 1.x file with a user-visible error.
+/// That includes a binary `shell_path()` cannot find — it may sit on a PATH
+/// entry only an interactive shell sets up — and a slow first run on 1.x,
+/// which must not delete a working 1.x plugin.
+#[cfg(not(test))]
+fn opencode_major() -> OpenCodeMajor {
+    if let Some(major) = program_version("opencode").as_deref().and_then(parse_opencode_major) {
+        return major;
+    }
+    match dirs::home_dir() {
+        Some(home) => opencode_major_on_disk(&home),
+        None => OpenCodeMajor::V2,
+    }
 }
 
 /// What the plugin folder says when `--version` could not be read: 1.x if
@@ -995,15 +1007,82 @@ const KIMI_EVENTS: &[&str] = &[
     "SessionEnd",
 ];
 
-/// Mistral Vibe hook events Abundio registers. Vibe has only three hook types
-/// (`pre_tool`, `post_tool`, `post_agent`) and none for prompt submit, approval
-/// prompts, cancel or session end — Working and Waiting come from its terminal
-/// title instead (a **Title status**, see agentTitleMap.ts and ADR-0047).
-/// `post_agent` ("an assistant turn ended without pending tool calls") is the
-/// one fact the title cannot give: a finished Turn as opposed to a cancelled or
-/// failed one. The tool hooks are deliberately absent: Vibe awaits every hook
-/// before it continues, so they would add a curl round-trip to each tool call.
-const VIBE_EVENTS: &[&str] = &["post_agent"];
+/// Which hooks the installed Mistral Vibe takes. Status needs almost none:
+/// Vibe 3 announces it on the terminal (a **Program status**, ADR-0090), and
+/// before that its title did (ADR-0047). `post_agent` ("an assistant turn
+/// ended without pending tool calls") is for a Vibe that only has the title,
+/// which cannot tell a finished Turn from a cancelled or failed one. The
+/// session hooks say which conversation the pane is in, for Session resume.
+/// The tool, LLM and `pre_agent` hooks are deliberately absent: Vibe awaits
+/// each before it continues, so they would slow every step of a Turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VibeHooks {
+    /// Before 3.1.1. It has no session hooks and reports their type as an error at startup, and up
+    /// to 3.0.0 at least it drops a `post_agent` with a `match`.
+    TurnEnd,
+    /// 3.1.1 and later.
+    Session,
+}
+
+impl VibeHooks {
+    fn events(self) -> &'static [&'static str] {
+        match self {
+            VibeHooks::TurnEnd => &["post_agent"],
+            VibeHooks::Session => &["post_agent", "session_start", "session_end"],
+        }
+    }
+
+    /// The hooks already written in this Vibe folder, for a Vibe whose
+    /// version cannot be read: one slow start must not take away hooks that
+    /// work. `TurnEnd`, which every version accepts, when there are none.
+    pub fn on_disk(vibe_home: &Path) -> VibeHooks {
+        let doc = fs::read_to_string(vibe_home.join("hooks.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok());
+        let is_session =
+            |t: &dyn toml_edit::TableLike| is_abundio_vibe_entry(t) && toml_str(t, "type") == Some("session_start");
+        let found = doc.as_ref().and_then(|d| d.get("hooks")).is_some_and(|hooks| {
+            hooks.as_array_of_tables().is_some_and(|a| a.iter().any(|t| is_session(t)))
+                || hooks
+                    .as_array()
+                    .is_some_and(|a| a.iter().filter_map(|v| v.as_inline_table()).any(|t| is_session(t)))
+        });
+        if found {
+            VibeHooks::Session
+        } else {
+            VibeHooks::TurnEnd
+        }
+    }
+
+    /// From what `vibe --version` printed (`vibe 3.2.3`).
+    pub fn for_version(output: &str) -> VibeHooks {
+        match parse_version(output) {
+            Some(v) if v >= (3, 1, 1) => VibeHooks::Session,
+            _ => VibeHooks::TurnEnd,
+        }
+    }
+}
+
+/// The installed Vibe's hooks: `vibe --version` takes about 0.2 s (more on
+/// 2.x), and is asked once per binary (`program_version`).
+#[cfg(not(test))]
+fn vibe_hooks() -> VibeHooks {
+    if let Some(version) = program_version("vibe") {
+        return VibeHooks::for_version(&version);
+    }
+    dirs::home_dir().map_or(VibeHooks::TurnEnd, |home| VibeHooks::on_disk(&home.join(vibe_home_rel())))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VIBE_HOOKS: std::cell::Cell<VibeHooks> = const { std::cell::Cell::new(VibeHooks::Session) };
+}
+
+/// Tests never spawn `vibe`; they pick its hooks per thread.
+#[cfg(test)]
+fn vibe_hooks() -> VibeHooks {
+    TEST_VIBE_HOOKS.with(|h| h.get())
+}
 
 /// Vibe's own config home — `$VIBE_HOME` when the app process has it as an
 /// absolute path, else `~/.vibe`. Unlike the other agents' relocatable homes
@@ -1119,46 +1198,56 @@ fn provision_named_json(path: &Path, enabled: bool, entry: Value) -> Result<(), 
     write_atomic(path, &serialized)
 }
 
-/// How one agent's `[[hooks]]` entries look in its TOML config: the key that
-/// names the event, and the events Abundio registers.
-struct TomlHookSchema {
-    event_key: &'static str,
-    events: &'static [&'static str],
+/// The `[[hooks]]` entries Abundio writes into a `ConfigFormat::Toml` agent's
+/// config. Kimi keys entries by `event`, and its strict loader allows only
+/// event/matcher/command/timeout. Vibe keys them by `type`, ignores unknown
+/// keys, and needs a `name` unique across its user and project files (a
+/// duplicate is dropped, first one wins) — hence the `abundio-` prefix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TomlHooks {
+    Kimi,
+    Vibe(VibeHooks),
 }
 
-/// The TOML hook layout of a `ConfigFormat::Toml` agent. Kimi keys entries by
-/// `event` and forbids any other key; Vibe keys them by `type` and requires a
-/// unique `name`.
-fn toml_hook_schema(agent: &str) -> TomlHookSchema {
-    match agent {
-        "vibe" => TomlHookSchema {
-            event_key: "type",
-            events: VIBE_EVENTS,
-        },
-        _ => TomlHookSchema {
-            event_key: "event",
-            events: KIMI_EVENTS,
-        },
+impl TomlHooks {
+    fn events(self) -> &'static [&'static str] {
+        match self {
+            TomlHooks::Kimi => KIMI_EVENTS,
+            TomlHooks::Vibe(hooks) => hooks.events(),
+        }
+    }
+
+    /// Abundio's entry for one event, as ordered key/value pairs.
+    fn entry(self, event: &str, relay: &Path) -> Vec<(&'static str, String)> {
+        match self {
+            TomlHooks::Kimi => {
+                vec![("event", event.to_string()), ("command", command_str(relay, event, "kimi"))]
+            }
+            TomlHooks::Vibe(hooks) => {
+                let mut entry = vec![("name", format!("{VIBE_HOOK_PREFIX}{event}")), ("type", event.to_string())];
+                if hooks == VibeHooks::Session && event == "post_agent" {
+                    // Subagents run the parent's hooks; this one waits for
+                    // the main Agent only.
+                    entry.push(("match", "main".to_string()));
+                }
+                entry.push(("command", command_str(relay, event, "vibe")));
+                entry
+            }
+        }
     }
 }
 
-/// Abundio's `[[hooks]]` entry for one event, as ordered key/value pairs.
-/// Kimi's strict loader allows only event/matcher/command/timeout, so its
-/// entries carry nothing else. Vibe ignores unknown keys but needs a `name`
-/// unique across its user and project files (a duplicate is dropped, first one
-/// wins) — hence the `abundio-` prefix.
-fn toml_hook_entry(agent: &str, event: &str, relay: &Path) -> Vec<(&'static str, String)> {
-    let schema = toml_hook_schema(agent);
-    let command = command_str(relay, event, agent);
-    if agent == "vibe" {
-        vec![
-            ("name", format!("abundio-{event}")),
-            (schema.event_key, event.to_string()),
-            ("command", command),
-        ]
-    } else {
-        vec![(schema.event_key, event.to_string()), ("command", command)]
-    }
+/// What Abundio's entries in Vibe's `hooks.toml` are named, before the event.
+const VIBE_HOOK_PREFIX: &str = "abundio-";
+
+fn toml_str<'a>(t: &'a dyn toml_edit::TableLike, key: &str) -> Option<&'a str> {
+    t.get(key).and_then(|v| v.as_str())
+}
+
+/// Whether a Vibe hook is Abundio's, whichever install wrote it.
+fn is_abundio_vibe_entry(t: &dyn toml_edit::TableLike) -> bool {
+    toml_str(t, "name").is_some_and(|n| n.starts_with(VIBE_HOOK_PREFIX))
+        && toml_str(t, "command").is_some_and(|c| c.contains("abundio-hook."))
 }
 
 /// Whether Abundio merges entries into a config the agent also owns, or owns
@@ -1200,12 +1289,19 @@ fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
     agent_descriptor_in(Machine::Host, agent_id)
 }
 
+/// What the Agents in a container are, where it decides which hooks they get.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContainerVersions {
+    pub opencode: OpenCodeMajor,
+    pub vibe: VibeHooks,
+}
+
 /// Whose home folder hooks are written for. A container's answers never come
-/// from the Host: it has its own OpenCode (ADR-0045) and environment.
+/// from the Host: it has its own Agents (ADR-0045) and environment.
 #[derive(Clone, Copy)]
 enum Machine {
     Host,
-    Container(OpenCodeMajor),
+    Container(ContainerVersions),
 }
 
 impl Machine {
@@ -1214,7 +1310,24 @@ impl Machine {
     fn opencode(self) -> OpenCodeMajor {
         match self {
             Machine::Host => opencode_major(),
-            Machine::Container(major) => major,
+            Machine::Container(inside) => inside.opencode,
+        }
+    }
+
+    /// The hooks its Vibe takes. On the Host this may run `vibe --version`,
+    /// so ask only for Vibe.
+    fn vibe_hooks(self) -> VibeHooks {
+        match self {
+            Machine::Host => vibe_hooks(),
+            Machine::Container(inside) => inside.vibe,
+        }
+    }
+
+    /// The entries of a `ConfigFormat::Toml` agent.
+    fn toml_hooks(self, agent_id: &str) -> TomlHooks {
+        match agent_id {
+            "vibe" => TomlHooks::Vibe(self.vibe_hooks()),
+            _ => TomlHooks::Kimi,
         }
     }
 
@@ -1328,7 +1441,7 @@ fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescript
             config_rel: machine.vibe_home().join("hooks.toml"),
             ownership: Ownership::Merged,
             format: ConfigFormat::Toml,
-            events: owned_events(VIBE_EVENTS),
+            events: owned_events(machine.vibe_hooks().events()),
         }),
         // Antigravity loads global hooks only from `~/.gemini/config/hooks.json`
         // (not its own settings.json). `dir_rel` is its own folder, so a
@@ -1367,7 +1480,11 @@ fn owned_content(machine: Machine, agent_id: &str, relay: &RelayPaths) -> Result
 pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = [OpenCodeMajor::V1, OpenCodeMajor::V2]
         .iter()
-        .flat_map(|major| agent_ids.iter().filter_map(move |id| agent_descriptor_in(Machine::Container(*major), id)))
+        .flat_map(|opencode| {
+            // Only the paths are used, which do not depend on Vibe's version.
+            let machine = Machine::Container(ContainerVersions { opencode: *opencode, vibe: VibeHooks::TurnEnd });
+            agent_ids.iter().filter_map(move |id| agent_descriptor_in(machine, id))
+        })
         .map(|d| d.config_rel)
         .collect();
     // Two Agents may share one file, and need not be listed side by side.
@@ -1379,20 +1496,20 @@ pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
 /// Write the hooks of these Agents into `home`, a copy of a container's home
 /// folder, with `relay_sh` (the relay's path inside the container). Config
 /// folders are made when missing: the Agent layer installed these Agents.
-/// `opencode` is the version of the OpenCode in that container, never the
-/// Host's (ADR-0045); Abundio's plugin for the other version is deleted from
+/// `inside` is what that container's OpenCode and Vibe are, never the Host's
+/// (ADR-0045, ADR-0090); Abundio's OpenCode plugin for the other version is deleted from
 /// `home`, and the caller deletes it in the container too.
 pub fn provision_container_home(
     home: &Path,
     relay_sh: &Path,
     agent_ids: &[String],
-    opencode: OpenCodeMajor,
+    inside: ContainerVersions,
 ) -> Result<(), AbundioError> {
     // Inside a container the relay is always the shell one.
     let relay = RelayPaths { sh: relay_sh.to_path_buf(), ps1: relay_sh.to_path_buf() };
     let mut errors = Vec::new();
     for id in agent_ids {
-        if let Err(e) = provision_agent_in(Machine::Container(opencode), home, &relay, id, true, true) {
+        if let Err(e) = provision_agent_in(Machine::Container(inside), home, &relay, id, true, true) {
             errors.push(format!("{id}: {e}"));
         }
     }
@@ -1459,7 +1576,7 @@ fn provision_agent_in(
                 provision_merge_settings(&path, enabled, agent_id, relay.primary())
             }
             ConfigFormat::Toml => {
-                provision_merge_toml_hooks(&path, enabled, agent_id, relay.primary())
+                provision_merge_toml_hooks(&path, enabled, machine.toml_hooks(agent_id), relay.primary())
             }
             ConfigFormat::NamedJson => {
                 provision_named_json(&path, enabled, agy_hook_entry(relay.primary()))
@@ -1499,52 +1616,59 @@ fn merge_is_current(root: &Value, marker: &str, agent_id: &str) -> bool {
     })
 }
 
-/// TOML counterpart of `merge_is_current`: every event in `events` must have a
-/// hook entry whose `event` matches and whose `command` carries the relay
-/// marker, so an older Abundio's event set reads as not-registered and
-/// `ensure_agent_hooks` upgrades it at agent launch. Recognizes both the
-/// `[[hooks]]` header form and the inline `hooks = [{ ... }]` form, matching
-/// `provision_merge_toml_hooks`.
-fn toml_merge_is_current(
-    doc: &toml_edit::DocumentMut,
-    marker: &str,
-    schema: &TomlHookSchema,
-) -> bool {
-    let (key, events) = (schema.event_key, schema.events);
-    if events.is_empty() {
-        return false;
-    }
+/// TOML counterpart of `merge_is_current`, so an older Abundio's event set
+/// reads as not-registered and `ensure_agent_hooks` upgrades it at agent
+/// launch. Recognizes both the `[[hooks]]` header form and the inline
+/// `hooks = [{ ... }]` form, like `provision_merge_toml_hooks`.
+///
+/// Kimi: every event has an entry with this install's relay. Vibe: Abundio's
+/// entries are exactly the ones this binary writes, so an entry too many (a
+/// duplicate name, a type an older Vibe rejects) or without its `match` is
+/// rewritten too. Another install's entry counts while its relay exists.
+fn toml_merge_is_current(doc: &toml_edit::DocumentMut, hooks_of: TomlHooks, relay: &Path) -> bool {
     let Some(item) = doc.get("hooks") else {
         return false;
     };
-    // (event, command) pairs from whichever representation the file uses.
-    let pairs: Vec<(Option<&str>, Option<&str>)> = if let Some(aot) = item.as_array_of_tables() {
-        aot.iter()
-            .map(|t| {
-                (
-                    t.get(key).and_then(|e| e.as_str()),
-                    t.get("command").and_then(|c| c.as_str()),
-                )
-            })
-            .collect()
+    let entries: Vec<&dyn toml_edit::TableLike> = if let Some(aot) = item.as_array_of_tables() {
+        aot.iter().map(|t| t as &dyn toml_edit::TableLike).collect()
     } else if let Some(arr) = item.as_array() {
         arr.iter()
             .filter_map(|v| v.as_inline_table())
-            .map(|t| {
-                (
-                    t.get(key).and_then(|e| e.as_str()),
-                    t.get("command").and_then(|c| c.as_str()),
-                )
-            })
+            .map(|t| t as &dyn toml_edit::TableLike)
             .collect()
     } else {
         return false;
     };
-    events.iter().all(|event| {
-        pairs.iter().any(|(e, c)| {
-            *e == Some(*event) && c.map(|c| c.contains(marker)).unwrap_or(false)
-        })
-    })
+    let events = hooks_of.events();
+    match hooks_of {
+        TomlHooks::Kimi => {
+            let marker = relay.to_string_lossy();
+            events.iter().all(|event| {
+                entries.iter().any(|t| {
+                    toml_str(*t, "event") == Some(*event)
+                        && toml_str(*t, "command").is_some_and(|c| c.contains(marker.as_ref()))
+                })
+            })
+        }
+        TomlHooks::Vibe(_) => {
+            let ours: Vec<_> = entries.into_iter().filter(|t| is_abundio_vibe_entry(*t)).collect();
+            ours.len() == events.len()
+                && events.iter().all(|event| {
+                    ours.iter().any(|t| {
+                        // The relay an entry runs is the quoted part of its
+                        // command (`command_str`).
+                        let Some(written) = toml_str(*t, "command").and_then(|c| c.split('"').nth(1)) else {
+                            return false;
+                        };
+                        let written = Path::new(written);
+                        let want = hooks_of.entry(event, written);
+                        (written == relay || written.is_file())
+                            && t.len() == want.len()
+                            && want.iter().all(|(key, value)| toml_str(*t, key) == Some(value.as_str()))
+                    })
+                })
+        }
+    }
 }
 
 /// Per-agent registration state derived purely from on-disk config.
@@ -1598,7 +1722,7 @@ fn config_state(home: &Path, relay: &RelayPaths, agent_id: &str) -> HookConfigSt
                 ConfigFormat::Toml => match text.parse::<toml_edit::DocumentMut>() {
                     Err(_) => HookConfigState::ConfigError,
                     Ok(doc) => {
-                        if toml_merge_is_current(&doc, &marker, &toml_hook_schema(agent_id)) {
+                        if toml_merge_is_current(&doc, Machine::Host.toml_hooks(agent_id), relay.primary()) {
                             HookConfigState::Registered
                         } else {
                             HookConfigState::NotRegistered
@@ -1733,6 +1857,22 @@ pub fn provision(enabled: bool, enabled_agents: &[String]) -> Result<(), Abundio
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn inside(opencode: OpenCodeMajor) -> ContainerVersions {
+        ContainerVersions { opencode, vibe: VibeHooks::TurnEnd }
+    }
+
+    #[test]
+    fn a_containers_vibe_gets_the_hooks_of_its_own_version() {
+        // The Host's Vibe (here a current one) has no say.
+        for vibe in [VibeHooks::TurnEnd, VibeHooks::Session] {
+            let home = tempfile::tempdir().unwrap();
+            let versions = ContainerVersions { vibe, ..inside(OpenCodeMajor::V2) };
+            provision_container_home(home.path(), &relay(), &["vibe".to_string()], versions).unwrap();
+            let doc = toml_doc(&home.path().join(".vibe/hooks.toml"));
+            assert!(toml_merge_is_current(&doc, TomlHooks::Vibe(vibe), &relay()), "{vibe:?}");
+        }
+    }
 
     fn relay() -> PathBuf {
         PathBuf::from("/tmp/abundio/hooks/abundio-hook.sh")
@@ -2102,13 +2242,13 @@ mod tests {
                 let home = tempfile::tempdir().unwrap();
                 let v1 = home.path().join(opencode_v1_rel());
                 let v2 = home.path().join(opencode_v2_dir_rel()).join("tui.ts");
-                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V1).unwrap();
+                provision_container_home(home.path(), relay, &agents, inside(OpenCodeMajor::V1)).unwrap();
                 assert_eq!(fs::read_to_string(&v1).unwrap(), opencode_plugin(), "Host {host:?}");
                 assert!(!v2.exists());
-                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V2).unwrap();
+                provision_container_home(home.path(), relay, &agents, inside(OpenCodeMajor::V2)).unwrap();
                 assert!(!v1.exists(), "the 1.x plugin goes, Host {host:?}");
                 assert_eq!(fs::read_to_string(&v2).unwrap(), opencode_tui_plugin());
-                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V1).unwrap();
+                provision_container_home(home.path(), relay, &agents, inside(OpenCodeMajor::V1)).unwrap();
                 assert!(v1.exists() && !v2.exists(), "and back, Host {host:?}");
                 // Both are copied out of the container, whichever it runs.
                 let files = container_config_files(&agents);
@@ -2128,7 +2268,7 @@ mod tests {
         assert!(files.iter().all(|f| f.components().all(|c| matches!(c, Component::Normal(_)))), "{files:?}");
         // Whatever the Host's VIBE_HOME says.
         assert!(files.contains(&Path::new(".vibe").join("hooks.toml")), "{files:?}");
-        assert_eq!(Machine::Container(OpenCodeMajor::V2).vibe_home(), Path::new(".vibe"));
+        assert_eq!(Machine::Container(inside(OpenCodeMajor::V2)).vibe_home(), Path::new(".vibe"));
     }
 
     #[test]
@@ -2401,8 +2541,8 @@ timeout = 10
         fs::write(&path, KIMI_USER_CONFIG).unwrap();
 
         // Enable twice — must not duplicate Abundio entries.
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let doc: toml_edit::DocumentMut = text.parse().unwrap();
 
@@ -2430,7 +2570,7 @@ timeout = 10
         assert_eq!(hooks.len(), KIMI_EVENTS.len() + 1, "user's own hook must survive");
 
         // Disable — byte-identical to the original user file.
-        provision_merge_toml_hooks(&path, false, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, false, TomlHooks::Kimi, &relay()).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             KIMI_USER_CONFIG,
@@ -2446,7 +2586,7 @@ timeout = 10
         // Abundio's. Exactly `event` + `command`, nothing else.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
         let doc: toml_edit::DocumentMut =
             fs::read_to_string(&path).unwrap().parse().unwrap();
         let hooks = doc["hooks"].as_array_of_tables().unwrap();
@@ -2468,7 +2608,7 @@ timeout = 10
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "this = is not [ valid toml").unwrap();
-        let result = provision_merge_toml_hooks(&path, true, "kimi", &relay());
+        let result = provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay());
         assert!(result.is_err());
         // The corrupt file must be left untouched.
         assert_eq!(
@@ -2483,7 +2623,7 @@ timeout = 10
         let path = dir.path().join("config.toml");
         fs::write(&path, "[hooks]\nfoo = 1\n").unwrap();
         let before = fs::read_to_string(&path).unwrap();
-        assert!(provision_merge_toml_hooks(&path, true, "kimi", &relay()).is_err());
+        assert!(provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 
@@ -2498,8 +2638,8 @@ timeout = 10
         fs::write(&path, user_config).unwrap();
 
         // Enable twice — no duplicates, user entry kept, inline form kept.
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("[[hooks]]"),
@@ -2520,14 +2660,10 @@ timeout = 10
         assert_eq!(abundio, KIMI_EVENTS.len(), "no duplicates on re-provision");
         assert_eq!(arr.len(), KIMI_EVENTS.len() + 1, "user's own hook survives");
         // The self-heal check must recognize the inline form as registered.
-        assert!(toml_merge_is_current(
-            &doc,
-            "abundio-hook.sh",
-            &toml_hook_schema("kimi")
-        ));
+        assert!(toml_merge_is_current(&doc, TomlHooks::Kimi, &relay()));
 
         // Disable — back to exactly the user's entries.
-        provision_merge_toml_hooks(&path, false, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, false, TomlHooks::Kimi, &relay()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("abundio-hook.sh"));
         assert!(text.contains("my-own-hook"));
@@ -2541,9 +2677,9 @@ timeout = 10
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "hooks = []\n").unwrap();
-        provision_merge_toml_hooks(&path, true, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("abundio-hook.sh"));
-        provision_merge_toml_hooks(&path, false, "kimi", &relay()).unwrap();
+        provision_merge_toml_hooks(&path, false, TomlHooks::Kimi, &relay()).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("hooks"));
     }
 
@@ -2630,42 +2766,124 @@ match = "bash"
 command = "uv run python /path/to/guard-bash"
 "#;
 
+    const VIBE_OLD: TomlHooks = TomlHooks::Vibe(VibeHooks::TurnEnd);
+    const VIBE: TomlHooks = TomlHooks::Vibe(VibeHooks::Session);
+
+    fn toml_doc(path: &Path) -> toml_edit::DocumentMut {
+        fs::read_to_string(path).unwrap().parse().unwrap()
+    }
+
+    /// (name, match, command) of every entry of a `[[hooks]]` file.
+    fn vibe_entries(path: &Path) -> Vec<(String, Option<String>, String)> {
+        let text = |t: &toml_edit::Table, k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        toml_doc(path)["hooks"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .map(|t| (text(t, "name").unwrap(), text(t, "match"), text(t, "command").unwrap()))
+            .collect()
+    }
+
     #[test]
-    fn vibe_toml_merge_adds_named_post_agent_then_strips() {
+    fn vibe_toml_merge_adds_named_entries_then_strips() {
+        for (hooks, names) in [
+            (VIBE_OLD, &["abundio-post_agent"][..]),
+            (VIBE, &["abundio-post_agent", "abundio-session_start", "abundio-session_end"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hooks.toml");
+            fs::write(&path, VIBE_USER_HOOKS).unwrap();
+
+            provision_merge_toml_hooks(&path, true, hooks, &relay()).unwrap();
+            provision_merge_toml_hooks(&path, true, hooks, &relay()).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# my guard hooks"), "user comment survives");
+            let entries = vibe_entries(&path);
+            assert_eq!(entries[0].0, "deny-rm-rf");
+            let ours: Vec<&str> = entries[1..].iter().map(|e| e.0.as_str()).collect();
+            assert_eq!(ours, names);
+            // An older Vibe rejects a `match` on post_agent: never for it.
+            let on_post_agent = (hooks == VIBE).then(|| "main".to_string());
+            assert_eq!(entries[1].1, on_post_agent);
+            assert!(entries[2..].iter().all(|e| e.1.is_none()));
+            assert!(entries[1].2.contains("abundio-hook.sh") && entries[1].2.contains("post_agent vibe"));
+            let doc = toml_doc(&path);
+            assert!(toml_merge_is_current(&doc, hooks, &relay()));
+            // Keyed by `type`, so Kimi's `event` reading must not count it.
+            assert!(!toml_merge_is_current(&doc, TomlHooks::Kimi, &relay()));
+
+            provision_merge_toml_hooks(&path, false, hooks, &relay()).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), VIBE_USER_HOOKS);
+        }
+    }
+
+    #[test]
+    fn vibe_entries_follow_an_upgrade_and_a_downgrade() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.toml");
-        fs::write(&path, VIBE_USER_HOOKS).unwrap();
+        for (from, to) in [(VIBE_OLD, VIBE), (VIBE, VIBE_OLD)] {
+            provision_merge_toml_hooks(&path, true, from, &relay()).unwrap();
+            assert!(!toml_merge_is_current(&toml_doc(&path), to, &relay()), "{from:?} is stale for {to:?}");
+            provision_merge_toml_hooks(&path, true, to, &relay()).unwrap();
+            assert_eq!(vibe_entries(&path).len(), to.events().len());
+            // What a Vibe that does not say its version keeps.
+            assert_eq!(TomlHooks::Vibe(VibeHooks::on_disk(dir.path())), to);
+        }
+    }
 
-        provision_merge_toml_hooks(&path, true, "vibe", &relay()).unwrap();
-        provision_merge_toml_hooks(&path, true, "vibe", &relay()).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# my guard hooks"), "user comment survives");
-        let doc: toml_edit::DocumentMut = text.parse().unwrap();
-        let hooks = doc["hooks"].as_array_of_tables().unwrap();
-        assert_eq!(hooks.len(), 2, "user's hook + exactly one Abundio entry");
-        let ours = hooks
-            .iter()
-            .find(|t| t["name"].as_str() == Some("abundio-post_agent"))
-            .expect("Abundio entry is named");
-        assert_eq!(ours["type"].as_str(), Some("post_agent"));
-        let cmd = ours["command"].as_str().unwrap();
-        assert!(cmd.contains("abundio-hook.sh") && cmd.contains("post_agent vibe"));
-        // Vibe rejects `match` on a post_agent hook — never write one.
-        assert!(ours.get("match").is_none());
-        assert!(toml_merge_is_current(
-            &doc,
-            "abundio-hook.sh",
-            &toml_hook_schema("vibe")
-        ));
-        // Keyed by `type`, so Kimi's `event` reading must not count it.
-        assert!(!toml_merge_is_current(
-            &doc,
-            "abundio-hook.sh",
-            &toml_hook_schema("kimi")
-        ));
+    #[test]
+    fn two_installs_share_one_set_of_vibe_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hooks.toml");
+        let install = |name: &str| {
+            let relay = dir.path().join(name).join("abundio-hook.sh");
+            fs::create_dir_all(relay.parent().unwrap()).unwrap();
+            fs::write(&relay, "").unwrap();
+            relay
+        };
+        let (app, server) = (install("app"), install("server"));
+        // A user's hook may look like ours by name only.
+        let mine = "[[hooks]]\nname = \"abundio-mine\"\ntype = \"post_agent\"\ncommand = \"say done\"\n";
+        // What both installs left before: the same name twice.
+        let old = |relay: &Path| {
+            format!("[[hooks]]\nname = \"abundio-post_agent\"\ntype = \"post_agent\"\ncommand = '{}'\n", command_str(relay, "post_agent", "vibe"))
+        };
+        fs::write(&path, format!("{mine}\n{}\n{}", old(&server), old(&app))).unwrap();
+        assert!(!toml_merge_is_current(&toml_doc(&path), VIBE, &app));
 
-        provision_merge_toml_hooks(&path, false, "vibe", &relay()).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), VIBE_USER_HOOKS);
+        provision_merge_toml_hooks(&path, true, VIBE, &app).unwrap();
+        let entries = vibe_entries(&path);
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert_eq!(entries[0].0, "abundio-mine");
+        // The server finds them working and leaves them; its own disable
+        // does not take them from the app.
+        assert!(toml_merge_is_current(&toml_doc(&path), VIBE, &server));
+        provision_merge_toml_hooks(&path, false, VIBE, &server).unwrap();
+        assert_eq!(vibe_entries(&path), entries);
+        // The app is gone, its relay with it: the server writes its own.
+        fs::remove_file(&app).unwrap();
+        assert!(!toml_merge_is_current(&toml_doc(&path), VIBE, &server));
+        provision_merge_toml_hooks(&path, true, VIBE, &server).unwrap();
+        let entries = vibe_entries(&path);
+        assert_eq!(entries.len(), 4);
+        assert!(entries[1..].iter().all(|e| e.2.contains(&*server.to_string_lossy())));
+    }
+
+    #[test]
+    fn vibe_hooks_depend_on_its_version() {
+        for (out, want) in [
+            ("vibe 3.2.3\n", VibeHooks::Session),
+            ("vibe 3.1.1", VibeHooks::Session),
+            ("vibe 4.0", VibeHooks::Session),
+            ("vibe 3.1.0", VibeHooks::TurnEnd),
+            ("vibe 2.26.0", VibeHooks::TurnEnd),
+            ("", VibeHooks::TurnEnd),
+        ] {
+            assert_eq!(VibeHooks::for_version(out), want, "{out:?}");
+        }
+        assert_eq!(parse_version("opencode v2.0.18-beta.1"), Some((2, 0, 18)));
+        assert_eq!(parse_version("3.2rc1"), Some((3, 2, 0)));
+        assert_eq!(parse_version("no version"), None);
     }
 
     #[test]
