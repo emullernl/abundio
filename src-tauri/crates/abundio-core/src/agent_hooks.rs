@@ -38,6 +38,11 @@ impl StartupProvisionGuard {
     }
 }
 
+/// `$3` = `sign`: the hook of every tool call, sent only for a Subagent's (the
+/// payload names it) and at most once a minute for each, in the background,
+/// because the Agent may wait for its hooks (ADR-0022). The stamps live beside
+/// the script, never in a shared folder such as `/tmp`; where they cannot be
+/// written (a container mounts the folder read-only), every one is sent.
 const RELAY_SH: &str = r#"#!/bin/sh
 # Abundio agent status hook relay — auto-generated, do not edit.
 # Pure observer: always exits 0 with empty-JSON stdout, never influences the
@@ -46,30 +51,67 @@ if [ -z "$ABUNDIO_PTY_ID" ] || [ -z "$ABUNDIO_HOOK_PORT" ]; then
   printf '{}'
   exit 0
 fi
-curl -s -m 2 -X POST \
-  -H "X-Abundio-Token: ${ABUNDIO_HOOK_TOKEN}" \
-  -H "X-Abundio-Workspace: ${ABUNDIO_WORKSPACE_NAME}" \
-  -H "X-Abundio-Window-Label: ${ABUNDIO_WINDOW_LABEL}" \
-  --data-binary @- \
-  "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/hook?event=$1&agent=$2&pty=${ABUNDIO_PTY_ID}" \
-  >/dev/null 2>&1 || true
+post() {
+  curl -s -m 2 -X POST \
+    -H "X-Abundio-Token: ${ABUNDIO_HOOK_TOKEN}" \
+    -H "X-Abundio-Workspace: ${ABUNDIO_WORKSPACE_NAME}" \
+    -H "X-Abundio-Window-Label: ${ABUNDIO_WINDOW_LABEL}" \
+    --data-binary @- \
+    "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/hook?event=$1&agent=$2&pty=${ABUNDIO_PTY_ID}" \
+    >/dev/null 2>&1 || true
+}
+if [ "$3" = sign ]; then
+  # A subagent is alive: say so at most once a minute.
+  body=$(cat)
+  id=$(printf '%s' "$body" | LC_ALL=C sed -n 's/.*"agent_\{0,1\}[iI]d" *: *"\([A-Za-z0-9_.-]\{1,100\}\)".*/\1/p' | head -n 1)
+  if [ -n "$id" ]; then
+    stamp="${0%/*}/signs/${ABUNDIO_PTY_ID}-$id"
+    now=$(date +%s)
+    last=$(cat "$stamp" 2>/dev/null)
+    case "$last" in '' | *[!0-9]*) last=0 ;; esac
+    if [ $((now - last)) -ge 60 ] || [ "$now" -lt "$last" ]; then
+      { printf '%s' "$now" >"$stamp"; } 2>/dev/null
+      printf '%s' "$body" | post "$1" "$2" >/dev/null 2>&1 &
+    fi
+  fi
+else
+  post "$1" "$2"
+fi
 printf '{}'
 exit 0
 "#;
 
+/// Sends with `curl.exe` (part of Windows), which starts faster than
+/// `Invoke-RestMethod` and takes the payload straight from the Agent: Windows
+/// PowerShell reads stdin in the console's code page, which garbles UTF-8. Only
+/// `sign` has to read it, so there both ways are set to UTF-8.
 const RELAY_PS1: &str = r#"# Abundio agent status hook relay (PowerShell) — auto-generated, do not edit.
 # Pure observer: always exits 0 with empty-JSON stdout. No-op outside Abundio.
 if (-not $env:ABUNDIO_PTY_ID -or -not $env:ABUNDIO_HOOK_PORT) { '{}'; exit 0 }
-$body = [Console]::In.ReadToEnd()
-$uri = "http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event=$($args[0])&agent=$($args[1])&pty=$($env:ABUNDIO_PTY_ID)"
-try {
-  Invoke-RestMethod -Uri $uri -Method Post -Body $body -TimeoutSec 2 `
-    -Headers @{
-      "X-Abundio-Token" = "$($env:ABUNDIO_HOOK_TOKEN)"
-      "X-Abundio-Workspace" = "$($env:ABUNDIO_WORKSPACE_NAME)"
-      "X-Abundio-Window-Label" = "$($env:ABUNDIO_WINDOW_LABEL)"
-    } | Out-Null
-} catch { }
+$send = @(
+  '-s', '-m', '2', '-o', 'NUL', '--noproxy', '127.0.0.1', '-X', 'POST',
+  '-H', "X-Abundio-Token: $($env:ABUNDIO_HOOK_TOKEN)",
+  '--data-binary', '@-',
+  "http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event=$($args[0])&agent=$($args[1])&pty=$($env:ABUNDIO_PTY_ID)"
+)
+if ($args[2] -eq 'sign') {
+  $utf8 = New-Object Text.UTF8Encoding $false
+  $body = (New-Object IO.StreamReader ([Console]::OpenStandardInput()), $utf8).ReadToEnd()
+  # A subagent is alive: say so at most once a minute.
+  if ($body -notmatch '"agent_?id"\s*:\s*"([A-Za-z0-9_.-]{1,100})"') { '{}'; exit 0 }
+  try {
+    $stamp = Join-Path (Join-Path $PSScriptRoot 'signs') "$($env:ABUNDIO_PTY_ID)-$($Matches[1])"
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $last = 0
+    if (Test-Path -LiteralPath $stamp) { $last = [long](Get-Content -LiteralPath $stamp -Raw) }
+    if ($now -ge $last -and $now - $last -lt 60) { '{}'; exit 0 }
+    Set-Content -LiteralPath $stamp -Value $now -NoNewline -ErrorAction Stop
+  } catch { }
+  $OutputEncoding = $utf8
+  try { $body | curl.exe @send } catch { }
+} else {
+  try { curl.exe @send } catch { }
+}
 '{}'
 exit 0
 "#;
@@ -131,10 +173,25 @@ pub fn refresh_relay_scripts() -> Result<(), AbundioError> {
     write_relay_scripts().map(|_| ())
 }
 
+/// The folder where the relay's `sign` mode notes when it last sent each
+/// Subagent's sign of life, without the notes a day old. A failure here only
+/// means more signs are sent.
+fn tidy_sign_stamps(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for stamp in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let modified = stamp.metadata().and_then(|m| m.modified());
+        if modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day)) {
+            let _ = fs::remove_file(stamp.path());
+        }
+    }
+}
+
 /// Write both relay scripts; make the shell script executable on Unix.
 fn write_relay_scripts() -> Result<RelayPaths, AbundioError> {
     let paths = relay_paths();
     fs::create_dir_all(relay_dir())?;
+    tidy_sign_stamps(&relay_dir().join("signs"));
     fs::write(&paths.sh, RELAY_SH)?;
     fs::write(&paths.ps1, RELAY_PS1)?;
     #[cfg(unix)]
@@ -422,21 +479,48 @@ fn provision_own_file(path: &Path, enabled: bool, content: &str) -> Result<(), A
     Ok(())
 }
 
+/// Codex's hooks: event, matcher, and whether it is a Subagent's sign of life.
+/// `PreToolUse` runs in the background and the relay sends only a Subagent's.
+/// A Subagent the main Agent closes sends no `SubagentStop`; the tool that
+/// closed it says which (its name has the tool set's in front:
+/// `multi_agent_v1close_agent`).
+const CODEX_HOOKS: &[(&str, Option<&str>, bool)] = &[
+    ("UserPromptSubmit", None, false),
+    ("PermissionRequest", None, false),
+    ("PreToolUse", None, true),
+    ("PostToolUse", Some("^.*close_agent$"), false),
+    ("Stop", None, false),
+    ("SubagentStart", None, false),
+    ("SubagentStop", None, false),
+];
+
 /// Codex `hooks.json` (Abundio-owned). Same matcher-group shape as Claude.
 fn codex_config(relay: &Path) -> Result<String, AbundioError> {
     let mut hooks = serde_json::Map::new();
-    for event in [
-        "UserPromptSubmit",
-        "PermissionRequest",
-        "Stop",
-        "SubagentStart",
-        "SubagentStop",
-    ] {
-        let cmd = command_str(relay, event, "codex");
-        hooks.insert(event.to_string(), json!([make_group(None, &cmd, false)]));
+    for (event, matcher, sign) in CODEX_HOOKS {
+        let mut cmd = command_str(relay, event, "codex");
+        if *sign {
+            cmd.push_str(" sign");
+        }
+        hooks.insert(event.to_string(), json!([make_group(*matcher, &cmd, *sign)]));
     }
     serde_json::to_string_pretty(&json!({ "hooks": hooks }))
         .map_err(|e| io_err(e.to_string()))
+}
+
+/// How long Copilot and Grok Build let one hook run before they kill it.
+const HOOK_TIMEOUT_SEC: u32 = 30;
+
+/// What Copilot's own PowerShell runs for a hook: see [`copilot_config`]. The
+/// payload goes from Copilot straight to `curl`, so PowerShell cannot change
+/// its encoding.
+fn copilot_powershell(event: &str) -> String {
+    format!(
+        "if ($env:ABUNDIO_PTY_ID -and $env:ABUNDIO_HOOK_PORT) {{ \
+         curl.exe -s -m 2 -o NUL --noproxy 127.0.0.1 -X POST -H \"X-Abundio-Token: $env:ABUNDIO_HOOK_TOKEN\" --data-binary '@-' \
+         \"http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event={event}&agent=copilot&pty=$($env:ABUNDIO_PTY_ID)\" \
+         }}; '{{}}'; exit 0"
+    )
 }
 
 /// Copilot CLI hook file (Abundio-owned). Copilot wants `bash` + `powershell`
@@ -450,44 +534,54 @@ fn codex_config(relay: &Path) -> Result<String, AbundioError> {
 /// `permissionRequest` (which fired per permission-gated tool even on autopilot
 /// and needed a 1500ms debounce). `preToolUse` is kept *only* for the two tools
 /// whose execution IS a prompt blocking on the user — `exit_plan_mode` and
-/// `ask_user`, which emit no `notification` — matcher-scoped so it no longer
-/// fires per tool. See ADR-0015.
-fn copilot_config(relay: &RelayPaths) -> Result<String, AbundioError> {
+/// `ask_user`, which emit no `notification`. See ADR-0015.
+///
+/// Which Subagents still run is read from Copilot's session file
+/// (`copilot_log.rs`, ADR-0022). Where that cannot be read (`signs`: inside a
+/// container), a second `preToolUse` hook with no matcher takes a Subagent's
+/// tool calls for its signs of life. Copilot waits for its hooks, so nowhere
+/// else: on Windows each one starts PowerShell. A container runs the `sh`
+/// relay, which answers at once and sends in the background.
+///
+/// On Windows Copilot runs the `powershell` text in a PowerShell of its own, so
+/// it sends with `curl.exe` (part of Windows) right there. Starting the `.ps1`
+/// relay from it means a second PowerShell: 4 s in all on a slower machine, and
+/// 8 s for three Subagents at once, past the limit at which Copilot kills the
+/// hook, so nothing arrived. `HOOK_TIMEOUT_SEC` leaves room for more at
+/// once; `curl` itself gives up after 2 s.
+fn copilot_config(relay: &RelayPaths, signs: bool) -> Result<String, AbundioError> {
     let bash = |event: &str| format!("sh \"{}\" {} copilot", relay.sh.to_string_lossy(), event);
-    let powershell = |event: &str| {
-        format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" {} copilot",
-            relay.ps1.to_string_lossy(),
-            event
-        )
-    };
     let mut hooks = serde_json::Map::new();
     // (event, optional matcher). The matcher is the raw pattern; Copilot anchors
     // it `^(?:pattern)$`.
-    // subagentStart/subagentStop drive the ADR-0022 hold. Known gaps: Copilot's
-    // built-in `general-purpose` agent emits neither event, and the payload
-    // carries only `agentName` (no instance id) — see
-    // docs/plans/subagent-aware-status.md.
-    for (event, matcher) in [
-        ("userPromptSubmitted", None),
-        ("preToolUse", Some("exit_plan_mode|ask_user")),
-        ("notification", Some("permission_prompt")),
-        ("subagentStart", None),
-        ("subagentStop", None),
-        ("agentStop", None),
-        ("errorOccurred", None),
-        ("sessionEnd", None),
+    // subagentStart/subagentStop drive the ADR-0022 hold. Older versions send
+    // neither for the built-in `general-purpose` agent, and only an `agentName`.
+    for (event, matcher, mode) in [
+        ("userPromptSubmitted", None, ""),
+        ("preToolUse", Some("exit_plan_mode|ask_user"), ""),
+        ("preToolUse", None, " sign"),
+        ("notification", Some("permission_prompt"), ""),
+        ("subagentStart", None, ""),
+        ("subagentStop", None, ""),
+        ("agentStop", None, ""),
+        ("errorOccurred", None, ""),
+        ("sessionEnd", None, ""),
     ] {
+        if mode == " sign" && !signs {
+            continue;
+        }
         let mut entry = json!({
             "type": "command",
-            "bash": bash(event),
-            "powershell": powershell(event),
-            "timeoutSec": 5,
+            "bash": bash(event) + mode,
+            "powershell": copilot_powershell(event),
+            "timeoutSec": HOOK_TIMEOUT_SEC,
         });
         if let Some(m) = matcher {
             entry["matcher"] = json!(m);
         }
-        hooks.insert(event.to_string(), json!([entry]));
+        if let Some(entries) = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut() {
+            entries.push(entry);
+        }
     }
     serde_json::to_string_pretty(&json!({ "version": 1, "hooks": hooks }))
         .map_err(|e| io_err(e.to_string()))
@@ -499,6 +593,8 @@ fn copilot_config(relay: &RelayPaths) -> Result<String, AbundioError> {
 /// SessionEnd, Stop, UserPromptSubmit) — only `Notification` gets one here.
 /// `type: "http"` hooks exist but are unusable: the loopback port is
 /// per-launch, so the env-driven relay script is used like every other agent.
+/// Each gets a limit of its own: the defaults (1.5 s for `SessionEnd`, 5 s for
+/// `SubagentStart`) are too short for PowerShell on a slower machine.
 /// Hook failures are fail-open on Grok's side and the relay always exits 0,
 /// so a dead relay can never block a tool call.
 fn grok_config(relay: &Path) -> Result<String, AbundioError> {
@@ -506,7 +602,9 @@ fn grok_config(relay: &Path) -> Result<String, AbundioError> {
     for event in GROK_EVENTS {
         let cmd = command_str(relay, event, "grok");
         let matcher = (*event == "Notification").then_some(GROK_NOTIFICATION_MATCHER);
-        hooks.insert(event.to_string(), json!([make_group(matcher, &cmd, false)]));
+        let mut group = make_group(matcher, &cmd, false);
+        group["hooks"][0]["timeout"] = json!(HOOK_TIMEOUT_SEC);
+        hooks.insert(event.to_string(), json!([group]));
     }
     serde_json::to_string_pretty(&json!({ "hooks": hooks }))
         .map_err(|e| io_err(e.to_string()))
@@ -535,9 +633,27 @@ export const AbundioStatus = async () => {
       { method: "POST", headers: { "X-Abundio-Token": token ?? "" }, body },
     ).catch(() => {});
   };
+  // Subagent sessions, and when Abundio last heard of each. All but a few of a
+  // Subagent's events only say that it is alive: one a minute is enough.
+  const children = new Map();
+  const TOLD = /^(session\.(created|updated|idle|error|deleted)|permission\..*)$/;
   return {
     event: async ({ event }) => {
-      post(event && event.type, event && event.properties);
+      const type = event && event.type;
+      const p = (event && event.properties) || {};
+      const info = p.info || {};
+      if (/^session\.(created|updated)$/.test(type) && info.id && info.parentID) {
+        children.set(info.id, Date.now());
+      }
+      const child = p.sessionID || info.sessionID || (p.part && p.part.sessionID);
+      if (children.has(child) && !TOLD.test(type)) {
+        if (Date.now() - children.get(child) < 60000) return;
+        children.set(child, Date.now());
+        post(type, { sessionID: child });
+        return;
+      }
+      if (type === "session.deleted") children.delete(child || info.id);
+      post(type, event && event.properties);
     },
   };
 };
@@ -560,7 +676,10 @@ const OPENCODE_V1_HEADER: &str = "// Abundio agent status hook plugin — auto-g
 /// TUI on the server receives every session's events), and forwards the raw
 /// event name with `{ v: 2, scope, sessionID }`. The name→status table lives in
 /// the frontend (`agentHookMap.ts`). A session switch fires no event, so the
-/// route is also polled; `abundio.session.shown` reports the switch.
+/// route is also polled; `abundio.session.shown` reports the switch. The same
+/// poll reports which Subagents run (`abundio.subagents`), so one whose stop
+/// was missed still goes: on every change, and once a minute while any run or
+/// the last change is recent, in case a report was lost.
 ///
 /// Import-free on purpose: bare imports do not resolve for plugins OpenCode
 /// discovers on disk. No message content is ever forwarded.
@@ -621,11 +740,37 @@ export default {
     // sessions known to belong to it.
     let shown = null;
     const children = new Set();
+    let reported = { ids: "", changedAt: 0, sentAt: 0 };
+    // The Subagents of a root session that run now, or null when unknown.
+    const runningUnder = (root) => {
+      try {
+        return (ctx.data.session.family(root) || []).filter(
+          (id) => id !== root && ctx.data.session.status(id) === "running",
+        );
+      } catch {
+        return null; // unknown is not "none"
+      }
+    };
+    const asList = (ids) => ids.map((id) => ({ id }));
+    const reportSubagents = () => {
+      const running = shown && runningUnder(shown);
+      if (!running) return;
+      const ids = running.join(" ");
+      const now = Date.now();
+      if (ids !== reported.ids) reported = { ids, changedAt: now, sentAt: 0 };
+      const recent = now - reported.changedAt < 300000;
+      if ((!ids && !recent) || now - reported.sentAt < 60000) return;
+      reported.sentAt = now;
+      post("abundio.subagents", { scope: "self", subagents: asList(running) });
+    };
     const sync = () => {
       const now = onScreen();
       if (now === shown) return;
       shown = now;
       children.clear();
+      const subagents = (now && runningUnder(now)) || [];
+      const at = subagents.length > 0 ? Date.now() : 0;
+      reported = { ids: subagents.join(" "), changedAt: at, sentAt: at };
       let running = false;
       try {
         running = !!now && ctx.data.session.status(now) === "running";
@@ -649,10 +794,19 @@ export default {
           }
         });
       }
-      post("abundio.session.shown", { scope: "self", sessionID: now, running, waiting });
+      post("abundio.session.shown", {
+        scope: "self",
+        sessionID: now,
+        running,
+        waiting,
+        ...(subagents.length > 0 ? { subagents: asList(subagents) } : {}),
+      });
     };
     sync();
-    const timer = setInterval(sync, 300);
+    const timer = setInterval(() => {
+      sync();
+      reportSubagents();
+    }, 300);
 
     const off = ctx.data.listen(({ details: event }) => {
       const type = event && event.type;
@@ -994,7 +1148,9 @@ const GROK_NOTIFICATION_MATCHER: &str = "permission_prompt|elicitation_dialog";
 /// path in `command`, never by a marker field. `PermissionResult`
 /// and `Interrupt` have no Claude equivalent: they give an authoritative
 /// "prompt answered" resume and a user-cancel that would otherwise strand the
-/// pane on Working.
+/// pane on Working. The tool hooks follow Subagents (`KIMI_SUBAGENT_TOOLS`):
+/// Kimi's own `SubagentStart`/`SubagentStop` do not say which one, and a failed
+/// one never stops.
 const KIMI_EVENTS: &[&str] = &[
     "UserPromptSubmit",
     "PermissionRequest",
@@ -1002,10 +1158,16 @@ const KIMI_EVENTS: &[&str] = &[
     "Stop",
     "StopFailure",
     "Interrupt",
-    "SubagentStart",
-    "SubagentStop",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
     "SessionEnd",
 ];
+
+/// The matcher of Kimi's tool hooks: only the tools that start Subagents. Each
+/// call has an id of its own and ends when its Subagent does, also for one in
+/// the background.
+const KIMI_SUBAGENT_TOOLS: &str = "^(Agent|AgentSwarm)$";
 
 /// Which hooks the installed Mistral Vibe takes. Status needs almost none:
 /// Vibe 3 announces it on the terminal (a **Program status**, ADR-0090), and
@@ -1221,7 +1383,12 @@ impl TomlHooks {
     fn entry(self, event: &str, relay: &Path) -> Vec<(&'static str, String)> {
         match self {
             TomlHooks::Kimi => {
-                vec![("event", event.to_string()), ("command", command_str(relay, event, "kimi"))]
+                let mut entry = vec![("event", event.to_string())];
+                if event.contains("ToolUse") {
+                    entry.push(("matcher", KIMI_SUBAGENT_TOOLS.to_string()));
+                }
+                entry.push(("command", command_str(relay, event, "kimi")));
+                entry
             }
             TomlHooks::Vibe(hooks) => {
                 let mut entry = vec![("name", format!("{VIBE_HOOK_PREFIX}{event}")), ("type", event.to_string())];
@@ -1377,13 +1544,7 @@ fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescript
             config_rel: [".codex", "hooks.json"].iter().collect(),
             ownership: Ownership::Owned,
             format: ConfigFormat::Json,
-            events: owned_events(&[
-                "UserPromptSubmit",
-                "PermissionRequest",
-                "Stop",
-                "SubagentStart",
-                "SubagentStop",
-            ]),
+            events: CODEX_HOOKS.iter().map(|(event, ..)| event.to_string()).collect(),
         }),
         "copilot" => Some(AgentDescriptor {
             dir_rel: PathBuf::from(".copilot"),
@@ -1463,7 +1624,7 @@ fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescript
 fn owned_content(machine: Machine, agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioError> {
     match agent_id {
         "codex" => codex_config(relay.primary()),
-        "copilot" => copilot_config(relay),
+        "copilot" => copilot_config(relay, matches!(machine, Machine::Container(_))),
         "opencode" => Ok(match machine.opencode() {
             OpenCodeMajor::V1 => opencode_plugin(),
             OpenCodeMajor::V2 => opencode_tui_plugin(),
@@ -1874,6 +2035,27 @@ mod tests {
         }
     }
 
+    /// Its session file cannot be read from outside (`copilot_log.rs`).
+    #[test]
+    fn only_a_containers_copilot_gets_the_hook_on_every_tool_call() {
+        let pre_tool_use = |home: &Path| -> Vec<Value> {
+            let text = fs::read_to_string(home.join(".copilot/hooks/abundio.json")).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            v["hooks"]["preToolUse"].as_array().unwrap().clone()
+        };
+        let container = tempfile::tempdir().unwrap();
+        provision_container_home(container.path(), &relay(), &["copilot".to_string()], inside(OpenCodeMajor::V2)).unwrap();
+        let pre = pre_tool_use(container.path());
+        assert_eq!(pre.len(), 2);
+        assert!(pre[1].get("matcher").is_none());
+        assert!(pre[1]["bash"].as_str().unwrap().ends_with(" preToolUse copilot sign"));
+
+        let host = tempfile::tempdir().unwrap();
+        let paths = RelayPaths { sh: relay(), ps1: relay() };
+        provision_agent_in(Machine::Host, host.path(), &paths, "copilot", true, true).unwrap();
+        assert_eq!(pre_tool_use(host.path()).len(), 1);
+    }
+
     fn relay() -> PathBuf {
         PathBuf::from("/tmp/abundio/hooks/abundio-hook.sh")
     }
@@ -2066,8 +2248,19 @@ mod tests {
         let codex: Value = serde_json::from_str(&codex_config(relay.primary()).unwrap()).unwrap();
         assert!(codex["hooks"]["SubagentStart"].is_array());
         assert!(codex["hooks"]["SubagentStop"].is_array());
+        // Every tool call runs the sign hook, so Codex must not wait for it.
+        let sign = &codex["hooks"]["PreToolUse"][0];
+        assert_eq!(sign["hooks"][0]["async"], true);
+        assert!(sign.get("matcher").is_none());
+        assert!(sign["hooks"][0]["command"].as_str().unwrap().ends_with(" PreToolUse codex sign"));
+        // Every tool call is compared with this one, which must run for one only.
+        let closed = &codex["hooks"]["PostToolUse"][0];
+        let matcher = regex::Regex::new(closed["matcher"].as_str().unwrap()).unwrap();
+        assert!(matcher.is_match("multi_agent_v1close_agent") && matcher.is_match("close_agent"));
+        assert!(!matcher.is_match("Bash"));
+        assert!(closed["hooks"][0]["command"].as_str().unwrap().ends_with(" PostToolUse codex"));
 
-        let copilot: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let copilot: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
         for event in ["subagentStart", "subagentStop"] {
             assert!(copilot["hooks"][event].is_array(), "{event} missing");
             assert!(copilot["hooks"][event][0].get("matcher").is_none());
@@ -2093,6 +2286,7 @@ mod tests {
                 "{event} command must pass the event name and agent id"
             );
             assert!(cmd.contains("abundio-hook"), "{event} must use the relay");
+            assert_eq!(groups[0]["hooks"][0]["timeout"], HOOK_TIMEOUT_SEC);
         }
 
         // Notification is matcher-scoped to the two first-party blocking
@@ -2327,7 +2521,7 @@ mod tests {
             sh: dir.path().join("abundio-hook.sh"),
             ps1: dir.path().join("abundio-hook.ps1"),
         };
-        let v: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
         let hooks = v["hooks"].as_object().unwrap();
 
         // notification is the permission-block signal, scoped to permission_prompt.
@@ -2338,10 +2532,12 @@ mod tests {
             .unwrap()
             .contains("notification copilot"));
 
-        // preToolUse survives only for the two prompt-tools, matcher-scoped so it
-        // no longer fires per tool.
+        // preToolUse drives the status for the two prompt-tools only: Copilot
+        // waits for every hook, so none runs on every tool call.
         let pre = hooks["preToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
         assert_eq!(pre[0]["matcher"], "exit_plan_mode|ask_user");
+        assert!(pre[0]["bash"].as_str().unwrap().ends_with(" preToolUse copilot"));
 
         // The noisy per-tool hooks are gone — Waiting no longer comes from them
         // (see ADR-0015).
@@ -2355,6 +2551,218 @@ mod tests {
     }
 
     #[test]
+    fn copilot_hooks_start_no_second_powershell() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = test_relay(&dir);
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
+        for (event, entries) in v["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                let command = entry["powershell"].as_str().unwrap();
+                assert!(!command.contains("powershell") && !command.contains(".ps1"), "{command}");
+                assert!(command.contains(&format!("event={event}&agent=copilot&")), "{command}");
+                assert_eq!(entry["timeoutSec"], HOOK_TIMEOUT_SEC);
+            }
+        }
+    }
+
+    /// Runs a hook with this PowerShell command line and the payload on its
+    /// stdin, as an Agent does: what it sent (URL, token, body), if anything.
+    #[cfg(windows)]
+    fn run_powershell_hook(args: &[&str], payload: &str) -> Option<(String, String, String)> {
+        use std::process::{Command, Stdio};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"])
+            .args(args)
+            .env("ABUNDIO_PTY_ID", "p1")
+            .env("ABUNDIO_HOOK_PORT", port.to_string())
+            .env("ABUNDIO_HOOK_TOKEN", "secret")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        // Answered on a thread, so a hook that sends nothing is not waited for.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok(Some(mut request)) = server.recv_timeout(std::time::Duration::from_secs(60)) else { return };
+            let token = request.headers().iter().find(|h| h.field.equiv("X-Abundio-Token"));
+            let token = token.map(|h| h.value.to_string()).unwrap_or_default();
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            tx.send((request.url().to_string(), token, body)).unwrap();
+            let _ = request.respond(tiny_http::Response::from_string("ignored"));
+        });
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "the Agent reads this as no decision");
+        rx.try_recv().ok()
+    }
+
+    #[cfg(windows)]
+    const UTF8_PAYLOAD: &str = r#"{"agentId":"a1","prompt":"één \"twee\" 三"}"#;
+
+    #[cfg(windows)]
+    #[test]
+    fn copilot_powershell_hook_sends_the_payload_unchanged() {
+        let (url, token, body) =
+            run_powershell_hook(&["-Command", &copilot_powershell("subagentStart")], UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=subagentStart&agent=copilot&pty=p1");
+        assert_eq!(token, "secret");
+        assert_eq!(body, UTF8_PAYLOAD);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_relay_sends_the_payload_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        tidy_sign_stamps(&dir.path().join("signs"));
+        let relay = dir.path().join("abundio-hook.ps1");
+        fs::write(&relay, RELAY_PS1).unwrap();
+        let relay = relay.to_str().unwrap();
+
+        let (url, token, body) = run_powershell_hook(&["-File", relay, "Stop", "claude"], UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=Stop&agent=claude&pty=p1");
+        assert_eq!(token, "secret");
+        assert_eq!(body, UTF8_PAYLOAD);
+
+        // A sign of life: the same, but once a minute, and only a Subagent's.
+        let sign = ["-File", relay, "PreToolUse", "codex", "sign"];
+        let (url, _, body) = run_powershell_hook(&sign, UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=PreToolUse&agent=codex&pty=p1");
+        assert_eq!(body.trim_end(), UTF8_PAYLOAD);
+        assert_eq!(run_powershell_hook(&sign, UTF8_PAYLOAD), None);
+        assert_eq!(run_powershell_hook(&sign, r#"{"tool_name":"Bash"}"#), None);
+    }
+
+    /// Runs the real relay with a fake `curl` first on the PATH, which notes
+    /// what it is asked to send.
+    #[cfg(unix)]
+    struct RelayRun {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl RelayRun {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("abundio-hook.sh"), RELAY_SH).unwrap();
+            tidy_sign_stamps(&dir.path().join("signs"));
+            let curl = dir.path().join("curl");
+            let sent = dir.path().join("sent");
+            let script = format!(
+                "#!/bin/sh\nfor url; do :; done\n{{ echo \"$url\"; cat; echo; }} >>\"{}\"\n",
+                sent.display()
+            );
+            fs::write(&curl, script).unwrap();
+            fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+
+        fn stamp(&self, id: &str) -> PathBuf {
+            self.dir.path().join("signs").join(format!("pty-{id}"))
+        }
+
+        fn hook(&self, args: &[&str], payload: &str) {
+            let path = format!("{}:/usr/bin:/bin", self.dir.path().display());
+            let mut child = std::process::Command::new("sh")
+                .arg(self.dir.path().join("abundio-hook.sh"))
+                .args(args)
+                .env("PATH", path)
+                .env("ABUNDIO_PTY_ID", "pty")
+                .env("ABUNDIO_HOOK_PORT", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "{}", "the Agent reads this as no decision");
+        }
+
+        /// What was sent, once `want` posts have arrived: a sign is sent in the
+        /// background.
+        fn sent(&self, want: usize) -> Vec<String> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let text = fs::read_to_string(self.dir.path().join("sent")).unwrap_or_default();
+                let lines: Vec<String> = text.lines().map(String::from).collect();
+                if lines.len() >= want * 2 || std::time::Instant::now() > deadline {
+                    return lines;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_relay_sends_one_sign_of_life_a_minute_for_each_subagent() {
+        let run = RelayRun::new();
+        let sign = ["PreToolUse", "codex", "sign"];
+        // The main Agent's own tool calls are not sent, whatever they quote.
+        run.hook(&sign, r#"{"tool_name":"Bash"}"#);
+        run.hook(&sign, r#"{"tool_input":{"text":"say \"agent_id\":\"x\""}}"#);
+        assert!(!run.dir.path().join("sent").exists());
+
+        let one = r#"{"agent_id":"01a-b","tool_input":{"command":"printf '%s\\n' $HOME"}}"#;
+        run.hook(&sign, one);
+        let sent = run.sent(1);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].ends_with("/hook?event=PreToolUse&agent=codex&pty=pty"), "{}", sent[0]);
+        assert_eq!(sent[1], one, "as it came");
+        run.hook(&sign, one);
+        run.hook(&["preToolUse", "copilot", "sign"], r#"{"agentId":"other"}"#);
+        assert_eq!(run.sent(2).len(), 4, "the second one of the first is kept back");
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for (count, stamp) in [(now - 61).to_string(), "garbage".into(), (now + 500).to_string()].iter().enumerate() {
+            fs::write(run.stamp("01a-b"), stamp).unwrap();
+            run.hook(&sign, one);
+            assert_eq!(run.sent(3 + count).len(), 2 * (3 + count), "stamp {stamp}");
+        }
+        // Without a folder for the stamps (a container's is read-only) it sends.
+        fs::remove_dir_all(run.dir.path().join("signs")).unwrap();
+        run.hook(&sign, one);
+        run.hook(&sign, one);
+        assert_eq!(run.sent(7).len(), 14);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_relay_never_writes_outside_its_own_folder() {
+        let run = RelayRun::new();
+        run.hook(&["PreToolUse", "codex", "sign"], r#"{"agent_id":"../../evil"}"#);
+        run.hook(&["PreToolUse", "codex", "sign"], r#"{"agent_id":"$(touch evil)"}"#);
+        assert!(!run.dir.path().join("sent").exists());
+        assert_eq!(fs::read_dir(run.dir.path().join("signs")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_relay_sends_every_other_hook_at_once() {
+        let run = RelayRun::new();
+        run.hook(&["Stop", "claude"], r#"{"background_tasks":[]}"#);
+        assert_eq!(run.sent(1)[1], r#"{"background_tasks":[]}"#);
+    }
+
+    #[test]
+    fn day_old_sign_stamps_are_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let signs = dir.path().join("signs");
+        tidy_sign_stamps(&signs);
+        let (old, new) = (signs.join("old"), signs.join("new"));
+        fs::write(&new, "1").unwrap();
+        let file = fs::File::create(&old).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60)).unwrap();
+        tidy_sign_stamps(&signs);
+        assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
     fn copilot_matchers_anchor_to_exactly_the_intended_values() {
         // Copilot wraps a hook's `matcher` as `^(?:pattern)$`. Mirror that here so
         // a future typo in a matcher string (or a pattern that doesn't anchor
@@ -2365,7 +2773,7 @@ mod tests {
             sh: dir.path().join("abundio-hook.sh"),
             ps1: dir.path().join("abundio-hook.ps1"),
         };
-        let v: Value = serde_json::from_str(&copilot_config(&relay).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
 
         let anchored = |event: &str| -> regex::Regex {
             let m = v["hooks"][event][0]["matcher"].as_str().unwrap();
@@ -2583,7 +2991,8 @@ timeout = 10
         // Kimi rejects its ENTIRE hooks section on any unknown key in a
         // [[hooks]] entry (verified against kimi 0.27.0) — a future "helpful"
         // extra field would silently kill the user's own hooks along with
-        // Abundio's. Exactly `event` + `command`, nothing else.
+        // Abundio's. Exactly `event` + `command`, and a `matcher` on the tool
+        // hooks, or every tool call would run one.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         provision_merge_toml_hooks(&path, true, TomlHooks::Kimi, &relay()).unwrap();
@@ -2593,8 +3002,13 @@ timeout = 10
         assert_eq!(hooks.len(), KIMI_EVENTS.len());
         for t in hooks.iter() {
             let keys: Vec<&str> = t.iter().map(|(k, _)| k).collect();
-            assert_eq!(keys, ["event", "command"], "only Kimi-legal keys allowed");
             let event = t["event"].as_str().unwrap();
+            if ["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(&event) {
+                assert_eq!(keys, ["event", "matcher", "command"]);
+                assert_eq!(t["matcher"].as_str(), Some("^(Agent|AgentSwarm)$"));
+            } else {
+                assert_eq!(keys, ["event", "command"], "only Kimi-legal keys allowed");
+            }
             assert!(KIMI_EVENTS.contains(&event));
             let cmd = t["command"].as_str().unwrap();
             assert!(cmd.contains("abundio-hook.sh"));
@@ -2718,6 +3132,27 @@ timeout = 10
             KIMI_EVENTS.len(),
             "exactly one entry per event after the upgrade"
         );
+    }
+
+    #[test]
+    fn kimi_hooks_of_the_last_release_are_replaced() {
+        // It followed Subagents by `SubagentStart`/`SubagentStop`.
+        let home = tempfile::tempdir().unwrap();
+        let relay = test_relay(&home);
+        fs::create_dir_all(home.path().join(".kimi-code")).unwrap();
+        let path = home.path().join(".kimi-code").join("config.toml");
+        let old: String = ["UserPromptSubmit", "Stop", "SubagentStart", "SubagentStop", "SessionEnd"]
+            .iter()
+            .map(|event| format!("[[hooks]]\nevent = '{event}'\ncommand = '{}'\n", command_str(relay.primary(), event, "kimi")))
+            .collect();
+        fs::write(&path, old).unwrap();
+        assert!(!is_provisioned(home.path(), &relay, "kimi"));
+        provision_agent(home.path(), &relay, "kimi", true, false).unwrap();
+        assert!(is_provisioned(home.path(), &relay, "kimi"));
+        let doc = toml_doc(&path);
+        let events: Vec<&str> =
+            doc["hooks"].as_array_of_tables().unwrap().iter().map(|t| t["event"].as_str().unwrap()).collect();
+        assert_eq!(events, KIMI_EVENTS);
     }
 
     #[test]

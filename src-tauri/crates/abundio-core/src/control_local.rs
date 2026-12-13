@@ -1244,7 +1244,7 @@ mod tests {
         let (fake, ws, caller) = world();
         let mut v = view(DotState::Working, Mode::Agent);
         v.active_subagents = ["a", "b"]
-            .map(|id| crate::status_machine::Subagent { id: id.into(), started_at: 0 })
+            .map(|id| crate::status_machine::Subagent::new(id, 0, crate::status_machine::Listing::None))
             .to_vec();
         fake.views.lock().unwrap().insert("pty-ag".into(), v);
         let list = |r| ok(run(&fake, &Recorded::default(), &caller, &ws, &r, &never(), None));

@@ -1,0 +1,495 @@
+{
+	"_comment": "Hooks recorded from the real Agents in December 2026 (Claude Code 2.1.346, Qwen Code 0.29.10, Grok Build 1.0.112, Codex 0.177.4, Copilot 1.0.125, Kimi Code 2.10.0), without the fields no rule reads.",
+	"agents": {
+		"claude": [
+			{
+				"note": "start",
+				"event": "SubagentStart",
+				"payload": {
+					"session_id": "1bff5cb3-5a82-442f-9e07-8c676e3768fe",
+					"agent_id": "ac331631d2ef74d87",
+					"agent_type": "general-purpose",
+					"hook_event_name": "SubagentStart"
+				}
+			},
+			{
+				"note": "turn over, one runs",
+				"event": "Stop",
+				"payload": {
+					"session_id": "1bff5cb3-5a82-442f-9e07-8c676e3768fe",
+					"permission_mode": "default",
+					"hook_event_name": "Stop",
+					"stop_hook_active": false,
+					"background_tasks": [
+						{
+							"id": "ac331631d2ef74d87",
+							"type": "subagent",
+							"status": "running",
+							"agent_type": "general-purpose"
+						}
+					]
+				}
+			},
+			{
+				"note": "turn over, none runs",
+				"event": "Stop",
+				"payload": {
+					"session_id": "dfa11dce-f907-4f92-b283-e567a5ae603d",
+					"permission_mode": "default",
+					"hook_event_name": "Stop",
+					"stop_hook_active": false,
+					"background_tasks": []
+				}
+			},
+			{
+				"note": "stop, its list still has it",
+				"event": "SubagentStop",
+				"payload": {
+					"session_id": "dfa11dce-f907-4f92-b283-e567a5ae603d",
+					"permission_mode": "default",
+					"agent_id": "aaef3e1c850d897bb",
+					"agent_type": "general-purpose",
+					"hook_event_name": "SubagentStop",
+					"stop_hook_active": false,
+					"background_tasks": [
+						{
+							"id": "a7169a33170e13380",
+							"type": "subagent",
+							"status": "running",
+							"agent_type": "general-purpose"
+						},
+						{
+							"id": "aaef3e1c850d897bb",
+							"type": "subagent",
+							"status": "running",
+							"agent_type": "general-purpose"
+						}
+					]
+				}
+			}
+		],
+		"qwen": [
+			{
+				"note": "start",
+				"event": "SubagentStart",
+				"payload": {
+					"session_id": "d81a3369-258a-4364-9e38-51c7cebb3fcc",
+					"hook_event_name": "SubagentStart",
+					"permission_mode": "yolo",
+					"agent_id": "general-purpose-call_9ba47439",
+					"agent_type": "general-purpose"
+				}
+			},
+			{
+				"note": "turn over, two run",
+				"event": "Stop",
+				"payload": {
+					"session_id": "d81a3369-258a-4364-9e38-51c7cebb3fcc",
+					"hook_event_name": "Stop",
+					"permission_mode": "yolo",
+					"stop_hook_active": false,
+					"background_tasks": [
+						{
+							"id": "general-purpose-call_25683f6f",
+							"status": "running",
+							"agent_type": "general-purpose"
+						},
+						{
+							"id": "general-purpose-call_9ba47439",
+							"status": "running",
+							"agent_type": "general-purpose"
+						},
+						{
+							"id": "general-purpose-call_33073d8f",
+							"status": "running",
+							"agent_type": "general-purpose"
+						}
+					],
+					"crons": [],
+					"context_usage": 5e-6,
+					"context_limit": 200000,
+					"input_tokens": 1
+				}
+			},
+			{
+				"note": "stop, its list has finished ones",
+				"event": "SubagentStop",
+				"payload": {
+					"session_id": "d81a3369-258a-4364-9e38-51c7cebb3fcc",
+					"hook_event_name": "SubagentStop",
+					"permission_mode": "yolo",
+					"stop_hook_active": false,
+					"agent_id": "general-purpose-call_33073d8f",
+					"agent_type": "general-purpose",
+					"background_tasks": [
+						{
+							"id": "general-purpose-call_25683f6f",
+							"status": "failed",
+							"agent_type": "general-purpose"
+						},
+						{
+							"id": "general-purpose-call_9ba47439",
+							"status": "running",
+							"agent_type": "general-purpose"
+						},
+						{
+							"id": "general-purpose-call_33073d8f",
+							"status": "running",
+							"agent_type": "general-purpose"
+						}
+					],
+					"crons": []
+				}
+			}
+		],
+		"grok": [
+			{
+				"note": "start",
+				"event": "SubagentStart",
+				"payload": {
+					"hookEventName": "subagent_start",
+					"sessionId": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permissionMode": "auto",
+					"subagentId": "01a26ff6-84db-7181-8385-e7f84d9440d4",
+					"subagentType": "general-purpose",
+					"hook_event_name": "SubagentStart",
+					"session_id": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permission_mode": "auto"
+				}
+			},
+			{
+				"note": "turn over, some run",
+				"event": "Stop",
+				"payload": {
+					"hookEventName": "stop",
+					"sessionId": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permissionMode": "auto",
+					"reason": "end_turn",
+					"stopHookActive": false,
+					"backgroundTasks": [
+						{
+							"id": "01a26ff6-84db-7181-8385-e801f503aa9c",
+							"type": "subagent",
+							"status": "running",
+							"agentType": "general-purpose"
+						},
+						{
+							"id": "01a26ff6-84db-7181-8385-e8127eff9170",
+							"type": "subagent",
+							"status": "running",
+							"agentType": "general-purpose"
+						},
+						{
+							"id": "01a26ff6-84db-7181-8385-e7f84d9440d4",
+							"type": "subagent",
+							"status": "running",
+							"agentType": "general-purpose"
+						}
+					],
+					"sessionCrons": [],
+					"hook_event_name": "Stop",
+					"session_id": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permission_mode": "auto",
+					"stop_hook_active": false
+				}
+			},
+			{
+				"note": "stop, no list",
+				"event": "SubagentStop",
+				"payload": {
+					"hookEventName": "subagent_stop",
+					"sessionId": "01a26ff6-84db-7181-8385-e7f84d9440d4",
+					"permissionMode": "auto",
+					"phase": "gate",
+					"subagentId": "01a26ff6-84db-7181-8385-e7f84d9440d4",
+					"subagentType": "general-purpose",
+					"stopHookActive": false,
+					"hook_event_name": "SubagentStop",
+					"session_id": "01a26ff6-84db-7181-8385-e7f84d9440d4",
+					"permission_mode": "auto",
+					"stop_hook_active": false
+				}
+			},
+			{
+				"note": "a subagent's prompt",
+				"event": "UserPromptSubmit",
+				"payload": {
+					"hookEventName": "user_prompt_submit",
+					"sessionId": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permissionMode": "auto",
+					"prompt": "CHILDTASK-C wait=1 fail",
+					"subagentType": "general-purpose",
+					"hook_event_name": "UserPromptSubmit",
+					"session_id": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permission_mode": "auto"
+				}
+			},
+			{
+				"note": "a subagent failed",
+				"event": "StopFailure",
+				"payload": {
+					"hookEventName": "stop_failure",
+					"sessionId": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permissionMode": "auto",
+					"error": "invalid_request",
+					"subagentType": "general-purpose",
+					"hook_event_name": "StopFailure",
+					"session_id": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permission_mode": "auto",
+					"error_details": "API error (status 400 Bad Request): invalid_request_error: bad request"
+				}
+			},
+			{
+				"note": "a subagent's session ended",
+				"event": "SessionEnd",
+				"payload": {
+					"hookEventName": "session_end",
+					"sessionId": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permissionMode": "auto",
+					"reason": "shutdown",
+					"subagentType": "general-purpose",
+					"hook_event_name": "SessionEnd",
+					"session_id": "01a26ff6-84db-7181-8385-e801f503aa9c",
+					"permission_mode": "auto"
+				}
+			},
+			{
+				"note": "the last Stop has no list",
+				"event": "Stop",
+				"payload": {
+					"hookEventName": "stop",
+					"sessionId": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permissionMode": "auto",
+					"reason": "shutdown",
+					"stopHookActive": false,
+					"hook_event_name": "Stop",
+					"session_id": "01a26ff6-419a-78d1-879d-6389a188c513",
+					"permission_mode": "auto",
+					"stop_hook_active": false
+				}
+			}
+		],
+		"codex": [
+			{
+				"note": "start",
+				"event": "SubagentStart",
+				"payload": {
+					"session_id": "01a26ff7-c113-7762-aae9-ec7c05427f1d",
+					"hook_event_name": "SubagentStart",
+					"permission_mode": "bypassPermissions",
+					"agent_id": "01a26ff7-f0b8-7911-9b3f-88b579498840",
+					"agent_type": "default"
+				}
+			},
+			{
+				"note": "a subagent's prompt",
+				"event": "UserPromptSubmit",
+				"payload": {
+					"session_id": "01a26ff7-c113-7762-aae9-ec7c05427f1d",
+					"agent_id": "01a26ff7-f0b8-7911-9b3f-88b579498840",
+					"agent_type": "default",
+					"hook_event_name": "UserPromptSubmit",
+					"permission_mode": "bypassPermissions",
+					"prompt": "CHILDTASK-B wait=50"
+				}
+			},
+			{
+				"note": "a subagent's tool",
+				"event": "PreToolUse",
+				"payload": {
+					"session_id": "01a26ff7-c113-7762-aae9-ec7c05427f1d",
+					"agent_id": "01a26ff7-f0b8-7911-9b3f-88b579498840",
+					"agent_type": "default",
+					"hook_event_name": "PreToolUse",
+					"permission_mode": "bypassPermissions",
+					"tool_name": "Bash",
+					"tool_input": {
+						"command": "echo hi"
+					},
+					"tool_use_id": "call_8e334ca7"
+				}
+			},
+			{
+				"note": "closed by the main agent",
+				"event": "PostToolUse",
+				"payload": {
+					"session_id": "01a26ff7-c113-7762-aae9-ec7c05427f1d",
+					"hook_event_name": "PostToolUse",
+					"permission_mode": "bypassPermissions",
+					"tool_name": "multi_agent_v1close_agent",
+					"tool_input": {
+						"target": "01a26ff7-f0b8-7911-9b3f-88b579498840"
+					},
+					"tool_use_id": "call_fd5a37d7"
+				}
+			},
+			{
+				"note": "turn over",
+				"event": "Stop",
+				"payload": {
+					"session_id": "01a26ff7-c113-7762-aae9-ec7c05427f1d",
+					"hook_event_name": "Stop",
+					"permission_mode": "bypassPermissions",
+					"stop_hook_active": false
+				}
+			}
+		],
+		"copilot": [
+			{
+				"note": "start",
+				"event": "subagentStart",
+				"payload": {
+					"sessionId": "330b08cc-c11f-4672-893b-d72c8d14e5a2",
+					"agentName": "explore",
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "a subagent's prompt",
+				"event": "userPromptSubmitted",
+				"payload": {
+					"sessionId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"prompt": "CHILDTASK-R wait=3 once",
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "a subagent's tool",
+				"event": "preToolUse",
+				"payload": {
+					"sessionId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"toolCallId": "call_a902e8aa",
+					"toolName": "bash",
+					"toolArgs": {
+						"command": "echo hi"
+					},
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "a subagent's error",
+				"event": "errorOccurred",
+				"payload": {
+					"sessionId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"errorContext": "model_call",
+					"recoverable": true,
+					"error": {
+						"message": "{\"message\":\"bad request\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}",
+						"name": "Error"
+					},
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "a subagent's own end",
+				"event": "agentStop",
+				"payload": {
+					"sessionId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"stopReason": "end_turn",
+					"stop_hook_active": false,
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "stop",
+				"event": "subagentStop",
+				"payload": {
+					"sessionId": "330b08cc-c11f-4672-893b-d72c8d14e5a2",
+					"agentId": "df67528c-b665-4bf5-9916-a68f0b5fb8e5",
+					"agentType": "explore",
+					"agentName": "explore",
+					"stopReason": "end_turn",
+					"stop_hook_active": false,
+					"parentAgentId": "330b08cc-c11f-4672-893b-d72c8d14e5a2"
+				}
+			},
+			{
+				"note": "told that one failed",
+				"event": "userPromptSubmitted",
+				"payload": {
+					"sessionId": "330b08cc-c11f-4672-893b-d72c8d14e5a2",
+					"prompt": "<system_notification>\nAgent \"nC\" (explore) has failed.\n</system_notification>"
+				}
+			},
+			{
+				"note": "turn over",
+				"event": "agentStop",
+				"payload": {
+					"sessionId": "330b08cc-c11f-4672-893b-d72c8d14e5a2",
+					"stopReason": "end_turn",
+					"stop_hook_active": false
+				}
+			}
+		],
+		"kimi": [
+			{
+				"note": "start",
+				"event": "PreToolUse",
+				"payload": {
+					"hook_event_name": "PreToolUse",
+					"session_id": "session_b41ed452-1b43-4cdc-acba-d373d25ecb2e",
+					"tool_name": "Agent",
+					"tool_input": {
+						"prompt": "CHILDTASK-B wait=60",
+						"subagent_type": "coder",
+						"run_in_background": true
+					},
+					"tool_call_id": "call_606c8cd0"
+				}
+			},
+			{
+				"note": "failed",
+				"event": "PostToolUseFailure",
+				"payload": {
+					"hook_event_name": "PostToolUseFailure",
+					"session_id": "session_b41ed452-1b43-4cdc-acba-d373d25ecb2e",
+					"tool_name": "Agent",
+					"tool_input": {
+						"prompt": "CHILDTASK-X wait=3",
+						"subagent_type": "nosuchtype",
+						"run_in_background": true
+					},
+					"tool_call_id": "call_9cd77f60",
+					"error": {
+						"code": "internal",
+						"message": "subagent error: Subagent type \"nosuchtype\" is not allowed for this agent. Allowed subagent types: coder, explore, plan.",
+						"retryable": false
+					}
+				}
+			},
+			{
+				"note": "turn over",
+				"event": "Stop",
+				"payload": {
+					"hook_event_name": "Stop",
+					"session_id": "session_b41ed452-1b43-4cdc-acba-d373d25ecb2e",
+					"step": 2,
+					"first_step_of_turn": false,
+					"finish_reason": "completed",
+					"transcript_path": "/w/agents/main/wire.jsonl",
+					"stop_hook_active": false
+				}
+			},
+			{
+				"note": "the user's Esc",
+				"event": "Interrupt",
+				"payload": {
+					"hook_event_name": "Interrupt",
+					"session_id": "session_6b34a244-84ac-4a35-b023-73a744bbb2a5",
+					"turn_id": 0,
+					"reason": "cancelled"
+				}
+			}
+		]
+	}
+}

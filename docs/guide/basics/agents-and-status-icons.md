@@ -41,9 +41,20 @@ Some agents hand parts of their work to **subagents**. While they run, a small w
 
 You see the number in the pane's title bar, in the Agents list, on the tiles of the [Fleet Console](../features/fleet-console.md) and in the [Orchestrator](../features/orchestrator.md) graph. Tabs, Workspaces, the [Navigator](../features/navigator-and-command-palette.md) and the Orchestrator button show the total of all their agents, and each Agents tile in the bar at the top shows the total for the agents in that state.
 
-Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Copilot counts subagents by name only, so several with the same name count as one.
+Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Older versions of Copilot count by name only, so several with the same name count as one.
 
-If a number stays after the subagents are done, choose **Forget Running Subagents** in the pane menu (**⋯**) or in the agent's right-click menu in the Agents list. This only clears the number; it does not stop anything. Abundio also stops counting a subagent 30 minutes after it started, even if it still runs. When the agent itself is done and only waits for its subagents, that takes 2 hours, so only a subagent that runs longer than that makes the agent show **Ready** early.
+If a number stays after the subagents are done, choose **Forget Running Subagents** in the pane menu (**⋯**) or in the agent's right-click menu in the Agents list. This only clears the number; it does not stop anything.
+
+How Abundio knows that a subagent is done depends on the agent:
+
+- **Claude Code, Grok Build, OpenCode 2 and Qwen Code** say themselves which subagents still run. The number follows that, however long they take.
+- **Copilot** keeps a record of each session in its own folder. While subagents run, Abundio reads there which of them are done, also when one failed or you stopped it. The number follows that, however long they take. In a [container](../features/containers.md) Abundio cannot read that record, so Copilot follows the 2-hour rule below.
+- **Codex and OpenCode 1** report when a subagent starts and stops. If a stop never arrives, Abundio stops counting the subagent after 2 hours without any sign that it still runs.
+- **Kimi Code** reports starts and stops only, so there a subagent counts for at most 2 hours.
+
+Older versions of Claude Code, Grok Build and Qwen Code that do not send a list follow the 2-hour rule too.
+
+After an update of Abundio, Codex can ask you once to review its hooks. Abundio needs them to show the agent's status.
 
 ### For a plain terminal
 

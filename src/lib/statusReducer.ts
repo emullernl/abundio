@@ -64,6 +64,21 @@ export function isCancelKey(data: string): boolean {
 	return data === "\x1b" || data === "\x03";
 }
 
+/** One running Subagent of a pane's Agent (ADR-0022). */
+export interface Subagent {
+	id: string;
+	startedAt: number;
+	/** The last sign of life: its start, a step it took, or the Agent's list
+	 *  naming it. The silence limit counts from here. */
+	lastSeenAt: number;
+	/** How the Agent's own list knows it. "none": the Agent sends no list.
+	 *  "new": no list has come since it started. "missed": a list left it out
+	 *  right after its start, when Agents do not name it yet. */
+	list: "none" | "new" | "listed" | "missed";
+	/** Its last message was an error, which it may still recover from. */
+	failing: boolean;
+}
+
 export interface StatusState {
 	state: StatusDotState;
 	mode: StatusMode;
@@ -91,10 +106,13 @@ export interface StatusState {
 	 *  agent-mode Working or Waiting pane; every hook clears it. */
 	cancelCheckSince: number | null;
 	// ── Subagent tracking (ADR-0022, docs/plans/subagent-aware-status.md) ──
-	/** Live Subagents of this pane's Agent. `startedAt` drives the stale prune
-	 *  (a lost stop event must not wedge the pane). Mirrored in the store's
-	 *  out-of-band `subagentState` map. */
-	activeSubagents: ReadonlyArray<{ id: string; startedAt: number }>;
+	/** Live Subagents of this pane's Agent. Mirrored in the store's out-of-band
+	 *  `subagentState` map. */
+	activeSubagents: ReadonlyArray<Subagent>;
+	/** Whether this session's Agent has sent its own list of running Subagents.
+	 *  "missing": a Turn ended without one and none came before, so it is an
+	 *  Agent version that sends none and the silence limit applies. */
+	subagentLists: "unseen" | "sent" | "missing";
 	/** The main agent's turn-finished hook arrived while Subagents were alive —
 	 *  the pane "owes a Ready" once the set drains (ADR-0022). */
 	stopHeldForSubagents: boolean;
@@ -132,14 +150,15 @@ export const INACTIVITY_RESET_MS = 3000; // reset byte counter after an output g
 // A **Cancel check** settles to Idle after this long with no output, and output
 // this long after the Cancel key means the Agent carried on (ADR-0069).
 export const CANCEL_QUIET_MS = 3000;
-// Wedge-breaker for a lost SubagentStop (the relay is fire-and-forget): prune
-// on Tick, in every state, generous because Subagents legitimately run many
-// minutes. Session end / PTY exit / a settled Cancel check / the user
-// forgetting them clear the set instantly (ADR-0022).
-export const SUBAGENT_STALE_MS = 30 * 60_000;
-// The same for a pane whose Stop is held: the last one out turns it Ready, and
-// saying "done" while a long Subagent still runs is worse than a late Ready.
-export const SUBAGENT_HELD_STALE_MS = 2 * 60 * 60_000;
+// A Subagent whose Agent sends no list of its running Subagents is dropped
+// after this long without a sign of life: its stop was lost, or never sent
+// (ADR-0022). Generous, because saying "done" while it still runs is worse than
+// a late Ready. An Agent's own list has no limit: the list decides.
+export const SUBAGENT_SILENCE_MS = 2 * 60 * 60_000;
+// An Agent's list can leave out a Subagent it has only just started (Grok Build
+// sends an empty one a second after the start). The first list that misses a
+// Subagent this young spares it.
+export const SUBAGENT_LIST_GRACE_MS = 10_000;
 
 export type StatusEvent =
 	// Hook-driven transition (the translator resolved it via `mapHookEvent`).
@@ -171,8 +190,35 @@ export type StatusEvent =
 	| { kind: "keystroke"; key: KeystrokeKey; now: number }
 	// A Subagent started / stopped (subagent lifecycle hooks — these bypass
 	// `mapHookEvent` because they carry an id, not a transition). ADR-0022.
-	| { kind: "subagentStarted"; agentId: string; now: number }
+	// `listed`: its Agent sends a list of its running Subagents.
+	| {
+			kind: "subagentStarted";
+			agentId: string;
+			now: number;
+			listed?: boolean;
+	  }
 	| { kind: "subagentStopped"; agentId: string; now: number }
+	// The Agent's own list of the Subagents it runs now. A list without `adds`
+	// only drops those it no longer names.
+	| {
+			kind: "subagentsListed";
+			agentIds: string[];
+			now: number;
+			adds?: boolean;
+			/** It may leave out Subagents that still run. */
+			partial?: boolean;
+	  }
+	// A Turn ended with no such list, from an Agent that should send one.
+	| { kind: "subagentListMissing" }
+	// A sign of life from a Subagent: only moves when a known one was last seen.
+	| {
+			kind: "subagentSeen";
+			agentId: string;
+			now: number;
+			failing?: boolean;
+	  }
+	// The Agent says a Subagent failed, without saying which (Copilot).
+	| { kind: "subagentFailed" }
 	// The user dropped every tracked Subagent (**Forget running subagents**),
 	// because a lost stop left the count stuck. ADR-0022.
 	| { kind: "subagentsForgotten" }
@@ -213,6 +259,20 @@ export type StatusEvent =
 	| { kind: "clearWaiting" }
 	| { kind: "clearActive" };
 
+/** A Status event about the Agent's Subagents, without its time: what a hook
+ *  says (`HookStep`), to which the store adds the clock. */
+export type SubagentEvent = {
+	[K in StatusEvent["kind"]]: K extends
+		| "subagentStarted"
+		| "subagentStopped"
+		| "subagentsListed"
+		| "subagentListMissing"
+		| "subagentSeen"
+		| "subagentFailed"
+		? Omit<Extract<StatusEvent, { kind: K }>, "now">
+		: never;
+}[StatusEvent["kind"]];
+
 export function initialStatusState(mode: StatusMode): StatusState {
 	return {
 		state: "idle",
@@ -227,6 +287,7 @@ export function initialStatusState(mode: StatusMode): StatusState {
 		lastOutputChunkAt: null,
 		cancelCheckSince: null,
 		activeSubagents: NO_SUBAGENTS,
+		subagentLists: "unseen",
 		stopHeldForSubagents: false,
 		preErrorState: null,
 		titleHeld: false,
@@ -241,8 +302,7 @@ export function eventStartsTurn(e: StatusEvent): boolean {
 
 /** Shared empty set — keeps referential equality so `hydrate`/sync can use
  *  cheap identity checks on the common no-subagents path. */
-export const NO_SUBAGENTS: ReadonlyArray<{ id: string; startedAt: number }> =
-	[];
+export const NO_SUBAGENTS: ReadonlyArray<Subagent> = [];
 
 // ── Atomic transitions (mirror the old ptyActivityStore action methods) ──
 
@@ -320,7 +380,7 @@ function markIdle(s: StatusState): StatusState {
  *  A **Turn failure** goes to Idle and drops the Subagent set with it: a failed
  *  Turn has no tail worth tracking (ADR-0022 — "a failed turn never
  *  resurrects"), and an orphaned set would hold the NEXT Turn's Stop as Working
- *  until SUBAGENT_STALE_MS. Mirrors `clearActive` and `applyHook("idle")`. */
+ *  until SUBAGENT_SILENCE_MS. Mirrors `clearActive` and `applyHook("idle")`. */
 function clearError(s: StatusState): StatusState {
 	if (s.state !== "error") return s;
 	if (s.preErrorState !== null) {
@@ -481,6 +541,7 @@ function applyHookInner(
 			state: "idle",
 			hookDriven: true,
 			activeSubagents: NO_SUBAGENTS,
+			subagentLists: "unseen",
 			stopHeldForSubagents: false,
 			preErrorState: null,
 		};
@@ -490,12 +551,16 @@ function applyHookInner(
 
 // ── Subagent lifecycle (ADR-0022, docs/plans/subagent-aware-status.md) ──
 
-/** A Subagent started: add (or refresh — a duplicate id restarts its staleness
- *  clock) and make sure the pane reads busy. A Waiting or Error pane keeps its
- *  state — blocked-on-you / failed outrank "delegated work in progress". */
-function subagentStarted(s: StatusState, id: string, now: number): StatusState {
-	const others = s.activeSubagents.filter((a) => a.id !== id);
-	const activeSubagents = [...others, { id, startedAt: now }];
+/** Put `activeSubagents`, which gained one, in the pane and make sure it reads
+ *  busy. A Waiting or Error pane keeps its state: blocked-on-you and failed
+ *  outrank "delegated work in progress". `turnIsOver`: a pane at rest is then
+ *  held for its Subagents, so it turns Ready when the last one ends. */
+function busyWithSubagents(
+	s: StatusState,
+	activeSubagents: ReadonlyArray<Subagent>,
+	now: number,
+	turnIsOver: boolean,
+): StatusState {
 	if (s.state === "working") {
 		return { ...s, activeSubagents, hookDriven: true, lastActivityAt: now };
 	}
@@ -509,7 +574,108 @@ function subagentStarted(s: StatusState, id: string, now: number): StatusState {
 		hookDriven: true,
 		workingSince: now,
 		lastActivityAt: now,
+		stopHeldForSubagents: turnIsOver,
 	};
+}
+
+/** A Subagent started: add it, or take a repeated start of a known one as a
+ *  sign of life. */
+function subagentStarted(
+	s: StatusState,
+	id: string,
+	now: number,
+	listed: boolean,
+): StatusState {
+	const known = s.activeSubagents.some((a) => a.id === id);
+	const next: ReadonlyArray<Subagent> = known
+		? s.activeSubagents.map((a) =>
+				a.id === id ? { ...a, lastSeenAt: now, failing: false } : a,
+			)
+		: [
+				...s.activeSubagents,
+				{
+					id,
+					startedAt: now,
+					lastSeenAt: now,
+					list: listed ? "new" : "none",
+					failing: false,
+				},
+			];
+	// Hooks can overtake each other: on a Ready pane the Turn's end came first.
+	return busyWithSubagents(s, next, now, s.state === "ready");
+}
+
+/** The Agent's own list of its running Subagents: the set becomes the list. A
+ *  known Subagent keeps its start time, one the list does not name is gone
+ *  (except right after its start, SUBAGENT_LIST_GRACE_MS), and only `adds` lets
+ *  in one that was unknown. A list with a stop, or a `partial` one, drops only
+ *  those an earlier list named: Claude Code lists background Subagents only, so
+ *  the others may run in the foreground. */
+function subagentsListed(
+	before: StatusState,
+	ids: string[],
+	now: number,
+	adds: boolean,
+	partial: boolean,
+): StatusState {
+	const s: StatusState =
+		before.subagentLists === "sent"
+			? before
+			: { ...before, subagentLists: "sent" };
+	// Such a list speaks only for those an earlier one named.
+	const loose = partial || !adds;
+	const spared = (a: Subagent) =>
+		loose
+			? a.list !== "listed"
+			: a.list === "new" && now - a.startedAt < SUBAGENT_LIST_GRACE_MS;
+	const added: Subagent[] = adds
+		? [...new Set(ids)]
+				.filter((id) => !s.activeSubagents.some((a) => a.id === id))
+				.map((id) => ({
+					id,
+					startedAt: now,
+					lastSeenAt: now,
+					list: "listed",
+					failing: false,
+				}))
+		: [];
+	const kept = s.activeSubagents.flatMap((a): Subagent[] => {
+		if (ids.includes(a.id)) {
+			return [{ ...a, lastSeenAt: now, list: "listed", failing: false }];
+		}
+		if (!spared(a)) return [];
+		return [loose ? a : { ...a, list: "missed" }];
+	});
+	// A pane at rest has no Turn of its own, so it only waits for these.
+	if (added.length > 0)
+		return busyWithSubagents(s, [...kept, ...added], now, true);
+	if (kept.length === 0) return keepSubagents(s, () => false);
+	return { ...s, activeSubagents: kept };
+}
+
+/** A sign of life. An unknown id is nothing: a late sign must not bring a
+ *  finished Subagent back. */
+function subagentSeen(
+	s: StatusState,
+	id: string,
+	now: number,
+	failing: boolean,
+): StatusState {
+	if (!s.activeSubagents.some((a) => a.id === id)) return s;
+	return {
+		...s,
+		activeSubagents: s.activeSubagents.map((a) =>
+			a.id === id ? { ...a, lastSeenAt: now, failing } : a,
+		),
+	};
+}
+
+/** The Agent says one of its Subagents failed. It is the one whose last
+ *  message was an error; with several such, none is dropped, because one may
+ *  still recover. */
+function subagentFailed(s: StatusState): StatusState {
+	if (s.activeSubagents.filter((a) => a.failing).length !== 1) return s;
+	return keepSubagents(s, (a) => !a.failing);
 }
 
 /** A Subagent stopped: drain it from the set (unknown id → no-op, covering
@@ -520,12 +686,12 @@ function subagentStopped(s: StatusState, id: string): StatusState {
 }
 
 /** Shrink the Subagent set to those `keep` accepts, however they left it: a
- *  stop, the stale prune, or the user forgetting them. Emptying it releases a
+ *  stop, the Agent's list, the silence limit, or the user forgetting them. Emptying it releases a
  *  held turn-finished on a Working pane (agent → Ready; shell → Idle,
  *  ADR-0009), and never touches Waiting or Error. */
 function keepSubagents(
 	s: StatusState,
-	keep: (a: { id: string; startedAt: number }) => boolean,
+	keep: (a: Subagent) => boolean,
 ): StatusState {
 	const kept = s.activeSubagents.filter(keep);
 	if (kept.length === s.activeSubagents.length) return s;
@@ -680,12 +846,15 @@ function reduceTick(s: StatusState, now: number): StatusState {
 	// it, because the cancel aborts them.
 	const settled = settleCancelCheck(s, now);
 	if (settled) return settled;
-	// A lost SubagentStop ages out in every state: the count is on screen in
-	// Waiting and Error too (ADR-0022).
-	const limit = s.stopHeldForSubagents
-		? SUBAGENT_HELD_STALE_MS
-		: SUBAGENT_STALE_MS;
-	const pruned = keepSubagents(s, (a) => now - a.startedAt <= limit);
+	// A Subagent no list vouches for is dropped after a long silence, in every
+	// state: the count is on screen in Waiting and Error too (ADR-0022).
+	const pruned = keepSubagents(
+		s,
+		(a) =>
+			now - a.lastSeenAt <= SUBAGENT_SILENCE_MS ||
+			(s.subagentLists !== "missing" &&
+				(a.list === "new" || a.list === "listed")),
+	);
 	if (pruned !== s) return pruned;
 	// While it runs, the check decides: the heuristic's 2 s backstop would
 	// otherwise beat it and show a cancelled Agent as Ready.
@@ -794,6 +963,7 @@ function reduceEvent(
 						mode: "shell",
 						hookDriven: false,
 						activeSubagents: NO_SUBAGENTS,
+						subagentLists: "unseen",
 						stopHeldForSubagents: false,
 						titleHeld: false,
 					};
@@ -812,9 +982,25 @@ function reduceEvent(
 		case "keystroke":
 			return reduceKeystroke(s, e.key, e.now);
 		case "subagentStarted":
-			return subagentStarted(s, e.agentId, e.now);
+			return subagentStarted(s, e.agentId, e.now, e.listed === true);
 		case "subagentStopped":
 			return subagentStopped(s, e.agentId);
+		case "subagentsListed":
+			return subagentsListed(
+				s,
+				e.agentIds,
+				e.now,
+				e.adds === true,
+				e.partial === true,
+			);
+		case "subagentListMissing":
+			return s.subagentLists === "unseen"
+				? { ...s, subagentLists: "missing" }
+				: s;
+		case "subagentSeen":
+			return subagentSeen(s, e.agentId, e.now, e.failing === true);
+		case "subagentFailed":
+			return subagentFailed(s);
 		case "subagentsForgotten":
 			return keepSubagents(s, () => false);
 		case "ptyExited": {
@@ -822,6 +1008,7 @@ function reduceEvent(
 			const cleared: StatusState = {
 				...s,
 				activeSubagents: NO_SUBAGENTS,
+				subagentLists: "unseen",
 				stopHeldForSubagents: false,
 				titleHeld: false,
 			};

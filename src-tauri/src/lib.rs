@@ -1242,6 +1242,10 @@ pub fn run() {
                     app.state::<event_sink::Events>().inner().clone(),
                 );
             }
+            abundio_core::copilot_log::start(
+                status_store.clone(),
+                app.state::<event_sink::Events>().inner().clone(),
+            );
             status_store::start_ticker(
                 status_store,
                 app.state::<event_sink::Events>().inner().clone(),

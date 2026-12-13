@@ -82,11 +82,45 @@ pub enum TitleStatus {
     None,
 }
 
+/// How an Agent's own list knows a Subagent (`Subagent.list`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Listing {
+    /// The Agent sends no list.
+    None,
+    /// No list has come since it started.
+    New,
+    Listed,
+    /// A list left it out right after its start.
+    Missed,
+}
+
+/// Whether this session's Agent has sent a list of its running Subagents
+/// (`subagentLists`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubagentLists {
+    Unseen,
+    Sent,
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subagent {
     pub id: String,
     pub started_at: i64,
+    /// The last sign of life; the silence limit counts from here.
+    pub last_seen_at: i64,
+    pub list: Listing,
+    /// Its last message was an error, which it may still recover from.
+    pub failing: bool,
+}
+
+impl Subagent {
+    pub fn new(id: &str, now: i64, list: Listing) -> Self {
+        Self { id: id.to_string(), started_at: now, last_seen_at: now, list, failing: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +139,7 @@ pub struct StatusState {
     /// When the running **Cancel check** began (ADR-0069).
     pub cancel_check_since: Option<i64>,
     pub active_subagents: Vec<Subagent>,
+    pub subagent_lists: SubagentLists,
     pub stop_held_for_subagents: bool,
     pub pre_error_state: Option<PreError>,
     pub title_held: bool,
@@ -129,10 +164,12 @@ pub const INPUT_GATE_MS: i64 = 2000;
 pub const INACTIVITY_RESET_MS: i64 = 3000;
 /// A **Cancel check**'s quiet window (ADR-0069).
 pub const CANCEL_QUIET_MS: i64 = 3000;
-/// When a Subagent whose stop was lost is dropped, in every state (ADR-0022).
-pub const SUBAGENT_STALE_MS: i64 = 30 * 60_000;
-/// The same while the pane's Stop is held for its Subagents (`statusReducer.ts`).
-pub const SUBAGENT_HELD_STALE_MS: i64 = 2 * 60 * 60_000;
+/// When a Subagent no list vouches for is dropped, counted from its last sign
+/// of life, in every state (ADR-0022).
+pub const SUBAGENT_SILENCE_MS: i64 = 2 * 60 * 60_000;
+/// The first list that misses a Subagent this young spares it
+/// (`statusReducer.ts`).
+pub const SUBAGENT_LIST_GRACE_MS: i64 = 10_000;
 pub const ACTIVITY_HIT_COUNT: usize = 5;
 pub const ACTIVITY_HIT_WINDOW_MS: i64 = 5_000;
 pub const SHELL_USER_STOP_CODES: [i64; 2] = [130, 143];
@@ -166,11 +203,36 @@ pub enum StatusEvent {
     SubagentStarted {
         agent_id: String,
         now: i64,
+        /// Its Agent sends a list of its running Subagents.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        listed: bool,
     },
     SubagentStopped {
         agent_id: String,
         now: i64,
     },
+    /// The Agent's own list of the Subagents it runs now. Without `adds` it
+    /// only drops those it no longer names.
+    SubagentsListed {
+        agent_ids: Vec<String>,
+        now: i64,
+        #[serde(default)]
+        adds: bool,
+        /// It may leave out Subagents that still run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+    },
+    /// A Turn ended with no such list, from an Agent that should send one.
+    SubagentListMissing,
+    /// A sign of life from a Subagent.
+    SubagentSeen {
+        agent_id: String,
+        now: i64,
+        #[serde(default)]
+        failing: bool,
+    },
+    /// The Agent says a Subagent failed, without saying which (Copilot).
+    SubagentFailed,
     /// The user dropped every tracked Subagent (**Forget running subagents**).
     SubagentsForgotten,
     Title {
@@ -217,6 +279,7 @@ impl StatusState {
             last_output_chunk_at: None,
             cancel_check_since: None,
             active_subagents: Vec::new(),
+            subagent_lists: SubagentLists::Unseen,
             stop_held_for_subagents: false,
             pre_error_state: None,
             title_held: false,
@@ -406,6 +469,7 @@ fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64, starts
             s.state = DotState::Idle;
             s.hook_driven = true;
             s.active_subagents = Vec::new();
+            s.subagent_lists = SubagentLists::Unseen;
             s.stop_held_for_subagents = false;
             s.pre_error_state = None;
             s
@@ -425,12 +489,8 @@ fn apply_hook_inner(mut s: StatusState, transition: Transition, now: i64, starts
 
 // ── Subagent lifecycle ──
 
-fn subagent_started(mut s: StatusState, id: &str, now: i64) -> StatusState {
-    s.active_subagents.retain(|a| a.id != id);
-    s.active_subagents.push(Subagent {
-        id: id.to_string(),
-        started_at: now,
-    });
+/// A pane whose Subagent set gained one reads busy (`busyWithSubagents`).
+fn busy_with_subagents(s: &mut StatusState, now: i64, turn_is_over: bool) {
     s.hook_driven = true;
     match s.state {
         DotState::Working => {
@@ -441,14 +501,92 @@ fn subagent_started(mut s: StatusState, id: &str, now: i64) -> StatusState {
             s.state = DotState::Working;
             s.working_since = Some(now);
             s.last_activity_at = Some(now);
+            s.stop_held_for_subagents = turn_is_over;
         }
+    }
+}
+
+fn subagent_started(mut s: StatusState, id: &str, now: i64, listed: bool) -> StatusState {
+    match s.active_subagents.iter_mut().find(|a| a.id == id) {
+        Some(known) => {
+            known.last_seen_at = now;
+            known.failing = false;
+        }
+        None => {
+            let list = if listed { Listing::New } else { Listing::None };
+            s.active_subagents.push(Subagent::new(id, now, list));
+        }
+    }
+    // Hooks can overtake each other: on a Ready pane the Turn's end came first.
+    let turn_is_over = s.state == DotState::Ready;
+    busy_with_subagents(&mut s, now, turn_is_over);
+    s
+}
+
+/// The Agent's own list: the set becomes it (`subagentsListed`).
+fn subagents_listed(mut s: StatusState, ids: &[String], now: i64, adds: bool, partial: bool) -> StatusState {
+    s.subagent_lists = SubagentLists::Sent;
+    // Such a list speaks only for those an earlier one named.
+    let loose = partial || !adds;
+    let spared = |a: &Subagent| {
+        if loose {
+            a.list != Listing::Listed
+        } else {
+            a.list == Listing::New && now - a.started_at < SUBAGENT_LIST_GRACE_MS
+        }
+    };
+    let mut added: Vec<Subagent> = Vec::new();
+    if adds {
+        for id in ids {
+            if !s.active_subagents.iter().chain(&added).any(|a| a.id == *id) {
+                added.push(Subagent::new(id, now, Listing::Listed));
+            }
+        }
+    }
+    let named = |a: &Subagent| ids.contains(&a.id);
+    if added.is_empty() && !s.active_subagents.iter().any(|a| named(a) || spared(a)) {
+        keep_subagents(&mut s, |_| false);
+        return s;
+    }
+    s.active_subagents.retain(|a| named(a) || spared(a));
+    for a in &mut s.active_subagents {
+        if named(a) {
+            a.last_seen_at = now;
+            a.list = Listing::Listed;
+            a.failing = false;
+        } else if !loose {
+            a.list = Listing::Missed;
+        }
+    }
+    if !added.is_empty() {
+        s.active_subagents.append(&mut added);
+        // A pane at rest has no Turn of its own, so it only waits for these.
+        busy_with_subagents(&mut s, now, true);
+    }
+    s
+}
+
+/// A sign of life; an unknown id is nothing (`subagentSeen`).
+fn subagent_seen(mut s: StatusState, id: &str, now: i64, failing: bool) -> StatusState {
+    if let Some(a) = s.active_subagents.iter_mut().find(|a| a.id == id) {
+        a.last_seen_at = now;
+        a.failing = failing;
+    }
+    s
+}
+
+/// The one whose last message was an error is gone, unless several fit
+/// (`subagentFailed`).
+fn subagent_failed(mut s: StatusState) -> StatusState {
+    if s.active_subagents.iter().filter(|a| a.failing).count() == 1 {
+        keep_subagents(&mut s, |a| !a.failing);
     }
     s
 }
 
 /// Shrink the Subagent set to those `keep` accepts (`keepSubagents`): a stop,
-/// the stale prune, or the user forgetting them. Emptying it releases a held
-/// Stop on a Working pane. Whether anything left the set.
+/// the Agent's list, the silence limit, or the user forgetting them. Emptying
+/// it releases a held Stop on a Working pane. Whether anything left the set.
 fn keep_subagents(s: &mut StatusState, keep: impl Fn(&Subagent) -> bool) -> bool {
     let before = s.active_subagents.len();
     s.active_subagents.retain(keep);
@@ -577,9 +715,12 @@ fn reduce_tick(mut s: StatusState, now: i64) -> StatusState {
     if let Some(settled) = settle_cancel_check(&s, now) {
         return settled;
     }
-    // A lost stop ages out in every state (`reduceTick`).
-    let limit = if s.stop_held_for_subagents { SUBAGENT_HELD_STALE_MS } else { SUBAGENT_STALE_MS };
-    if keep_subagents(&mut s, |a| now - a.started_at <= limit) {
+    // One no list vouches for ages out in every state (`reduceTick`).
+    let lists_count = s.subagent_lists != SubagentLists::Missing;
+    if keep_subagents(&mut s, |a| {
+        now - a.last_seen_at <= SUBAGENT_SILENCE_MS
+            || (lists_count && matches!(a.list, Listing::New | Listing::Listed))
+    }) {
         return s;
     }
     // While it runs, the check decides (`reduceTick`).
@@ -688,6 +829,7 @@ fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> Statu
                 s.mode = Mode::Shell;
                 s.hook_driven = false;
                 s.active_subagents = Vec::new();
+                s.subagent_lists = SubagentLists::Unseen;
                 s.stop_held_for_subagents = false;
                 s.title_held = false;
             }
@@ -715,12 +857,24 @@ fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> Statu
         }
         StatusEvent::Output { bytes, now } => reduce_output(s, *bytes, *now, config),
         StatusEvent::Keystroke { key, now } => reduce_keystroke(s, *key, *now),
-        StatusEvent::SubagentStarted { agent_id, now } => subagent_started(s, agent_id, *now),
+        StatusEvent::SubagentStarted { agent_id, now, listed } => subagent_started(s, agent_id, *now, *listed),
         StatusEvent::SubagentStopped { agent_id, .. } => {
             let mut s = s;
             keep_subagents(&mut s, |a| a.id != *agent_id);
             s
         }
+        StatusEvent::SubagentsListed { agent_ids, now, adds, partial } => {
+            subagents_listed(s, agent_ids, *now, *adds, *partial)
+        }
+        StatusEvent::SubagentListMissing => {
+            let mut s = s;
+            if s.subagent_lists == SubagentLists::Unseen {
+                s.subagent_lists = SubagentLists::Missing;
+            }
+            s
+        }
+        StatusEvent::SubagentSeen { agent_id, now, failing } => subagent_seen(s, agent_id, *now, *failing),
+        StatusEvent::SubagentFailed => subagent_failed(s),
         StatusEvent::SubagentsForgotten => {
             let mut s = s;
             keep_subagents(&mut s, |_| false);
@@ -729,6 +883,7 @@ fn reduce_event(s: StatusState, e: &StatusEvent, config: &StatusConfig) -> Statu
         StatusEvent::PtyExited { code } => {
             let mut s = s;
             s.active_subagents = Vec::new();
+            s.subagent_lists = SubagentLists::Unseen;
             s.stop_held_for_subagents = false;
             s.title_held = false;
             if shell_exit_is_error(*code) {
@@ -778,7 +933,7 @@ mod tests {
             Mode::Agent,
             &[
                 StatusEvent::Hook { transition: Transition::Working, now: 1, starts_turn: None },
-                StatusEvent::SubagentStarted { agent_id: "a".into(), now: 2 },
+                started("a", 2),
                 StatusEvent::Hook { transition: Transition::Ready, now: 3, starts_turn: None },
             ],
         );
@@ -793,24 +948,136 @@ mod tests {
     }
 
     fn started(id: &str, now: i64) -> StatusEvent {
-        StatusEvent::SubagentStarted { agent_id: id.into(), now }
+        StatusEvent::SubagentStarted { agent_id: id.into(), now, listed: false }
     }
 
+    fn listed_start(id: &str, now: i64) -> StatusEvent {
+        StatusEvent::SubagentStarted { agent_id: id.into(), now, listed: true }
+    }
+
+    fn list(ids: &[&str], now: i64) -> StatusEvent {
+        StatusEvent::SubagentsListed { agent_ids: ids.iter().map(|i| i.to_string()).collect(), now, adds: true, partial: false }
+    }
+
+    fn seen(id: &str, now: i64, failing: bool) -> StatusEvent {
+        StatusEvent::SubagentSeen { agent_id: id.into(), now, failing }
+    }
+
+    fn ids(s: &StatusState) -> Vec<&str> {
+        s.active_subagents.iter().map(|a| a.id.as_str()).collect()
+    }
+
+    const HOUR: i64 = 60 * 60_000;
+
     #[test]
-    fn a_lost_stop_ages_out_in_every_state_later_while_held() {
-        let late = SUBAGENT_STALE_MS + 1;
-        assert_eq!(SUBAGENT_STALE_MS, 30 * 60_000);
-        assert_eq!(SUBAGENT_HELD_STALE_MS, 120 * 60_000);
-        let held = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1)]);
+    fn two_hours_of_silence_drop_a_subagent_in_every_state() {
+        assert_eq!(SUBAGENT_SILENCE_MS, 2 * HOUR);
         let c = StatusConfig::default();
-        let waiting = reduce(held.clone(), &tick(SUBAGENT_HELD_STALE_MS), &c);
+        let held = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(Transition::Ready, 1)]);
+        let waiting = reduce(held.clone(), &tick(2 * HOUR), &c);
         assert_eq!((waiting.state, waiting.active_subagents.len()), (DotState::Working, 1));
-        assert_eq!(reduce(held, &tick(SUBAGENT_HELD_STALE_MS + 1), &c).state, DotState::Ready);
+        assert_eq!(reduce(held.clone(), &tick(2 * HOUR + 1), &c).state, DotState::Ready);
+        // A sign of life starts the two hours again; one of an unknown
+        // Subagent does nothing.
+        let s = reduce(held.clone(), &seen("a", HOUR, false), &c);
+        assert_eq!((s.state, s.active_subagents[0].started_at), (DotState::Working, 0));
+        let s = reduce(s, &tick(3 * HOUR), &c);
+        assert_eq!(ids(&s), ["a"]);
+        assert_eq!(reduce(s, &tick(3 * HOUR + 1), &c).state, DotState::Ready);
+        assert_eq!(reduce(held.clone(), &seen("z", HOUR, false), &c), held);
         for (t, state) in [(Transition::Waiting, DotState::Waiting), (Transition::Error, DotState::Error)] {
-            let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(t, 1), tick(late)]);
+            let s = run(Mode::Agent, &[hook(Transition::Working, 0), started("a", 0), hook(t, 1), tick(2 * HOUR + 1)]);
             assert_eq!(s.state, state);
             assert!(s.active_subagents.is_empty());
         }
+    }
+
+    #[test]
+    fn the_agents_own_list_decides_with_no_limit() {
+        let c = StatusConfig::default();
+        let held = run(
+            Mode::Agent,
+            &[
+                hook(Transition::Working, 0),
+                listed_start("a", 0),
+                listed_start("b", 0),
+                list(&["a", "b", "new"], 1),
+                hook(Transition::Ready, 1),
+            ],
+        );
+        assert_eq!(ids(&held), ["a", "b", "new"]);
+        let held = reduce(held, &tick(50 * HOUR), &c);
+        assert_eq!((held.state, held.active_subagents.len()), (DotState::Working, 3));
+        let one = reduce(held, &list(&["b"], 50 * HOUR), &c);
+        assert_eq!((ids(&one), one.active_subagents[0].started_at), (vec!["b"], 0));
+        let only_removes = StatusEvent::SubagentsListed { agent_ids: vec!["b".into(), "z".into()], now: 1, adds: false, partial: false };
+        assert_eq!(ids(&reduce(one.clone(), &only_removes, &c)), ["b"]);
+        assert_eq!(reduce(one, &list(&[], 51 * HOUR), &c).state, DotState::Ready);
+    }
+
+    #[test]
+    fn an_agent_that_turns_out_to_send_no_list_falls_under_the_limit() {
+        let begin = [hook(Transition::Working, 0), listed_start("a", 0)];
+        let missing = StatusEvent::SubagentListMissing;
+        let c = StatusConfig::default();
+        let s = run(Mode::Agent, &[begin.to_vec(), vec![missing.clone(), hook(Transition::Ready, 1)]].concat());
+        assert_eq!((s.state, ids(&s)), (DotState::Working, vec!["a"]), "a missing list drops nothing");
+        assert_eq!(reduce(s, &tick(2 * HOUR + 1), &c).state, DotState::Ready);
+        // Once a list was seen, one without it changes nothing.
+        let s = run(Mode::Agent, &[begin.to_vec(), vec![list(&["a"], 1), missing]].concat());
+        assert_eq!(ids(&reduce(s, &tick(9 * HOUR), &c)), ["a"]);
+    }
+
+    #[test]
+    fn a_list_may_miss_a_subagent_that_has_only_just_started_once() {
+        let c = StatusConfig::default();
+        let s = run(
+            Mode::Agent,
+            &[hook(Transition::Working, 0), listed_start("a", 0), list(&[], 1000), hook(Transition::Ready, 1000)],
+        );
+        assert_eq!((s.state, ids(&s)), (DotState::Working, vec!["a"]));
+        assert_eq!(reduce(s.clone(), &list(&[], 2000), &c).state, DotState::Ready, "spared once");
+        assert_eq!(reduce(s.clone(), &tick(2 * HOUR + 1), &c).state, DotState::Ready, "and under the limit");
+        let s = reduce(reduce(s, &list(&["a"], 2000), &c), &tick(9 * HOUR), &c);
+        assert_eq!(ids(&s), ["a"], "named after all");
+        let late = [hook(Transition::Working, 0), listed_start("a", 0), list(&[], SUBAGENT_LIST_GRACE_MS)];
+        assert!(run(Mode::Agent, &late).active_subagents.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_may_leave_some_out_drops_only_those_it_named_before() {
+        let c = StatusConfig::default();
+        let s = run(
+            Mode::Agent,
+            &[hook(Transition::Working, 0), listed_start("named", 0), list(&["named"], 1), listed_start("fore", 2)],
+        );
+        for (adds, partial) in [(false, false), (true, true)] {
+            let e = StatusEvent::SubagentsListed { agent_ids: vec![], now: HOUR, adds, partial };
+            assert_eq!(ids(&reduce(s.clone(), &e, &c)), ["fore"]);
+        }
+        assert!(reduce(s, &list(&[], HOUR), &c).active_subagents.is_empty());
+    }
+
+    #[test]
+    fn a_start_that_comes_after_the_turns_end_still_ends_in_ready() {
+        // Codex and Copilot were seen to send them in that order.
+        let late = run(Mode::Agent, &[hook(Transition::Ready, 0), started("a", 1)]);
+        assert_eq!((late.state, late.stop_held_for_subagents), (DotState::Working, true));
+        let stop = StatusEvent::SubagentStopped { agent_id: "a".into(), now: 5 };
+        assert_eq!(reduce(late, &stop, &StatusConfig::default()).state, DotState::Ready);
+        let listed = run(Mode::Agent, &[list(&["a"], 1), list(&[], 20_000)]);
+        assert_eq!(listed.state, DotState::Ready);
+    }
+
+    #[test]
+    fn a_failure_notice_drops_the_one_subagent_that_was_failing() {
+        let both = [started("a", 0), started("b", 0), seen("a", 1, true)];
+        let s = run(Mode::Agent, &[both.to_vec(), vec![StatusEvent::SubagentFailed]].concat());
+        assert_eq!(ids(&s), ["b"]);
+        let s = run(Mode::Agent, &[both.to_vec(), vec![seen("b", 2, true), StatusEvent::SubagentFailed]].concat());
+        assert_eq!(ids(&s), ["a", "b"], "two fit: neither is dropped");
+        let s = run(Mode::Agent, &[both.to_vec(), vec![seen("a", 2, false), StatusEvent::SubagentFailed]].concat());
+        assert_eq!(ids(&s), ["a", "b"], "it recovered");
     }
 
     #[test]
@@ -912,7 +1179,7 @@ mod tests {
             Mode::Agent,
             &[
                 hook(Transition::Working, 0),
-                StatusEvent::SubagentStarted { agent_id: "a".into(), now: 1 },
+                started("a", 1),
                 cancel(1000),
                 output(1500),
             ],

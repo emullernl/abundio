@@ -1,6 +1,6 @@
 import { isDemoMode } from "./demo";
 import { sentByOwnerOf } from "./hostRouting";
-import type { StatusEvent, StatusMode } from "./statusReducer";
+import type { StatusEvent, StatusMode, Subagent } from "./statusReducer";
 
 /**
  * The Window's link to the Rust status store, the authority for every pane's
@@ -24,7 +24,7 @@ export interface StatusView {
 	shellCommandRunning: boolean;
 	workingSince: number | null;
 	lastActivityAt: number | null;
-	activeSubagents: ReadonlyArray<{ id: string; startedAt: number }>;
+	activeSubagents: ReadonlyArray<Subagent>;
 	stopHeldForSubagents: boolean;
 	preErrorState: "working" | "waiting" | null;
 	titleHeld: boolean;

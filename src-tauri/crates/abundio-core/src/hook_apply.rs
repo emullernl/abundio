@@ -1,7 +1,7 @@
 //! An Agent's hook, applied where the PTY runs (docs/plans/remote-hosts.md
 //! phase 6d): routed (`hook_route.rs`), then each step applied to the status
 //! store with the same guards the Window's store had (`ptyActivityStore`:
-//! `setAgentPty`, `applyHookEvent`, `subagentStarted`/`Stopped`, and
+//! `setAgentPty`, `applyHookEvent`, `applySubagentEvent`, and
 //! `applySessionEnd`). The Host keeps the status with no Window.
 //!
 //! What only a Window keeps (which Agent a pane runs, for its icon and the
@@ -64,6 +64,7 @@ pub fn apply(
         &payload,
         &RouteState {
             has_subagent: &has_subagent,
+            subagents_running: !live.is_empty(),
             title_status_seen: program_seen || status.title_status_seen(pty_id),
             open_code_cancelled: status.open_code_cancelled(pty_id),
         },
@@ -91,7 +92,8 @@ pub fn apply(
         }
     }
 
-    let adopted = route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd));
+    let adopted =
+        route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd | HookStep::SubagentSeen { .. }));
     // Held to the end, so the screen cannot apply between these steps.
     let _gate = (!route.steps.is_empty()).then(|| status.screen_gate());
     if _gate.is_some() {
@@ -122,17 +124,26 @@ pub fn apply(
                     push(status.apply_from_host(pty_id, hook(*transition, now, Some(*turn_start)), config));
                 }
             }
-            HookStep::SubagentStarted { id } | HookStep::SubagentStopped { id } => {
-                adopt(status, pty_id, config, &mut push);
-                if status.has(pty_id) {
-                    let e = if matches!(step, HookStep::SubagentStarted { .. }) {
-                        StatusEvent::SubagentStarted { agent_id: id.clone(), now }
-                    } else {
-                        StatusEvent::SubagentStopped { agent_id: id.clone(), now }
-                    };
+            HookStep::SubagentStarted { .. }
+            | HookStep::SubagentStopped { .. }
+            | HookStep::SubagentsListed { .. }
+            | HookStep::SubagentListMissing
+            | HookStep::SubagentSeen { .. }
+            | HookStep::SubagentFailed => {
+                // A late sign of life must not put an exited Agent's pane back
+                // into agent mode.
+                if !matches!(step, HookStep::SubagentSeen { .. }) {
+                    adopt(status, pty_id, config, &mut push);
+                }
+                if let Some(e) = step.subagent_event(now).filter(|_| status.has(pty_id)) {
                     push(status.apply_from_host(pty_id, e, config));
                 }
             }
+        }
+    }
+    if agent == "copilot" && event == "subagentStart" && status.has(pty_id) {
+        if let Some(path) = crate::copilot_log::log_path(&payload) {
+            status.set_subagent_log(pty_id, path);
         }
     }
     // Last: entering agent mode above starts the pane's session facts afresh.
@@ -262,6 +273,40 @@ mod tests {
         assert_eq!(s.view("p").unwrap().state, DotState::Working);
         hook_in(&s, "claude", "SubagentStop", r#"{"agent_id":"x"}"#, 13);
         assert_eq!(s.view("p").unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn the_agents_own_list_releases_a_subagent_whose_stop_was_lost() {
+        let s = store_with(Mode::Agent);
+        let running = |ids: &[&str]| {
+            let tasks: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "type": "subagent" })).collect();
+            serde_json::json!({ "background_tasks": tasks }).to_string()
+        };
+        hook_in(&s, "claude", "UserPromptSubmit", "{}", 0);
+        hook_in(&s, "claude", "SubagentStart", r#"{"agent_id":"x"}"#, 1);
+        hook_in(&s, "claude", "Stop", &running(&["x"]), 2);
+        let held = s.view("p").unwrap();
+        assert_eq!((held.state, held.active_subagents.len()), (DotState::Working, 1));
+        hook_in(&s, "claude", "UserPromptSubmit", "{}", 20_000);
+        let last = hook_in(&s, "claude", "Stop", &running(&[]), 30_000);
+        assert_eq!(last.updates.last().unwrap().view.as_ref().unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn a_late_sign_of_life_never_adopts_an_agent() {
+        let s = store_with(Mode::Shell);
+        let seen = hook_in(&s, "codex", "PreToolUse", r#"{"agent_id":"x"}"#, 5);
+        assert!(!seen.notice.adopted && seen.updates.is_empty());
+        assert_eq!(s.view("p").unwrap().mode, Mode::Shell);
+    }
+
+    #[test]
+    fn a_grok_subagents_end_leaves_the_pane_and_its_session() {
+        let s = store_with(Mode::Agent);
+        hook_in(&s, "grok", "UserPromptSubmit", r#"{"sessionId":"main"}"#, 0);
+        let end = hook_in(&s, "grok", "SessionEnd", r#"{"sessionId":"child","subagentType":"explore"}"#, 1);
+        assert_eq!(end.notice.session_id, None);
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
     }
 
     #[test]

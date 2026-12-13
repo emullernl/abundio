@@ -2062,6 +2062,12 @@ fn tell_listeners(
     }
 }
 
+/// How long the output of a program that ended by itself is still read, before
+/// its exit is told. The end of the output ends it sooner, which on Unix is at
+/// once, unless a process it left behind keeps the PTY open. Windows never
+/// tells the end while the PTY is open, so every exit there waits this long.
+const LAST_OUTPUT: Duration = Duration::from_millis(if cfg!(windows) { 200 } else { 1000 });
+
 /// Runs on a dedicated OS thread. Owns the master PTY and child process.
 fn pty_thread(
     pty_id: String,
@@ -2099,7 +2105,10 @@ fn pty_thread(
 
     // Spawn a sub-thread for reading PTY output → emitting events
     let read_pty_id = pty_id.clone();
-    let read_alive = alive.clone();
+    // Not `alive`: a program can end before its output is read, or even before
+    // the reader has started, and what it wrote must still be shown.
+    let stop = Arc::new(AtomicBool::new(false));
+    let read_stop = stop.clone();
     let read_events = events.clone();
 
     // Output coalescing: a dedicated reader thread sends raw chunks through a
@@ -2118,11 +2127,11 @@ fn pty_thread(
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<Vec<u8>>(32);
 
         // Inner thread: blocking reads from PTY master fd
-        let inner_alive = read_alive.clone();
+        let inner_stop = read_stop.clone();
         let inner = thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
-                if !inner_alive.load(Ordering::Relaxed) {
+                if inner_stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match reader.read(&mut buf) {
@@ -2141,7 +2150,7 @@ fn pty_thread(
         let mut accum = Vec::with_capacity(MAX_ACCUM);
 
         loop {
-            if !read_alive.load(Ordering::Relaxed) {
+            if read_stop.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -2214,6 +2223,10 @@ fn pty_thread(
     loop {
         // Check if child has exited
         if let Ok(Some(status)) = child.try_wait() {
+            let ended = Instant::now();
+            while !read_thread.is_finished() && ended.elapsed() < LAST_OUTPUT {
+                thread::sleep(Duration::from_millis(5));
+            }
             alive.store(false, Ordering::Relaxed);
             let code = Some(status.exit_code());
             exited(code);
@@ -2319,6 +2332,7 @@ fn pty_thread(
         }
     }
 
+    stop.store(true, Ordering::Relaxed);
     let _ = read_thread.join();
 }
 
@@ -2516,6 +2530,125 @@ mod tests {
         assert_eq!(msys_to_windows_path("/Users/emil/dev"), "/Users/emil/dev");
         assert_eq!(msys_to_windows_path("relative/path"), "relative/path");
         assert_eq!(msys_to_windows_path(""), "");
+    }
+}
+
+/// A program that has already ended when its output is read.
+#[cfg(all(test, unix))]
+mod last_output_tests {
+    use super::*;
+    use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty};
+    use std::io::Read;
+
+    /// Gives its pieces one by one, each after a pause, and then the end, or
+    /// more and more if `endless`.
+    struct Slow {
+        pieces: Vec<&'static str>,
+        endless: bool,
+    }
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(Duration::from_millis(50));
+            let piece = match self.pieces.is_empty() {
+                false => self.pieces.remove(0),
+                true if self.endless => ".",
+                true => return Ok(0),
+            };
+            buf[..piece.len()].copy_from_slice(piece.as_bytes());
+            Ok(piece.len())
+        }
+    }
+
+    struct Master(Mutex<Option<Slow>>);
+
+    impl MasterPty for Master {
+        fn resize(&self, _: PtySize) -> Result<(), anyhow::Error> {
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+            Ok(Box::new(self.0.lock().unwrap().take().unwrap()))
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+            Ok(Box::new(std::io::sink()))
+        }
+        fn process_group_leader(&self) -> Option<i32> {
+            None
+        }
+        fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct Ended;
+
+    impl ChildKiller for Ended {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Ended)
+        }
+    }
+
+    impl Child for Ended {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(Some(ExitStatus::with_exit_code(3)))
+        }
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            Ok(ExitStatus::with_exit_code(3))
+        }
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    /// Runs the PTY's thread to its end: the screen when the exit was told,
+    /// and the exit code.
+    fn run(output: Slow) -> (Vec<String>, Option<u32>) {
+        let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let told = Arc::new(Mutex::new(None));
+        let on_exit: Arc<std::sync::OnceLock<ExitListener>> = Arc::new(std::sync::OnceLock::new());
+        let (seen, shown) = (told.clone(), screen.clone());
+        let _ = on_exit.set(Arc::new(move |_, code| {
+            *seen.lock().unwrap() = Some((shown.lock().unwrap().read(true, None), code));
+        }));
+        pty_thread(
+            "p".into(),
+            Box::new(Master(Mutex::new(Some(output)))),
+            Box::new(Ended),
+            rx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::event_sink::RecordingSink::default()),
+            screen,
+            None,
+            ShellType::Zsh,
+            on_exit,
+            Arc::default(),
+        );
+        let told = told.lock().unwrap().take();
+        told.unwrap()
+    }
+
+    #[test]
+    fn the_last_output_of_an_ended_program_is_shown_before_its_exit() {
+        let (screen, code) = run(Slow { pieces: vec!["no such ", "file"], endless: false });
+        assert_eq!(screen[0], "no such file");
+        assert_eq!(code, Some(3));
+    }
+
+    /// A process left behind that keeps writing does not hold the pane.
+    #[test]
+    fn output_without_end_does_not_hold_back_the_exit() {
+        let start = Instant::now();
+        let (_, code) = run(Slow { pieces: vec![], endless: true });
+        assert_eq!(code, Some(3));
+        assert!(start.elapsed() < LAST_OUTPUT * 10);
     }
 }
 

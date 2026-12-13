@@ -63,14 +63,14 @@ describe("the Subagent count", () => {
 
 	it("follows starts, the hold and stops", () => {
 		expect(shown()).toBeUndefined();
-		s().subagentStarted("p", "a");
-		s().subagentStarted("p", "b");
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "a" });
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "b" });
 		expect(shown()).toEqual({ count: 2, held: false });
 		s().applyHookEvent("p", "ready");
 		expect(shown()).toEqual({ count: 2, held: true });
-		s().subagentStopped("p", "a");
+		s().applySubagentEvent("p", { kind: "subagentStopped", agentId: "a" });
 		expect(shown()).toEqual({ count: 1, held: true });
-		s().subagentStopped("p", "b");
+		s().applySubagentEvent("p", { kind: "subagentStopped", agentId: "b" });
 		expect(shown()).toBeUndefined();
 		expect(s().activities.p.state).toBe("ready");
 	});
@@ -80,7 +80,15 @@ describe("the Subagent count", () => {
 		applyRustUpdate(
 			update("p", {
 				...view,
-				activeSubagents: [{ id: "a", startedAt: 1 }],
+				activeSubagents: [
+					{
+						id: "a",
+						startedAt: 1,
+						lastSeenAt: 1,
+						list: "none",
+						failing: false,
+					},
+				],
 				stopHeldForSubagents: true,
 			}),
 			true,
@@ -91,14 +99,14 @@ describe("the Subagent count", () => {
 	});
 
 	it("keeps the same slice when neither the count nor the hold changed", () => {
-		s().subagentStarted("p", "a");
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "a" });
 		const before = s().subagentCounts;
-		s().subagentStarted("p", "a");
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "a" });
 		expect(s().subagentCounts).toBe(before);
 	});
 
 	it("forgets them, releasing a held pane to Ready", () => {
-		s().subagentStarted("p", "a");
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "a" });
 		s().applyHookEvent("p", "ready");
 		s().forgetSubagents("p");
 		expect(shown()).toBeUndefined();
@@ -106,7 +114,7 @@ describe("the Subagent count", () => {
 	});
 
 	it("goes with the PTY", () => {
-		s().subagentStarted("p", "a");
+		s().applySubagentEvent("p", { kind: "subagentStarted", agentId: "a" });
 		s().removePty("p");
 		expect(shown()).toBeUndefined();
 	});

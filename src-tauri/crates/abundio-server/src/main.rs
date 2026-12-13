@@ -498,6 +498,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             events.clone(),
         );
     }
+    abundio_core::copilot_log::start(status.clone(), events.clone());
     status_store::start_ticker(status.clone(), events.clone());
 
     // File changes reach the git scheduler inside the server, as in the app.

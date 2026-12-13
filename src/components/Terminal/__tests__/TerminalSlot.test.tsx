@@ -434,7 +434,7 @@ describe("TerminalSlot — a mouse-reporting app owns the mouse", () => {
 		const s = usePtyActivityStore.getState();
 		act(() => {
 			makeWaiting("pty-1");
-			s.subagentStarted("pty-1", "a");
+			s.applySubagentEvent("pty-1", { kind: "subagentStarted", agentId: "a" });
 		});
 		openMenuAt(10, 20);
 		expect(forgetItem()).toBeDefined();

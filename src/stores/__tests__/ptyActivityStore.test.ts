@@ -1623,7 +1623,17 @@ describe("backstopRule (ADR-0027)", () => {
 		// There a turn-finished hook WAS observed and merely held (ADR-0022), so
 		// the boundary is not presumed — only its timing is fuzzy.
 		expect(
-			backstopRule({ activeSubagents: [{ id: "sa-1", startedAt: 0 }] }),
+			backstopRule({
+				activeSubagents: [
+					{
+						id: "sa-1",
+						startedAt: 0,
+						lastSeenAt: 0,
+						list: "none",
+						failing: false,
+					},
+				],
+			}),
 		).toBe("subagent_drain");
 	});
 });

@@ -4,10 +4,12 @@ import {
 	mappedHookEventNames,
 	OPENCODE_V2_EVENT_NAMES,
 	OPENCODE_V2_SHOWN,
+	OPENCODE_V2_SUBAGENTS,
 	routeHookEvent,
 } from "../agentHookMap";
 import { agentSessionIdFrom } from "../agentSessionId";
 import fixture from "./fixtures/hookRoute.json";
+import recorded from "./fixtures/subagentHooks.json";
 
 /**
  * Every Agent's hook events, with the payload shapes and pane states each
@@ -35,9 +37,9 @@ interface Case {
 const EXTRA_EVENTS: Record<string, string[]> = {
 	claude: ["SubagentStart", "SubagentStop", "SessionStart", "Nope"],
 	qwen: ["SubagentStart", "SubagentStop"],
-	codex: ["SubagentStart", "SubagentStop"],
-	kimi: ["SubagentStart", "SubagentStop"],
-	grok: ["SubagentStart", "SubagentStop"],
+	codex: ["SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"],
+	kimi: ["SubagentStart", "PreToolUse", "PostToolUse", "PostToolUseFailure"],
+	grok: ["SubagentStart", "SubagentStop", "PostToolUse"],
 	copilot: ["subagentStart", "subagentStop", "preToolUse", "permissionRequest"],
 	gemini: ["Nope"],
 	opencode: [
@@ -52,13 +54,47 @@ const EXTRA_EVENTS: Record<string, string[]> = {
 		"message.updated",
 		...OPENCODE_V2_EVENT_NAMES,
 		OPENCODE_V2_SHOWN,
+		OPENCODE_V2_SUBAGENTS,
 	],
 	vibe: ["pre_tool", "post_tool", "session_start", "session_end"],
 	agy: ["PostInvocation", "Nope"],
 	nobody: ["Stop"],
 };
 
-function payloads(agent: string): unknown[] {
+const RECORDED: Record<string, { event: string; payload: unknown }[]> =
+	recorded.agents;
+
+/** Lists of background work, whole and broken. */
+const LISTS: unknown[] = [
+	[],
+	[
+		{ id: "s1", type: "subagent", status: "running" },
+		{ id: "sh", type: "shell", status: "running" },
+		{ id: "s2", status: "running" },
+		{ id: "s3", status: "completed" },
+		{ id: "s4" },
+	],
+	[
+		{ id: "s1", type: "subagent", status: "pending" },
+		{ id: "w", type: "workflow", status: "running" },
+	],
+	[{ id: "s1" }, { type: "subagent" }],
+	[null],
+	"none",
+	null,
+];
+
+/** Every payload a rule reads, and the ones recorded for this event. */
+function payloads(agent: string, event: string): unknown[] {
+	return [
+		...agentPayloads(agent),
+		...(RECORDED[agent] ?? [])
+			.filter((r) => r.event === event)
+			.map((r) => r.payload),
+	];
+}
+
+function agentPayloads(agent: string): unknown[] {
 	const base: unknown[] = [undefined, {}, { session_id: SID, sessionId: SID }];
 	switch (agent) {
 		case "claude":
@@ -70,11 +106,38 @@ function payloads(agent: string): unknown[] {
 				{ agent_id: "s1", session_id: SID },
 				{ agentId: "s1" },
 				{ agent_id: "" },
+				...LISTS.map((background_tasks) => ({
+					agent_id: "s1",
+					background_tasks,
+				})),
+				{ background_tasks: LISTS[1] },
+				{ tool_name: "close_agent", tool_input: { target: "s1" } },
+				{ tool_name: "close_agent", tool_input: {} },
+				{ tool_name: "close_agent" },
+				{ tool_name: "Bash", tool_input: { target: "s1" }, agent_id: "s2" },
+				{ tool_name: "AgentSwarm", tool_call_id: "s1" },
+				{ tool_name: "Bash", tool_call_id: "s1" },
+				...[
+					"/w/agents/agent-1/wire.jsonl",
+					"C:\\w\\agents\\agent-1\\wire.jsonl",
+					"/w/agents/wire.jsonl",
+					"agents/agent-1/wire.jsonl",
+					"/w/agents/agent-1/",
+				].map((transcript_path) => ({ transcript_path })),
 			];
 		case "grok": {
 			const out = [...base, { subagentId: "s1", sessionId: SID }];
-			for (const reason of ["end_turn", "cancelled", "error", undefined]) {
-				out.push({ reason });
+			for (const reason of [
+				"end_turn",
+				"cancelled",
+				"error",
+				"shutdown",
+				undefined,
+			]) {
+				out.push({ reason }, { reason, subagentType: "general-purpose" });
+			}
+			for (const backgroundTasks of LISTS) {
+				out.push({ reason: "end_turn", backgroundTasks });
 			}
 			for (const permissionMode of [
 				"default",
@@ -107,6 +170,12 @@ function payloads(agent: string): unknown[] {
 				{ toolName: "bash" },
 				{ agentName: "reviewer" },
 				{ agentName: "" },
+				{ agentId: "s1", toolName: "ask_user" },
+				{ prompt: 'Agent "x" (explore) has failed.' },
+				{
+					agentId: "s1",
+					prompt: '<system_notification>\nAgent "x" (explore) has failed.',
+				},
 			];
 		case "opencode":
 			return [
@@ -126,7 +195,9 @@ function payloads(agent: string): unknown[] {
 				{ v: 2, scope: "other", sessionID: SID },
 				{ v: 2, running: true, waiting: true },
 				{ v: 2, running: true },
+				{ v: 2, running: false, subagents: [{ id: "s1" }] },
 				{ v: 2, running: false, waiting: true },
+				...LISTS.map((subagents) => ({ v: 2, scope: "self", subagents })),
 			];
 		case "vibe":
 			return [
@@ -187,6 +258,11 @@ function states(agent: string): [string[], boolean, boolean][] {
 			[[], false, false],
 			[[], true, false],
 		];
+	if (agent === "kimi")
+		return [
+			[[], true, false],
+			[["s1"], true, false],
+		];
 	return [[[], true, false]];
 }
 
@@ -197,12 +273,13 @@ function generate(): Case[] {
 			...new Set([...mappedHookEventNames(agent), ...EXTRA_EVENTS[agent]]),
 		];
 		for (const event of events) {
-			for (const payload of payloads(agent)) {
+			for (const payload of payloads(agent, event)) {
 				for (const [live, titleStatusSeen, openCodeCancelled] of states(
 					agent,
 				)) {
 					const route = routeHookEvent(agent, event, payload, {
 						hasSubagent: (id) => live.includes(id),
+						subagentsRunning: live.length > 0,
 						titleStatusSeen,
 						openCodeCancelled,
 					});
@@ -241,6 +318,10 @@ describe("hook routing", () => {
 				"transition",
 				"subagentStarted",
 				"subagentStopped",
+				"subagentsListed",
+				"subagentListMissing",
+				"subagentSeen",
+				"subagentFailed",
 				"sessionStart",
 				"sessionEnd",
 			]),
@@ -260,6 +341,7 @@ describe("hook routing", () => {
 			{ v: 2, running: true, waiting: true },
 			{
 				hasSubagent: () => false,
+				subagentsRunning: false,
 				titleStatusSeen: true,
 				openCodeCancelled: false,
 			},

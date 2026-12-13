@@ -23,7 +23,10 @@ export function seedPaneActivity(
 	if (spec.mode === "agent") {
 		if (spec.state !== "idle") store.applyHookEvent(ptyId, spec.state);
 		for (let i = 1; i <= (spec.subagents?.count ?? 0); i++)
-			store.subagentStarted(ptyId, `demo-subagent-${i}`);
+			store.applySubagentEvent(ptyId, {
+				kind: "subagentStarted",
+				agentId: `demo-subagent-${i}`,
+			});
 		if (spec.subagents?.held) store.applyHookEvent(ptyId, "ready");
 	} else if (spec.state === "active") {
 		// Hold the shell "active" (cyan) stably: both markIdle and the idle

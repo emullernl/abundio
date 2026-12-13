@@ -20,7 +20,7 @@ import fixture from "./fixtures/statusParity.json";
  * `UPDATE_STATUS_PARITY=1 npx vitest run src/lib/__tests__/statusParity.test.ts`.
  */
 
-const RUNS = 120;
+const RUNS = 200;
 // A variable, so the type checker (no Node types here) does not resolve it.
 const NODE_FS = "node:fs";
 const STEPS = 20;
@@ -66,6 +66,11 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 		"keystroke",
 		"subagentStarted",
 		"subagentStopped",
+		"subagentsListed",
+		"subagentsListed",
+		"subagentListMissing",
+		"subagentSeen",
+		"subagentFailed",
 		"subagentsForgotten",
 		"title",
 		"titleTurnEnded",
@@ -115,6 +120,7 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 				kind: "subagentStarted",
 				agentId: pick(rand, ["a", "b"]),
 				now,
+				...(rand() < 0.5 ? { listed: true } : {}),
 			};
 		case "subagentStopped":
 			return {
@@ -122,6 +128,25 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 				agentId: pick(rand, ["a", "b", "c"]),
 				now,
 			};
+		case "subagentsListed":
+			return {
+				kind: "subagentsListed",
+				agentIds: pick(rand, [[], ["a"], ["b", "a"], ["c", "b"]]),
+				now,
+				...(rand() < 0.6 ? { adds: true } : {}),
+				...(rand() < 0.3 ? { partial: true } : {}),
+			};
+		case "subagentListMissing":
+			return { kind: "subagentListMissing" };
+		case "subagentSeen":
+			return {
+				kind: "subagentSeen",
+				agentId: pick(rand, ["a", "b", "c"]),
+				now,
+				...(rand() < 0.5 ? { failing: true } : {}),
+			};
+		case "subagentFailed":
+			return { kind: "subagentFailed" };
 		case "subagentsForgotten":
 			return { kind: "subagentsForgotten" };
 		case "title":
@@ -177,6 +202,19 @@ function focusedEvent(
 			{ kind: "hook", transition: "ready", now },
 		] as StatusEvent[]);
 	}
+	if (s.activeSubagents.length > 0 && rand() < 0.4) {
+		const agentId = pick(rand, ["a", "b"]);
+		return pick(rand, [
+			{ kind: "subagentStarted", agentId, now, listed: true },
+			{ kind: "subagentsListed", agentIds: [], now, adds: true },
+			{ kind: "subagentsListed", agentIds: [agentId], now, adds: true },
+			{ kind: "subagentsListed", agentIds: [agentId], now },
+			{ kind: "subagentSeen", agentId, now, failing: true },
+			{ kind: "subagentFailed" },
+			{ kind: "hook", transition: "ready", now },
+			{ kind: "tick", now },
+		] as StatusEvent[]);
+	}
 	if (s.mode === "agent" && s.state === "working") {
 		return pick(rand, [
 			{ kind: "keystroke", key: "cancel", now },
@@ -222,7 +260,10 @@ function generate(): { runs: Run[] } {
 		let now = 1_000_000;
 		const steps: Run["steps"] = [];
 		for (let i = 0; i < STEPS; i++) {
-			now += pick(rand, [0, 50, 400, 700, 800, 2100, 3500, 31_000, 1_900_000]);
+			now += pick(
+				rand,
+				[0, 50, 400, 700, 800, 2100, 3500, 31_000, 1_900_000, 7_300_000],
+			);
 			const event = focusedEvent(rand, state, now) ?? randomEvent(rand, now);
 			state = statusReducer(state, event, {
 				activityByteThreshold: threshold,

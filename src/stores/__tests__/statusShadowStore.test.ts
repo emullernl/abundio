@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import fixture from "../../lib/__tests__/fixtures/statusShadowStore.json";
+import type { SubagentEvent } from "../../lib/statusReducer";
 import type { StatusView } from "../../lib/statusSync";
 
 /** An op as `status_store.rs`'s replay reads it: what was sent, plus the
@@ -136,6 +137,7 @@ async function record(): Promise<RecordedRun[]> {
 				"clearActive",
 				"subStart",
 				"subStop",
+				"subOther",
 				"subForget",
 				"agent",
 				"agentExit",
@@ -204,10 +206,29 @@ async function record(): Promise<RecordedRun[]> {
 					s().clearActive(p);
 					break;
 				case "subStart":
-					s().subagentStarted(p, pick(rand, ["x", "y"]));
+					s().applySubagentEvent(p, {
+						kind: "subagentStarted",
+						agentId: pick(rand, ["x", "y"]),
+					});
 					break;
 				case "subStop":
-					s().subagentStopped(p, pick(rand, ["x", "y"]));
+					s().applySubagentEvent(p, {
+						kind: "subagentStopped",
+						agentId: pick(rand, ["x", "y"]),
+					});
+					break;
+				case "subOther":
+					s().applySubagentEvent(
+						p,
+						pick(rand, [
+							{ kind: "subagentsListed", agentIds: ["x"], adds: true },
+							{ kind: "subagentsListed", agentIds: [], adds: true },
+							{ kind: "subagentsListed", agentIds: ["y"], adds: false },
+							{ kind: "subagentListMissing" },
+							{ kind: "subagentSeen", agentId: "x", failing: true },
+							{ kind: "subagentFailed" },
+						] as const) as SubagentEvent,
+					);
 					break;
 				case "subForget":
 					s().forgetSubagents(p);

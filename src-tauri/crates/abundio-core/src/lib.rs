@@ -26,6 +26,7 @@ pub mod container_store;
 pub mod control_host;
 pub mod control_local;
 pub mod control_protocol;
+pub mod copilot_log;
 pub mod db_open;
 pub mod devcontainer;
 pub mod docker;
