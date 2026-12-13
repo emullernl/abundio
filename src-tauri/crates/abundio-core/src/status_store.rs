@@ -82,6 +82,12 @@ struct OutputGate {
 struct TitleEntry {
     agent: Option<String>,
     track: crate::title_status::TitleTrack,
+    /// The last **Program status** (ADR-0090) of this agent session. Once
+    /// there is one, its titles, the output heuristic and the Cancel check
+    /// no longer move the pane.
+    program: Option<crate::program_status::ProgramStatus>,
+    /// The main session Vibe said it opened (`session_start`), until it ends.
+    session: Option<String>,
     /// Bumped whenever a grace window must no longer end the Turn.
     grace: u64,
 }
@@ -89,6 +95,8 @@ struct TitleEntry {
 impl TitleEntry {
     fn reset(&mut self) {
         self.track = Default::default();
+        self.program = None;
+        self.session = None;
         self.grace += 1;
     }
 }
@@ -481,6 +489,69 @@ impl StatusStore {
         self.titles.get(pty_id).is_some_and(|t| t.track.seen)
     }
 
+    /// Whether this agent session has announced a **Program status**.
+    pub fn program_status_seen(&self, pty_id: &str) -> bool {
+        self.titles.get(pty_id).is_some_and(|t| t.program.is_some())
+    }
+
+    /// The Agent known to run in the PTY.
+    pub fn agent(&self, pty_id: &str) -> Option<String> {
+        self.titles.get(pty_id).and_then(|t| t.agent.clone())
+    }
+
+    /// The main session of the Vibe in the PTY, if it said which.
+    pub fn main_session(&self, pty_id: &str) -> Option<String> {
+        self.titles.get(pty_id).and_then(|t| t.session.clone())
+    }
+
+    pub fn set_main_session(&self, pty_id: &str, session: Option<String>) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.session = session;
+        }
+    }
+
+    /// The PTY's Agent announced a **Program status** (ADR-0090), in agent
+    /// mode only: what the owning Window should take. Applied as the title
+    /// and hook events that mean the same, so the reducer needs no new one:
+    /// Working and Waiting hold the idle backstop off, as a busy title does,
+    /// and the end of a Turn releases it. An end said twice (Vibe repeats
+    /// `done` when its title changes) must not bring back a Ready or Error
+    /// the user has already seen.
+    pub fn program_status(
+        &self,
+        pty_id: &str,
+        said: crate::program_status::ProgramStatus,
+        now: i64,
+        config: &StatusConfig,
+    ) -> Vec<StatusUpdate> {
+        use crate::program_status::ProgramStatus as P;
+        use crate::status_machine::{TitleStatus, Transition};
+        if !self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent) {
+            return Vec::new();
+        }
+        let prev = {
+            let mut t = self.titles.entry(pty_id.to_string()).or_default();
+            // A Turn end read from a title before this is decided here now.
+            t.grace += 1;
+            t.program.replace(said)
+        };
+        if !said.busy() && prev == Some(said) {
+            return Vec::new();
+        }
+        let title = |status, starts_turn| StatusEvent::Title { status, now, starts_turn: Some(starts_turn) };
+        let ended = |transition| {
+            vec![title(TitleStatus::None, false), StatusEvent::Hook { transition, now, starts_turn: Some(false) }]
+        };
+        let events = match said {
+            P::Working => vec![title(TitleStatus::Working, !prev.is_some_and(P::busy))],
+            P::Blocked => vec![title(TitleStatus::Waiting, false)],
+            P::Done => ended(Transition::Ready),
+            P::Idle => ended(Transition::Idle),
+            P::Error => ended(Transition::Error),
+        };
+        events.into_iter().filter_map(|e| self.apply_from_host(pty_id, e, config)).collect()
+    }
+
     /// Which Agent the PTY runs. A different one starts its titles afresh.
     pub fn set_agent(&self, pty_id: &str, agent: Option<String>) {
         let mut t = self.titles.entry(pty_id.to_string()).or_default();
@@ -559,6 +630,9 @@ impl StatusStore {
         }
         let (dispatch, grace) = {
             let mut t = self.titles.entry(pty_id.to_string()).or_default();
+            if t.program.is_some() {
+                return TitleOutcome::default();
+            }
             let c = crate::title_status::change(t.track, t.agent.as_deref(), title);
             t.track = c.track;
             if c.dispatch.is_some() {
@@ -640,8 +714,9 @@ impl StatusStore {
     /// user, Agent control's `send-keys`), and the idle scan settles it.
     /// Only on a busy Agent, or one a Mid-turn failure turned red: a Cancel
     /// key Agent control sends into a Ready or failed pane must not
-    /// acknowledge it for the user. An update only when the key acknowledged
-    /// a Mid-turn failure.
+    /// acknowledge it for the user. No check either once the Agent announces
+    /// its own state (a Program status): it says so itself when it stops. An
+    /// update only when the key acknowledged a Mid-turn failure.
     pub fn input(&self, pty_id: &str, data: &[u8], now: i64) -> Option<StatusUpdate> {
         if data == b"\x1b[I" || data == b"\x1b[O" {
             return None;
@@ -659,7 +734,9 @@ impl StatusStore {
         if !crate::status_machine::is_cancel_key(data) || !starts_check {
             return None;
         }
-        let event = StatusEvent::Keystroke { key: crate::status_machine::Key::Cancel, now };
+        use crate::status_machine::Key;
+        let key = if self.program_status_seen(pty_id) { Key::Other } else { Key::Cancel };
+        let event = StatusEvent::Keystroke { key, now };
         self.by_host(self.apply_change(pty_id, event, &self.config()))
     }
 
@@ -1556,6 +1633,109 @@ mod tests {
         let shell = StatusStore::new();
         shell.set_agent("p", Some("vibe".into()));
         assert!(shell.title_changed("p", ">> Vibe", 1, &config).update.is_none());
+    }
+
+    use crate::program_status::ProgramStatus as P;
+
+    fn say(store: &StatusStore, said: P, now: i64) -> DotState {
+        store.program_status("p", said, now, &StatusConfig::default());
+        store.view("p").unwrap().state
+    }
+
+    #[test]
+    fn a_program_status_drives_any_agent_at_once() {
+        // `agent_pane` runs an Agent Abundio knows nothing about.
+        for store in [vibe_pane(), agent_pane()] {
+            assert_eq!(say(&store, P::Idle, 1), DotState::Idle);
+            assert!(store.view("p").unwrap().hook_driven);
+            assert_eq!(say(&store, P::Working, 2), DotState::Working);
+            assert_eq!(say(&store, P::Blocked, 3), DotState::Waiting);
+            assert_eq!(say(&store, P::Working, 4), DotState::Working);
+            assert_eq!(say(&store, P::Done, 5), DotState::Ready);
+            assert_eq!(say(&store, P::Working, 6), DotState::Working);
+            assert_eq!(say(&store, P::Error, 7), DotState::Error);
+            assert_eq!(say(&store, P::Working, 8), DotState::Working);
+            assert_eq!(say(&store, P::Idle, 9), DotState::Idle);
+        }
+    }
+
+    #[test]
+    fn only_a_new_turn_starts_one() {
+        let store = vibe_pane();
+        let starts = |said, now| {
+            store
+                .program_status("p", said, now, &StatusConfig::default())
+                .iter()
+                .any(|u| u.change.as_ref().is_some_and(|c| crate::status_machine::event_starts_turn(&c.cause)))
+        };
+        assert!(starts(P::Working, 1));
+        assert!(!starts(P::Blocked, 2));
+        assert!(!starts(P::Working, 3));
+        assert!(!starts(P::Done, 4));
+        assert!(starts(P::Working, 5));
+    }
+
+    #[test]
+    fn an_end_said_twice_does_not_bring_back_what_the_user_saw() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        for end in [P::Done, P::Error] {
+            say(&store, P::Working, 1);
+            say(&store, end, 2);
+            store.apply("p", &StatusEvent::Click, &config);
+            assert!(store.program_status("p", end, 3, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        }
+        // A prompt asked again (the next question) does count.
+        say(&store, P::Blocked, 4);
+        store.apply("p", &hook(Transition::Working, 5), &config);
+        assert_eq!(say(&store, P::Blocked, 6), DotState::Waiting);
+    }
+
+    #[test]
+    fn a_program_status_makes_the_other_sources_stand_down() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        // A Turn end read from the title just before waits for its hook.
+        store.title_changed("p", ">> Vibe", 1, &config);
+        let grace = store.title_changed("p", "Vibe", 2, &config).grace.unwrap();
+        say(&store, P::Working, 3);
+        assert!(store.title_grace_ended("p", grace, 4, &config).is_none());
+        // Titles.
+        let o = store.title_changed("p", "? Vibe", 5, &config);
+        assert!(o.update.is_none() && o.grace.is_none());
+        // The Cancel check, for a Working and a Waiting pane; and a long
+        // quiet tool run is still running.
+        for said in [P::Working, P::Blocked] {
+            let state = say(&store, said, 10_000);
+            assert!(store.input("p", b"\x1b", 20_000).is_none());
+            store.output("p", 300, 24_000);
+            assert!(store.tick_updates(90_000, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, state);
+        }
+        // The output heuristic.
+        say(&store, P::Idle, 100_000);
+        for t in 0..20 {
+            assert!(store.output("p", 5000, 110_000 + t * 200).is_none());
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_program_status_counts_only_in_agent_mode_and_for_one_session() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        say(&store, P::Working, 1);
+        store.apply_from_host("p", StatusEvent::AgentExited, &config);
+        assert!(!store.program_status_seen("p"));
+        assert!(store.program_status("p", P::Done, 2, &config).is_empty());
+        assert!(!store.program_status_seen("p"));
+        // The next Agent's titles are read again.
+        store.apply_from_host("p", StatusEvent::AgentDetected, &config);
+        store.set_agent("p", Some("vibe".into()));
+        assert!(store.title_changed("p", ">> Vibe", 3, &config).update.is_some());
+        let shell = shell_pane();
+        assert!(shell.program_status("p", P::Working, 1, &config).is_empty());
     }
 
     #[test]
