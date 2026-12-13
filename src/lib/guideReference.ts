@@ -179,7 +179,7 @@ export const AGENT_DOCS: Record<string, AgentDocs> = {
 	vibe: {
 		url: "https://docs.mistral.ai/vibe/code/cli",
 		statusNote:
-			"Mistral Vibe has no hook for a sent prompt or for waiting on your approval, so Abundio reads those from the status sign Vibe puts at the start of its terminal title (`>> ` working, `? ` waiting). Its one hook marks a finished turn. This needs Vibe's tab status setting (`experimental_enable_tab_status`), which is on by default.",
+			"Mistral Vibe 3 and later announces its state to the terminal itself, and Abundio shows that. For an older Vibe, Abundio reads the sign Vibe puts at the start of its terminal title (`>> ` working, `? ` waiting), and one hook marks a finished turn. Both need Vibe's tab status setting (`experimental_enable_tab_status`), which is on by default. Without it, Abundio guesses from the terminal's output. From Vibe 3.1.1, two more hooks tell Abundio which session to resume.",
 	},
 	agy: {
 		url: "https://antigravity.google/docs/cli/reference/",
