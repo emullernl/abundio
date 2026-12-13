@@ -117,3 +117,56 @@ Attention count or Turn telemetry, but:
 - **Accepted: OpenCode 1.x.** It tells a child session's events apart by the child
   being in the set. A child that was pruned or forgotten while it still ran has its
   events read as the pane's own, so the pane can turn Ready or Error early.
+
+## Amendment (2026-12-13): the Agent's own list decides, and silence replaces age
+
+A limit on age was wrong in both directions: a Subagent that simply ran long was
+dropped, and one whose stop was lost held its pane for hours (ABUNDIO-38). Each Agent
+was run live, or against a fake model, to see what it really sends. What this ADR says
+at the top is no longer true: four Agents do say which Subagents still run.
+
+- **The Agent's own list is the authority** for Claude Code, Qwen Code and Grok Build
+  (the background work in `Stop`) and OpenCode 2.x (Abundio's plugin reads it from the
+  TUI and sends it on every change, then once a minute). Those Subagents have **no time
+  limit**. The list in `Stop` replaces the set. The one in `SubagentStop` only removes:
+  it still holds the Subagent that is stopping, and a list that arrives late must not
+  bring back one that finished. And it removes only those an earlier list named:
+  Claude Code lists background work only, so a Subagent it runs in the foreground is
+  in no list. The same goes for a `Stop` list while a workflow runs, whose Subagents
+  it does not name.
+- **A missing or unreadable list means unknown, never none.** Nothing is dropped. The
+  limit below applies only when a Turn ends without a list and this session never sent
+  one. There are no version checks: what the Agent sends decides.
+- **A list may miss a Subagent that has only just started, once.** Grok sends an empty
+  list about a second after it started one. A Subagent younger than 10 seconds that no
+  list has named is spared the first time, and is then under the limit until a list
+  names it or leaves it out again.
+- **Elsewhere one limit: 2 hours without a sign of life** (`SUBAGENT_SILENCE_MS`). It
+  replaces the two limits on age. Any message from a Subagent's own session restarts
+  its clock. For Codex and Copilot that took a hook on every tool call, so the relay
+  passes on only a Subagent's, at most one a minute for each, without making the Agent
+  wait. Codex asks the user once to review the new hooks. Kimi Code gives no sign of
+  life, so there it is 2 hours after the start.
+- **Copilot** Subagents are counted by `agentId` (by name on versions without it). A
+  failed one sends no stop. Copilot tells its main Agent by a name the hooks do not
+  carry, so the one whose last message was an error is dropped, if exactly one fits.
+- **Codex** sends no stop for a Subagent that is closed or that failed. A closed one is
+  read from the tool call that closed it; a failed one waits for the limit. One that is
+  given more work after it stopped sends no new start, so its prompt counts as one.
+- **Kimi Code** Subagents are followed by the `tool_call_id` of the call that started
+  them, since its Subagent hooks carry no id and skip failures. Its `StopFailure` and
+  `Interrupt` do not say whose they are, so they are ignored while Subagents run.
+- **A start can come after the end of the Turn** (seen with Codex and Copilot, whose
+  hooks overtake each other). On a Ready pane it counts as Held for Subagents, so the
+  last stop turns the pane Ready again. Before, it stayed on Working until the 30 s idle
+  backstop.
+- **Accepted: no limit also means no way out but the next list.** If the user stops a
+  listed background Subagent by hand and the Agent starts no new Turn, the pane stays
+  on Working until the next prompt or **Forget running subagents**.
+- **A Subagent's own messages never move the pane**, except a permission request and
+  its answer. Before, the end of a Grok Subagent's session reset the whole pane and
+  its session id could replace the pane's own.
+
+When in doubt the pane stays busy: a false Ready is the worse mistake, and **Forget
+running subagents** ends a false Working. A sign that the count is unsure was
+considered and left out.
