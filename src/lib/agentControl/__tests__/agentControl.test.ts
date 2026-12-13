@@ -145,6 +145,7 @@ describe("describePane", () => {
 			command: "make",
 			spawnedBy: null,
 			progress: null,
+			subagents: 0,
 		});
 	});
 
@@ -157,6 +158,7 @@ describe("describePane", () => {
 				cwd: "/live",
 				title: "Fixing",
 				runningCommand: "claude",
+				subagents: 2,
 			}),
 			numbers,
 			"a",
@@ -174,6 +176,7 @@ describe("describePane", () => {
 			spawnedBy: "p1",
 		});
 		expect(describeAgent(d)).not.toHaveProperty("mode");
+		expect(describeAgent(d).subagents).toBe(2);
 	});
 
 	it("falls back to the detected Agent id", () => {

@@ -66,6 +66,7 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 		"keystroke",
 		"subagentStarted",
 		"subagentStopped",
+		"subagentsForgotten",
 		"title",
 		"titleTurnEnded",
 		"ptyExited",
@@ -121,6 +122,8 @@ function randomEvent(rand: () => number, now: number): StatusEvent {
 				agentId: pick(rand, ["a", "b", "c"]),
 				now,
 			};
+		case "subagentsForgotten":
+			return { kind: "subagentsForgotten" };
 		case "title":
 			return {
 				kind: "title",
@@ -219,7 +222,7 @@ function generate(): { runs: Run[] } {
 		let now = 1_000_000;
 		const steps: Run["steps"] = [];
 		for (let i = 0; i < STEPS; i++) {
-			now += pick(rand, [0, 50, 400, 700, 800, 2100, 3500, 31_000, 7_300_000]);
+			now += pick(rand, [0, 50, 400, 700, 800, 2100, 3500, 31_000, 1_900_000]);
 			const event = focusedEvent(rand, state, now) ?? randomEvent(rand, now);
 			state = statusReducer(state, event, {
 				activityByteThreshold: threshold,

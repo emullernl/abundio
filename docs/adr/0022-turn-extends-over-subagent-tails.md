@@ -41,10 +41,11 @@ delegated work is the truthful number.
   the backstop would silently defeat the hold. It resumes unchanged once the set
   is empty (still covering a dropped main `Stop`).
 - **A lost `SubagentStop` must not wedge the pane.** The relay is fire-and-forget
-  (`curl -m 2`); entries older than 30 minutes (`SUBAGENT_STALE_MS`) are pruned by
+  (`curl -m 2`); entries older than 30 minutes (`SUBAGENT_STALE_MS`; 2 hours while a
+  Stop is held, see the amendment) are pruned by
   the periodic Tick, and session end / PTY exit / ESC-cancel / the next prompt
   clear the set instantly. Trade-off: a lost stop can show a stale amber spinner
-  for up to 30 min on an untouched pane; a shorter window would falsely flip
+  for up to 2 hours on an untouched pane; a shorter window would falsely flip
   long-running legitimate Subagents (deep research/review routinely run 10–20 min)
   to Ready — lying "done" is worse than lying "busy", since the user's next
   interaction clears the latter.
@@ -79,3 +80,40 @@ delegated work is the truthful number.
   exception to "a Subagent signal or nothing", a child's `permission.asked` or
   `form.created` puts the pane in **Waiting**, because the user must answer it
   either way. The replies resume the pane.
+
+## Amendment (2026-12-12): the Subagent count, the stale prune, and forgetting
+
+Until now a held pane looked exactly like a Working one, and nothing said how many
+Subagents ran (ABUNDIO-37). Still no new state and no change to notifications, the
+Attention count or Turn telemetry, but:
+
+- **A number on the status icon.** The **Subagent count** sits at the icon's
+  upper-right corner in white (the text colour on a light theme), from 1 up, `9+` from ten, in whatever
+  state the pane is. Always the upper one: the lower one belongs to the Status badge
+  on a Tab or Workspace (ADR-0033), and one place everywhere is easier to learn. It replaces this ADR's plan of "no new glyph". Orbiting dots,
+  one per Subagent, were considered and dropped: a number reads faster and needs one
+  rule instead of two.
+- **It rolls up.** A Tab, a Workspace, the Navigator and the Orchestrator badge show
+  the sum over their Agents. An Overview bar tile shows the sum over the Agents in
+  its state.
+- **A held pane looks held.** The number pulses. The ring keeps turning and stays
+  amber: work is still going on, and it is never taken for Ready. A ring standing
+  still was tried and dropped.
+- **Two limits for a lost stop.** The prune runs in every state, since the count is on
+  screen in Waiting and Error too. It drops a Subagent 30 minutes after it started
+  (`SUBAGENT_STALE_MS`), or 2 hours while the pane's Stop is held for its Subagents
+  (`SUBAGENT_HELD_STALE_MS`): there the prune turns the pane Ready, and a Subagent that
+  simply runs long must not make it look done. Trade-off: after a lost stop a held pane
+  can show Working for 2 hours, which Forget running subagents ends. The limits are age
+  since the start, not inactivity; only a repeated start of the same Subagent restarts
+  its clock.
+- **Forget running subagents** (the pane menu and the Agent menu) empties the set at
+  once. It settles the pane as a real last stop would.
+- **The next prompt does not clear the set**, whatever the consequences above say: it
+  clears only the hold, so survivors still hold the next Stop. And **only** a new
+  prompt clears the hold. A Working that does not start a Turn (an answer to a
+  Subagent's permission prompt) keeps it, or the pane would spin as if the Agent were
+  back at work and reach Ready only through the 30 s idle backstop.
+- **Accepted: OpenCode 1.x.** It tells a child session's events apart by the child
+  being in the set. A child that was pruned or forgotten while it still ran has its
+  events read as the pane's own, so the pane can turn Ready or Error early.

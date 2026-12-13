@@ -121,7 +121,11 @@ export function isAttentionStatus(status: DotStatus): boolean {
  */
 export function compositeTooltip(rollups: Rollups): string {
 	const lines: string[] = [];
-	if (rollups.agent) lines.push(rollupTooltip("agent", rollups.agent.counts));
+	if (rollups.agent) {
+		lines.push(
+			rollupTooltip("agent", rollups.agent.counts, rollups.agent.subagents),
+		);
+	}
 	if (rollups.terminal) {
 		lines.push(rollupTooltip("terminal", rollups.terminal.counts));
 	}

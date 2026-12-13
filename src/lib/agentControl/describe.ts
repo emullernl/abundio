@@ -15,6 +15,8 @@ export interface PaneLiveFacts {
 	runningCommand: string | null;
 	/** The Agent's **Progress line** (ADR-0056). */
 	progress?: string | null;
+	/** Subagents the Agent is running (ADR-0022). */
+	subagents?: number;
 }
 
 /** One pane as `abundio pane list` / `pane current` print it. */
@@ -32,6 +34,8 @@ export interface PaneDescription {
 	command: string | null;
 	spawnedBy: string | null;
 	progress: string | null;
+	/** Subagents it is running; 0 also for an Agent that does not report them. */
+	subagents: number;
 }
 
 /** One Agent as `abundio agent list` prints it. */
@@ -47,6 +51,8 @@ export interface AgentDescription {
 	title: string | null;
 	spawnedBy: string | null;
 	progress: string | null;
+	/** Subagents it is running; 0 also for an Agent that does not report them. */
+	subagents: number;
 }
 
 export function paneLabel(n: number): string {
@@ -102,6 +108,7 @@ export function describePane(
 		command: mode === "shell" ? facts.runningCommand || null : null,
 		spawnedBy,
 		progress: mode === "agent" ? (facts.progress ?? null) : null,
+		subagents: mode === "agent" && !facts.exited ? (facts.subagents ?? 0) : 0,
 	};
 }
 
@@ -118,5 +125,6 @@ export function describeAgent(p: PaneDescription): AgentDescription {
 		title: p.title,
 		spawnedBy: p.spawnedBy,
 		progress: p.progress,
+		subagents: p.subagents,
 	};
 }

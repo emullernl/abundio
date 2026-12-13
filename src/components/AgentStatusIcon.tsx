@@ -1,6 +1,8 @@
 import { AlertTriangle, Check, Circle, HelpCircle, Moon } from "lucide-react";
 import { memo } from "react";
+import { subagentCountLabel } from "../lib/subagentCount";
 import type { DotStatus } from "../stores/ptyActivityStore";
+import { SevenSegment } from "./SevenSegment";
 
 /**
  * The colour each status is drawn in, as a CSS value — the same palette the
@@ -37,12 +39,60 @@ export const DOT_STATUS_ANIMATED: Record<DotStatus, boolean> = {
 interface AgentStatusIconProps {
 	status: DotStatus;
 	size?: number;
+	/** The **Subagent count**: how many Subagents the Agent is running. */
+	subagents?: number;
+	/** The Agent itself is done and only its Subagents still run: the count
+	 *  pulses. */
+	held?: boolean;
 }
 
 export const AgentStatusIcon = memo(function AgentStatusIcon({
 	status,
 	size = 14,
+	subagents = 0,
+	held = false,
 }: AgentStatusIconProps) {
+	if (subagents <= 0) return <StatusGlyph status={status} size={size} />;
+	return (
+		<span className="relative flex flex-shrink-0">
+			<StatusGlyph status={status} size={size} />
+			<SubagentCount count={subagents} held={held} size={size} />
+		</span>
+	);
+});
+
+/** The **Subagent count** over a status icon's upper-right corner (the lower
+ *  one is the Status badge's in a **Status composite**); the caller is the
+ *  icon's `relative` box. Outside the glyph, mostly: two overlapping outlines
+ *  read as neither (ADR-0033). Absolute, so nothing moves as it comes and
+ *  goes; every place that shows it has a gap there. */
+export function SubagentCount({
+	count,
+	size,
+	held = false,
+}: {
+	count: number;
+	/** The icon's size. */
+	size: number;
+	held?: boolean;
+}) {
+	if (count <= 0) return null;
+	const label = subagentCountLabel(count);
+	// The gap beside the icon is 6 px in the tightest place: "9+" starts a
+	// little earlier so it ends before what comes next.
+	const left = size - (label.length > 1 ? 3 : 1);
+	return (
+		<span
+			className={`absolute flex pointer-events-none ${held ? "subagent-count-held" : ""}`}
+			data-subagent-count={count}
+			style={{ left, top: -4, color: "var(--subagent-count, #ffffff)" }}
+		>
+			<SevenSegment text={label} height={8} />
+		</span>
+	);
+}
+
+function StatusGlyph({ status, size }: { status: DotStatus; size: number }) {
 	switch (status) {
 		case "grey":
 			return (
@@ -143,7 +193,7 @@ export const AgentStatusIcon = memo(function AgentStatusIcon({
 				</div>
 			);
 	}
-});
+}
 
 /** Three rightward chevrons in a tight horizontal stack — the "running a
  *  command" glyph for a shell-mode PTY. The outer span animates opacity for

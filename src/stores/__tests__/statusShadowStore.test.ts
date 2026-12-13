@@ -136,6 +136,7 @@ async function record(): Promise<RecordedRun[]> {
 				"clearActive",
 				"subStart",
 				"subStop",
+				"subForget",
 				"agent",
 				"agentExit",
 				"remove",
@@ -207,6 +208,9 @@ async function record(): Promise<RecordedRun[]> {
 					break;
 				case "subStop":
 					s().subagentStopped(p, pick(rand, ["x", "y"]));
+					break;
+				case "subForget":
+					s().forgetSubagents(p);
 					break;
 				case "agent":
 					s().setAgentPty(p, pick(rand, ["claude", undefined] as const));

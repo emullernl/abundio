@@ -60,7 +60,7 @@ In the [Orchestrator view](orchestrator.md), quick open searches the files of ev
 The **Agents list** sits in the left sidebar below the Workspace list. It has one row for every Agent running in the Window's Opened workspaces, showing its status icon, its Agent handle (its name, like "Claude 2") and what it is doing.
 
 - **Click a row** to **Switch to** that Agent: its Workspace becomes active, its Tab active and its pane focused.
-- **Right-click a row** for the Agent menu: Switch To, Open in Fleet Console, rename, Copy Handle, Restart Agent…, Close Pane.
+- **Right-click a row** for the Agent menu: Switch To, Open in Fleet Console, rename, Copy Handle, Forget Running Subagents (only while the Agent has [subagents](../basics/agents-and-status-icons.md#subagents)), Restart Agent…, Close Pane.
 - The button in the list's header switches between **grouped** by Workspace and one **flat** list sorted by handle.
 
 To step through Agents from the keyboard, in the order of the Agents list, press **Ctrl+Cmd+→** / **Ctrl+Cmd+←** (macOS) / **Ctrl+Shift+End** / **Ctrl+Shift+Home** (Windows/Linux). This works even when the Agents list is collapsed. In the [Fleet Console](fleet-console.md) the same keys move between tiles, and in the [Orchestrator view](orchestrator.md) they move the Peek.

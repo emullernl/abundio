@@ -22,6 +22,7 @@ import {
 	type StatusView,
 	sendStatusOp,
 } from "../lib/statusSync";
+import { subagentsRunning } from "../lib/subagentCount";
 import type {
 	PaneNode,
 	PtyActivityState,
@@ -50,7 +51,8 @@ const lastOutputTimestamps = new Map<string, number>();
 // Live Subagents + the "Stop held" flag per PTY (ADR-0022,
 // docs/plans/subagent-aware-status.md). Stored outside Zustand like the maps
 // above: per-Start/Stop churn must not re-render — only the resulting state
-// flips do. The Stage-2 dispatcher absorbs this map with the others.
+// flips and the `subagentCounts` slice (the **Subagent count**) do. Change it
+// through `setSubagentState`, which keeps the two in step.
 const subagentState = new Map<
 	string,
 	{
@@ -58,6 +60,42 @@ const subagentState = new Map<
 		stopHeld: boolean;
 	}
 >();
+
+/** How many Subagents a PTY's Agent runs, for the **Subagent count**. */
+export interface SubagentCount {
+	count: number;
+	/** The Agent's own Turn has ended; only its Subagents still run. */
+	held: boolean;
+}
+
+/** Keep a PTY's Subagents, and publish their count when it (or the hold)
+ *  changed. No Subagents and no hold means no entry in either. */
+function setSubagentState(
+	ptyId: string,
+	subagents: ReadonlyArray<{ id: string; startedAt: number }>,
+	stopHeld: boolean,
+): void {
+	if (subagents.length > 0 || stopHeld) {
+		subagentState.set(ptyId, { subagents, stopHeld });
+	} else {
+		subagentState.delete(ptyId);
+	}
+	const { subagentCounts } = usePtyActivityStore.getState();
+	const shown = subagentCounts[ptyId];
+	const count = subagents.length;
+	if (count === 0) {
+		if (!shown) return;
+		const { [ptyId]: _, ...rest } = subagentCounts;
+		usePtyActivityStore.setState({ subagentCounts: rest });
+	} else if (shown?.count !== count || shown.held !== stopHeld) {
+		usePtyActivityStore.setState({
+			subagentCounts: {
+				...subagentCounts,
+				[ptyId]: { count, held: stopHeld },
+			},
+		});
+	}
+}
 
 // What a PTY was doing when a **Mid-turn failure** turned it red (ADR-0026).
 // Out-of-band like the maps above rather than a `PtyActivityEntry` field: it is
@@ -144,6 +182,8 @@ interface PtyActivityState_Store {
 	openedWorkspaceIds: Set<string>;
 	agentPtyIds: Set<string>;
 	detectedAgentIds: Record<string, string>; // ptyId → agentId detected via command_start
+	/** ptyId → its running Subagents; no entry when there are none. */
+	subagentCounts: Record<string, SubagentCount>;
 
 	initPty: (ptyId: string, mode?: PtyDetectionMode) => void;
 	recordOutput: (ptyId: string) => void;
@@ -181,6 +221,9 @@ interface PtyActivityState_Store {
 	cancelKey: (ptyId: string) => void;
 	subagentStarted: (ptyId: string, agentId: string) => void;
 	subagentStopped: (ptyId: string, agentId: string) => void;
+	/** **Forget running subagents**: drop them all, and let a held pane
+	 *  reach Ready. */
+	forgetSubagents: (ptyId: string) => void;
 	setAgentPty: (ptyId: string, agentId?: string) => void;
 	/** `setAgentPty` without its status half: Rust applied that (a hook it
 	 *  routed, phase 6d). Records which Agent runs in the PTY. */
@@ -277,19 +320,6 @@ function syncCancelCheck(ptyId: string, after: StatusState): void {
 		cancelChecks.set(ptyId, after.cancelCheckSince);
 	} else {
 		cancelChecks.delete(ptyId);
-	}
-}
-
-/** Sync the out-of-band Subagent map from a reducer result (delete on the
- *  trivial empty+unheld state — mirrors `shellCommandRunning` hygiene). */
-function syncSubagentState(ptyId: string, after: StatusState): void {
-	if (after.activeSubagents.length > 0 || after.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: after.activeSubagents,
-			stopHeld: after.stopHeldForSubagents,
-		});
-	} else {
-		subagentState.delete(ptyId);
 	}
 }
 
@@ -399,7 +429,7 @@ function applyStatusEvent(
 	if (after.lastActivityAt !== null) {
 		lastOutputTimestamps.set(ptyId, after.lastActivityAt);
 	}
-	syncSubagentState(ptyId, after);
+	setSubagentState(ptyId, after.activeSubagents, after.stopHeldForSubagents);
 	if (after.preErrorState !== null) {
 		preErrorStates.set(ptyId, after.preErrorState);
 	} else {
@@ -536,6 +566,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		openedWorkspaceIds: new Set(),
 		agentPtyIds: new Set(),
 		detectedAgentIds: {},
+		subagentCounts: {},
 
 		initPty: (ptyId, mode) => {
 			// Tracked again (a Host's PTY that ran on while it was away).
@@ -652,6 +683,11 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 				agentId,
 				now: Date.now(),
 			});
+		},
+
+		forgetSubagents: (ptyId) => {
+			if (!get().subagentCounts[ptyId]) return;
+			applyStatusEvent(ptyId, { kind: "subagentsForgotten" });
 		},
 
 		recordExitSuccess: (ptyId) => {
@@ -789,7 +825,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			noteRemoved(ptyId);
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
-			subagentState.delete(ptyId);
+			setSubagentState(ptyId, [], false);
 			preErrorStates.delete(ptyId);
 			titleHeldPtys.delete(ptyId);
 			cancelChecks.delete(ptyId);
@@ -864,7 +900,11 @@ function scanForIdle(): void {
 		// The stale-Subagent prune can shrink the set WITHOUT a state flip — sync
 		// the out-of-band map before the equal-state early-continue (ADR-0022).
 		if (after.activeSubagents !== before.activeSubagents) {
-			syncSubagentState(ptyId, after);
+			setSubagentState(
+				ptyId,
+				after.activeSubagents,
+				after.stopHeldForSubagents,
+			);
 		}
 		if (after.state === before.state) continue;
 		syncCancelCheck(ptyId, after);
@@ -937,14 +977,7 @@ function viewsEqual(a: StatusView | null, b: StatusView | null): boolean {
 function writeView(ptyId: string, v: StatusView): void {
 	if (v.lastActivityAt !== null)
 		lastOutputTimestamps.set(ptyId, v.lastActivityAt);
-	if (v.activeSubagents.length > 0 || v.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: v.activeSubagents,
-			stopHeld: v.stopHeldForSubagents,
-		});
-	} else {
-		subagentState.delete(ptyId);
-	}
+	setSubagentState(ptyId, v.activeSubagents, v.stopHeldForSubagents);
 	if (v.preErrorState !== null) preErrorStates.set(ptyId, v.preErrorState);
 	else preErrorStates.delete(ptyId);
 	if (v.titleHeld) titleHeldPtys.add(ptyId);
@@ -1247,6 +1280,9 @@ export interface StatusCounts {
 export interface KindRollup {
 	status: DotStatus;
 	counts: StatusCounts;
+	/** The Agent rollup's **Subagent count**: every Subagent its Agents run,
+	 *  together. Absent when there are none. */
+	subagents?: number;
 }
 
 export interface Rollups {
@@ -1294,31 +1330,35 @@ function statusOfCounts(kind: RollupKind, counts: StatusCounts): DotStatus {
 	return "green";
 }
 
-function rollupOf(kind: RollupKind, counts: StatusCounts): KindRollup | null {
+function rollupOf(
+	kind: RollupKind,
+	counts: StatusCounts,
+	subagents = 0,
+): KindRollup | null {
 	if (totalOf(counts) === 0) return null;
-	return { status: statusOfCounts(kind, counts), counts };
+	const rollup = { status: statusOfCounts(kind, counts), counts };
+	return subagents > 0 ? { ...rollup, subagents } : rollup;
 }
 
-function tallyEntries(entries: PtyActivityEntry[]): Rollups {
-	const agent = emptyCounts();
-	const terminal = emptyCounts();
-	for (const entry of entries) {
-		const counts = entry.detectionMode === "agent" ? agent : terminal;
-		counts[countKey(entry.state)]++;
-	}
-	return {
-		agent: rollupOf("agent", agent),
-		terminal: rollupOf("terminal", terminal),
-	};
-}
-
-function entriesFor(
+function tallyPtys(
 	ptyIds: string[],
 	activities: Record<string, PtyActivityEntry>,
-): PtyActivityEntry[] {
-	return ptyIds
-		.map((id) => activities[id])
-		.filter((e): e is PtyActivityEntry => Boolean(e));
+	subagentCounts: Record<string, SubagentCount>,
+): Rollups {
+	let subagents = 0;
+	const agent = emptyCounts();
+	const terminal = emptyCounts();
+	for (const id of ptyIds) {
+		const entry = activities[id];
+		if (!entry) continue;
+		const isAgent = entry.detectionMode === "agent";
+		(isAgent ? agent : terminal)[countKey(entry.state)]++;
+		if (isAgent) subagents += subagentCounts[id]?.count ?? 0;
+	}
+	return {
+		agent: rollupOf("agent", agent, subagents),
+		terminal: rollupOf("terminal", terminal),
+	};
 }
 
 /** Sums several sets of rollups into one — the **Hidden rollup** across a
@@ -1326,12 +1366,14 @@ function entriesFor(
 export function mergeRollups(list: Rollups[]): Rollups {
 	const sum = (kind: RollupKind): KindRollup | null => {
 		const counts = emptyCounts();
+		let subagents = 0;
 		for (const r of list) {
 			const part = r[kind];
 			if (!part) continue;
+			subagents += part.subagents ?? 0;
 			for (const [key] of COUNT_ORDER) counts[key] += part.counts[key];
 		}
-		return rollupOf(kind, counts);
+		return rollupOf(kind, counts, subagents);
 	};
 	return { agent: sum("agent"), terminal: sum("terminal") };
 }
@@ -1347,10 +1389,15 @@ export function mostUrgentStatus(rollups: Rollups): DotStatus {
 
 /** Hover text for one rollup icon: its full breakdown, most urgent first,
  *  zero counts left out — e.g. "Agents: 2 Waiting · 1 Working · 3 Idle". */
-export function rollupTooltip(kind: RollupKind, counts: StatusCounts): string {
+export function rollupTooltip(
+	kind: RollupKind,
+	counts: StatusCounts,
+	subagents = 0,
+): string {
 	const parts = COUNT_ORDER.filter(([key]) => counts[key] > 0).map(
 		([key, label]) => `${counts[key]} ${label}`,
 	);
+	if (subagents > 0) parts.push(subagentsRunning(subagents));
 	return `${kind === "agent" ? "Agents" : "Terminals"}: ${parts.join(" · ")}`;
 }
 
@@ -1360,21 +1407,24 @@ export function rollupTooltip(kind: RollupKind, counts: StatusCounts): string {
 // primitive lets Zustand's default equality skip the re-render unless this
 // rollup changed. Fixed shape, so a hand-rolled format is both cheaper than
 // JSON and exact: `<n|o>|<agent>|<terminal>`, each rollup `-` or
-// `status:error,waiting,ready,working,idle`.
+// `status:error,waiting,ready,working,idle,subagents`.
 
 function encodeKind(r: KindRollup | null): string {
 	if (!r) return "-";
 	const c = r.counts;
-	return `${r.status}:${c.error},${c.waiting},${c.ready},${c.working},${c.idle}`;
+	return `${r.status}:${c.error},${c.waiting},${c.ready},${c.working},${c.idle},${r.subagents ?? 0}`;
 }
 
 function decodeKind(key: string): KindRollup | null {
 	if (key === "-") return null;
 	const [status, nums] = key.split(":");
-	const [error, waiting, ready, working, idle] = nums.split(",").map(Number);
+	const [error, waiting, ready, working, idle, subagents] = nums
+		.split(",")
+		.map(Number);
 	return {
 		status: status as DotStatus,
 		counts: { error, waiting, ready, working, idle },
+		...(subagents > 0 ? { subagents } : {}),
 	};
 }
 
@@ -1400,12 +1450,13 @@ export function computeWorkspaceRollups(
 	activities: Record<string, PtyActivityEntry>,
 	openedWorkspaceIds: Set<string>,
 	panePtyMap?: Record<string, string>,
+	subagentCounts: Record<string, SubagentCount> = {},
 ): WorkspaceRollups {
 	const ptyIds: string[] = [];
 	for (const layout of tabLayouts) {
 		ptyIds.push(...collectPtyIds(layout, panePtyMap));
 	}
-	const rollups = tallyEntries(entriesFor(ptyIds, activities));
+	const rollups = tallyPtys(ptyIds, activities, subagentCounts);
 	// A Workspace not opened in this Window reads "Not opened" unless one of its
 	// PTYs has something worth saying anyway. `grey` here means no PTYs at all,
 	// `green` means all of them idle — neither is worth saying.
@@ -1423,11 +1474,14 @@ export function computeTabRollups(
 	tab: Tab,
 	activities: Record<string, PtyActivityEntry>,
 	panePtyMap?: Record<string, string>,
+	subagentCounts: Record<string, SubagentCount> = {},
 ): Rollups {
 	const layout = parseTabLayout(tab.layoutJson);
 	if (!layout) return { agent: null, terminal: null };
-	return tallyEntries(
-		entriesFor(collectPtyIds(layout, panePtyMap), activities),
+	return tallyPtys(
+		collectPtyIds(layout, panePtyMap),
+		activities,
+		subagentCounts,
 	);
 }
 
@@ -1481,6 +1535,28 @@ export const selectWorkingAgentCount = makeAgentCountSelector("active");
 export const selectWaitingAgentCount = makeAgentCountSelector("waiting");
 export const selectReadyAgentCount = makeAgentCountSelector("ready");
 export const selectErrorAgentCount = makeAgentCountSelector("error");
+
+/** How many Subagents the Agents in each state run together, for the number
+ *  on that state's Overview bar tile. An encoded key, as for rollups:
+ *  `error,waiting,ready,working,idle`. */
+export function selectSubagentsByState(
+	s: AgentCountSelectorState & {
+		subagentCounts: Record<string, SubagentCount>;
+	},
+): string {
+	const sums = emptyCounts();
+	for (const [id, { count }] of Object.entries(s.subagentCounts)) {
+		const entry = s.activities[id];
+		if (entry && s.agentPtyIds.has(id)) sums[countKey(entry.state)] += count;
+	}
+	return COUNT_ORDER.map(([key]) => sums[key]).join(",");
+}
+
+/** The inverse of `selectSubagentsByState`'s encoding. */
+export function decodeSubagentsByState(key: string): StatusCounts {
+	const [error, waiting, ready, working, idle] = key.split(",").map(Number);
+	return { error, waiting, ready, working, idle };
+}
 
 // Shell-mode counterparts: a PTY is shell-mode iff it's NOT in agentPtyIds.
 // Iterating the activities map and skipping agents covers shell PTYs whether

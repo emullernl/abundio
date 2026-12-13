@@ -1,4 +1,6 @@
 import { type ReactNode, useState } from "react";
+import { useFrozenWhile } from "../../hooks/useFrozenWhile";
+import { usePaneSubagents } from "../../hooks/usePaneStatus";
 import {
 	type AgentMenuId,
 	agentMenuEntries,
@@ -44,7 +46,9 @@ export function useAgentMenu({
 	extra?: ContextMenuItem[];
 }): { open: (x: number, y: number) => void; element: ReactNode } {
 	const flag = useAgentSignalsStore((s) => s.flags[paneId]);
+	const subagents = usePaneSubagents(paneId);
 	const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+	const offerForget = useFrozenWhile(subagents.count > 0, menuAt !== null);
 	const [naming, setNaming] = useState(false);
 	const [confirmRestart, setConfirmRestart] = useState(false);
 	const [restartProblem, setRestartProblem] = useState<string | null>(null);
@@ -57,12 +61,14 @@ export function useAgentMenu({
 			if (handle) writeClipboardText(handle).catch(() => {});
 		},
 		"clear-flag": () => useAgentSignalsStore.getState().clearFlag(paneId),
+		"forget-subagents": subagents.forget,
 		restart: () => setConfirmRestart(true),
 		close: () => requestPaneClose(paneId, label),
 	};
 	const base: ContextMenuItem[] = agentMenuEntries({
 		handle,
 		flagged: !!flag,
+		subagents: offerForget,
 	}).map((e) =>
 		"separator" in e
 			? { separator: true }

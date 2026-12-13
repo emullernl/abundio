@@ -57,6 +57,13 @@ describe("agentRowText", () => {
 			"Wants your attention: Need a key",
 		]);
 	});
+	it("tooltip says how many subagents run", () => {
+		const t = agentRowText({
+			...base,
+			subagents: "Working · 2 subagents running",
+		});
+		expect(t.tooltip.split("\n")).toContain("Working · 2 subagents running");
+	});
 	it("leaves out an unknown Workspace name", () => {
 		const t = agentRowText({ ...base, workspaceName: "" });
 		expect(t.location).toBe("Main");

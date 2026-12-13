@@ -32,6 +32,7 @@ export function agentRowText({
 	handle,
 	progress,
 	flagMessage,
+	subagents,
 	workspaceName,
 	tabName,
 }: {
@@ -40,6 +41,8 @@ export function agentRowText({
 	handle?: string;
 	progress?: string;
 	flagMessage?: string;
+	/** The **Subagent count**'s tooltip line. */
+	subagents?: string;
 	workspaceName: string;
 	tabName: string;
 }): AgentRowText {
@@ -56,6 +59,7 @@ export function agentRowText({
 		primary === agentName || secondary === agentName ? "" : agentName,
 		title,
 		progress || "",
+		subagents || "",
 		flagMessage ? `Wants your attention: ${flagMessage}` : "",
 	]
 		.filter(Boolean)
