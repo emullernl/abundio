@@ -61,7 +61,9 @@ A terminal has no Ready state: when a command finishes well, its output is alrea
 
 For the built-in agents, Abundio adds small **status hooks** to each watched agent's own settings, so the agent itself reports when it starts working, waits for you and finishes. This is what makes **Waiting** possible. You can see exactly which file and which events for each agent in **Settings ▸ Agents** (expand the agent's row), and turn the hooks off with **Agent status hooks**.
 
-Without hooks, and for agents you add yourself, Abundio guesses from how much output the terminal produces. That shows Working and Idle well, but cannot tell when an agent is waiting for you.
+Some agents also announce their state to the terminal itself, with a status sequence made for that (OSC 7501). Mistral Vibe 3 does (its tab status setting must be on, which it is by default). Abundio then shows exactly what the agent says, at once, including a failed or cancelled turn. This works for any watched agent that sends it, also one you add yourself, and needs no hooks.
+
+Without either, Abundio guesses from how much output the terminal produces. That shows Working and Idle well, but cannot tell when an agent is waiting for you.
 
 ## Icons for a Tab and a Workspace
 

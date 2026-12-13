@@ -103,16 +103,20 @@ pub type TitleListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Told what a PTY's shell reported on the shell-integration channel.
 pub type ShellListener = Arc<dyn Fn(&str, Vec<crate::shell_integration::ShellCommand>) + Send + Sync>;
 
+/// Told of each Program status a PTY's program announced.
+pub type ProgramStatusListener = Arc<dyn Fn(&str, crate::program_status::ProgramStatus) + Send + Sync>;
+
 /// Told of each read of a PTY's output (its length), or of input written
 /// to it (the bytes).
 pub type BytesListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// What hears a PTY's output and input besides its Windows (see
-/// `on_title`, `on_shell`, `on_output`, `on_input`). Set once, at startup.
+/// `on_title`, `on_shell`, `on_program_status`, `on_output`, `on_input`). Set once, at startup.
 #[derive(Default)]
 struct OutputListeners {
     title: std::sync::OnceLock<TitleListener>,
     shell: std::sync::OnceLock<ShellListener>,
+    program: std::sync::OnceLock<ProgramStatusListener>,
     output: std::sync::OnceLock<BytesListener>,
     input: std::sync::OnceLock<BytesListener>,
 }
@@ -695,6 +699,13 @@ impl PtyManager {
     /// the same output. Set once, at startup.
     pub fn on_shell(&self, listener: ShellListener) {
         let _ = self.output_listeners.shell.set(listener);
+    }
+
+    /// Be told of each **Program status** (OSC 7501, `program_status.rs`) a
+    /// PTY's program announces, in order, after the shell's reports and
+    /// before the titles in the same output. Set once, at startup.
+    pub fn on_program_status(&self, listener: ProgramStatusListener) {
+        let _ = self.output_listeners.program.set(listener);
     }
 
     /// Be told of each read of each PTY's output, before the shell's
@@ -2025,6 +2036,7 @@ fn write_abundio_env_helper(dir: &Path) {
 fn tell_listeners(
     listeners: &OutputListeners,
     shell: &mut crate::shell_integration::Parser,
+    program: &mut crate::program_status::Parser,
     pty_id: &str,
     bytes: &[u8],
     titles: Vec<String>,
@@ -2036,6 +2048,11 @@ fn tell_listeners(
         let commands = shell.parse(bytes);
         if !commands.is_empty() {
             listener(pty_id, commands);
+        }
+    }
+    if let Some(listener) = listeners.program.get() {
+        for said in program.parse(bytes) {
+            listener(pty_id, said);
         }
     }
     if let Some(listener) = listeners.title.get() {
@@ -2094,6 +2111,7 @@ fn pty_thread(
     let read_thread = thread::spawn(move || {
         let mut log = log_file;
         let mut shell = crate::shell_integration::Parser::default();
+        let mut program = crate::program_status::Parser::default();
 
         // Bounded channel: 32 slots × 4 KB = 128 KB max buffered before
         // back-pressure slows the reader — prevents unbounded memory growth.
@@ -2162,7 +2180,7 @@ fn pty_thread(
                     Vec::new()
                 }
             };
-            tell_listeners(&on_output, &mut shell, &read_pty_id, &accum, titles);
+            tell_listeners(&on_output, &mut shell, &mut program, &read_pty_id, &accum, titles);
             accum.clear();
         }
 
@@ -2183,7 +2201,7 @@ fn pty_thread(
                     Vec::new()
                 }
             };
-            tell_listeners(&on_output, &mut shell, &read_pty_id, &accum, titles);
+            tell_listeners(&on_output, &mut shell, &mut program, &read_pty_id, &accum, titles);
         }
 
         let _ = inner.join();

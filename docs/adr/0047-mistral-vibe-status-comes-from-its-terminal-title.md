@@ -1,5 +1,7 @@
 # Mistral Vibe status comes from its terminal title, plus one hook
 
+> Amended by ADR-0090: Vibe 3 announces its state with an escape sequence (a **Program status**), which Abundio reads instead. What follows is the fallback for an older Vibe. From Vibe 3.1.1 Abundio also registers `session_start` and `session_end`.
+
 Mistral Vibe's hooks (`pre_tool`, `post_tool`, `post_agent`) cannot drive the status icon on their own. There is no hook for "prompt submitted", none for "waiting for approval" (`pre_tool` fires *before* Vibe decides whether to ask), and none for cancel, error or session end. Vibe does announce its state in its own terminal title, though: `>> <title>` while a Turn runs, `? <title>` while an approval prompt or question waits, the bare title otherwise. In a blurred terminal it swaps the prefix for a suffix (`<title> - Action Required` / `<title> - Task Complete`) once it has rung its bell. So Working and Waiting come from the title, a **Title status**, and Abundio registers exactly one hook, `post_agent`, for the one thing the title cannot say: the Turn *finished*, rather than being cancelled or failing.
 
 ## Considered Options
