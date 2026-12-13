@@ -138,7 +138,9 @@ describe("a call without its routing argument", () => {
 
 	it("goes to the Window's own backend and warns once per command", () => {
 		joinOne();
-		expect(hosts("git_branch_info", { path: "/home/dev/app" })).toEqual([null]);
+		expect(hosts("git_branch_info", { cwd: "/home/dev/app" })).toEqual(["box"]);
+		expect(warn).not.toHaveBeenCalled();
+		expect(hosts("git_branch_info", {})).toEqual([null]);
 		expect(hosts("git_branch_info", {})).toEqual([null]);
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(warn.mock.calls[0][0]).toContain("git_branch_info has no cwd");

@@ -2,8 +2,8 @@
  * Demo-mode replacement for Tauri's `invoke`. Returns in-memory fixtures for
  * every command the command table (`commands.ts`) marks `answer`, does
  * nothing for those it marks `inert` (so the real DB / git / GitHub /
- * filesystem / PTYs are never touched), and on `pty_spawn` schedules the pane's canned transcript and seeds its activity
- * (status-dot) state.
+ * filesystem / PTYs are never touched), and on `pty_spawn` schedules the
+ * pane's canned transcript and seeds its activity (status icon) state.
  *
  * Keyed off the stable **paneId** (`pty_spawn`'s `logId` arg), because
  * `workspaceStore.loadWorkspaces` clears layout ptyIds on load.

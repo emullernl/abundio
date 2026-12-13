@@ -2,12 +2,12 @@ import { createReadStream, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
 
 const host = process.env.TAURI_DEV_HOST;
-const COMMAND_TABLE = join(
-	import.meta.dirname,
-	"src-tauri/crates/abundio-core/commands.json",
+// With forward slashes on Windows too, as the watcher hands paths to `ignored`.
+const COMMAND_TABLE = normalizePath(
+	join(import.meta.dirname, "src-tauri/crates/abundio-core/commands.json"),
 );
 
 /**
@@ -86,7 +86,8 @@ export default defineConfig(async () => ({
 			// command table (ADR-0089), and the folders on the way to it must
 			// stay watched too.
 			ignored: (path: string) =>
-				/[\\/]src-tauri([\\/]|$)/.test(path) && !COMMAND_TABLE.startsWith(path),
+				/[\\/]src-tauri([\\/]|$)/.test(path) &&
+				!`${COMMAND_TABLE}/`.startsWith(`${path}/`),
 		},
 	},
 }));

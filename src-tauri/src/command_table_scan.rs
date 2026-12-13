@@ -72,7 +72,7 @@ fn commands_in(code: &str) -> BTreeMap<String, BTreeSet<String>> {
                 (!FILLED_IN.contains(&head)).then(|| format!("{}{optional}", camel(arg.trim())))
             })
             .collect();
-        out.insert(name.to_string(), args);
+        assert!(out.insert(name.to_string(), args).is_none(), "{name}: two #[tauri::command] functions");
     }
     out
 }
@@ -114,7 +114,11 @@ fn the_table_declares_every_tauri_command_and_its_arguments() {
     rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
     let mut found = BTreeMap::new();
     for file in files {
-        found.extend(commands_in(&code_only(&std::fs::read_to_string(file).unwrap())));
+        for (name, args) in commands_in(&code_only(&std::fs::read_to_string(file).unwrap())) {
+            // Two of one name would leave which one is checked to chance.
+            assert!(!found.contains_key(&name), "{name}: two #[tauri::command] functions");
+            found.insert(name, args);
+        }
     }
     for (name, says) in declared {
         let takes = found.get(&name).unwrap_or_else(|| panic!("{name}: no #[tauri::command] function found"));

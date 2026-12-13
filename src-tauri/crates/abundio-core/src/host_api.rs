@@ -1635,7 +1635,12 @@ mod tests {
     /// The names `run` and `env` have a branch for, read from this file.
     fn branches() -> std::collections::BTreeSet<String> {
         let source = include_str!("host_api.rs");
-        let code = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        branches_in(&source[..source.find("#[cfg(test)]\nmod tests").unwrap()])
+    }
+
+    fn branches_in(code: &str) -> std::collections::BTreeSet<String> {
+        // An arm too long for one line continues with `| "name"` on the next.
+        let code = code.replace("\n        | \"", " | \"");
         let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
         code.lines()
             .filter_map(|l| {
@@ -1644,6 +1649,12 @@ mod tests {
             })
             .flat_map(quoted)
             .collect()
+    }
+
+    #[test]
+    fn reads_the_names_of_an_arm_split_over_lines() {
+        let code = "        \"one\" => 1,\n        \"two\"\n        | \"three\"\n        | \"four\" => {\n            \"not_a_branch\"\n";
+        assert_eq!(branches_in(code).into_iter().collect::<Vec<_>>(), ["four", "one", "three", "two"]);
     }
 
     #[test]
