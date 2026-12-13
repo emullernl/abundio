@@ -90,15 +90,17 @@ describe("joinedStore (phase 10)", () => {
 			},
 		]);
 		let answer!: (v: unknown) => void;
-		vi.mocked(joinedApi.callOn).mockImplementation((_h, command) =>
+		vi.mocked(joinedApi.callOn).mockImplementation(((
+			_h: string,
+			command: string,
+		) =>
 			command === "workspace_list"
 				? new Promise((r) => {
-						answer = r;
+						answer = r as (v: unknown) => void;
 					})
 				: command === "workspace_restore_set"
 					? Promise.resolve({ opened: ["app", "not-here"], active: "app" })
-					: Promise.resolve(["live-pty"]),
-		);
+					: Promise.resolve(["live-pty"])) as typeof joinedApi.callOn);
 		await useJoinedStore.getState().loadJoined();
 		// Cached, while the Host has not answered: no PTY id kept.
 		expect(joinedIds()).toEqual(["old", "app"]);

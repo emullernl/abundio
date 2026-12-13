@@ -61,6 +61,8 @@ export type CallOf<C extends keyof Entries> = {
 }[C];
 /** A call that leaves the choice of backend to the router. */
 export type Call = CallOf<Command>;
+/** A call the host handler answers, on whichever backend. */
+export type HandlerCall = CallOf<keyof Table["handler"]>;
 /** A call to a Host by name. */
 export type HostCall = CallOf<HostCommand>;
 

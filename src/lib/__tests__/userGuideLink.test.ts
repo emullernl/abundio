@@ -5,7 +5,7 @@ const { invoke } = vi.hoisted(() => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
-import { commandScope } from "../commandScope";
+import { commandScope } from "../commands";
 import { userGuide } from "../ipc";
 
 describe("User guide link", () => {

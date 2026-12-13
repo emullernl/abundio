@@ -7,10 +7,15 @@ import {
 import { isHostOffline } from "../stores/hostLinkStore";
 import { appWebview } from "./appWindow";
 import { decodeBase64 } from "./base64";
+import {
+	type Call,
+	type HandlerCall,
+	type HostCall,
+	isHandlerCommand,
+} from "./commands";
 import { isDemoMode } from "./demo";
 import { mockInvoke } from "./demo/mockInvoke";
 import { mockListen } from "./demo/mockListen";
-import { HOST_API_COMMANDS } from "./hostApiCommands";
 import {
 	mergeAnswers,
 	type RoutedCall,
@@ -76,11 +81,13 @@ import type {
 // to Tauri; when `VITE_ABUNDIO_DEMO=true` they route every command/event to
 // in-memory fixtures so the whole app renders fictional data. Every IPC call
 // in this file funnels through these, so no call site below needs to change.
-function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+// The command and its argument names are checked against the command table
+// (`commands.ts`); the result type is the wrapper's word.
+function invoke<T>(...[cmd, args]: Call): Promise<T> {
 	if (isDemoMode()) return mockInvoke<T>(cmd, args);
 	// The host commands run through one handler (`host_api.rs`), the same
 	// code an Abundio server runs for a remote Profile (phase 7b).
-	if (HOST_API_COMMANDS.has(cmd)) {
+	if (isHandlerCommand(cmd)) {
 		// To the backend of the Workspace it concerns: a Joined profile's
 		// Host, or the Window's own (phase 10, `hostRouting.ts`).
 		const calls = routeCall(cmd, args ?? {});
@@ -401,11 +408,7 @@ export const joinedApi = {
 		invoke<void>("host_attach", { hostId, ask }),
 	/** A host command on a joined Host, before its Workspaces are known to
 	 *  the router (`hostRouting.ts`). */
-	callOn: <T>(
-		hostId: string,
-		command: string,
-		args: Record<string, unknown>,
-	) =>
+	callOn: <T>(hostId: string, ...[command, args = {}]: HostCall) =>
 		isDemoMode()
 			? Promise.reject(new Error("no Hosts in the demo"))
 			: realInvoke<T>("host_call", { command, args, host: hostId }),
@@ -424,11 +427,8 @@ export const hostsApi = {
 	connectSaved: (hostId: string) =>
 		invoke<string>("host_connect_saved", { hostId }),
 	/** Run a host command on a Host this Window is not on. */
-	request: <T>(
-		hostId: string,
-		command: string,
-		args: Record<string, unknown>,
-	) => invoke<T>("host_request", { hostId, command, args }),
+	request: <T>(hostId: string, ...[command, args = {}]: HostCall) =>
+		invoke<T>("host_request", { hostId, command, args }),
 	/** Open a Remote profile in a Window of its own (or focus the one that
 	 *  shows it). Refused while a Window has it joined. */
 	openRemoteProfile: (hostId: string, profileId: string, profileName: string) =>
@@ -1363,14 +1363,8 @@ export type TelemetryGroupBy = "none" | "agent" | "workspace";
 /** A host command on the Window's own backend, or on `hostId` (a Joined
  *  profile's Host: a Profile id alone names a Profile only within one
  *  backend). */
-function onHost<T>(
-	hostId: string | null,
-	command: string,
-	args: Record<string, unknown>,
-): Promise<T> {
-	return hostId
-		? joinedApi.callOn<T>(hostId, command, args)
-		: invoke<T>(command, args);
+function onHost<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
+	return hostId ? joinedApi.callOn<T>(hostId, ...call) : invoke<T>(...call);
 }
 
 export const telemetry = {
@@ -1577,12 +1571,9 @@ export const folderBrowse = {
  * backend. Unlike `invoke` it never routes by path: a folder being browsed
  * may share its path with a Joined profile's Workspace on another machine.
  */
-function onMachine<T>(
-	hostId: string | null,
-	command: string,
-	args: Record<string, unknown>,
-): Promise<T> {
-	if (hostId) return joinedApi.callOn<T>(hostId, command, args);
+function onMachine<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
+	if (hostId) return joinedApi.callOn<T>(hostId, ...call);
+	const [command, args = {}] = call;
 	if (isDemoMode()) return mockInvoke<T>(command, args);
 	return realInvoke<T>("host_call", { command, args });
 }
