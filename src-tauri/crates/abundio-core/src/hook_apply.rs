@@ -99,9 +99,10 @@ pub fn apply(
     }
     if adopted {
         // The hook proves which Agent runs here; its titles are read by it.
-        status.set_agent(pty_id, Some(agent.to_string()));
-        if agent == "vibe" && event == "session_start" {
-            status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
+        if program_seen {
+            status.name_agent(pty_id, agent);
+        } else {
+            status.set_agent(pty_id, Some(agent.to_string()));
         }
     }
     let mut updates = Vec::new();
@@ -133,6 +134,10 @@ pub fn apply(
                 }
             }
         }
+    }
+    // Last: entering agent mode above starts the pane's session facts afresh.
+    if adopted && agent == "vibe" && event == "session_start" {
+        status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
     }
     Applied {
         notice: HookNotice {
@@ -301,6 +306,8 @@ mod tests {
         // With tab status off there is no other status, so the output
         // heuristic must stay on.
         assert_eq!((v.mode, v.state, v.hook_driven), (Mode::Agent, DotState::Idle, false));
+        // Kept although this hook itself put the pane in agent mode.
+        assert_eq!(s.main_session("p").as_deref(), Some("s1"));
         let a = hook_in(&s, "vibe", "post_agent", r#"{"session_id":"s1"}"#, 11);
         assert_eq!(a.notice.dropped.as_deref(), Some("no_title_status"));
         // `/clear`: the old session ends without a word, the new one follows.
@@ -394,5 +401,9 @@ mod tests {
         s.set_agent("p", Some("my-vibe".into()));
         s.program_status("p", ProgramStatus::Idle, 10, &StatusConfig::default());
         assert_eq!(hook_in(&s, "vibe", "session_start", START, 11).notice.session_id.as_deref(), Some("s1"));
+        // The Window says it too, once it took the hook.
+        s.set_agent("p", Some("vibe".into()));
+        assert!(s.program_status_seen("p"), "the same Vibe still says its state");
+        assert_eq!(s.main_session("p").as_deref(), Some("s1"));
     }
 }

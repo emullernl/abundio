@@ -563,6 +563,15 @@ impl StatusStore {
         }
     }
 
+    /// The Agent that has shown a **Program status** turned out to be `agent`
+    /// (a custom Agent that wraps it): the same program, so what it said
+    /// stays.
+    pub fn name_agent(&self, pty_id: &str, agent: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.agent = Some(agent.to_string());
+        }
+    }
+
     /// The PTYs whose screen has been quiet for `quiet_ms` since output last
     /// came, or has had output for `max_ms` without a quiet moment (an
     /// animation never settles), with their Agent: each is handed out once
