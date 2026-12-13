@@ -710,10 +710,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, pane_ids: Vec<String> });
             json(host.workspaces.pane_numbers(&a.workspace_id, &a.pane_ids)?)?
         }
-        "agent_control_pane_for_number" => {
-            let a = a!(c, raw, { workspace_id: String, number: u32 });
-            json(host.workspaces.pane_for_number(&a.workspace_id, a.number)?)?
-        }
 
         // ── Prompt actions ──
         // The Orchestrator's suggested questions, on this computer (Prompt

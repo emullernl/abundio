@@ -192,7 +192,6 @@ export const HOST_ROUTES: Record<string, Route> = {
 	host_settings_get: own,
 	host_settings_set: own,
 	agent_control_enabled: own,
-	agent_control_pane_for_number: w(),
 	agent_control_pane_numbers: w(),
 	agent_control_set_enabled: own,
 	agent_handle_check: w(),

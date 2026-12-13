@@ -111,7 +111,6 @@ const HOST = [
 	"host_settings_get",
 	"host_settings_set",
 	"agent_control_pane_closed",
-	"agent_control_pane_for_number",
 	"agent_control_pane_numbers",
 	"agent_control_reply",
 	"agent_control_set_enabled",

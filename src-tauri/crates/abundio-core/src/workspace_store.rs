@@ -1188,20 +1188,6 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    /// The pane that holds a **Pane number** in a Workspace, if any. A number
-    /// whose pane has closed still answers with that pane's id; the caller
-    /// checks the pane is still in a layout.
-    pub fn pane_for_number(&self, workspace_id: &str, number: u32) -> Result<Option<String>, AbundioError> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT pane_id FROM pane_numbers WHERE workspace_id = ?1 AND number = ?2",
-                rusqlite::params![workspace_id, number],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
     // ── Agent telemetry ──
 
     /// Persists a Turn (insert, or replace by id — finalize is idempotent).
@@ -1703,8 +1689,6 @@ mod tests {
         store.pane_numbers(&w1, &ids(&["a", "b"])).unwrap();
         let other = store.pane_numbers(&w2, &ids(&["x"])).unwrap();
         assert_eq!(other, vec![("x".into(), 1)]);
-        assert_eq!(store.pane_for_number(&w1, 2).unwrap().as_deref(), Some("b"));
-        assert_eq!(store.pane_for_number(&w2, 2).unwrap(), None);
     }
 
     #[test]

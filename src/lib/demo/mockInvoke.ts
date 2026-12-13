@@ -522,8 +522,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			const ids = (args.paneIds as string[] | undefined) ?? [];
 			return ids.map((id, i) => [id, i + 1]);
 		}
-		case "agent_control_pane_for_number":
-			return null;
 		case "agent_control_pane_closed":
 			return undefined;
 		// No other Window in the demo: the local check is the whole answer.
