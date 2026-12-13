@@ -1692,4 +1692,13 @@ mod tests {
             assert!(dispatch(&host, &ClientId::from("w"), name, serde_json::json!({ "_": 0 })).is_some(), "{name}");
         }
     }
+
+    /// The command table's `blocks` equals the rule it replaces.
+    #[test]
+    fn the_table_blocks_what_may_block_says() {
+        let table: Value = serde_json::from_str(include_str!("../commands.json")).unwrap();
+        for (name, entry) in table["handler"].as_object().unwrap() {
+            assert_eq!(entry["blocks"].as_bool(), Some(may_block(name)), "{name}");
+        }
+    }
 }
