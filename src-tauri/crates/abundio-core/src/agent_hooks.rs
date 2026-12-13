@@ -696,14 +696,14 @@ export default {
 /// OpenCode's plugin API changed incompatibly between 1.x and 2.x, so Hook
 /// provisioning writes a different plugin for each. See ADR-0045.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum OpenCodeMajor {
+pub enum OpenCodeMajor {
     V1,
     V2,
 }
 
 /// Parse `opencode --version` output: `opencode v2.0.18` (2.x) or `1.18.21`
 /// (1.x). `None` when no version number is found.
-fn parse_opencode_major(output: &str) -> Option<OpenCodeMajor> {
+pub fn parse_opencode_major(output: &str) -> Option<OpenCodeMajor> {
     let token = output
         .split_whitespace()
         .map(|t| t.trim_start_matches('v'))
@@ -835,7 +835,7 @@ fn find_opencode_binary() -> Option<PathBuf> {
 /// What the plugin folder says when `--version` could not be read: 1.x if
 /// Abundio's 1.x plugin is in place and its 2.x plugin is not, 2.x otherwise.
 /// Keeps whatever layout is already working instead of guessing a change.
-fn opencode_major_on_disk(home: &Path) -> OpenCodeMajor {
+pub fn opencode_major_on_disk(home: &Path) -> OpenCodeMajor {
     let v1 = fs::read_to_string(home.join(opencode_v1_rel()))
         .is_ok_and(|t| t.starts_with(OPENCODE_V1_HEADER));
     let v2 = home.join(opencode_v2_dir_rel()).join("tui.ts").exists();
@@ -1197,6 +1197,39 @@ struct AgentDescriptor {
 /// Resolve an agent id to its provisioning descriptor, or `None` when Abundio
 /// has no hook integration for it (custom user agents).
 fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
+    agent_descriptor_in(Machine::Host, agent_id)
+}
+
+/// Whose home folder hooks are written for. A container's answers never come
+/// from the Host: it has its own OpenCode (ADR-0045) and environment.
+#[derive(Clone, Copy)]
+enum Machine {
+    Host,
+    Container(OpenCodeMajor),
+}
+
+impl Machine {
+    /// The major version of its OpenCode. On the Host this may run
+    /// `opencode --version`, so ask only for OpenCode.
+    fn opencode(self) -> OpenCodeMajor {
+        match self {
+            Machine::Host => opencode_major(),
+            Machine::Container(major) => major,
+        }
+    }
+
+    /// Vibe's folder. The Host's `VIBE_HOME` may be absolute, which would
+    /// lead out of the folder a container's files are staged in.
+    fn vibe_home(self) -> PathBuf {
+        match self {
+            Machine::Host => vibe_home_rel(),
+            Machine::Container(_) => PathBuf::from(".vibe"),
+        }
+    }
+}
+
+/// `agent_descriptor` on that machine.
+fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescriptor> {
     let merge_events = |a: &str| {
         merge_agent_events(a)
             .into_iter()
@@ -1259,7 +1292,7 @@ fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
         // server plugin file, or a 2.x TUI plugin folder. See ADR-0045.
         "opencode" => Some(AgentDescriptor {
             dir_rel: [".config", "opencode"].iter().collect(),
-            config_rel: match opencode_major() {
+            config_rel: match machine.opencode() {
                 OpenCodeMajor::V1 => opencode_v1_rel(),
                 OpenCodeMajor::V2 => opencode_v2_dir_rel().join("tui.ts"),
             },
@@ -1291,8 +1324,8 @@ fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
         // Vibe's user hooks file is separate from its config.toml, so Abundio
         // never touches the user's settings or API key. Honours VIBE_HOME.
         "vibe" => Some(AgentDescriptor {
-            dir_rel: vibe_home_rel(),
-            config_rel: vibe_home_rel().join("hooks.toml"),
+            dir_rel: machine.vibe_home(),
+            config_rel: machine.vibe_home().join("hooks.toml"),
             ownership: Ownership::Merged,
             format: ConfigFormat::Toml,
             events: owned_events(VIBE_EVENTS),
@@ -1314,11 +1347,11 @@ fn agent_descriptor(agent_id: &str) -> Option<AgentDescriptor> {
 
 /// Content for an Abundio-owned config file. Errors only on serialization
 /// failure (effectively never).
-fn owned_content(agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioError> {
+fn owned_content(machine: Machine, agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioError> {
     match agent_id {
         "codex" => codex_config(relay.primary()),
         "copilot" => copilot_config(relay),
-        "opencode" => Ok(match opencode_major() {
+        "opencode" => Ok(match machine.opencode() {
             OpenCodeMajor::V1 => opencode_plugin(),
             OpenCodeMajor::V2 => opencode_tui_plugin(),
         }),
@@ -1329,11 +1362,12 @@ fn owned_content(agent_id: &str, relay: &RelayPaths) -> Result<String, AbundioEr
 
 /// The hook config files of these Agents, relative to a home folder: what a
 /// **Container workspace**'s provisioning copies out of the container, merges
-/// and copies back (ADR-0071).
+/// and copies back (ADR-0071). For OpenCode both versions' plugins, so that
+/// `provision_container_home` can tell whether the other one is Abundio's.
 pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = agent_ids
+    let mut files: Vec<PathBuf> = [OpenCodeMajor::V1, OpenCodeMajor::V2]
         .iter()
-        .filter_map(|id| agent_descriptor(id))
+        .flat_map(|major| agent_ids.iter().filter_map(move |id| agent_descriptor_in(Machine::Container(*major), id)))
         .map(|d| d.config_rel)
         .collect();
     // Two Agents may share one file, and need not be listed side by side.
@@ -1345,12 +1379,20 @@ pub fn container_config_files(agent_ids: &[String]) -> Vec<PathBuf> {
 /// Write the hooks of these Agents into `home`, a copy of a container's home
 /// folder, with `relay_sh` (the relay's path inside the container). Config
 /// folders are made when missing: the Agent layer installed these Agents.
-pub fn provision_container_home(home: &Path, relay_sh: &Path, agent_ids: &[String]) -> Result<(), AbundioError> {
+/// `opencode` is the version of the OpenCode in that container, never the
+/// Host's (ADR-0045); Abundio's plugin for the other version is deleted from
+/// `home`, and the caller deletes it in the container too.
+pub fn provision_container_home(
+    home: &Path,
+    relay_sh: &Path,
+    agent_ids: &[String],
+    opencode: OpenCodeMajor,
+) -> Result<(), AbundioError> {
     // Inside a container the relay is always the shell one.
     let relay = RelayPaths { sh: relay_sh.to_path_buf(), ps1: relay_sh.to_path_buf() };
     let mut errors = Vec::new();
     for id in agent_ids {
-        if let Err(e) = provision_agent(home, &relay, id, true, true) {
+        if let Err(e) = provision_agent_in(Machine::Container(opencode), home, &relay, id, true, true) {
             errors.push(format!("{id}: {e}"));
         }
     }
@@ -1359,6 +1401,13 @@ pub fn provision_container_home(home: &Path, relay_sh: &Path, agent_ids: &[Strin
     } else {
         Err(io_err(errors.join("; ")))
     }
+}
+
+/// Delete Abundio's OpenCode plugins, for both versions, from `home`, a copy
+/// of a container's home folder: with Agent hooks off, an update to OpenCode
+/// 2 must not leave the 1.x plugin it rejects.
+pub fn strip_container_opencode(home: &Path) -> Result<(), AbundioError> {
+    opencode_remove_other(home, None)
 }
 
 /// Provision (or strip) hooks for a single agent.
@@ -1374,7 +1423,19 @@ fn provision_agent(
     enabled: bool,
     create_dir: bool,
 ) -> Result<(), AbundioError> {
-    let Some(desc) = agent_descriptor(agent_id) else {
+    provision_agent_in(Machine::Host, home, relay, agent_id, enabled, create_dir)
+}
+
+/// `provision_agent` for a home folder of that machine.
+fn provision_agent_in(
+    machine: Machine,
+    home: &Path,
+    relay: &RelayPaths,
+    agent_id: &str,
+    enabled: bool,
+    create_dir: bool,
+) -> Result<(), AbundioError> {
+    let Some(desc) = agent_descriptor_in(machine, agent_id) else {
         return Ok(());
     };
     let dir = home.join(&desc.dir_rel);
@@ -1390,7 +1451,7 @@ fn provision_agent(
     // OpenCode: first clear the other version's plugin — on 2.x a leftover 1.x
     // file is rejected with a "Server plugin error" the user sees.
     if agent_id == "opencode" {
-        opencode_remove_other(home, enabled.then(opencode_major))?;
+        opencode_remove_other(home, enabled.then(|| machine.opencode()))?;
     }
     match desc.ownership {
         Ownership::Merged => match desc.format {
@@ -1406,7 +1467,7 @@ fn provision_agent(
         },
         Ownership::Owned => {
             if enabled {
-                let content = owned_content(agent_id, relay)?;
+                let content = owned_content(machine, agent_id, relay)?;
                 provision_own_file(&path, true, &content)
             } else {
                 provision_own_file(&path, false, "")
@@ -1558,7 +1619,7 @@ fn config_state(home: &Path, relay: &RelayPaths, agent_id: &str) -> HookConfigSt
         }
         Ownership::Owned => match fs::read_to_string(&path) {
             Err(_) => HookConfigState::NotRegistered, // file absent
-            Ok(text) => match owned_content(agent_id, relay) {
+            Ok(text) => match owned_content(Machine::Host, agent_id, relay) {
                 Ok(expected) if text == expected => HookConfigState::Registered,
                 _ => HookConfigState::NotRegistered,
             },
@@ -1964,6 +2025,7 @@ mod tests {
     fn parses_opencode_version_output() {
         assert_eq!(parse_opencode_major("opencode v2.0.18\n"), Some(OpenCodeMajor::V2));
         assert_eq!(parse_opencode_major("1.18.21\n"), Some(OpenCodeMajor::V1));
+        assert_eq!(parse_opencode_major("1.19.6"), Some(OpenCodeMajor::V1));
         assert_eq!(parse_opencode_major("v3.1.0"), Some(OpenCodeMajor::V2));
         assert_eq!(parse_opencode_major("PlatformError: Unknown"), None);
         assert_eq!(parse_opencode_major(""), None);
@@ -2029,6 +2091,44 @@ mod tests {
             provision_agent(home.path(), &relay, "opencode", false, false).unwrap();
             assert!(!home.path().join(opencode_v2_dir_rel()).exists());
         });
+    }
+
+    #[test]
+    fn a_containers_opencode_plugin_follows_the_container_not_the_host() {
+        let agents = vec!["opencode".to_string()];
+        let relay = Path::new("/opt/abundio/hooks/abundio-hook.sh");
+        for host in [OpenCodeMajor::V1, OpenCodeMajor::V2] {
+            with_opencode_major(host, || {
+                let home = tempfile::tempdir().unwrap();
+                let v1 = home.path().join(opencode_v1_rel());
+                let v2 = home.path().join(opencode_v2_dir_rel()).join("tui.ts");
+                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V1).unwrap();
+                assert_eq!(fs::read_to_string(&v1).unwrap(), opencode_plugin(), "Host {host:?}");
+                assert!(!v2.exists());
+                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V2).unwrap();
+                assert!(!v1.exists(), "the 1.x plugin goes, Host {host:?}");
+                assert_eq!(fs::read_to_string(&v2).unwrap(), opencode_tui_plugin());
+                provision_container_home(home.path(), relay, &agents, OpenCodeMajor::V1).unwrap();
+                assert!(v1.exists() && !v2.exists(), "and back, Host {host:?}");
+                // Both are copied out of the container, whichever it runs.
+                let files = container_config_files(&agents);
+                assert!(files.contains(&opencode_v1_rel()) && files.contains(&opencode_v2_dir_rel().join("tui.ts")));
+            });
+        }
+    }
+
+    #[test]
+    fn every_container_config_file_stays_inside_the_home_folder() {
+        use std::path::Component;
+        let agents: Vec<String> = ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let files = container_config_files(&agents);
+        assert!(files.iter().all(|f| f.components().all(|c| matches!(c, Component::Normal(_)))), "{files:?}");
+        // Whatever the Host's VIBE_HOME says.
+        assert!(files.contains(&Path::new(".vibe").join("hooks.toml")), "{files:?}");
+        assert_eq!(Machine::Container(OpenCodeMajor::V2).vibe_home(), Path::new(".vibe"));
     }
 
     #[test]
