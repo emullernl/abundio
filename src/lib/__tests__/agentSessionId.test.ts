@@ -39,6 +39,23 @@ describe("agentSessionIdFrom", () => {
 		expect(agentSessionIdFrom("grok", "Stop", { sessionId: ID })).toBe(ID);
 	});
 
+	it("ignores a Subagent's own session in Copilot's and Grok's hooks", () => {
+		expect(
+			agentSessionIdFrom("copilot", "userPromptSubmitted", {
+				sessionId: "child",
+				agentId: "child",
+				parentAgentId: ID,
+			}),
+		).toBeUndefined();
+		for (const event of ["SubagentStop", "SessionEnd"])
+			expect(
+				agentSessionIdFrom("grok", event, {
+					sessionId: "child",
+					subagentType: "explore",
+				}),
+			).toBeUndefined();
+	});
+
 	it("ignores a Vibe Subagent's event", () => {
 		expect(
 			agentSessionIdFrom("vibe", "post_agent", {

@@ -16,9 +16,9 @@
  *
  * Subagent ids are excluded where an Agent puts them in the session field:
  * Vibe's child events (`parent_session_id` set, except on `session_start`),
- * and Copilot's `preToolUse`,
- * which runs inside a Subagent with the child's own id. Everywhere else a
- * Subagent event carries the parent's session id, which is the one we want.
+ * Copilot's (`agentId` set, or any `preToolUse` from a version without it) and
+ * Grok's (`subagentType` set). Everywhere else a Subagent event carries the
+ * parent's session id, which is the one we want.
  */
 export function agentSessionIdFrom(
 	agentId: string,
@@ -39,9 +39,11 @@ export function agentSessionIdFrom(
 			if (eventName === "session_start") return str(p.session_id);
 			return str(p.parent_session_id) ? undefined : str(p.session_id);
 		case "copilot":
-			return eventName === "preToolUse" ? undefined : str(p.sessionId);
+			return eventName === "preToolUse" || str(p.agentId)
+				? undefined
+				: str(p.sessionId);
 		case "grok":
-			return str(p.sessionId);
+			return str(p.subagentType) ? undefined : str(p.sessionId);
 		case "agy":
 			// A Subagent's events carry its own conversation under the pane's
 			// `rootConversationId`.

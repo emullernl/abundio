@@ -2422,6 +2422,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 					payload,
 					{
 						hasSubagent: (id) => hasActiveSubagent(currentPtyId, id),
+						subagentsRunning:
+							(usePtyActivityStore.getState().subagentCounts[currentPtyId]
+								?.count ?? 0) > 0,
 						titleStatusSeen: managed.titleTrack.seen,
 						openCodeCancelled: openCodeCancelledPtys.has(currentPtyId),
 					},
@@ -2450,20 +2453,22 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 						case "transition":
 							applyTransition(step.transition, step.turnStart);
 							break;
-						case "subagentStarted":
-						case "subagentStopped": {
+						case "subagentSeen":
+							// A late sign of life must not put an exited Agent's
+							// PTY back into agent mode, so it adopts nothing.
+							usePtyActivityStore
+								.getState()
+								.applySubagentEvent(currentPtyId, step);
+							break;
+						default:
 							// A subagent hook proves an agent runs here as much as
 							// any hook. Its set holds the Ready flip while delegated
 							// work runs (ADR-0022).
 							adoptAgent();
-							const actStore = usePtyActivityStore.getState();
-							if (step.kind === "subagentStarted") {
-								actStore.subagentStarted(currentPtyId, step.id);
-							} else {
-								actStore.subagentStopped(currentPtyId, step.id);
-							}
+							usePtyActivityStore
+								.getState()
+								.applySubagentEvent(currentPtyId, step);
 							break;
-						}
 					}
 				}
 			}),

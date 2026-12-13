@@ -10,6 +10,8 @@ import {
 	type StatusEvent,
 	type StatusState,
 	type StatusTransition,
+	type Subagent,
+	type SubagentEvent,
 	statusReducer,
 } from "../lib/statusReducer";
 import {
@@ -56,10 +58,20 @@ const lastOutputTimestamps = new Map<string, number>();
 const subagentState = new Map<
 	string,
 	{
-		subagents: ReadonlyArray<{ id: string; startedAt: number }>;
+		subagents: ReadonlyArray<Subagent>;
 		stopHeld: boolean;
 	}
 >();
+
+// Whether each PTY's Agent has sent its own list of running Subagents
+// (`StatusState.subagentLists`); no entry means "unseen". Only where the store
+// is its own authority: Rust applies the hooks elsewhere.
+const subagentLists = new Map<string, "sent" | "missing">();
+
+function syncSubagentLists(ptyId: string, after: StatusState): void {
+	if (after.subagentLists === "unseen") subagentLists.delete(ptyId);
+	else subagentLists.set(ptyId, after.subagentLists);
+}
 
 /** How many Subagents a PTY's Agent runs, for the **Subagent count**. */
 export interface SubagentCount {
@@ -72,7 +84,7 @@ export interface SubagentCount {
  *  changed. No Subagents and no hold means no entry in either. */
 function setSubagentState(
 	ptyId: string,
-	subagents: ReadonlyArray<{ id: string; startedAt: number }>,
+	subagents: ReadonlyArray<Subagent>,
 	stopHeld: boolean,
 ): void {
 	if (subagents.length > 0 || stopHeld) {
@@ -219,8 +231,9 @@ interface PtyActivityState_Store {
 	/** A **Cancel key** reached an agent-mode pane: start a Cancel check
 	 *  (ADR-0069). Only where the store is its own authority. */
 	cancelKey: (ptyId: string) => void;
-	subagentStarted: (ptyId: string, agentId: string) => void;
-	subagentStopped: (ptyId: string, agentId: string) => void;
+	/** One event of the Agent's Subagents: a start, a stop, its own list, a
+	 *  sign of life (ADR-0022). */
+	applySubagentEvent: (ptyId: string, event: SubagentEvent) => void;
 	/** **Forget running subagents**: drop them all, and let a held pane
 	 *  reach Ready. */
 	forgetSubagents: (ptyId: string) => void;
@@ -289,6 +302,7 @@ function hydrate(
 		lastOutputChunkAt: null,
 		cancelCheckSince: cancelChecks.get(ptyId) ?? null,
 		activeSubagents: subagentState.get(ptyId)?.subagents ?? NO_SUBAGENTS,
+		subagentLists: subagentLists.get(ptyId) ?? "unseen",
 		stopHeldForSubagents: subagentState.get(ptyId)?.stopHeld ?? false,
 		preErrorState: preErrorStates.get(ptyId) ?? null,
 		titleHeld: titleHeldPtys.has(ptyId),
@@ -430,6 +444,7 @@ function applyStatusEvent(
 		lastOutputTimestamps.set(ptyId, after.lastActivityAt);
 	}
 	setSubagentState(ptyId, after.activeSubagents, after.stopHeldForSubagents);
+	syncSubagentLists(ptyId, after);
 	if (after.preErrorState !== null) {
 		preErrorStates.set(ptyId, after.preErrorState);
 	} else {
@@ -667,22 +682,9 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			});
 		},
 
-		subagentStarted: (ptyId, agentId) => {
+		applySubagentEvent: (ptyId, event) => {
 			if (!get().activities[ptyId]) return;
-			applyStatusEvent(ptyId, {
-				kind: "subagentStarted",
-				agentId,
-				now: Date.now(),
-			});
-		},
-
-		subagentStopped: (ptyId, agentId) => {
-			if (!get().activities[ptyId]) return;
-			applyStatusEvent(ptyId, {
-				kind: "subagentStopped",
-				agentId,
-				now: Date.now(),
-			});
+			applyStatusEvent(ptyId, { ...event, now: Date.now() } as StatusEvent);
 		},
 
 		forgetSubagents: (ptyId) => {
@@ -826,6 +828,7 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
 			setSubagentState(ptyId, [], false);
+			subagentLists.delete(ptyId);
 			preErrorStates.delete(ptyId);
 			titleHeldPtys.delete(ptyId);
 			cancelChecks.delete(ptyId);
@@ -897,7 +900,7 @@ function scanForIdle(): void {
 		// the shell-command guard, and agent→Ready / shell→Idle (ADR-0009).
 		const before = hydrate(entry, ptyId);
 		const after = statusReducer(before, { kind: "tick", now });
-		// The stale-Subagent prune can shrink the set WITHOUT a state flip — sync
+		// The silence limit can shrink the set WITHOUT a state flip — sync
 		// the out-of-band map before the equal-state early-continue (ADR-0022).
 		if (after.activeSubagents !== before.activeSubagents) {
 			setSubagentState(

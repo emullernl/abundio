@@ -9,12 +9,21 @@ import {
 	type StatusEvent,
 	type StatusMode,
 	type StatusState,
-	SUBAGENT_HELD_STALE_MS,
-	SUBAGENT_STALE_MS,
+	SUBAGENT_LIST_GRACE_MS,
+	SUBAGENT_SILENCE_MS,
+	type Subagent,
 	statusReducer,
 } from "../statusReducer";
 
 /** Build a state, defaulting to a fresh shell PTY. */
+const sub = (id: string, startedAt: number): Subagent => ({
+	id,
+	startedAt,
+	lastSeenAt: startedAt,
+	list: "none",
+	failing: false,
+});
+
 function mk(
 	overrides: Partial<StatusState> = {},
 	mode: StatusMode = "shell",
@@ -76,7 +85,7 @@ describe("statusReducer — hook transitions (applyHookEvent parity)", () => {
 				{
 					state: "working",
 					hookDriven: true,
-					activeSubagents: [{ id: "sub-1", startedAt: 50 }],
+					activeSubagents: [sub("sub-1", 50)],
 					stopHeldForSubagents: true,
 					cancelCheckSince: 90,
 				},
@@ -119,7 +128,7 @@ describe("statusReducer — hook transitions (applyHookEvent parity)", () => {
 				hookDriven: true,
 				workingSince: 5,
 				lastActivityAt: 5,
-				activeSubagents: [{ id: "sub-1", startedAt: 3 }],
+				activeSubagents: [sub("sub-1", 3)],
 				stopHeldForSubagents: true,
 			},
 			"agent",
@@ -445,7 +454,7 @@ describe("statusReducer — Cancel check (ADR-0069)", () => {
 	it("3 s of quiet settles to Idle and drops the Subagents", () => {
 		const armed = statusReducer(
 			working({
-				activeSubagents: [{ id: "a", startedAt: 0 }],
+				activeSubagents: [sub("a", 0)],
 				stopHeldForSubagents: true,
 			}),
 			cancel(1000),
@@ -853,14 +862,17 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		expect(statusReducer(before, stop("ghost"))).toBe(before);
 	});
 
-	it("a duplicate start refreshes startedAt without growing the set", () => {
+	it("a duplicate start is a sign of life, and does not grow the set", () => {
 		const s = run(
 			mk({ state: "working" }, "agent"),
 			start("a", 10),
 			start("a", 500),
 		);
 		expect(s.activeSubagents).toHaveLength(1);
-		expect(s.activeSubagents[0].startedAt).toBe(500);
+		expect(s.activeSubagents[0]).toMatchObject({
+			startedAt: 10,
+			lastSeenAt: 500,
+		});
 	});
 
 	it("a start from idle/ready forces Working + hookDriven", () => {
@@ -885,7 +897,7 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 			start("a", 0),
 			mainStop(1),
 		);
-		// Way past HOOK_IDLE_BACKSTOP_MS but before SUBAGENT_HELD_STALE_MS: still held.
+		// Way past HOOK_IDLE_BACKSTOP_MS but before SUBAGENT_SILENCE_MS: still held.
 		const s = statusReducer(held, {
 			kind: "tick",
 			now: HOOK_IDLE_BACKSTOP_MS * 10,
@@ -893,40 +905,189 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		expect(s.state).toBe("working");
 	});
 
-	it("the tick prunes stale Subagents and releases a held Stop", () => {
+	const HOUR = 60 * 60_000;
+	const tick = (now: number): StatusEvent => ({ kind: "tick", now });
+	const list = (agentIds: string[], now: number, adds = true): StatusEvent => ({
+		kind: "subagentsListed",
+		agentIds,
+		now,
+		adds,
+	});
+	const seen = (agentId: string, now: number, failing = false) =>
+		({ kind: "subagentSeen", agentId, now, failing }) as StatusEvent;
+	const listedStart = (id: string, now: number) =>
+		({ ...start(id, now), listed: true }) as StatusEvent;
+	const ids = (s: StatusState) => s.activeSubagents.map((a) => a.id);
+
+	it("two hours of silence drop a Subagent in every state", () => {
+		expect(SUBAGENT_SILENCE_MS).toBe(2 * HOUR);
 		const held = run(
-			mk({ state: "working", hookDriven: true, lastActivityAt: 0 }, "agent"),
+			mk({ state: "working" }, "agent"),
 			start("a", 0),
 			mainStop(1),
 		);
-		// A held pane waits longer than any other: a long Subagent must not
-		// make it look done.
-		expect(SUBAGENT_HELD_STALE_MS).toBe(2 * 60 * 60_000);
-		const waiting = statusReducer(held, {
-			kind: "tick",
-			now: SUBAGENT_HELD_STALE_MS,
-		});
+		const waiting = statusReducer(held, tick(2 * HOUR));
 		expect(waiting.state).toBe("working");
-		expect(waiting.activeSubagents).toHaveLength(1);
-		const s = statusReducer(held, {
-			kind: "tick",
-			now: SUBAGENT_HELD_STALE_MS + 1,
-		});
-		expect(s.state).toBe("ready");
-		expect(s.activeSubagents).toHaveLength(0);
-		expect(s.stopHeldForSubagents).toBe(false);
+		expect(ids(waiting)).toEqual(["a"]);
+		const released = statusReducer(held, tick(2 * HOUR + 1));
+		expect(released.state).toBe("ready");
+		expect(released.stopHeldForSubagents).toBe(false);
+		expect(ids(released)).toEqual([]);
+
+		const error = run(
+			mk({ state: "working" }, "agent"),
+			start("a", 0),
+			{ kind: "hook", transition: "error", now: 1 },
+			tick(2 * HOUR + 1),
+		);
+		expect(error.state).toBe("error");
+		expect(ids(error)).toEqual([]);
 	});
 
-	it("pruning without a held Stop keeps Working (main still mid-turn)", () => {
-		const s = statusReducer(
-			run(
-				mk({ state: "working", hookDriven: true, lastActivityAt: 0 }, "agent"),
-				start("a", 0),
-			),
-			{ kind: "tick", now: SUBAGENT_STALE_MS + 1 },
+	it("a sign of life starts the two hours again, and an unknown one does nothing", () => {
+		const held = run(
+			mk({ state: "working" }, "agent"),
+			start("a", 0),
+			mainStop(1),
 		);
+		expect(statusReducer(held, seen("z", HOUR))).toBe(held);
+		const s = run(held, seen("a", HOUR), tick(3 * HOUR));
+		expect(ids(s)).toEqual(["a"]);
+		expect(s.activeSubagents[0].startedAt).toBe(0);
+		expect(statusReducer(s, tick(3 * HOUR + 1)).state).toBe("ready");
+		// It never changes what the pane shows.
+		const done = mk({ state: "waiting", activeSubagents: [sub("a", 0)] });
+		expect(statusReducer(done, seen("a", HOUR)).state).toBe("waiting");
+	});
+
+	it("a Subagent the Agent lists has no time limit", () => {
+		const held = run(
+			mk({ state: "working" }, "agent"),
+			listedStart("a", 0),
+			list(["a"], 1),
+			mainStop(1),
+			tick(50 * HOUR),
+		);
+		expect(held.state).toBe("working");
+		expect(ids(held)).toEqual(["a"]);
+		expect(statusReducer(held, list([], 51 * HOUR)).state).toBe("ready");
+	});
+
+	it("the Agent's list replaces the set, or only removes from it", () => {
+		const s = run(
+			mk({ state: "working" }, "agent"),
+			listedStart("a", 0),
+			listedStart("b", 0),
+			list(["b", "c"], HOUR),
+		);
+		expect(ids(s)).toEqual(["b", "c"]);
+		expect(s.activeSubagents[0].startedAt).toBe(0);
+		expect(ids(statusReducer(s, list(["c", "d"], HOUR, false)))).toEqual(["c"]);
+	});
+
+	it("a list that may leave some out drops only those it named before", () => {
+		// Claude Code's list holds background work only: the Subagents it runs in
+		// the foreground are never in it.
+		const s = run(
+			mk({ state: "working" }, "agent"),
+			listedStart("named", 0),
+			list(["named"], 1),
+			listedStart("foreground", 2),
+		);
+		const partial = { ...list([], HOUR), partial: true } as StatusEvent;
+		for (const e of [list([], HOUR, false), partial])
+			expect(ids(statusReducer(s, e))).toEqual(["foreground"]);
+		expect(ids(statusReducer(s, list([], HOUR)))).toEqual([]);
+	});
+
+	it("a start that comes after the Turn's end still ends in Ready", () => {
+		// Codex and Copilot were seen to send them in that order.
+		const late = run(
+			mk({ state: "working" }, "agent"),
+			mainStop(0),
+			start("a", 1),
+		);
+		expect(late.state).toBe("working");
+		expect(late.stopHeldForSubagents).toBe(true);
+		expect(statusReducer(late, stop("a")).state).toBe("ready");
+	});
+
+	it("a list that adds one puts a finished pane back to Working", () => {
+		const s = statusReducer(mk({ state: "ready" }, "agent"), list(["a"], 5));
 		expect(s.state).toBe("working");
-		expect(s.activeSubagents).toHaveLength(0);
+		// With no Turn of its own it only waits for that one.
+		expect(s.stopHeldForSubagents).toBe(true);
+		expect(statusReducer(s, list([], 20_000)).state).toBe("ready");
+		const waiting = mk({ state: "waiting" }, "agent");
+		expect(statusReducer(waiting, list(["a"], 5)).state).toBe("waiting");
+		const removed = list(["a"], 5, false);
+		expect(statusReducer(mk({ state: "ready" }, "agent"), removed).state).toBe(
+			"ready",
+		);
+	});
+
+	it("a Turn that ends with no list drops nothing, but starts the limit", () => {
+		const missing: StatusEvent = { kind: "subagentListMissing" };
+		const working = mk({ state: "working" }, "agent");
+		const old = run(working, listedStart("a", 0), missing, mainStop(1));
+		expect(old.state).toBe("working");
+		expect(ids(old)).toEqual(["a"]);
+		expect(statusReducer(old, tick(2 * HOUR + 1)).state).toBe("ready");
+		// Not once this session has sent one.
+		const s = run(
+			working,
+			listedStart("a", 0),
+			list(["a"], 1),
+			missing,
+			tick(9 * HOUR),
+		);
+		expect(ids(s)).toEqual(["a"]);
+		// A new session is judged again.
+		const next = run(
+			s,
+			{ kind: "hook", transition: "idle", now: 1 },
+			missing,
+			listedStart("b", 0),
+			tick(2 * HOUR + 1),
+		);
+		expect(ids(next)).toEqual([]);
+	});
+
+	it("the first list that misses a Subagent which just started spares it once", () => {
+		const s = run(
+			mk({ state: "working" }, "agent"),
+			listedStart("a", 0),
+			list([], SUBAGENT_LIST_GRACE_MS - 1),
+			mainStop(SUBAGENT_LIST_GRACE_MS - 1),
+		);
+		expect(ids(s)).toEqual(["a"]);
+		expect(s.state).toBe("working");
+		expect(statusReducer(s, list([], SUBAGENT_LIST_GRACE_MS)).state).toBe(
+			"ready",
+		);
+		expect(statusReducer(s, tick(2 * HOUR + 1)).state).toBe("ready");
+		const named = run(s, list(["a"], 10_000), tick(9 * HOUR));
+		expect(ids(named)).toEqual(["a"]);
+		const late = run(
+			mk({ state: "working" }, "agent"),
+			listedStart("a", 0),
+			list([], SUBAGENT_LIST_GRACE_MS),
+		);
+		expect(ids(late)).toEqual([]);
+	});
+
+	it("a failure notice drops the one Subagent that was failing", () => {
+		const failed: StatusEvent = { kind: "subagentFailed" };
+		const both = run(
+			mk({ state: "working" }, "agent"),
+			start("a", 0),
+			start("b", 0),
+			seen("a", 1, true),
+		);
+		expect(ids(statusReducer(both, failed))).toEqual(["b"]);
+		// Two fit: neither goes. It recovered: it stays.
+		expect(ids(run(both, seen("b", 2, true), failed))).toEqual(["a", "b"]);
+		expect(ids(run(both, seen("a", 2), failed))).toEqual(["a", "b"]);
 	});
 
 	it("StopFailure while Subagents run goes Error and stays Error when drained", () => {
@@ -976,15 +1137,14 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		}
 	});
 
-	it("the stale prune takes 30 minutes and runs in Waiting and Error too", () => {
-		expect(SUBAGENT_STALE_MS).toBe(30 * 60_000);
+	it("the limit runs in Waiting and Error too, for each Subagent by itself", () => {
 		for (const transition of ["waiting", "error"] as const) {
 			const s = run(
 				mk({ state: "working" }, "agent"),
 				start("a", 0),
 				start("b", 10),
 				{ kind: "hook", transition, now: 11 },
-				{ kind: "tick", now: SUBAGENT_STALE_MS + 1 },
+				{ kind: "tick", now: SUBAGENT_SILENCE_MS + 1 },
 			);
 			expect(s.state).toBe(transition);
 			expect(s.activeSubagents.map((a) => a.id)).toEqual(["b"]);
@@ -1012,7 +1172,7 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 
 	it("acknowledging a Turn failure clears set and hold (ADR-0022/0026)", () => {
 		// A failed Turn has no tail worth tracking, and an orphaned set would
-		// hold the NEXT Turn's Stop as Working until SUBAGENT_STALE_MS.
+		// hold the NEXT Turn's Stop as Working until SUBAGENT_SILENCE_MS.
 		const failed = run(mk({ state: "working" }, "agent"), start("a", 0), {
 			kind: "hook",
 			transition: "error",

@@ -1,4 +1,5 @@
 import { hasTitleStatus } from "./agentTitleMap";
+import type { SubagentEvent } from "./statusReducer";
 
 // Maps an Agent's lifecycle hook event to a status-indicator transition.
 //
@@ -390,7 +391,7 @@ export function openCodeCancelGate(
  * `session.status:<status.type>`, and `session.error` becomes
  * `session.error:<error.name>` (note `APIError`'s literal name is
  * `"APIError"`, not the TypeScript type name). Other events pass through.
- * Must run AFTER `mapSubagentHookEvent`, which keys on the raw names.
+ * Must run AFTER `subagentRoute`, which keys on the raw names.
  */
 export function openCodeEventKey(eventName: string, payload: unknown): string {
 	const p = payload as Record<string, unknown> | undefined;
@@ -438,128 +439,289 @@ export function isTurnStartEvent(agentId: string, eventName: string): boolean {
 	return TURN_START_EVENTS[agentId]?.has(eventName) ?? false;
 }
 
-// ── Subagent lifecycle events (ADR-0022, docs/plans/subagent-aware-status.md) ──
+// ── Subagent events (ADR-0022) ──
 //
-// These deliberately have NO entry in HOOK_EVENT_MAP: they carry a Subagent id,
-// not a status transition, and are dispatched as subagentStarted/subagentStopped
-// reducer events by the translator (terminalManager) before mapHookEvent runs.
+// These deliberately have NO entry in HOOK_EVENT_MAP: they say something about a
+// Subagent, not a status transition, and become `subagent…` reducer events.
 
-/** OpenCode 1.x only: "ignored" is an event from a live Subagent's session
- *  that must not drive the pane, so the translator drops it; "resume" is that
- *  Subagent's permission reply, which lifts Waiting and does nothing else. */
-export interface SubagentSignal {
-	action: "started" | "stopped" | "ignored" | "resume";
-	id: string;
+/** What a hook means for the pane's Subagents. With `pass`, the hook goes on to
+ *  the pane's own rules after these steps; without, the steps are all of it. */
+interface SubagentRoute {
+	steps: HookStep[];
+	pass?: boolean;
 }
+
+/** A Subagent's own hook that must not drive the pane. */
+const NOT_THE_PANES: SubagentRoute = { steps: [] };
 
 function str(v: unknown): string | undefined {
 	return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
+/** States in an Agent's own list that mean the work is over. Any other counts
+ *  as still to do: Claude Code lists work that is yet to start as well. */
+const ENDED = new Set([
+	"completed",
+	"failed",
+	"cancelled",
+	"canceled",
+	"killed",
+	"stopped",
+	"paused",
+]);
+
+/** Entries in such a list that never run Subagents themselves. */
+const RUNS_NO_SUBAGENTS = new Set(["shell", "monitor"]);
+
+/** What an Agent's own list says: the ids of the Subagents it runs, and whether
+ *  it may leave some out, because other work in it can run Subagents that the
+ *  list does not name (a workflow). Undefined when there is no list or it cannot
+ *  be read: that is unknown, never "none". */
+function listedSubagents(
+	list: unknown,
+): { agentIds: string[]; partial?: true } | undefined {
+	if (!Array.isArray(list)) return undefined;
+	const agentIds: string[] = [];
+	let partial = false;
+	for (const entry of list) {
+		const e = entry as Record<string, unknown> | null;
+		const id = str(e?.id);
+		if (!id) return undefined;
+		if (ENDED.has(str(e?.status) ?? "")) continue;
+		const type = str(e?.type) ?? "subagent";
+		if (type === "subagent") agentIds.push(id);
+		else if (!RUNS_NO_SUBAGENTS.has(type)) partial = true;
+	}
+	return partial ? { agentIds, partial } : { agentIds };
+}
+
+const seen = (agentId: string, failing = false): SubagentRoute => ({
+	steps: [{ kind: "subagentSeen", agentId, failing }],
+});
+
+/** Claude Code, Qwen Code and Grok Build: every `Stop` carries the Agent's list
+ *  of background work, and Claude Code's and Qwen Code's `SubagentStop` too. */
+function listingAgentRoute(
+	eventName: string,
+	p: Record<string, unknown> | undefined,
+): SubagentRoute | null {
+	const id = str(p?.agent_id) ?? str(p?.agentId) ?? str(p?.subagentId);
+	const listed = listedSubagents(p?.background_tasks ?? p?.backgroundTasks);
+	switch (eventName) {
+		case "SubagentStart":
+			return id
+				? { steps: [{ kind: "subagentStarted", agentId: id, listed: true }] }
+				: null;
+		case "SubagentStop": {
+			// The list still holds the one that is stopping. It only removes: a
+			// Subagent that finished a moment ago must not come back.
+			const steps: HookStep[] = [];
+			if (id) steps.push({ kind: "subagentStopped", agentId: id });
+			if (listed) {
+				const agentIds = listed.agentIds.filter((other) => other !== id);
+				steps.push({ kind: "subagentsListed", agentIds, adds: false });
+			}
+			return steps.length > 0 ? { steps } : null;
+		}
+		case "Stop":
+			if (listed) {
+				return {
+					steps: [{ kind: "subagentsListed", ...listed, adds: true }],
+					pass: true,
+				};
+			}
+			// Grok Build's last Stop, as the session shuts down, never has one.
+			if (str(p?.reason) === "shutdown") return null;
+			return { steps: [{ kind: "subagentListMissing" }], pass: true };
+		default:
+			return null;
+	}
+}
+
+/** Copilot tells its main Agent in a prompt that a background Subagent failed,
+ *  by a name the Subagent's own hooks do not carry. */
+const COPILOT_FAILED_NOTICE =
+	/^<system_notification>\s*Agent "[^\n]*" \([^\n]*\) has failed\./;
+
+/** Kimi Code's tools that start Subagents; its tool hooks are scoped to them. */
+const KIMI_SUBAGENT_TOOLS = new Set(["Agent", "AgentSwarm"]);
+
+/** Kimi Code's main Agent and each Subagent keep a transcript of their own; only
+ *  some hooks name it. */
+const KIMI_TRANSCRIPT = /[\\/]agents[\\/]([^\\/]+)[\\/][^\\/]+$/;
+
 /**
- * Classify a hook event as a Subagent start/stop signal, or `null` when it is
- * not one (fall through to `mapHookEvent`). `payload` is the parsed hook JSON
- * (undefined when unparseable); `hasSubagent` checks live-set membership — the
- * discriminator for OpenCode events whose payload lacks a `parentID`.
+ * What a hook says about the pane's Subagents, or `null` when that is nothing
+ * (fall through to `mapHookEvent`). `payload` is the parsed hook JSON (undefined
+ * when unparseable).
  *
- * Per agent:
- * - claude / qwen / codex / kimi: `SubagentStart` / `SubagentStop`, id = `agent_id`.
- * - grok: same PascalCase events, id = `subagentId` (camelCase — verified
- *   against xai-grok-hooks/src/event.rs in the open-source repo).
- * - copilot: `subagentStart` / `subagentStop`, id = `agentName` (no instance id
- *   exists; concurrent same-named subagents may release the hold early, and the
- *   built-in `general-purpose` agent emits neither event — accepted gaps).
- * - vibe: any event carrying a `parent_session_id` comes from a Subagent and
- *   is ignored — Vibe has no Subagent start/stop events to track.
- * - opencode (1.x): child sessions. `session.created`/`session.updated` with a
- *   truthy `parentID` → started; `session.idle`/`session.error`/`session.deleted`
- *   of a session in the live set → stopped; ANY other event from a live
- *   Subagent's session → ignored. That last rule is the session-ownership gate:
- *   a child's `session.status` or `permission.replied` must not drive the pane
- *   (a child going idle would flash the pane Ready mid-turn). It excludes known
- *   children rather than recognising the pane's own session, because a resumed
- *   session may never announce its own id. OpenCode 2.x events are classified
- *   by the plugin itself — see `mapOpenCodeV2Event`.
+ * A Subagent's own hooks reach the pane too, under the names of the main
+ * Agent's. They never drive the pane, or a child finishing would flip it Ready
+ * mid-Turn: at most they are a sign of life. The exception is a permission
+ * request, which blocks on the user whoever asks it, and what lifts it. Each
+ * Agent marks them differently (all recorded live in December 2026, except
+ * OpenCode 1.x):
+ *
+ * - claude / qwen: `listingAgentRoute`; no child hook reaches these events.
+ * - grok: `subagentType` with no id. Its `SubagentStart`/`Stop` say `subagentId`.
+ * - codex: `agent_id`. A closed Subagent sends nothing; the main Agent's
+ *   `close_agent` tool call names it.
+ * - copilot: `agentId`; before that existed, start and stop had only the name.
+ * - kimi: `SubagentStart`/`Stop` have no id, so the calls of the `Agent` tool are
+ *   followed instead, each with its `tool_call_id`.
+ * - vibe, agy: no Subagent start or stop exists, so they are not tracked.
+ * - opencode (1.x): child sessions. `session.created`/`updated` with a
+ *   `parentID` is a start; after that the id in the live set tells a child's
+ *   events apart. It excludes known children rather than recognising the pane's
+ *   own session, because a resumed session may never announce its own id.
+ *   2.x events are classified by the plugin itself (`mapOpenCodeV2Event`).
  */
-export function mapSubagentHookEvent(
+function subagentRoute(
 	agentId: string,
 	eventName: string,
 	payload: unknown,
-	hasSubagent: (id: string) => boolean,
-): SubagentSignal | null {
+	state: HookRouteState,
+): SubagentRoute | null {
 	const p = payload as Record<string, unknown> | undefined;
-	if (
-		agentId === "claude" ||
-		agentId === "qwen" ||
-		agentId === "codex" ||
-		agentId === "kimi" ||
-		agentId === "grok"
-	) {
-		if (eventName !== "SubagentStart" && eventName !== "SubagentStop") {
+	switch (agentId) {
+		case "claude":
+		case "qwen":
+			return listingAgentRoute(eventName, p);
+		case "grok": {
+			const own = eventName === "SubagentStart" || eventName === "SubagentStop";
+			if (own || !str(p?.subagentType)) return listingAgentRoute(eventName, p);
+			switch (eventName) {
+				case "Notification":
+				case "PreToolUse":
+					return null;
+				case "PermissionDenied":
+					return { steps: transitionSteps("resume", false) };
+				case "SessionEnd": {
+					// A failed Subagent sends no stop. Its session has its id.
+					const agentId = str(p?.sessionId);
+					return agentId
+						? { steps: [{ kind: "subagentStopped", agentId }] }
+						: NOT_THE_PANES;
+				}
+				default:
+					return NOT_THE_PANES;
+			}
+		}
+		case "codex": {
+			const id = str(p?.agent_id);
+			if (eventName === "SubagentStart")
+				return id
+					? { steps: [{ kind: "subagentStarted", agentId: id }] }
+					: null;
+			if (eventName === "SubagentStop")
+				return id
+					? { steps: [{ kind: "subagentStopped", agentId: id }] }
+					: null;
+			if (
+				eventName === "PostToolUse" &&
+				str(p?.tool_name)?.endsWith("close_agent")
+			) {
+				const input = p?.tool_input as Record<string, unknown> | undefined;
+				const closed = str(input?.target);
+				return closed
+					? { steps: [{ kind: "subagentStopped", agentId: closed }] }
+					: null;
+			}
+			if (!id || eventName === "PermissionRequest") return null;
+			// More work for one that had stopped comes with no new start.
+			return eventName === "UserPromptSubmit"
+				? { steps: [{ kind: "subagentStarted", agentId: id }] }
+				: seen(id);
+		}
+		case "copilot": {
+			const id = str(p?.agentId);
+			const named = id ?? str(p?.agentName);
+			if (eventName === "subagentStart")
+				return named
+					? { steps: [{ kind: "subagentStarted", agentId: named }] }
+					: null;
+			if (eventName === "subagentStop")
+				return named
+					? { steps: [{ kind: "subagentStopped", agentId: named }] }
+					: null;
+			if (!id) {
+				return eventName === "userPromptSubmitted" &&
+					COPILOT_FAILED_NOTICE.test(str(p?.prompt) ?? "")
+					? { steps: [{ kind: "subagentFailed" }], pass: true }
+					: null;
+			}
+			if (
+				eventName === "notification" ||
+				(eventName === "preToolUse" &&
+					COPILOT_WAITING_TOOLS.has(str(p?.toolName) ?? ""))
+			)
+				return null;
+			// As for Codex.
+			return eventName === "userPromptSubmitted"
+				? { steps: [{ kind: "subagentStarted", agentId: id }] }
+				: seen(id, eventName === "errorOccurred");
+		}
+		case "kimi": {
+			const call = KIMI_SUBAGENT_TOOLS.has(str(p?.tool_name) ?? "")
+				? str(p?.tool_call_id)
+				: undefined;
+			if (eventName === "PreToolUse")
+				return call
+					? { steps: [{ kind: "subagentStarted", agentId: call }] }
+					: null;
+			if (eventName === "PostToolUse" || eventName === "PostToolUseFailure")
+				return call
+					? { steps: [{ kind: "subagentStopped", agentId: call }] }
+					: null;
+			const whose = KIMI_TRANSCRIPT.exec(str(p?.transcript_path) ?? "")?.[1];
+			if (eventName === "Stop" && whose && whose !== "main")
+				return NOT_THE_PANES;
+			// These never say whose they are. While Subagents run, staying busy is
+			// the smaller mistake; a user's Esc still settles as a Cancel check.
+			if (
+				(eventName === "StopFailure" || eventName === "Interrupt") &&
+				state.subagentsRunning
+			)
+				return NOT_THE_PANES;
 			return null;
 		}
-		const id = str(p?.agent_id) ?? str(p?.agentId) ?? str(p?.subagentId);
-		if (!id) return null;
-		return {
-			action: eventName === "SubagentStart" ? "started" : "stopped",
-			id,
-		};
-	}
-	if (agentId === "vibe") {
-		// Vibe's Subagents are child sessions that inherit the parent's hooks,
-		// so a child finishing fires `post_agent` too — and could flip the pane
-		// Ready mid-Turn. They announce no start or stop, so they are not
-		// tracked (a background child can outlive the parent's Turn unseen);
-		// every event from one is dropped. ADR-0047.
-		const parent = str(p?.parent_session_id);
-		if (!parent) return null;
-		return { action: "ignored", id: str(p?.session_id) ?? parent };
-	}
-	if (agentId === "agy") {
-		// A Subagent runs in a conversation of its own under the pane's
-		// (`rootConversationId`); its Stop would flip the pane Ready mid-Turn.
-		// Antigravity announces no Subagent start or stop, so they are not
-		// tracked; every event from one is dropped, as for Vibe.
-		const own = str(p?.conversationId);
-		const root = str(p?.rootConversationId);
-		if (!own || !root || own === root) return null;
-		return { action: "ignored", id: own };
-	}
-	if (agentId === "copilot") {
-		if (eventName !== "subagentStart" && eventName !== "subagentStop") {
+		case "vibe":
+			// Vibe's Subagents are child sessions that inherit the parent's hooks,
+			// so a child finishing fires `post_agent` too. ADR-0047.
+			return str(p?.parent_session_id) ? NOT_THE_PANES : null;
+		case "agy": {
+			// A Subagent runs in a conversation of its own under the pane's.
+			const own = str(p?.conversationId);
+			const root = str(p?.rootConversationId);
+			return own && root && own !== root ? NOT_THE_PANES : null;
+		}
+		case "opencode": {
+			const info = p?.info as Record<string, unknown> | undefined;
+			if (eventName === "session.created" || eventName === "session.updated") {
+				const id = str(info?.id);
+				return id && str(info?.parentID)
+					? { steps: [{ kind: "subagentStarted", agentId: id }] }
+					: null;
+			}
+			const id = str(p?.sessionID) ?? str(info?.id);
+			if (!id || !state.hasSubagent(id)) return null;
+			if (
+				eventName === "session.idle" ||
+				eventName === "session.error" ||
+				eventName === "session.deleted"
+			)
+				return { steps: [{ kind: "subagentStopped", agentId: id }] };
+			// A child's permission request is the pane's "waiting" (same rule as
+			// 2.x). Its reply only resumes: "active" would restart the Working
+			// window.
+			if (eventName === "permission.updated") return null;
+			if (eventName === "permission.replied")
+				return { steps: transitionSteps("resume", false) };
+			return seen(id);
+		}
+		default:
 			return null;
-		}
-		const id = str(p?.agentName);
-		if (!id) return null;
-		return {
-			action: eventName === "subagentStart" ? "started" : "stopped",
-			id,
-		};
 	}
-	if (agentId === "opencode") {
-		const info = p?.info as Record<string, unknown> | undefined;
-		if (eventName === "session.created" || eventName === "session.updated") {
-			const id = str(info?.id);
-			if (id && str(info?.parentID)) return { action: "started", id };
-			return null;
-		}
-		const id = str(p?.sessionID) ?? str(info?.id);
-		if (!id || !hasSubagent(id)) return null;
-		if (
-			eventName === "session.idle" ||
-			eventName === "session.error" ||
-			eventName === "session.deleted"
-		) {
-			return { action: "stopped", id };
-		}
-		// A child's permission request blocks on the user like the pane's own:
-		// fall through to the "waiting" mapping (same rule as 2.x). Its reply
-		// only resumes — "active" would restart the Working window.
-		if (eventName === "permission.updated") return null;
-		if (eventName === "permission.replied") return { action: "resume", id };
-		return { action: "ignored", id };
-	}
-	return null;
 }
 
 // ── OpenCode 2.x (ADR-0045, docs/plans/opencode-v2-status.md) ──
@@ -598,58 +760,66 @@ export const OPENCODE_V2_EVENT_NAMES: readonly string[] =
 /** The plugin's own event when the session on screen changes. */
 export const OPENCODE_V2_SHOWN = "abundio.session.shown";
 
-export type OpenCodeV2Action =
-	| { kind: "transition"; transition: HookTransition; turnStart: boolean }
-	| { kind: "subagent"; signal: SubagentSignal }
-	/** The session on screen changed: end the old one, then Working if the new
-	 *  one is already running, and Waiting if it (or one of its Subagents) is
-	 *  already on a permission or question prompt. */
-	| { kind: "shown"; running: boolean; waiting: boolean };
+/** The plugin's own list of the on-screen session's running Subagents: sent when
+ *  it changes, and once a minute while any run. */
+export const OPENCODE_V2_SUBAGENTS = "abundio.subagents";
 
 /**
- * Resolve an OpenCode 2.x hook to what the pane should do, or `null`.
+ * The steps of an OpenCode 2.x hook, or `null` when it means nothing.
  *
  * A Subagent (`child`) opens and closes its hold on the Turn with its own
- * execution events. Its permission and question requests DO drive the pane to
- * Waiting, because the user must answer them either way; its answers only
- * resume. Everything else from a child is dropped.
+ * execution events; the plugin's list settles what those missed. Its permission
+ * and question requests DO drive the pane to Waiting, because the user must
+ * answer them either way; its answers only resume. Everything else from a child
+ * is dropped.
  */
 export function mapOpenCodeV2Event(
 	eventName: string,
 	payload: unknown,
-): OpenCodeV2Action | null {
+): HookStep[] | null {
 	const p = payload as Record<string, unknown> | undefined;
 	if (eventName === OPENCODE_V2_SHOWN) {
+		// A different session on screen: close out the old one, then pick up the
+		// new one where it is: Working if it runs, Waiting if it (or one of its
+		// Subagents) is already on a permission or question prompt.
 		const running = p?.running === true;
-		return { kind: "shown", running, waiting: running && p?.waiting === true };
+		const steps: HookStep[] = [{ kind: "sessionEnd" }];
+		if (running) steps.push(...transitionSteps("active", false));
+		if (running && p?.waiting === true)
+			steps.push(...transitionSteps("waiting", false));
+		// In one message with the switch, or the switch could wipe it.
+		const listed = listedSubagents(p?.subagents);
+		if (listed) steps.push({ kind: "subagentsListed", ...listed, adds: true });
+		return steps;
+	}
+	if (eventName === OPENCODE_V2_SUBAGENTS) {
+		const listed = listedSubagents(p?.subagents);
+		return listed ? [{ kind: "subagentsListed", ...listed, adds: true }] : null;
 	}
 	if (p?.scope === "self") {
 		const transition = OPENCODE_V2_SELF[eventName];
-		if (!transition) return null;
-		return {
-			kind: "transition",
-			transition,
-			turnStart: eventName === "session.execution.started",
-		};
+		return transition
+			? transitionSteps(transition, eventName === "session.execution.started")
+			: null;
 	}
 	if (p?.scope !== "child") return null;
 	const id = str(p.sessionID);
 	if (!id) return null;
 	switch (eventName) {
 		case "session.execution.started":
-			return { kind: "subagent", signal: { action: "started", id } };
+			return [{ kind: "subagentStarted", agentId: id, listed: true }];
 		case "session.execution.succeeded":
 		case "session.execution.failed":
 		case "session.execution.interrupted":
 		case "session.deleted":
-			return { kind: "subagent", signal: { action: "stopped", id } };
+			return [{ kind: "subagentStopped", agentId: id }];
 		case "permission.asked":
 		case "form.created":
-			return { kind: "transition", transition: "waiting", turnStart: false };
+			return transitionSteps("waiting", false);
 		case "permission.replied":
 		case "form.replied":
 		case "form.cancelled":
-			return { kind: "transition", transition: "resume", turnStart: false };
+			return transitionSteps("resume", false);
 		default:
 			return null;
 	}
@@ -659,20 +829,21 @@ export function mapOpenCodeV2Event(
 
 /** One step a hook event drives, in order (`routeHookEvent`). A transition
  *  and a Subagent step also prove an Agent runs in the pane (it is adopted);
- *  a Session end never does. */
+ *  a Session end and a Subagent's sign of life, which can come late, never do. */
 /** `sessionStart`: a session opened, so the Agent runs here (it is adopted)
  *  and its conversation is known; the status does not move. */
 export type HookStep =
 	| { kind: "sessionStart" }
 	| { kind: "transition"; transition: HookTransition; turnStart: boolean }
-	| { kind: "subagentStarted"; id: string }
-	| { kind: "subagentStopped"; id: string }
+	| SubagentEvent
 	| { kind: "sessionEnd" };
 
 /** What a pane knows that routing reads. */
 export interface HookRouteState {
 	/** The pane's live Subagents. */
 	hasSubagent: (id: string) => boolean;
+	/** Any Subagent is live. */
+	subagentsRunning: boolean;
 	/** The Agent's terminal title has shown a Title status (ADR-0047). */
 	titleStatusSeen: boolean;
 	/** OpenCode 1.x: the last turn was cancelled (`openCodeCancelGate`). */
@@ -699,19 +870,6 @@ function transitionSteps(
 	return transition === "sessionReset"
 		? [{ kind: "sessionEnd" }]
 		: [{ kind: "transition", transition, turnStart }];
-}
-
-function subagentSteps(s: SubagentSignal): HookStep[] {
-	switch (s.action) {
-		case "ignored":
-			return [];
-		case "resume":
-			return transitionSteps("resume", false);
-		case "started":
-			return [{ kind: "subagentStarted", id: s.id }];
-		case "stopped":
-			return [{ kind: "subagentStopped", id: s.id }];
-	}
 }
 
 /**
@@ -749,37 +907,18 @@ export function routeHookEvent(
 ): HookRoute {
 	const keep = state.openCodeCancelled;
 	if (agentId === "opencode" && isOpenCodeV2Payload(payload)) {
-		const action = mapOpenCodeV2Event(eventName, payload);
-		if (!action)
-			return { steps: [], openCodeCancelled: keep, dropped: "unmapped" };
-		if (action.kind === "subagent") {
-			return { steps: subagentSteps(action.signal), openCodeCancelled: keep };
-		}
-		if (action.kind === "transition") {
-			return {
-				steps: transitionSteps(action.transition, action.turnStart),
-				openCodeCancelled: keep,
-			};
-		}
-		// A different session on screen: close out the old one, then pick up
-		// the new one where it is.
-		const steps: HookStep[] = [{ kind: "sessionEnd" }];
-		if (action.running) steps.push(...transitionSteps("active", false));
-		if (action.waiting) steps.push(...transitionSteps("waiting", false));
-		return { steps, openCodeCancelled: keep };
+		const steps = mapOpenCodeV2Event(eventName, payload);
+		return steps
+			? { steps, openCodeCancelled: keep }
+			: { steps: [], openCodeCancelled: keep, dropped: "unmapped" };
 	}
 	if (agentId === "vibe") {
 		const step = vibeSessionStep(eventName, payload);
 		if (step) return { steps: [step], openCodeCancelled: keep };
 	}
-	const subagent = mapSubagentHookEvent(
-		agentId,
-		eventName,
-		payload,
-		state.hasSubagent,
-	);
-	if (subagent)
-		return { steps: subagentSteps(subagent), openCodeCancelled: keep };
+	const subagent = subagentRoute(agentId, eventName, payload, state);
+	if (subagent && !subagent.pass)
+		return { steps: subagent.steps, openCodeCancelled: keep };
 	if (hasTitleStatus(agentId) && !state.titleStatusSeen) {
 		return { steps: [], openCodeCancelled: keep, dropped: "no_title_status" };
 	}
@@ -800,6 +939,9 @@ export function routeHookEvent(
 	);
 	if (!transition)
 		return { steps: [], openCodeCancelled: keep, dropped: "unmapped" };
+	// What the Agent says of its Subagents comes before the end of its Turn in
+	// the same message, or an emptied set would leave the pane held.
+	const before = subagent?.steps ?? [];
 	let cancelled = keep;
 	if (agentId === "opencode") {
 		const gate = openCodeCancelGate(keep, eventKey);
@@ -812,7 +954,10 @@ export function routeHookEvent(
 			};
 	}
 	return {
-		steps: transitionSteps(transition, isTurnStartEvent(agentId, eventKey)),
+		steps: [
+			...before,
+			...transitionSteps(transition, isTurnStartEvent(agentId, eventKey)),
+		],
 		openCodeCancelled: cancelled,
 	};
 }

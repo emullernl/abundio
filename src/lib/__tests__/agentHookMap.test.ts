@@ -2,14 +2,15 @@ import { describe, expect, it } from "vitest";
 // The Rust source that embeds the OpenCode 2.x TUI plugin.
 import agentHooksRs from "../../../src-tauri/crates/abundio-core/src/agent_hooks.rs?raw";
 import {
+	type HookStep,
 	isOpenCodeV2Payload,
 	isTurnStartEvent,
 	mapHookEvent,
 	mapOpenCodeV2Event,
 	mappedHookEventNames,
-	mapSubagentHookEvent,
 	OPENCODE_V2_EVENT_NAMES,
 	OPENCODE_V2_SHOWN,
+	OPENCODE_V2_SUBAGENTS,
 	openCodeCancelGate,
 	openCodeEventKey,
 	routeHookEvent,
@@ -19,6 +20,45 @@ import {
 	OPENCODE_V1_EVENTS,
 	OPENCODE_V2_EVENTS,
 } from "./fixtures/opencodeEvents";
+import recorded from "./fixtures/subagentHooks.json";
+
+/** The steps of one hook, with these Subagents live. */
+function steps(
+	agent: string,
+	event: string,
+	payload: unknown,
+	live: string[] = [],
+): HookStep[] {
+	return routeHookEvent(agent, event, payload, {
+		hasSubagent: (id) => live.includes(id),
+		subagentsRunning: live.length > 0,
+		titleStatusSeen: true,
+		openCodeCancelled: false,
+	}).steps;
+}
+
+const go = (transition: string, turnStart = false) => ({
+	kind: "transition",
+	transition,
+	turnStart,
+});
+const started = (agentId: string, listed?: true) => ({
+	kind: "subagentStarted",
+	agentId,
+	...(listed ? { listed } : {}),
+});
+const stopped = (agentId: string) => ({ kind: "subagentStopped", agentId });
+const seen = (agentId: string, failing = false) => ({
+	kind: "subagentSeen",
+	agentId,
+	failing,
+});
+const listed = (agentIds: string[], adds: boolean, partial?: true) => ({
+	kind: "subagentsListed",
+	agentIds,
+	adds,
+	...(partial ? { partial } : {}),
+});
 
 describe("mapHookEvent", () => {
 	it("maps Mistral Vibe's one hook to Ready (Working/Waiting come from its title)", () => {
@@ -446,183 +486,284 @@ describe("mapHookEvent", () => {
 	});
 });
 
-describe("mapSubagentHookEvent (ADR-0022)", () => {
-	it("drops every Mistral Vibe event from a child session", () => {
-		const child = { session_id: "c1", parent_session_id: "p1" };
-		expect(
-			mapSubagentHookEvent("vibe", "post_agent", child, () => false),
-		).toEqual({ action: "ignored", id: "c1" });
-		const own = { session_id: "p1", parent_session_id: null };
-		expect(mapSubagentHookEvent("vibe", "post_agent", own, () => false)).toBe(
-			null,
+describe("Subagent hooks (ADR-0022)", () => {
+	/** A recorded hook of this Agent, by its note. */
+	const real = (agent: keyof typeof recorded.agents, note: string) => {
+		const hook = (
+			recorded.agents[agent] as {
+				note: string;
+				event: string;
+				payload: Record<string, unknown>;
+			}[]
+		).find((r) => r.note === note);
+		if (!hook) throw new Error(`no ${agent} hook "${note}"`);
+		return steps(agent, hook.event, hook.payload);
+	};
+
+	it("follows Claude Code's own list of what runs", () => {
+		expect(real("claude", "start")).toEqual([
+			started("ac331631d2ef74d87", true),
+		]);
+		expect(real("claude", "turn over, one runs")).toEqual([
+			listed(["ac331631d2ef74d87"], true),
+			go("ready"),
+		]);
+		// Before the end of the Turn, or the emptied set would hold it.
+		expect(real("claude", "turn over, none runs")).toEqual([
+			listed([], true),
+			go("ready"),
+		]);
+		expect(real("claude", "stop, its list still has it")).toEqual([
+			stopped("aaef3e1c850d897bb"),
+			listed(["a7169a33170e13380"], false),
+		]);
+	});
+
+	it("leaves out what Qwen Code's list says is over", () => {
+		expect(real("qwen", "start")).toEqual([
+			started("general-purpose-call_9ba47439", true),
+		]);
+		expect(real("qwen", "turn over, two run")).toEqual([
+			listed(
+				[
+					"general-purpose-call_25683f6f",
+					"general-purpose-call_9ba47439",
+					"general-purpose-call_33073d8f",
+				],
+				true,
+			),
+			go("ready"),
+		]);
+		expect(real("qwen", "stop, its list has finished ones")).toEqual([
+			stopped("general-purpose-call_33073d8f"),
+			listed(["general-purpose-call_9ba47439"], false),
+		]);
+	});
+
+	it("counts no commands or monitors", () => {
+		const background_tasks = [
+			{ id: "sh", type: "shell", status: "running" },
+			{ id: "a", type: "subagent", status: "running" },
+		];
+		expect(steps("claude", "Stop", { background_tasks })).toEqual([
+			listed(["a"], true),
+			go("ready"),
+		]);
+	});
+
+	it("counts a Subagent that is yet to start", () => {
+		const background_tasks = [
+			{ id: "a", type: "subagent", status: "pending" },
+			{ id: "b", type: "subagent", status: "completed" },
+		];
+		expect(steps("claude", "Stop", { background_tasks })[0]).toEqual(
+			listed(["a"], true),
 		);
 	});
 
-	const never = () => false;
-	const always = () => true;
+	it("takes a list with a running workflow for one that may leave some out", () => {
+		const entry = (status: string) => [{ id: "w", type: "workflow", status }];
+		expect(
+			steps("claude", "Stop", { background_tasks: entry("running") })[0],
+		).toEqual(listed([], true, true));
+		expect(
+			steps("claude", "Stop", { background_tasks: entry("completed") })[0],
+		).toEqual(listed([], true));
+	});
 
-	it("classifies Claude/Qwen/Codex/Kimi SubagentStart/Stop by agent_id", () => {
-		for (const agent of ["claude", "qwen", "codex", "kimi"]) {
+	it("takes a missing or unreadable list for unknown, never for none", () => {
+		for (const background_tasks of [
+			undefined,
+			null,
+			"none",
+			[{ type: "subagent" }],
+			[null],
+		]) {
+			for (const agent of ["claude", "qwen", "grok"]) {
+				expect(steps(agent, "Stop", { background_tasks })).toEqual([
+					{ kind: "subagentListMissing" },
+					go("ready"),
+				]);
+			}
 			expect(
-				mapSubagentHookEvent(agent, "SubagentStart", { agent_id: "a1" }, never),
-			).toEqual({ action: "started", id: "a1" });
-			expect(
-				mapSubagentHookEvent(agent, "SubagentStop", { agent_id: "a1" }, never),
-			).toEqual({ action: "stopped", id: "a1" });
+				steps("claude", "SubagentStop", { agent_id: "a", background_tasks }),
+			).toEqual([stopped("a")]);
 		}
-		// camelCase payload tolerated.
-		expect(
-			mapSubagentHookEvent("claude", "SubagentStart", { agentId: "a2" }, never),
-		).toEqual({ action: "started", id: "a2" });
 	});
 
-	it("classifies Grok SubagentStart/Stop by subagentId", () => {
-		// Grok's payload field is `subagentId` (xai-grok-hooks/src/event.rs).
+	it("follows Grok Build, whose Subagents' own hooks never drive the pane", () => {
+		expect(real("grok", "start")).toEqual([
+			started("01a26ff6-84db-7181-8385-e7f84d9440d4", true),
+		]);
+		const [list, end] = real("grok", "turn over, some run");
+		expect(list).toMatchObject({ kind: "subagentsListed", adds: true });
+		expect(end).toEqual(go("ready"));
+		expect(real("grok", "stop, no list")).toEqual([
+			stopped("01a26ff6-84db-7181-8385-e7f84d9440d4"),
+		]);
+		expect(real("grok", "a subagent's prompt")).toEqual([]);
+		expect(real("grok", "a subagent failed")).toEqual([]);
+		// It used to reset the whole pane. A failed one sends no other stop.
+		expect(real("grok", "a subagent's session ended")).toEqual([
+			stopped("01a26ff6-84db-7181-8385-e801f503aa9c"),
+		]);
+		for (const reason of ["error", "cancelled", "end_turn"])
+			expect(
+				steps("grok", "Stop", { reason, subagentType: "explore" }),
+			).toEqual([]);
+		expect(real("grok", "the last Stop has no list")).toEqual([go("ready")]);
+		const child = { subagentType: "explore" };
 		expect(
-			mapSubagentHookEvent(
-				"grok",
-				"SubagentStart",
-				{ subagentId: "sub-1", subagentType: "explore" },
-				never,
-			),
-		).toEqual({ action: "started", id: "sub-1" });
-		expect(
-			mapSubagentHookEvent(
-				"grok",
-				"SubagentStop",
-				{ subagentId: "sub-1" },
-				never,
-			),
-		).toEqual({ action: "stopped", id: "sub-1" });
-		expect(mapSubagentHookEvent("grok", "SubagentStart", {}, never)).toBeNull();
+			steps("grok", "Notification", {
+				...child,
+				notificationType: "permission_prompt",
+			}),
+		).toEqual([go("waiting")]);
+		for (const event of ["PreToolUse", "PermissionDenied"])
+			expect(steps("grok", event, child)).toEqual([go("resume")]);
 	});
 
-	it("classifies Copilot subagentStart/Stop by agentName", () => {
-		expect(
-			mapSubagentHookEvent(
-				"copilot",
-				"subagentStart",
-				{ agentName: "explore" },
-				never,
-			),
-		).toEqual({ action: "started", id: "explore" });
-		expect(
-			mapSubagentHookEvent(
-				"copilot",
-				"subagentStop",
-				{ agentName: "explore" },
-				never,
-			),
-		).toEqual({ action: "stopped", id: "explore" });
+	it("takes a Codex Subagent's hooks for signs of life", () => {
+		const id = "01a26ff7-f0b8-7911-9b3f-88b579498840";
+		expect(real("codex", "start")).toEqual([started(id)]);
+		// Also how one that had stopped goes on.
+		expect(real("codex", "a subagent's prompt")).toEqual([started(id)]);
+		expect(real("codex", "a subagent's tool")).toEqual([seen(id)]);
+		expect(real("codex", "closed by the main agent")).toEqual([stopped(id)]);
+		expect(real("codex", "turn over")).toEqual([go("ready")]);
+		expect(steps("codex", "PermissionRequest", { agent_id: id })).toEqual([
+			go("waiting"),
+		]);
+		expect(steps("codex", "PreToolUse", { tool_name: "Bash" })).toEqual([]);
 	});
 
-	it("returns null on a missing/malformed id (never wedge on a bad payload)", () => {
-		expect(
-			mapSubagentHookEvent("claude", "SubagentStart", {}, never),
-		).toBeNull();
-		expect(
-			mapSubagentHookEvent("claude", "SubagentStop", undefined, never),
-		).toBeNull();
-		expect(
-			mapSubagentHookEvent(
-				"copilot",
-				"subagentStart",
-				{ agentName: "" },
-				never,
-			),
-		).toBeNull();
+	it("takes a Copilot Subagent's hooks for signs of life", () => {
+		const id = "df67528c-b665-4bf5-9916-a68f0b5fb8e5";
+		expect(real("copilot", "start")).toEqual([started(id)]);
+		expect(real("copilot", "a subagent's prompt")).toEqual([started(id)]);
+		expect(real("copilot", "a subagent's tool")).toEqual([seen(id)]);
+		expect(real("copilot", "a subagent's error")).toEqual([seen(id, true)]);
+		expect(real("copilot", "a subagent's own end")).toEqual([seen(id)]);
+		expect(real("copilot", "stop")).toEqual([stopped(id)]);
+		expect(real("copilot", "told that one failed")).toEqual([
+			{ kind: "subagentFailed" },
+			go("active", true),
+		]);
+		expect(real("copilot", "turn over")).toEqual([go("ready")]);
+		for (const [event, payload] of [
+			["preToolUse", { toolName: "ask_user" }],
+			["notification", { notification_type: "permission_prompt" }],
+		] as const)
+			expect(steps("copilot", event, { ...payload, agentId: id })).toEqual([
+				go("waiting"),
+			]);
 	});
 
-	it("returns null for non-subagent events (falls through to mapHookEvent)", () => {
-		expect(
-			mapSubagentHookEvent("claude", "Stop", { agent_id: "a1" }, never),
-		).toBeNull();
-		expect(
-			mapSubagentHookEvent(
-				"gemini",
-				"SubagentStart",
-				{ agent_id: "a1" },
-				never,
-			),
-		).toBeNull();
+	it("falls back to the name on an older Copilot", () => {
+		expect(steps("copilot", "subagentStart", { agentName: "rev" })).toEqual([
+			started("rev"),
+		]);
+		expect(steps("copilot", "subagentStop", { agentName: "rev" })).toEqual([
+			stopped("rev"),
+		]);
 	});
 
-	it("OpenCode: a child session's created/updated (parentID) is a start", () => {
-		const child = { info: { id: "ses_child", parentID: "ses_main" } };
-		expect(
-			mapSubagentHookEvent("opencode", "session.created", child, never),
-		).toEqual({ action: "started", id: "ses_child" });
-		expect(
-			mapSubagentHookEvent("opencode", "session.updated", child, never),
-		).toEqual({ action: "started", id: "ses_child" });
-		// The pane's own session (no parentID) is not a subagent.
-		expect(
-			mapSubagentHookEvent(
-				"opencode",
-				"session.created",
-				{ info: { id: "ses_main" } },
-				never,
-			),
-		).toBeNull();
+	it("reads the failure notice only as Copilot writes it", () => {
+		for (const prompt of [
+			'Why does it say Agent "x" (explore) has failed.',
+			'<system_notification>\nAgent "x" (explore) has finished processing.',
+		])
+			expect(steps("copilot", "userPromptSubmitted", { prompt })).toEqual([
+				go("active", true),
+			]);
 	});
 
-	it("OpenCode: idle/error/deleted of a session in the live set is a stop", () => {
+	it("tells Kimi Code's Subagents apart by their tool call", () => {
+		expect(real("kimi", "start")).toEqual([started("call_606c8cd0")]);
+		expect(real("kimi", "failed")).toEqual([stopped("call_9cd77f60")]);
+		expect(real("kimi", "turn over")).toEqual([go("ready")]);
+		const call = (tool_call_id: string, tool_name = "Agent") => ({
+			tool_name,
+			tool_call_id,
+			tool_input: { subagent_type: "coder" },
+		});
+		// Two of the same type are two.
+		expect(steps("kimi", "PreToolUse", call("c1"))).toEqual([started("c1")]);
+		expect(steps("kimi", "PreToolUse", call("c2"))).toEqual([started("c2")]);
+		expect(steps("kimi", "PostToolUse", call("c1"))).toEqual([stopped("c1")]);
+		expect(steps("kimi", "PreToolUse", call("c3", "Bash"))).toEqual([]);
+	});
+
+	it("ignores what may be a Kimi Code Subagent's end while any run", () => {
+		const child = { transcript_path: "/w/agents/agent-1/wire.jsonl" };
+		expect(steps("kimi", "Stop", child)).toEqual([]);
+		for (const [event, alone] of [
+			["StopFailure", "error"],
+			["Interrupt", "idle"],
+		]) {
+			expect(steps("kimi", event, {}, ["c1"])).toEqual([]);
+			expect(steps("kimi", event, {})).toEqual([go(alone)]);
+		}
+	});
+
+	it("drops every Mistral Vibe event from a child session", () => {
+		const child = { session_id: "c1", parent_session_id: "p1" };
+		expect(steps("vibe", "post_agent", child)).toEqual([]);
+		const own = { session_id: "p1", parent_session_id: null };
+		expect(steps("vibe", "post_agent", own)).toEqual([go("ready")]);
+	});
+
+	it("tracks nothing without an id (never wedge on a bad payload)", () => {
+		for (const payload of [undefined, {}, { agent_id: "" }, { agent_id: 3 }]) {
+			expect(steps("claude", "SubagentStart", payload)).toEqual([]);
+			expect(steps("codex", "SubagentStop", payload)).toEqual([]);
+			expect(steps("copilot", "subagentStart", payload)).toEqual([]);
+			expect(steps("kimi", "PreToolUse", payload)).toEqual([]);
+		}
+	});
+
+	it("OpenCode 1.x: a child session is a Subagent until it idles", () => {
+		const child = { info: { id: "ses_child", parentID: "ses_root" } };
+		for (const event of ["session.created", "session.updated"])
+			expect(steps("opencode", event, child)).toEqual([started("ses_child")]);
+		expect(
+			steps("opencode", "session.created", { info: { id: "ses_root" } }),
+		).toEqual([]);
 		for (const event of ["session.idle", "session.error", "session.deleted"]) {
-			expect(
-				mapSubagentHookEvent(
-					"opencode",
-					event,
-					{ sessionID: "ses_child" },
-					always,
-				),
-			).toEqual({ action: "stopped", id: "ses_child" });
-			// Unknown session → the pane's own lifecycle; falls through to
-			// mapHookEvent (this was the pre-existing mid-turn ready flash fix:
-			// a tracked child's idle no longer reaches the ready mapping).
-			expect(
-				mapSubagentHookEvent(
-					"opencode",
-					event,
-					{ sessionID: "ses_main" },
-					never,
-				),
-			).toBeNull();
+			const payload = { sessionID: "ses_child" };
+			expect(steps("opencode", event, payload, ["ses_child"])).toEqual([
+				stopped("ses_child"),
+			]);
 		}
+		expect(steps("opencode", "session.idle", { sessionID: "s" })).toEqual([
+			go("ready"),
+		]);
 	});
 
 	it("OpenCode 1.x: a Subagent's permission request reaches Waiting, its reply only resumes", () => {
 		// The user must answer a child's prompt too (same rule as 2.x).
 		const asked = { sessionID: "ses_child", id: "per_1" };
 		expect(
-			mapSubagentHookEvent("opencode", "permission.updated", asked, always),
-		).toBeNull();
-		expect(mapHookEvent("opencode", "permission.updated")).toBe("waiting");
+			steps("opencode", "permission.updated", asked, ["ses_child"]),
+		).toEqual([go("waiting")]);
 		expect(
-			mapSubagentHookEvent(
-				"opencode",
-				"permission.replied",
-				{ sessionID: "ses_child" },
-				always,
-			),
-		).toEqual({ action: "resume", id: "ses_child" });
+			steps("opencode", "permission.replied", asked, ["ses_child"]),
+		).toEqual([go("resume")]);
 	});
 
-	it("OpenCode 1.x: any other event of a live Subagent's session is ignored", () => {
-		// The session-ownership gate: a child's status must not drive the pane
-		// (a child going idle would flash it Ready mid-turn).
-		for (const [event, payload] of [
-			["session.status", { sessionID: "ses_child", status: { type: "idle" } }],
-			["session.status", { sessionID: "ses_child", status: { type: "busy" } }],
-			["message.updated", { sessionID: "ses_child" }],
-		] as const) {
-			expect(mapSubagentHookEvent("opencode", event, payload, always)).toEqual({
-				action: "ignored",
-				id: "ses_child",
-			});
+	it("OpenCode 1.x: any other event of a live Subagent's session is a sign of life", () => {
+		// Its status must not drive the pane (a child going idle would flash it
+		// Ready mid-Turn).
+		for (const [event, status] of [
+			["session.status", { type: "idle" }],
+			["session.status", { type: "busy" }],
+			["message.updated", undefined],
+		] as const)
 			expect(
-				mapSubagentHookEvent("opencode", event, payload, never),
-			).toBeNull();
-		}
+				steps("opencode", event, { sessionID: "ses_child", status }, [
+					"ses_child",
+				]),
+			).toEqual([seen("ses_child")]);
 	});
 });
 
@@ -665,11 +806,7 @@ describe("mapOpenCodeV2Event (ADR-0045)", () => {
 
 	it("maps the on-screen session's lifecycle", () => {
 		const t = (event: string) => mapOpenCodeV2Event(event, self());
-		expect(t("session.execution.started")).toEqual({
-			kind: "transition",
-			transition: "active",
-			turnStart: true,
-		});
+		expect(t("session.execution.started")).toEqual([go("active", true)]);
 		for (const [event, transition] of [
 			["permission.asked", "waiting"],
 			["form.created", "waiting"],
@@ -680,55 +817,41 @@ describe("mapOpenCodeV2Event (ADR-0045)", () => {
 			["session.execution.failed", "error"],
 			["session.execution.interrupted", "idle"],
 			["session.retry.scheduled", "resume"],
-			["session.deleted", "sessionReset"],
 		] as const) {
-			expect(t(event), event).toEqual({
-				kind: "transition",
-				transition,
-				turnStart: false,
-			});
+			expect(t(event), event).toEqual([go(transition)]);
 		}
+		expect(t("session.deleted")).toEqual([{ kind: "sessionEnd" }]);
 		// Neither fired in the live probe; execution.* reports the outcome.
 		expect(t("session.idle")).toBeNull();
 		expect(t("session.status")).toBeNull();
 	});
 
 	it("turns a Subagent's execution into its hold on the Turn", () => {
-		expect(mapOpenCodeV2Event("session.execution.started", child())).toEqual({
-			kind: "subagent",
-			signal: { action: "started", id: "ses_child" },
-		});
+		expect(mapOpenCodeV2Event("session.execution.started", child())).toEqual([
+			started("ses_child", true),
+		]);
 		for (const event of [
 			"session.execution.succeeded",
 			"session.execution.failed",
 			"session.execution.interrupted",
 			"session.deleted",
 		]) {
-			expect(mapOpenCodeV2Event(event, child()), event).toEqual({
-				kind: "subagent",
-				signal: { action: "stopped", id: "ses_child" },
-			});
+			expect(mapOpenCodeV2Event(event, child()), event).toEqual([
+				stopped("ses_child"),
+			]);
 		}
 	});
 
 	it("lets a Subagent's permission or question put the pane in Waiting", () => {
 		for (const event of ["permission.asked", "form.created"]) {
-			expect(mapOpenCodeV2Event(event, child())).toEqual({
-				kind: "transition",
-				transition: "waiting",
-				turnStart: false,
-			});
+			expect(mapOpenCodeV2Event(event, child())).toEqual([go("waiting")]);
 		}
 		for (const event of [
 			"permission.replied",
 			"form.replied",
 			"form.cancelled",
 		]) {
-			expect(mapOpenCodeV2Event(event, child())).toEqual({
-				kind: "transition",
-				transition: "resume",
-				turnStart: false,
-			});
+			expect(mapOpenCodeV2Event(event, child())).toEqual([go("resume")]);
 		}
 		expect(mapOpenCodeV2Event("session.retry.scheduled", child())).toBeNull();
 	});
@@ -741,28 +864,31 @@ describe("mapOpenCodeV2Event (ADR-0045)", () => {
 				sessionID: "ses_other",
 				...extra,
 			});
-		expect(shown({ running: true })).toEqual({
-			kind: "shown",
-			running: true,
-			waiting: false,
-		});
+		const end = { kind: "sessionEnd" };
+		expect(shown({ running: true })).toEqual([end, go("active")]);
 		// Switched to a session already on a permission or question prompt.
-		expect(shown({ running: true, waiting: true })).toEqual({
-			kind: "shown",
-			running: true,
-			waiting: true,
-		});
+		expect(shown({ running: true, waiting: true })).toEqual([
+			end,
+			go("active"),
+			go("waiting"),
+		]);
 		// A session that isn't running can't be waiting on the user.
-		expect(shown({ running: false, waiting: true })).toEqual({
-			kind: "shown",
-			running: false,
-			waiting: false,
-		});
-		expect(shown({ sessionID: null })).toEqual({
-			kind: "shown",
-			running: false,
-			waiting: false,
-		});
+		expect(shown({ running: false, waiting: true })).toEqual([end]);
+		expect(shown({ sessionID: null })).toEqual([end]);
+		expect(shown({ subagents: [{ id: "a" }] })).toEqual([
+			end,
+			listed(["a"], true),
+		]);
+	});
+
+	it("takes the plugin's list of the Subagents that run", () => {
+		const list = (subagents: unknown) =>
+			mapOpenCodeV2Event(OPENCODE_V2_SUBAGENTS, { v: 2, subagents });
+		expect(list([{ id: "a" }, { id: "b" }])).toEqual([
+			listed(["a", "b"], true),
+		]);
+		expect(list([])).toEqual([listed([], true)]);
+		expect(list(undefined)).toBeNull();
 	});
 
 	it("drops events without a known scope", () => {
@@ -880,6 +1006,7 @@ describe("Antigravity hooks", () => {
 	const route = (event: string, payload: unknown) =>
 		routeHookEvent("agy", event, payload, {
 			hasSubagent: () => false,
+			subagentsRunning: false,
 			titleStatusSeen: false,
 			openCodeCancelled: false,
 		}).steps;
