@@ -515,8 +515,9 @@ fn codex_config(relay: &Path) -> Result<String, AbundioError> {
 /// whose execution IS a prompt blocking on the user — `exit_plan_mode` and
 /// `ask_user`, which emit no `notification`. See ADR-0015. A second
 /// `preToolUse` hook has no matcher: a Subagent's tool calls are its signs of
-/// life (ADR-0022). Copilot waits for it, so the relay answers at once and
-/// sends in the background.
+/// life (ADR-0022). Copilot waits for it. The `sh` relay answers at once and
+/// sends in the background; the PowerShell one answers after it has sent (at
+/// most once a minute for each Subagent, 2 s at most).
 fn copilot_config(relay: &RelayPaths) -> Result<String, AbundioError> {
     let bash = |event: &str| format!("sh \"{}\" {} copilot", relay.sh.to_string_lossy(), event);
     let powershell = |event: &str| {
@@ -620,6 +621,7 @@ export const AbundioStatus = async () => {
         post(type, { sessionID: child });
         return;
       }
+      if (type === "session.deleted") children.delete(child || info.id);
       post(type, event && event.properties);
     },
   };

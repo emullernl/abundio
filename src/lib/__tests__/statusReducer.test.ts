@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	CANCEL_QUIET_MS,
 	DEFAULT_STATUS_CONFIG,
 	HOOK_IDLE_BACKSTOP_MS,
 	IDLE_THRESHOLD_MS,
@@ -971,6 +972,38 @@ describe("statusReducer — Subagent hold (ADR-0022)", () => {
 		expect(held.state).toBe("working");
 		expect(ids(held)).toEqual(["a"]);
 		expect(statusReducer(held, list([], 51 * HOUR)).state).toBe("ready");
+	});
+
+	it("one lost hook does not keep a listed Subagent, before any list came", () => {
+		const working = run(mk({ state: "working" }, "agent"), listedStart("a", 0));
+		// The Turn's end is lost: the Subagent's own stop still drops it.
+		const noTurnEnd = run(
+			working,
+			list([], HOUR, false),
+			stop("a"),
+			tick(HOUR + HOOK_IDLE_BACKSTOP_MS * 2),
+		);
+		expect(noTurnEnd.state).toBe("ready");
+		// Its stop is lost: the list at the Turn's end drops it.
+		const noStop = run(working, list([], HOUR), mainStop(HOUR));
+		expect(noStop.state).toBe("ready");
+		expect(ids(noStop)).toEqual([]);
+		// Neither: no limit applies until a list shows whether the Agent sends
+		// one, or a long first Turn would lose a Subagent that runs (ADR-0022).
+		expect(ids(statusReducer(working, tick(5 * HOUR)))).toEqual(["a"]);
+	});
+
+	it("the user's Esc settles a Kimi Code pane whose Subagent sends no end", () => {
+		// Recorded: after Esc come two Interrupts, which may be a Subagent's and
+		// so do nothing, and no end of the Subagent's tool call.
+		const s = run(
+			mk({ state: "working", hookDriven: true }, "agent"),
+			start("call_1", 0),
+			{ kind: "keystroke", key: "cancel", now: 1000 },
+			tick(1000 + CANCEL_QUIET_MS),
+		);
+		expect(s.state).toBe("idle");
+		expect(ids(s)).toEqual([]);
 	});
 
 	it("the Agent's list replaces the set, or only removes from it", () => {

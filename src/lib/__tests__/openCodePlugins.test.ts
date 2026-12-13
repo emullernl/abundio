@@ -201,6 +201,15 @@ describe("the OpenCode 1.x plugin", () => {
 		]);
 	});
 
+	it("forgets a Subagent whose session is deleted", () => {
+		const gone = { info: { id: "child", parentID: "root" } };
+		send("session.deleted", gone);
+		expect(posted).toEqual([{ event: "session.deleted", body: gone }]);
+		// No longer known, so no longer held to one event a minute.
+		send("session.status", { sessionID: "child" });
+		expect(posted).toHaveLength(2);
+	});
+
 	it("leaves the pane's own events as they were", () => {
 		const own = { sessionID: "root", status: { type: "busy" } };
 		send("session.status", own);

@@ -488,7 +488,11 @@ describe("mapHookEvent", () => {
 
 describe("Subagent hooks (ADR-0022)", () => {
 	/** A recorded hook of this Agent, by its note. */
-	const real = (agent: keyof typeof recorded.agents, note: string) => {
+	const real = (
+		agent: keyof typeof recorded.agents,
+		note: string,
+		running?: string[],
+	) => {
 		const hook = (
 			recorded.agents[agent] as {
 				note: string;
@@ -497,7 +501,7 @@ describe("Subagent hooks (ADR-0022)", () => {
 			}[]
 		).find((r) => r.note === note);
 		if (!hook) throw new Error(`no ${agent} hook "${note}"`);
-		return steps(agent, hook.event, hook.payload);
+		return steps(agent, hook.event, hook.payload, running);
 	};
 
 	it("follows Claude Code's own list of what runs", () => {
@@ -704,6 +708,9 @@ describe("Subagent hooks (ADR-0022)", () => {
 			expect(steps("kimi", event, {}, ["c1"])).toEqual([]);
 			expect(steps("kimi", event, {})).toEqual([go(alone)]);
 		}
+		// Esc on the main Agent looks the same, and no end of the Subagent's
+		// tool call follows: the Cancel check settles the pane.
+		expect(real("kimi", "the user's Esc", ["c1"])).toEqual([]);
 	});
 
 	it("drops every Mistral Vibe event from a child session", () => {

@@ -479,6 +479,16 @@
 					"transcript_path": "/w/agents/main/wire.jsonl",
 					"stop_hook_active": false
 				}
+			},
+			{
+				"note": "the user's Esc",
+				"event": "Interrupt",
+				"payload": {
+					"hook_event_name": "Interrupt",
+					"session_id": "session_6b34a244-84ac-4a35-b023-73a744bbb2a5",
+					"turn_id": 0,
+					"reason": "cancelled"
+				}
 			}
 		]
 	}
