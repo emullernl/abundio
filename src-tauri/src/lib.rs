@@ -1853,6 +1853,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod background_spawn_scan;
+#[cfg(test)]
+mod command_table_scan;
 
 #[cfg(test)]
 mod window_state_file_tests {

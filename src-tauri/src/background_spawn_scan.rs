@@ -28,7 +28,7 @@ const REACH: usize = 3;
 
 /// `text` with every comment, string and char literal blanked out (newlines
 /// kept), so braces, attributes and `Command::new` are only ever code.
-fn code_only(text: &str) -> String {
+pub(super) fn code_only(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let blank = |out: &mut Vec<u8>, r: Range<usize>| {
@@ -299,7 +299,7 @@ fn bound_variable(line: &str) -> Option<&str> {
     Some(&rest[..end]).filter(|v| !v.is_empty())
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
         if path.is_dir() {
