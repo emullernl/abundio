@@ -81,11 +81,22 @@ printf '{}'
 exit 0
 "#;
 
+/// Sends with `curl.exe` (part of Windows), which starts faster than
+/// `Invoke-RestMethod` and takes the payload straight from the Agent: Windows
+/// PowerShell reads stdin in the console's code page, which garbles UTF-8. Only
+/// `sign` has to read it, so there both ways are set to UTF-8.
 const RELAY_PS1: &str = r#"# Abundio agent status hook relay (PowerShell) — auto-generated, do not edit.
 # Pure observer: always exits 0 with empty-JSON stdout. No-op outside Abundio.
 if (-not $env:ABUNDIO_PTY_ID -or -not $env:ABUNDIO_HOOK_PORT) { '{}'; exit 0 }
-$body = [Console]::In.ReadToEnd()
+$send = @(
+  '-s', '-m', '2', '-o', 'NUL', '--noproxy', '127.0.0.1', '-X', 'POST',
+  '-H', "X-Abundio-Token: $($env:ABUNDIO_HOOK_TOKEN)",
+  '--data-binary', '@-',
+  "http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event=$($args[0])&agent=$($args[1])&pty=$($env:ABUNDIO_PTY_ID)"
+)
 if ($args[2] -eq 'sign') {
+  $utf8 = New-Object Text.UTF8Encoding $false
+  $body = (New-Object IO.StreamReader ([Console]::OpenStandardInput()), $utf8).ReadToEnd()
   # A subagent is alive: say so at most once a minute.
   if ($body -notmatch '"agent_?id"\s*:\s*"([A-Za-z0-9_.-]{1,100})"') { '{}'; exit 0 }
   try {
@@ -96,16 +107,11 @@ if ($args[2] -eq 'sign') {
     if ($now -ge $last -and $now - $last -lt 60) { '{}'; exit 0 }
     Set-Content -LiteralPath $stamp -Value $now -NoNewline -ErrorAction Stop
   } catch { }
+  $OutputEncoding = $utf8
+  try { $body | curl.exe @send } catch { }
+} else {
+  try { curl.exe @send } catch { }
 }
-$uri = "http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event=$($args[0])&agent=$($args[1])&pty=$($env:ABUNDIO_PTY_ID)"
-try {
-  Invoke-RestMethod -Uri $uri -Method Post -Body $body -TimeoutSec 2 `
-    -Headers @{
-      "X-Abundio-Token" = "$($env:ABUNDIO_HOOK_TOKEN)"
-      "X-Abundio-Workspace" = "$($env:ABUNDIO_WORKSPACE_NAME)"
-      "X-Abundio-Window-Label" = "$($env:ABUNDIO_WINDOW_LABEL)"
-    } | Out-Null
-} catch { }
 '{}'
 exit 0
 "#;
@@ -502,6 +508,21 @@ fn codex_config(relay: &Path) -> Result<String, AbundioError> {
         .map_err(|e| io_err(e.to_string()))
 }
 
+/// How long Copilot and Grok Build let one hook run before they kill it.
+const HOOK_TIMEOUT_SEC: u32 = 30;
+
+/// What Copilot's own PowerShell runs for a hook: see [`copilot_config`]. The
+/// payload goes from Copilot straight to `curl`, so PowerShell cannot change
+/// its encoding.
+fn copilot_powershell(event: &str) -> String {
+    format!(
+        "if ($env:ABUNDIO_PTY_ID -and $env:ABUNDIO_HOOK_PORT) {{ \
+         curl.exe -s -m 2 -o NUL --noproxy 127.0.0.1 -X POST -H \"X-Abundio-Token: $env:ABUNDIO_HOOK_TOKEN\" --data-binary '@-' \
+         \"http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event={event}&agent=copilot&pty=$($env:ABUNDIO_PTY_ID)\" \
+         }}; '{{}}'; exit 0"
+    )
+}
+
 /// Copilot CLI hook file (Abundio-owned). Copilot wants `bash` + `powershell`
 /// keys on the command rather than a single `command`, and supports an optional
 /// `matcher` regex on a hook entry — tested against `notification_type` for
@@ -521,15 +542,15 @@ fn codex_config(relay: &Path) -> Result<String, AbundioError> {
 /// tool calls for its signs of life. Copilot waits for its hooks, so nowhere
 /// else: on Windows each one starts PowerShell. A container runs the `sh`
 /// relay, which answers at once and sends in the background.
+///
+/// On Windows Copilot runs the `powershell` text in a PowerShell of its own, so
+/// it sends with `curl.exe` (part of Windows) right there. Starting the `.ps1`
+/// relay from it means a second PowerShell: 4 s in all on a slower machine, and
+/// 8 s for three Subagents at once, past the limit at which Copilot kills the
+/// hook, so nothing arrived. `HOOK_TIMEOUT_SEC` leaves room for more at
+/// once; `curl` itself gives up after 2 s.
 fn copilot_config(relay: &RelayPaths, signs: bool) -> Result<String, AbundioError> {
     let bash = |event: &str| format!("sh \"{}\" {} copilot", relay.sh.to_string_lossy(), event);
-    let powershell = |event: &str| {
-        format!(
-            "powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" {} copilot",
-            relay.ps1.to_string_lossy(),
-            event
-        )
-    };
     let mut hooks = serde_json::Map::new();
     // (event, optional matcher). The matcher is the raw pattern; Copilot anchors
     // it `^(?:pattern)$`.
@@ -552,8 +573,8 @@ fn copilot_config(relay: &RelayPaths, signs: bool) -> Result<String, AbundioErro
         let mut entry = json!({
             "type": "command",
             "bash": bash(event) + mode,
-            "powershell": powershell(event) + mode,
-            "timeoutSec": 5,
+            "powershell": copilot_powershell(event),
+            "timeoutSec": HOOK_TIMEOUT_SEC,
         });
         if let Some(m) = matcher {
             entry["matcher"] = json!(m);
@@ -572,6 +593,8 @@ fn copilot_config(relay: &RelayPaths, signs: bool) -> Result<String, AbundioErro
 /// SessionEnd, Stop, UserPromptSubmit) — only `Notification` gets one here.
 /// `type: "http"` hooks exist but are unusable: the loopback port is
 /// per-launch, so the env-driven relay script is used like every other agent.
+/// Each gets a limit of its own: the defaults (1.5 s for `SessionEnd`, 5 s for
+/// `SubagentStart`) are too short for PowerShell on a slower machine.
 /// Hook failures are fail-open on Grok's side and the relay always exits 0,
 /// so a dead relay can never block a tool call.
 fn grok_config(relay: &Path) -> Result<String, AbundioError> {
@@ -579,7 +602,9 @@ fn grok_config(relay: &Path) -> Result<String, AbundioError> {
     for event in GROK_EVENTS {
         let cmd = command_str(relay, event, "grok");
         let matcher = (*event == "Notification").then_some(GROK_NOTIFICATION_MATCHER);
-        hooks.insert(event.to_string(), json!([make_group(matcher, &cmd, false)]));
+        let mut group = make_group(matcher, &cmd, false);
+        group["hooks"][0]["timeout"] = json!(HOOK_TIMEOUT_SEC);
+        hooks.insert(event.to_string(), json!([group]));
     }
     serde_json::to_string_pretty(&json!({ "hooks": hooks }))
         .map_err(|e| io_err(e.to_string()))
@@ -2261,6 +2286,7 @@ mod tests {
                 "{event} command must pass the event name and agent id"
             );
             assert!(cmd.contains("abundio-hook"), "{event} must use the relay");
+            assert_eq!(groups[0]["hooks"][0]["timeout"], HOOK_TIMEOUT_SEC);
         }
 
         // Notification is matcher-scoped to the two first-party blocking
@@ -2522,6 +2548,92 @@ mod tests {
         // Unscoped lifecycle hooks carry no matcher.
         assert!(hooks["userPromptSubmitted"][0].get("matcher").is_none());
         assert!(hooks["agentStop"][0].get("matcher").is_none());
+    }
+
+    #[test]
+    fn copilot_hooks_start_no_second_powershell() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = test_relay(&dir);
+        let v: Value = serde_json::from_str(&copilot_config(&relay, false).unwrap()).unwrap();
+        for (event, entries) in v["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                let command = entry["powershell"].as_str().unwrap();
+                assert!(!command.contains("powershell") && !command.contains(".ps1"), "{command}");
+                assert!(command.contains(&format!("event={event}&agent=copilot&")), "{command}");
+                assert_eq!(entry["timeoutSec"], HOOK_TIMEOUT_SEC);
+            }
+        }
+    }
+
+    /// Runs a hook with this PowerShell command line and the payload on its
+    /// stdin, as an Agent does: what it sent (URL, token, body), if anything.
+    #[cfg(windows)]
+    fn run_powershell_hook(args: &[&str], payload: &str) -> Option<(String, String, String)> {
+        use std::process::{Command, Stdio};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"])
+            .args(args)
+            .env("ABUNDIO_PTY_ID", "p1")
+            .env("ABUNDIO_HOOK_PORT", port.to_string())
+            .env("ABUNDIO_HOOK_TOKEN", "secret")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        // Answered on a thread, so a hook that sends nothing is not waited for.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok(Some(mut request)) = server.recv_timeout(std::time::Duration::from_secs(60)) else { return };
+            let token = request.headers().iter().find(|h| h.field.equiv("X-Abundio-Token"));
+            let token = token.map(|h| h.value.to_string()).unwrap_or_default();
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            tx.send((request.url().to_string(), token, body)).unwrap();
+            let _ = request.respond(tiny_http::Response::from_string("ignored"));
+        });
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "the Agent reads this as no decision");
+        rx.try_recv().ok()
+    }
+
+    #[cfg(windows)]
+    const UTF8_PAYLOAD: &str = r#"{"agentId":"a1","prompt":"één \"twee\" 三"}"#;
+
+    #[cfg(windows)]
+    #[test]
+    fn copilot_powershell_hook_sends_the_payload_unchanged() {
+        let (url, token, body) =
+            run_powershell_hook(&["-Command", &copilot_powershell("subagentStart")], UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=subagentStart&agent=copilot&pty=p1");
+        assert_eq!(token, "secret");
+        assert_eq!(body, UTF8_PAYLOAD);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_relay_sends_the_payload_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        tidy_sign_stamps(&dir.path().join("signs"));
+        let relay = dir.path().join("abundio-hook.ps1");
+        fs::write(&relay, RELAY_PS1).unwrap();
+        let relay = relay.to_str().unwrap();
+
+        let (url, token, body) = run_powershell_hook(&["-File", relay, "Stop", "claude"], UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=Stop&agent=claude&pty=p1");
+        assert_eq!(token, "secret");
+        assert_eq!(body, UTF8_PAYLOAD);
+
+        // A sign of life: the same, but once a minute, and only a Subagent's.
+        let sign = ["-File", relay, "PreToolUse", "codex", "sign"];
+        let (url, _, body) = run_powershell_hook(&sign, UTF8_PAYLOAD).unwrap();
+        assert_eq!(url, "/hook?event=PreToolUse&agent=codex&pty=p1");
+        assert_eq!(body.trim_end(), UTF8_PAYLOAD);
+        assert_eq!(run_powershell_hook(&sign, UTF8_PAYLOAD), None);
+        assert_eq!(run_powershell_hook(&sign, r#"{"tool_name":"Bash"}"#), None);
     }
 
     /// Runs the real relay with a fake `curl` first on the PATH, which notes
