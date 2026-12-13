@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { HostCall } from "../../lib/commands";
 import { withDefaults } from "../../lib/containerFirewall";
 import { contextNote, dockerContextOptions } from "../../lib/containerInfo";
 import { containersApi } from "../../lib/ipc";
@@ -242,8 +243,8 @@ const listOnHost = () =>
 const usageOnHost = () =>
 	useSettingsHostStore.getState().call<ContextUsage>("container_context_usage");
 
-const hostCall = <T,>(command: string, args?: Record<string, unknown>) =>
-	useSettingsHostStore.getState().call<T>(command, args);
+const hostCall = <T,>(...call: HostCall) =>
+	useSettingsHostStore.getState().call<T>(...call);
 const hostProfileContainerCalls: ProfileContainerCalls = {
 	list: () => hostCall("profile_container_list"),
 	plan: (profileId) => hostCall("profile_container_plan", { profileId }),

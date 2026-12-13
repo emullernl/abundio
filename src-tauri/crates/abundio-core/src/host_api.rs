@@ -6,8 +6,9 @@
 //!
 //! [`dispatch`] takes the command's name and the arguments the Window passed
 //! to `invoke` (camelCase, as Tauri would have read them) and answers with
-//! what the command returns, or its error. `src/lib/hostApiCommands.ts` lists
-//! the commands routed here; a test holds the two lists equal.
+//! what the command returns, or its error. `commands.json` declares every
+//! command routed here (ADR-0089); tests hold it to the branches below and
+//! the arguments they read.
 
 use std::collections::HashMap;
 
@@ -70,6 +71,10 @@ fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
 }
 
 fn args<T: DeserializeOwned>(command: &str, args: Value) -> Result<T, AbundioError> {
+    #[cfg(test)]
+    if crate::arg_probe::record::<T>() {
+        return Err(AbundioError::InvalidOperation("probe".into()));
+    }
     // `invoke` with no arguments sends nothing at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     serde_json::from_value(args).map_err(|e| bad_args(command, e))
@@ -710,10 +715,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { workspace_id: String, pane_ids: Vec<String> });
             json(host.workspaces.pane_numbers(&a.workspace_id, &a.pane_ids)?)?
         }
-        "agent_control_pane_for_number" => {
-            let a = a!(c, raw, { workspace_id: String, number: u32 });
-            json(host.workspaces.pane_for_number(&a.workspace_id, a.number)?)?
-        }
 
         // ── Prompt actions ──
         // The Orchestrator's suggested questions, on this computer (Prompt
@@ -1114,38 +1115,31 @@ fn live_terminals(host: &Host, tabs: &[crate::workspace_store::Tab]) -> (u32, Ve
     (terminals, agents)
 }
 
-/// The commands that may block on the disk for long (a `stat` on a hung
-/// mount): the desktop runs them off its async runtime.
+/// Whether a command may block for long (a `stat` on a hung mount, a
+/// keychain prompt, Docker): the desktop runs those off its async runtime.
+/// The command table says which (`blocks`, ADR-0089); a name it does not
+/// have counts as one that may.
 pub fn may_block(command: &str) -> bool {
-    matches!(
-        command,
-        "pty_spawn"
-            | "workspace_missing_folders"
-            | "workspace_create"
-            | "workspace_update"
-            | "workspace_folder_check"
-            // These remove a deleted Workspace's container through Docker.
-            | "workspace_delete"
-            | "server_profile_delete"
-    )
-        || command.starts_with("fs_")
-        || command.starts_with("git_")
-        || command.starts_with("gh_")
-        || command.starts_with("worktree_")
-        || command == "list_repo_worktrees"
-        // The credential store can wait on a keychain prompt; a login shell's
-        // PATH on its timeout; provisioning and the Orchestrator write files.
-        || command.starts_with("env_")
-        || command.starts_with("agent_hook")
-        || command.starts_with("agent_skill")
-        || command.starts_with("agents_")
-        || command.starts_with("orchestrator_")
-        || command.starts_with("container_")
-        || command.starts_with("profile_container_")
-        || command == "docker_contexts"
-        || command == "docker_check"
-        || matches!(command, "ensure_agent_hooks" | "list_installed_agent_commands")
+    #[derive(Deserialize)]
+    struct Table {
+        handler: HashMap<String, Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        blocks: bool,
+    }
+    static TABLE: std::sync::OnceLock<HashMap<String, Entry>> = std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            serde_json::from_str::<Table>(COMMANDS_JSON).expect("commands.json, checked by a test").handler
+        })
+        .get(command)
+        .map_or(true, |c| c.blocks)
 }
+
+/// Every backend command, declared once; the frontend reads the same file
+/// (`src/lib/commands.ts`).
+const COMMANDS_JSON: &str = include_str!("../commands.json");
 
 #[cfg(test)]
 mod tests {
@@ -1241,33 +1235,36 @@ mod tests {
         }
     }
 
+    fn host_of(w: &World) -> Host<'_> {
+        Host {
+        workspaces: &w.workspaces,
+        profiles: &w.profiles,
+        ptys: &w.ptys,
+        status: &w.status,
+        layouts: &w.layouts,
+        facts: &w.facts,
+        agents: &w.agents,
+        env: None,
+        hook_env: None,
+        events: &w.events,
+        clients: &w.clients,
+        files: &w.files,
+        git: &w.git,
+        worktrees: &w.worktrees,
+        removals: &w.removals,
+        search: &w.search,
+        prompt_actions: &w.prompt_actions,
+        handles: &w.handles,
+        hooks_guard: &w.hooks_guard,
+        skill_guard: &w.skill_guard,
+        pending: &w.pending,
+        waits: &w.waits,
+        containers: &w.containers,
+    }
+    }
+
     fn call(w: &World, client: &str, command: &str, a: Value) -> Result<Value, AbundioError> {
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            removals: &w.removals,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-            containers: &w.containers,
-        };
-        dispatch(&host, &ClientId::from(client), command, a).expect("a host command")
+        dispatch(&host_of(w), &ClientId::from(client), command, a).expect("a host command")
     }
 
     /// ADR-0065: a Client carries an Agent control call for an Agent on its
@@ -1622,78 +1619,113 @@ mod tests {
         let w = world();
         let e = call(&w, "w1", "pty_resize", serde_json::json!({ "ptyId": "p" })).unwrap_err();
         assert!(e.to_string().contains("pty_resize: bad arguments"), "{e}");
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            removals: &w.removals,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-            containers: &w.containers,
-        };
-        assert!(dispatch(&host, &ClientId::from("w1"), "open_settings_window", Value::Null).is_none());
+        assert!(dispatch(&host_of(&w), &ClientId::from("w1"), "open_settings_window", Value::Null).is_none());
+    }
+
+    /// The command table's entries of one section.
+    fn declared(section: &str) -> serde_json::Map<String, Value> {
+        let table: Value = serde_json::from_str(COMMANDS_JSON).unwrap();
+        table[section].as_object().unwrap().clone()
+    }
+
+    /// Declared as a `namedHost` command, but answered by the server itself
+    /// (`abundio-server`'s `main.rs`).
+    const THE_SERVERS_OWN: &str = "pty_resync";
+
+    /// The names `run` and `env` have a branch for, read from this file.
+    fn branches() -> std::collections::BTreeSet<String> {
+        let source = include_str!("host_api.rs");
+        branches_in(&source[..source.find("#[cfg(test)]\nmod tests").unwrap()])
+    }
+
+    fn branches_in(code: &str) -> std::collections::BTreeSet<String> {
+        // An arm too long for one line continues with `| "name"` on the next.
+        let code = code.replace("\n        | \"", " | \"");
+        let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+        code.lines()
+            .filter_map(|l| {
+                let arm = l.strip_prefix("        \"").and_then(|_| l.split_once(" =>")).map(|(names, _)| names);
+                arm.or_else(|| l.split_once("if c == ").map(|(_, r)| r))
+            })
+            .flat_map(quoted)
+            .collect()
     }
 
     #[test]
-    fn handles_every_command_the_window_routes_here() {
-        let ts = include_str!("../../../../src/lib/hostApiCommands.ts");
-        let listed: Vec<&str> = ts
-            .split('"')
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1)
-            .map(|(_, s)| s)
-            .collect();
-        assert!(listed.len() >= 30);
+    fn reads_the_names_of_an_arm_split_over_lines() {
+        let code = "        \"one\" => 1,\n        \"two\"\n        | \"three\"\n        | \"four\" => {\n            \"not_a_branch\"\n";
+        assert_eq!(branches_in(code).into_iter().collect::<Vec<_>>(), ["four", "one", "three", "two"]);
+    }
+
+    #[test]
+    fn every_branch_is_declared_and_every_declared_command_has_one() {
+        let mut names: std::collections::BTreeSet<String> = declared("handler").keys().cloned().collect();
+        names.extend(declared("namedHost").keys().filter(|n| *n != THE_SERVERS_OWN).cloned());
+        assert!(names.len() > 100);
+        let branches = branches();
+        let differ: Vec<_> = branches.symmetric_difference(&names).collect();
+        assert!(differ.is_empty(), "only a branch, or only in commands.json: {differ:?}");
+        let server = include_str!("../../abundio-server/src/main.rs");
+        assert!(server.contains(&format!("command == \"{THE_SERVERS_OWN}\"")));
+    }
+
+    #[test]
+    fn the_table_declares_the_arguments_each_command_reads() {
         let w = world();
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            removals: &w.removals,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-            containers: &w.containers,
-        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let env = crate::env_vars::EnvVarStore::new(conn);
+        let host = Host { env: Some(&env), ..host_of(&w) };
         // Commands that take no arguments run for real: never the ones that
         // reach the user's machine (the keychain, the login shell's PATH,
         // their Agents' and skill folders).
         const REACH_OUT: &[&str] =
             &["env_retry_key", "agents_path_is_resolved", "agent_hook_status", "agent_skill_status"];
-        for name in listed.into_iter().filter(|n| !REACH_OUT.contains(n)) {
-            // Missing arguments: a host command says so; any other is `None`.
-            assert!(dispatch(&host, &ClientId::from("w"), name, serde_json::json!({ "_": 0 })).is_some(), "{name}");
+        let mut entries = declared("handler");
+        entries.extend(declared("namedHost"));
+        entries.remove(THE_SERVERS_OWN);
+        for (name, entry) in entries {
+            let args = entry["args"].as_object().cloned().unwrap_or_default();
+            if REACH_OUT.contains(&name.as_str()) {
+                assert!(args.is_empty(), "{name}");
+                continue;
+            }
+            let mut known = false;
+            let read = crate::arg_probe::arguments_read(|| {
+                known = dispatch(&host, &ClientId::from("w1"), &name, Value::Null).is_some();
+            });
+            assert!(known, "{name}");
+            let mut reads: Vec<String> =
+                read.iter().map(|a| format!("{}{}", a.name, if a.optional { "?" } else { "" })).collect();
+            let mut says: Vec<String> =
+                args.iter().filter(|(_, v)| *v != "routing").map(|(k, _)| k.clone()).collect();
+            reads.sort();
+            says.sort();
+            assert_eq!(says, reads, "{name}: what commands.json declares, and what the command reads");
+
+            // A route that looks inside an argument names a field it has.
+            let route = &entry["route"];
+            let inside = match (route["split"].as_str(), route["arg"].as_str()) {
+                (Some(list), _) => route["key"].as_str().map(|key| (list, key)),
+                (None, Some(arg)) => arg.split_once('.'),
+                _ => None,
+            };
+            // `ids.0` is a list's first item; a status op is an enum, whose
+            // fields serde does not name (`hostRouting.test.ts` covers it).
+            if let Some((arg, field)) = inside.filter(|(_, f)| *f != "0" && name != "status_apply") {
+                let fields = &read.iter().find(|a| a.name == arg).unwrap().fields;
+                assert!(fields.iter().any(|f| f == field), "{name}: {arg} has no {field}, only {fields:?}");
+            }
         }
+    }
+
+    #[test]
+    fn the_table_says_which_commands_may_block() {
+        assert!(may_block("fs_read_file"));
+        assert!(may_block("workspace_delete"));
+        assert!(!may_block("pty_write"));
+        assert!(!may_block("status_apply"));
+        // Not one of these: off the async runtime, to be safe.
+        assert!(may_block("something_new"));
     }
 }

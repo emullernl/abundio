@@ -10,6 +10,8 @@ pub mod agent_names;
 pub mod agent_registry;
 pub mod agent_skills;
 pub mod app_paths;
+#[cfg(test)]
+mod arg_probe;
 pub mod askpass;
 pub mod change_hub;
 pub mod config;

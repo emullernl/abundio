@@ -1,13 +1,14 @@
 /**
  * Demo-mode replacement for Tauri's `invoke`. Returns in-memory fixtures for
- * every read command, treats every mutating command as an inert no-op (so the
- * real DB / git / GitHub / filesystem / PTYs are never touched), and on
- * `pty_spawn` schedules the pane's canned transcript and seeds its activity
- * (status-dot) state.
+ * every command the command table (`commands.ts`) marks `answer`, does
+ * nothing for those it marks `inert` (so the real DB / git / GitHub /
+ * filesystem / PTYs are never touched), and on `pty_spawn` schedules the
+ * pane's canned transcript and seeds its activity (status icon) state.
  *
  * Keyed off the stable **paneId** (`pty_spawn`'s `logId` arg), because
  * `workspaceStore.loadWorkspaces` clears layout ptyIds on load.
  */
+import { commandEntry } from "../commands";
 import type { MarkdownView, OrchestratorFileTab } from "../ipc";
 import type { PromptActionRow } from "../types";
 import * as fixtures from "./fixtures";
@@ -142,6 +143,7 @@ export function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
 }
 
 function dispatch(cmd: string, args: Record<string, unknown>): unknown {
+	if (commandEntry(cmd)?.demo === "inert") return undefined;
 	switch (cmd) {
 		// ── Profiles ──
 		case "profile_list":
@@ -152,11 +154,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return {};
 		case "profile_create":
 			return fixtures.profiles[0];
-		case "profile_update":
-		case "profile_delete":
-		case "profile_reorder":
-		case "set_active_profile_id":
-			return undefined;
 
 		// ── Workspaces / tabs / notes ──
 		case "workspace_list":
@@ -190,12 +187,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				],
 			};
 		}
-		case "workspace_update":
-		case "workspace_delete":
-		case "workspace_reorder":
-		case "workspace_set_restore_opened":
-		case "workspace_set_restore_active":
-			return undefined;
 		// The demo picks its own Workspaces (useDemoBootstrap).
 		case "workspace_restore_set":
 			return { opened: [], active: null };
@@ -257,8 +248,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			if (i >= 0) demoOrchestratorTabs.splice(i, 1);
 			return undefined;
 		}
-		case "orchestrator_tab_select":
-			return undefined;
 		case "orchestrator_tab_set_view": {
 			const t = demoOrchestratorTabs.find((x) => x.id === args?.id);
 			if (t) t.view = args?.view as MarkdownView;
@@ -289,13 +278,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				updatedAt: Date.now(),
 			};
 		}
-		case "tab_update":
-		case "tab_delete":
-			return undefined;
 		case "note_get":
 			return "";
-		case "note_set":
-			return undefined;
 
 		// ── Git ──
 		case "git_fetch_bundle":
@@ -356,9 +340,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				fixtures.workspaceSummary(r.workspaceId, r.cwd),
 			);
 		}
-		case "git_scheduler_start":
-		case "git_scheduler_stop":
-			return undefined;
 
 		// ── Worktrees (demo treats every repo as a lone main worktree) ──
 		case "list_repo_worktrees":
@@ -367,10 +348,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return false;
 		case "worktree_removals_list":
 			return [];
-		case "worktree_add":
-		case "worktree_remove":
-		case "worktree_watch_set":
-			return undefined;
 
 		// ── GitHub (app-global PR poller, ADR-0019) ──
 		case "pr_poller_snapshot":
@@ -402,10 +379,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 					assignedToMe: false,
 				},
 			];
-		case "pr_mark_read":
-		case "pr_poller_refresh":
-		case "pr_poller_set_config":
-			return undefined;
 		case "git_repo_slug":
 			return fixtures.repoForCwd(String(args.cwd ?? ""));
 		case "git_snapshot_worktree":
@@ -435,17 +408,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Filesystem (mutations / side effects) — inert ──
 		case "fs_create_folder":
 			fixtures.addDemoFolder(String(args.path ?? ""));
-			return undefined;
-		case "fs_write_file":
-		case "fs_create_file":
-		case "fs_rename":
-		case "fs_delete":
-		case "fs_reveal_in_folder":
-		case "fs_watch_start":
-		case "fs_watch_stop":
-		case "fs_watch_file_start":
-		case "fs_watch_file_stop":
-		case "fs_search_cancel":
 			return undefined;
 
 		// ── PTY ──
@@ -481,13 +443,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return true;
 		case "pty_read_screen":
 			return [];
-		case "pty_set_scrollback":
-		case "pty_resize":
-		case "pty_kill":
-		case "pty_write_snapshot":
-		case "pty_delete_log":
-		case "pty_cleanup_stale_logs":
-			return undefined;
 
 		// ── Agents / system ──
 		case "list_installed_agent_commands": {
@@ -498,14 +453,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// — and the demo has no install to seed anyway. See ADR-0037.
 		case "agents_claim_seeding":
 			return false;
-		case "agents_commit_seeding":
-			return undefined;
 		case "agents_path_is_resolved":
 			return true;
-		case "agent_hooks_provision":
-		case "agent_hooks_provision_startup":
-		case "watch_offer_close":
-			return undefined;
 		case "ensure_agent_hooks":
 			// Demo never touches the filesystem; pretend nothing needed provisioning.
 			return false;
@@ -515,25 +464,15 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Agent control (ADR-0054) — no `abundio` calls arrive in the demo ──
 		case "agent_control_enabled":
 			return true;
-		case "agent_control_set_enabled":
-		case "agent_control_reply":
-			return undefined;
 		case "agent_control_pane_numbers": {
 			const ids = (args.paneIds as string[] | undefined) ?? [];
 			return ids.map((id, i) => [id, i + 1]);
 		}
-		case "agent_control_pane_for_number":
-			return null;
-		case "agent_control_pane_closed":
-			return undefined;
 		// No other Window in the demo: the local check is the whole answer.
 		case "agent_handle_check":
 			return { ok: true };
 		case "agent_handle_default":
 			return `${(args?.prefix as string | undefined) ?? "Agent"} 1`;
-		case "agent_skill_provision":
-		case "agent_skill_provision_startup":
-			return undefined;
 		case "agent_skill_status":
 			// Demo never touches the filesystem: show where the skill would go.
 			return [
@@ -570,8 +509,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				Number(args.fromMs ?? 0),
 				Number(args.toMs ?? 0),
 			);
-		case "telemetry_record_turn":
-			return undefined; // inert — demo never persists
 
 		// ── Updater — inert in demo (never touches the network) ──
 		case "updater_check":
@@ -580,17 +517,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { staged: null, available: null };
 		case "updater_release_notes":
 			return { releases: [fixtures.appReleaseNote], hasMore: false };
-		case "updater_mark_version_seen":
-			return undefined;
 		case "plugin:app|version":
 			return fixtures.appVersion;
-		case "updater_download":
-		case "updater_install_now":
-		case "updater_set_auto_check":
-			return undefined;
-		// ── Clipboard image (Smart image drop) — inert in demo ──
-		case "set_clipboard_image_from_path":
-			return undefined;
 
 		case "list_system_fonts":
 			return fixtures.systemFonts;
@@ -600,8 +528,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return "/bin/zsh";
 		case "list_dev_environments":
 			return fixtures.devEnvironments;
-		case "launch_dev_environment":
-			return undefined;
 
 		// ── Prompt actions ──
 		// Served from an in-memory list so the Action bar, the parameter dialog
@@ -687,27 +613,11 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			// Matches the `env_list` mock above: the demo bundle IS injected, it
 			// is just empty — so the status pill correctly stays hidden.
 			return { bundle: "default", varCount: 0, inherited: false };
-		case "env_bundle_clear_injected":
-			return undefined;
 
-		// Per-window bookkeeping the Rust side owns; nothing to report in the
-		// demo, and it fires whenever the busy tally changes.
-		case "report_busy_counts":
-		case "report_attention_count":
-			return undefined;
 		case "env_retry_key":
 			return true;
 		case "env_vars_reveal":
 			return "";
-		case "env_bundle_create":
-		case "env_bundle_rename":
-		case "env_bundle_set_injected":
-		case "env_bundle_delete":
-		case "env_vars_upsert":
-		case "env_vars_upsert_many":
-		case "env_vars_delete":
-		case "env_vars_reorder":
-			return undefined;
 		// The demo has no keychain and writes no files, so an export is refused
 		// the same way a locked one would be — never a silent success that
 		// promises a file on disk.
@@ -719,14 +629,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "file_windows_dirty":
 		case "file_windows_list":
 			return [];
-		case "report_unsaved_files":
-		case "file_window_open":
-		case "file_windows_save":
-		case "file_windows_close":
-		case "file_windows_restore":
-		case "file_windows_raise":
-		case "file_window_focus":
-			return undefined;
 
 		// No clipboard in the demo: the Paste tray never fills.
 		case "clipboard_image_peek":
@@ -849,9 +751,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return args?.firewall;
 		case "container_blocked_sites":
 			return [];
-		case "container_stop":
-		case "container_copy_now":
-			return undefined;
 		case "docker_contexts":
 			return fixtures.dockerContexts;
 		case "container_context_usage":
@@ -862,6 +761,7 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// No remote Hosts in the demo. Unmocked, it answered undefined and
 		// Settings ▸ Agents crashed on `hosts.length`.
 		case "hosts_list":
+		case "joined_profiles_list":
 			return [];
 
 		// The demo's computer never asks to reduce transparency.
