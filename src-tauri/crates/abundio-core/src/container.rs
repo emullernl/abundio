@@ -3059,7 +3059,7 @@ impl Containers {
             match new {
                 Some(bytes) => files.write_bytes(&path, &bytes, false)?,
                 // Abundio's plugin for the other OpenCode.
-                None => files.remove_file(&path)?,
+                None => files.remove_plugin(&path)?,
             }
         }
         // The Abundio skill, always (ADR-0071), as plain copies.
@@ -3316,6 +3316,8 @@ impl Containers {
         };
         drop(runners);
         let key = row.key();
+        // Unless someone holds it: two locks for one container would be none.
+        self.inner.home_files.remove_if(key, |_, lock| Arc::strong_count(lock) == 1);
         // Found by its label, whatever it is called; then by its recorded
         // name and the name of containers made before (`abundio-<id>`).
         let labelled = docker.run(
@@ -4095,9 +4097,11 @@ impl ExecFiles {
         if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
     }
 
-    /// Delete a file, and its folder once empty.
-    fn remove_file(&self, path: &str) -> Result<(), String> {
-        let script = "rm -f \"$1\" || exit 1; rmdir \"$(dirname \"$1\")\" 2>/dev/null || true";
+    /// Delete one of Abundio's OpenCode plugins. The 2.x one has a folder of
+    /// its own (`plugins/abundio`), which goes too once empty; the 1.x one
+    /// sits in the user's `plugin` folder, which stays.
+    fn remove_plugin(&self, path: &str) -> Result<(), String> {
+        let script = "rm -f \"$1\" || exit 1; d=$(dirname \"$1\"); case \"$d\" in */plugins/abundio) rmdir \"$d\" 2>/dev/null ;; esac; true";
         let out = self.docker.run(&s(&["exec", "-u", &self.user, &self.container, "sh", "-c", script, "sh", path]), &[], None);
         if out.ok { Ok(()) } else { Err(first_line(&out.stderr)) }
     }
@@ -4576,6 +4580,37 @@ mod tests {
         let calls = d.calls();
         let at = |has: &str| calls.iter().position(|a| a.iter().any(|x| x.contains(has))).unwrap();
         assert!(at("opencode.ai/v2/install") < at(".abundio-tmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_abundios_own_plugin_folder_is_removed() {
+        // The script FakeDocker was asked to run, run on real folders.
+        let d = Arc::new(FakeDocker::default());
+        let files = ExecFiles { docker: d.clone(), container: "c".into(), user: "u".into() };
+        let home = tempfile::tempdir().unwrap();
+        for (rel, folder_stays) in [("plugin/abundio.ts", true), ("plugins/abundio/tui.ts", false)] {
+            let file = home.path().join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "x").unwrap();
+            files.remove_plugin(&file.to_string_lossy()).unwrap();
+            let call = d.calls().pop().unwrap();
+            assert!(std::process::Command::new("sh").args(&call[5..]).status().unwrap().success());
+            assert!(!file.exists());
+            assert_eq!(file.parent().unwrap().exists(), folder_stays, "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_removed_containers_lock_goes_with_it_unless_held() {
+        let (d, c, ws) = with_opencode("opencode v2.5.1", &[]);
+        let held = c.home_lock(&ws);
+        let row = c.row(&ws);
+        c.remove_docker_things(&*d, &row);
+        assert_eq!(c.inner.home_files.len(), 1, "held");
+        drop(held);
+        c.remove_docker_things(&*d, &row);
+        assert!(c.inner.home_files.is_empty());
     }
 
     #[test]
