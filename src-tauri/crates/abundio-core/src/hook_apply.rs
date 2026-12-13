@@ -54,17 +54,42 @@ pub fn apply(
         .map(|v| v.active_subagents.iter().map(|s| s.id.clone()).collect())
         .unwrap_or_default();
     let has_subagent = |id: &str| live.iter().any(|l| l == id);
-    let route = hook_route::route(
+    // Once the Agent announces its own state (ADR-0090), its Title-status
+    // hooks only tell which session it is in: a late `post_agent` must not
+    // overwrite a newer state.
+    let program_seen = status.program_status_seen(pty_id) && crate::title_status::has_title_status(agent);
+    let mut route = hook_route::route(
         agent,
         event,
         &payload,
         &RouteState {
             has_subagent: &has_subagent,
-            title_status_seen: status.title_status_seen(pty_id),
+            title_status_seen: program_seen || status.title_status_seen(pty_id),
             open_code_cancelled: status.open_code_cancelled(pty_id),
         },
     );
     status.set_open_code_cancelled(pty_id, route.open_code_cancelled);
+    if program_seen {
+        for step in &mut route.steps {
+            if matches!(step, HookStep::Transition { .. }) {
+                *step = HookStep::SessionStart;
+            }
+        }
+    }
+    if agent == "vibe" {
+        if let Some(why) = not_the_panes_vibe(status, pty_id, event, &payload, program_seen) {
+            route.steps.clear();
+            route.dropped = Some(why.to_string());
+        } else if event == "session_end" {
+            status.set_main_session(pty_id, None);
+            if program_seen {
+                // It says Idle itself when it stops; this may come late,
+                // after the next session has begun to work.
+                route.steps.clear();
+                route.dropped = Some("program_status".to_string());
+            }
+        }
+    }
 
     let adopted = route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd));
     // Held to the end, so the screen cannot apply between these steps.
@@ -75,6 +100,9 @@ pub fn apply(
     if adopted {
         // The hook proves which Agent runs here; its titles are read by it.
         status.set_agent(pty_id, Some(agent.to_string()));
+        if agent == "vibe" && event == "session_start" {
+            status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
+        }
     }
     let mut updates = Vec::new();
     let mut push = |u: Option<StatusUpdate>| updates.extend(u);
@@ -86,6 +114,7 @@ pub fn apply(
                     push(status.apply_from_host(pty_id, hook(HookTransition::Idle, now, None), config));
                 }
             }
+            HookStep::SessionStart => adopt(status, pty_id, config, &mut push),
             HookStep::Transition { transition, turn_start } => {
                 adopt(status, pty_id, config, &mut push);
                 if status.has(pty_id) {
@@ -116,6 +145,34 @@ pub fn apply(
         },
         updates,
     }
+}
+
+/// Why a Vibe hook is not from the Vibe the pane runs, if so. A Vibe started
+/// by an Agent in its own pane (`vibe -p …`) fires its hooks with that pane's
+/// environment.
+fn not_the_panes_vibe(
+    status: &StatusStore,
+    pty_id: &str,
+    event: &str,
+    payload: &Value,
+    program_seen: bool,
+) -> Option<&'static str> {
+    let text = |key: &str| payload.get(key).and_then(Value::as_str);
+    // Inside a Vibe: another session than the pane's. Only a switch of the
+    // pane's own Vibe (`/clear`, a resume, a rewind) opens one that is not a
+    // `startup`.
+    if let (Some(main), Some(id)) = (status.main_session(pty_id), text("session_id")) {
+        let switches = event == "session_start" && text("source") != Some("startup");
+        if main != id && !switches {
+            return Some("nested_session");
+        }
+    }
+    // Inside another Agent. A pane that shows a Program status does run Vibe,
+    // whatever it was started as (a custom Agent that wraps it).
+    let session_event = matches!(event, "session_start" | "session_end");
+    let in_agent_mode = status.view(pty_id).is_some_and(|v| v.mode == Mode::Agent);
+    let other = status.agent(pty_id).is_some_and(|a| a != "vibe");
+    (session_event && !program_seen && in_agent_mode && other).then_some("other_agent")
 }
 
 fn hook(t: HookTransition, now: i64, starts_turn: Option<bool>) -> StatusEvent {
@@ -230,5 +287,112 @@ mod tests {
         assert!(a.notice.adopted);
         assert!(a.updates.is_empty());
         assert!(s.view("p").is_none());
+    }
+
+    const START: &str = r#"{"session_id":"s1","source":"startup"}"#;
+
+    #[test]
+    fn a_vibe_session_start_gives_the_session_and_leaves_the_status() {
+        let s = store_with(Mode::Shell);
+        let a = hook_in(&s, "vibe", "session_start", START, 10);
+        assert!(a.notice.adopted && a.notice.dropped.is_none());
+        assert_eq!(a.notice.session_id.as_deref(), Some("s1"));
+        let v = s.view("p").unwrap();
+        // With tab status off there is no other status, so the output
+        // heuristic must stay on.
+        assert_eq!((v.mode, v.state, v.hook_driven), (Mode::Agent, DotState::Idle, false));
+        let a = hook_in(&s, "vibe", "post_agent", r#"{"session_id":"s1"}"#, 11);
+        assert_eq!(a.notice.dropped.as_deref(), Some("no_title_status"));
+        // `/clear`: the old session ends without a word, the new one follows.
+        let a = hook_in(&s, "vibe", "session_end", r#"{"session_id":"s1","reason":"clear"}"#, 12);
+        assert!(!a.notice.session_end && a.updates.is_empty());
+        let a = hook_in(&s, "vibe", "session_start", r#"{"session_id":"s2","source":"clear"}"#, 13);
+        assert_eq!(a.notice.session_id.as_deref(), Some("s2"));
+        // A rewound session names the one it came from as its parent.
+        let fork = r#"{"session_id":"s3","parent_session_id":"s2","source":"fork"}"#;
+        assert_eq!(hook_in(&s, "vibe", "session_start", fork, 14).notice.session_id.as_deref(), Some("s3"));
+        assert!(hook_in(&s, "vibe", "session_end", r#"{"reason":"exit"}"#, 15).notice.session_end);
+    }
+
+    #[test]
+    fn a_late_vibe_post_agent_never_overwrites_its_program_status() {
+        use crate::program_status::ProgramStatus;
+        let s = store_with(Mode::Agent);
+        s.set_agent("p", Some("vibe".into()));
+        let c = StatusConfig::default();
+        s.program_status("p", ProgramStatus::Working, 10, &c);
+        let a = hook_in(&s, "vibe", "post_agent", r#"{"session_id":"s1"}"#, 11);
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
+        // Vibe 3.0 has no session_start: the session id still comes from here.
+        assert_eq!(a.notice.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn a_vibe_run_inside_another_agents_pane_does_not_take_it_over() {
+        let s = store_with(Mode::Shell);
+        hook_in(&s, "claude", "UserPromptSubmit", "{}", 10);
+        let a = hook_in(&s, "vibe", "session_start", START, 11);
+        assert!(!a.notice.adopted);
+        assert_eq!(a.notice.dropped.as_deref(), Some("other_agent"));
+        let a = hook_in(&s, "vibe", "session_end", r#"{"reason":"exit"}"#, 12);
+        assert!(!a.notice.session_end);
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
+        assert_eq!(s.agent("p").as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn a_vibe_run_inside_vibe_leaves_the_panes_session_and_status() {
+        use crate::program_status::ProgramStatus;
+        let c = StatusConfig::default();
+        for program in [true, false] {
+            let s = store_with(Mode::Agent);
+            s.set_agent("p", Some("vibe".into()));
+            hook_in(&s, "vibe", "session_start", START, 10);
+            if program {
+                s.program_status("p", ProgramStatus::Working, 11, &c);
+            } else {
+                s.title_changed("p", ">> Vibe", 11, &c);
+            }
+            for (event, payload) in [
+                ("session_start", r#"{"session_id":"in","source":"startup"}"#),
+                ("post_agent", r#"{"session_id":"in"}"#),
+                ("session_end", r#"{"session_id":"in","reason":"exit"}"#),
+            ] {
+                let a = hook_in(&s, "vibe", event, payload, 12);
+                assert_eq!(a.notice.dropped.as_deref(), Some("nested_session"), "{event}");
+                assert!(a.notice.session_id.is_none() && a.updates.is_empty());
+            }
+            assert_eq!(s.view("p").unwrap().state, DotState::Working);
+            // Its own hooks still count.
+            let a = hook_in(&s, "vibe", "post_agent", r#"{"session_id":"s1"}"#, 13);
+            assert_eq!(a.notice.session_id.as_deref(), Some("s1"));
+            let resumed = r#"{"session_id":"s9","source":"resume"}"#;
+            let a = hook_in(&s, "vibe", "session_start", resumed, 14);
+            assert_eq!(a.notice.session_id.as_deref(), Some("s9"));
+            // After it quit, the next Vibe starts up as usual.
+            hook_in(&s, "vibe", "session_end", r#"{"session_id":"s9","reason":"exit"}"#, 15);
+            assert_eq!(hook_in(&s, "vibe", "session_start", START, 16).notice.session_id.as_deref(), Some("s1"));
+        }
+    }
+
+    #[test]
+    fn a_late_session_end_never_overwrites_a_program_status() {
+        use crate::program_status::ProgramStatus;
+        let s = store_with(Mode::Agent);
+        s.set_agent("p", Some("vibe".into()));
+        hook_in(&s, "vibe", "session_start", START, 10);
+        s.program_status("p", ProgramStatus::Working, 11, &StatusConfig::default());
+        let a = hook_in(&s, "vibe", "session_end", r#"{"session_id":"s1","reason":"exit"}"#, 12);
+        assert!(a.updates.is_empty() && !a.notice.session_end);
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
+    }
+
+    #[test]
+    fn a_custom_agent_that_wraps_vibe_gets_its_session() {
+        use crate::program_status::ProgramStatus;
+        let s = store_with(Mode::Agent);
+        s.set_agent("p", Some("my-vibe".into()));
+        s.program_status("p", ProgramStatus::Idle, 10, &StatusConfig::default());
+        assert_eq!(hook_in(&s, "vibe", "session_start", START, 11).notice.session_id.as_deref(), Some("s1"));
     }
 }

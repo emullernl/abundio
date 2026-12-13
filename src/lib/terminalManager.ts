@@ -2438,6 +2438,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				}
 				for (const step of route.steps) {
 					switch (step.kind) {
+						case "sessionStart":
+							adoptAgent();
+							break;
 						case "sessionEnd":
 							// A Session end (`/clear`, or a real exit — Copilot's
 							// payload cannot tell them apart): it must never put an

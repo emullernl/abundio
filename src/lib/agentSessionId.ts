@@ -15,7 +15,8 @@
  *   session with child sessions and cannot be told apart from one event.
  *
  * Subagent ids are excluded where an Agent puts them in the session field:
- * Vibe's child events (`parent_session_id` set), and Copilot's `preToolUse`,
+ * Vibe's child events (`parent_session_id` set, except on `session_start`),
+ * and Copilot's `preToolUse`,
  * which runs inside a Subagent with the child's own id. Everywhere else a
  * Subagent event carries the parent's session id, which is the one we want.
  */
@@ -34,6 +35,8 @@ export function agentSessionIdFrom(
 		case "kimi":
 			return str(p.session_id);
 		case "vibe":
+			// A rewound session has a parent too, but no Subagent fires this one.
+			if (eventName === "session_start") return str(p.session_id);
 			return str(p.parent_session_id) ? undefined : str(p.session_id);
 		case "copilot":
 			return eventName === "preToolUse" ? undefined : str(p.sessionId);

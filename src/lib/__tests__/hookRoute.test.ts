@@ -53,7 +53,7 @@ const EXTRA_EVENTS: Record<string, string[]> = {
 		...OPENCODE_V2_EVENT_NAMES,
 		OPENCODE_V2_SHOWN,
 	],
-	vibe: ["pre_tool", "post_tool"],
+	vibe: ["pre_tool", "post_tool", "session_start", "session_end"],
 	agy: ["PostInvocation", "Nope"],
 	nobody: ["Stop"],
 };
@@ -133,6 +133,15 @@ function payloads(agent: string): unknown[] {
 				...base,
 				{ parent_session_id: "p", session_id: "c" },
 				{ parent_session_id: "p" },
+				...["startup", "resume", "clear"].map((source) => ({
+					session_id: SID,
+					source,
+				})),
+				{ session_id: SID, parent_session_id: "p", source: "fork" },
+				...["exit", "clear", "other"].map((reason) => ({
+					session_id: SID,
+					reason,
+				})),
 			];
 		case "agy": {
 			const out: unknown[] = [
@@ -232,6 +241,7 @@ describe("hook routing", () => {
 				"transition",
 				"subagentStarted",
 				"subagentStopped",
+				"sessionStart",
 				"sessionEnd",
 			]),
 		);

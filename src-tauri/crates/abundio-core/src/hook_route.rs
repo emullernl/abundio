@@ -50,6 +50,9 @@ pub enum HookStep {
     Transition { transition: HookTransition, turn_start: bool },
     SubagentStarted { id: String },
     SubagentStopped { id: String },
+    /// A session opened: the Agent runs here, and which conversation it is
+    /// in. The status does not move.
+    SessionStart,
     SessionEnd,
 }
 
@@ -376,6 +379,15 @@ fn has_title_status(agent: &str) -> bool {
     crate::title_status::has_title_status(agent)
 }
 
+/// `vibeSessionStep`: Vibe's session hooks, which only a main session fires.
+fn vibe_session_step(event: &str, p: &Value) -> Option<HookStep> {
+    match event {
+        "session_start" => Some(HookStep::SessionStart),
+        "session_end" if field(p, "reason") == Some("exit") => Some(HookStep::SessionEnd),
+        _ => None,
+    }
+}
+
 /// `routeHookEvent`. `payload` is the parsed hook JSON (`Null` when it was
 /// not JSON).
 pub fn route(agent: &str, event: &str, payload: &Value, state: &RouteState) -> HookRoute {
@@ -390,6 +402,11 @@ pub fn route(agent: &str, event: &str, payload: &Value, state: &RouteState) -> H
             Some(steps) => done(steps, keep, None),
             None => done(vec![], keep, Some("unmapped")),
         };
+    }
+    if agent == "vibe" {
+        if let Some(step) = vibe_session_step(event, payload) {
+            return done(vec![step], keep, None);
+        }
     }
     if let Some(signal) = map_subagent(agent, event, payload, state.has_subagent) {
         return done(signal_steps(signal), keep, None);
@@ -428,6 +445,8 @@ pub fn session_id(agent: &str, event: &str, payload: &Value) -> Option<String> {
     let p = Some(payload);
     let id = match agent {
         "claude" | "gemini" | "codex" | "qwen" | "kimi" => nonempty(p, "session_id"),
+        // A rewound session has a parent too, but no Subagent fires this one.
+        "vibe" if event == "session_start" => nonempty(p, "session_id"),
         "vibe" => match nonempty(p, "parent_session_id") {
             Some(_) => None,
             None => nonempty(p, "session_id"),

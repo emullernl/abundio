@@ -54,6 +54,17 @@ describe("agentSessionIdFrom", () => {
 		).toBe(ID);
 	});
 
+	it("reads a Vibe session as it opens, a rewound one too", () => {
+		for (const parent_session_id of [null, "the-session-before"]) {
+			expect(
+				agentSessionIdFrom("vibe", "session_start", {
+					session_id: ID,
+					parent_session_id,
+				}),
+			).toBe(ID);
+		}
+	});
+
 	it("reads Antigravity's conversationId, never a Subagent's", () => {
 		expect(
 			agentSessionIdFrom("agy", "PreInvocation", {

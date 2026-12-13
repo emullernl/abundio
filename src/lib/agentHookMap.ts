@@ -185,13 +185,14 @@ HOOK_EVENT_MAP.grok = {
 // docs/plans/subagent-aware-status.md.
 HOOK_EVENT_MAP.qwen = HOOK_EVENT_MAP.claude;
 
-// Mistral Vibe has only pre_tool / post_tool / post_agent hooks — no prompt
-// submit, no approval prompt, no cancel, no session end. Working and Waiting
-// come from its terminal title (a **Title status**, agentTitleMap.ts); the one
-// hook Abundio registers says the Turn *finished*, which the title cannot tell
-// apart from a cancel or failure. terminalManager drops it until the pane has
-// shown a Title status, so a Vibe with tab status off stays on the byte
-// heuristic. See ADR-0047.
+// Mistral Vibe 3 announces its state on the terminal itself (a **Program
+// status**, OSC 7501, read only in Rust: ADR-0090), and then this table does
+// not count. It is for a Vibe that does not: Working and Waiting come from its
+// terminal title (a **Title status**, agentTitleMap.ts), and `post_agent` says
+// the Turn *finished*, which the title cannot tell apart from a cancel or
+// failure. It is dropped until the pane has shown a Title status, so a Vibe
+// with tab status off stays on the byte heuristic. See ADR-0047. Its session
+// hooks (3.1.1 and later) are `vibeSessionStep`'s.
 HOOK_EVENT_MAP.vibe = {
 	post_agent: "ready",
 };
@@ -659,7 +660,10 @@ export function mapOpenCodeV2Event(
 /** One step a hook event drives, in order (`routeHookEvent`). A transition
  *  and a Subagent step also prove an Agent runs in the pane (it is adopted);
  *  a Session end never does. */
+/** `sessionStart`: a session opened, so the Agent runs here (it is adopted)
+ *  and its conversation is known; the status does not move. */
 export type HookStep =
+	| { kind: "sessionStart" }
 	| { kind: "transition"; transition: HookTransition; turnStart: boolean }
 	| { kind: "subagentStarted"; id: string }
 	| { kind: "subagentStopped"; id: string }
@@ -711,8 +715,28 @@ function subagentSteps(s: SubagentSignal): HookStep[] {
 }
 
 /**
+ * Vibe's session hooks. Only a main session fires them, so a
+ * `parent_session_id` here is the session a rewind came from, never a
+ * Subagent's parent. Not "attach": with tab status off, Vibe has no status of
+ * its own and the output heuristic must stay on. `/clear` (`reason: "clear"`)
+ * ends nothing: the `session_start` after it brings the new session's id.
+ */
+function vibeSessionStep(
+	eventName: string,
+	payload: unknown,
+): HookStep | undefined {
+	if (eventName === "session_start") return { kind: "sessionStart" };
+	if (
+		eventName === "session_end" &&
+		hookPayloadString(payload, "reason") === "exit"
+	)
+		return { kind: "sessionEnd" };
+	return undefined;
+}
+
+/**
  * Every rule between an Agent's hook arriving and the pane's status, in the
- * order they apply: OpenCode 2.x, Subagents, a Title-status Agent's hooks
+ * order they apply: OpenCode 2.x, Vibe's session hooks, Subagents, a Title-status Agent's hooks
  * before its title is live, OpenCode 1.x's compound keys and cancel gate,
  * then the per-Agent table. Pure: `status_store`'s Rust twin (`hook_route.rs`)
  * is held to it by `fixtures/hookRoute.json`.
@@ -743,6 +767,10 @@ export function routeHookEvent(
 		if (action.running) steps.push(...transitionSteps("active", false));
 		if (action.waiting) steps.push(...transitionSteps("waiting", false));
 		return { steps, openCodeCancelled: keep };
+	}
+	if (agentId === "vibe") {
+		const step = vibeSessionStep(eventName, payload);
+		if (step) return { steps: [step], openCodeCancelled: keep };
 	}
 	const subagent = mapSubagentHookEvent(
 		agentId,
