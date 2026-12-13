@@ -188,7 +188,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "docker", label: "Docker Hub", domains: &["docker.io", "docker.com"] },
 ];
 
-/// Each built-in Agent's own sites (its API and sign-in), always allowed in
+/// Each built-in Agent's own sites (its API, sign-in and installer), always allowed in
 /// Allow list mode while the Agent is on. npm's registry is the Agents'
 /// too: they are installed and updated from it.
 pub fn agent_sites(agent: &str) -> &'static [&'static str] {
@@ -201,7 +201,9 @@ pub fn agent_sites(agent: &str) -> &'static [&'static str] {
         "qwen" => &["qwen.ai", "qwenlm.ai", "aliyuncs.com", "alibabacloud.com"],
         "kimi" => &["moonshot.ai", "moonshot.cn", "kimi.com"],
         "grok" => &["x.ai"],
-        "vibe" => &["mistral.ai"],
+        // Its installer gets uv from astral.sh, Python from GitHub and
+        // Vibe itself from PyPI.
+        "vibe" => &["mistral.ai", "astral.sh", "github.com", "githubusercontent.com", "pypi.org", "pythonhosted.org"],
         _ => &[],
     }
 }
@@ -304,6 +306,14 @@ impl Firewall {
                 push(site(d), &mut e.allow_domains, &mut e.allow_ranges);
             }
         }
+        // Abundio itself, or no hook (and so no Agent status) and no
+        // `abundio` command gets out. Opens nothing else on the Host: the
+        // fence decides on its addresses before it looks at opened ones.
+        push(
+            Rule::Domain { name: crate::container::HOOK_HOST.into(), exact: true },
+            &mut e.allow_domains,
+            &mut e.allow_ranges,
+        );
         for r in self.block.iter().filter_map(|r| parse_rule(r).ok()) {
             push(r, &mut e.block_domains, &mut e.block_ranges);
         }
@@ -397,6 +407,33 @@ mod tests {
         let exact = Rule::Domain { name: "github.com".into(), exact: true };
         assert!(rule_matches(&exact, "github.com"));
         assert!(!rule_matches(&exact, "api.github.com"));
+    }
+
+    #[test]
+    fn allow_list_mode_always_resolves_abundios_own_name() {
+        let f = Firewall { mode: FirewallMode::Allow, ..Default::default() };
+        for agents in [vec![], vec!["claude".to_string()]] {
+            let e = f.effective(&agents);
+            assert_eq!(e.verdict("host.docker.internal"), Verdict::Resolve);
+            assert_eq!(e.verdict("x.host.docker.internal"), Verdict::Refuse);
+        }
+    }
+
+    #[test]
+    fn vibes_install_sites_are_open_only_while_vibe_is_on() {
+        let f = Firewall { mode: FirewallMode::Allow, ..Default::default() };
+        let open = |agents: &[&str], name: &str| {
+            let agents: Vec<String> = agents.iter().map(|a| a.to_string()).collect();
+            f.effective(&agents).allow_domains.iter().any(|r| rule_matches(r, name))
+        };
+        // Every name its installer looked up (2026-12-13).
+        for site in [
+            "mistral.ai", "raw.githubusercontent.com", "astral.sh", "releases.astral.sh", "github.com",
+            "release-assets.githubusercontent.com", "pypi.org", "files.pythonhosted.org",
+        ] {
+            assert!(open(&["claude", "vibe"], site), "{site}");
+            assert!(!open(&["claude"], site), "{site}");
+        }
     }
 
     #[test]

@@ -91,7 +91,14 @@ export const AGENT_SITES: Record<string, string[]> = {
 	qwen: ["qwen.ai", "qwenlm.ai", "aliyuncs.com", "alibabacloud.com"],
 	kimi: ["moonshot.ai", "moonshot.cn", "kimi.com"],
 	grok: ["x.ai"],
-	vibe: ["mistral.ai"],
+	vibe: [
+		"mistral.ai",
+		"astral.sh",
+		"github.com",
+		"githubusercontent.com",
+		"pypi.org",
+		"pythonhosted.org",
+	],
 };
 
 /** The sites always allowed in Allow list mode for these Agents. */
