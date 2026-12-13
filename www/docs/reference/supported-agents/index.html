@@ -135,7 +135,7 @@
 </ul>
 <p>Notes:</p>
 <ol>
-<li>Mistral Vibe has no hook for a sent prompt or for waiting on your approval, so Abundio reads those from the status sign Vibe puts at the start of its terminal title (<code>>> </code> working, <code>? </code> waiting). Its one hook marks a finished turn. This needs Vibe’s tab status setting (<code>experimental_enable_tab_status</code>), which is on by default.</li>
+<li>Mistral Vibe 3 and later announces its state to the terminal itself, and Abundio shows that. For an older Vibe, Abundio reads the sign Vibe puts at the start of its terminal title (<code>>> </code> working, <code>? </code> waiting), and one hook marks a finished turn. Both need Vibe’s tab status setting (<code>experimental_enable_tab_status</code>), which is on by default. Without it, Abundio guesses from the terminal’s output. From Vibe 3.1.1, two more hooks tell Abundio which session to resume.</li>
 <li>Antigravity sends no hook while it waits for your approval (“Run this command?”), so Abundio reads that question from the pane’s screen. Its hooks are written to <code>~/.gemini/config/hooks.json</code>, under one entry named <code>abundio</code>.</li>
 </ol>
 <h2 id="other-agents">Other agents</h2>
