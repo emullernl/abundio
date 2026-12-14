@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // `abundio workspace add` / `workspace remove` in the Window (ADR-0079).
 // Rust has checked the folder, found the set and refused the caller's own
 // Workspace before these run; what is tested here is what the Window does

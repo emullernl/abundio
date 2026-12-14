@@ -345,7 +345,14 @@ The app spawns multiple Tauri windows at runtime — see ADR-0007 and ADR-0008. 
 
 Unit tests are required when adding new functionality. Run tests before considering work complete.
 
-- **Frontend**: Tests live in `__tests__/` directories co-located with source (e.g., `src/lib/__tests__/`). Use Vitest with jsdom. Mock Tauri IPC via `vi.mock("../ipc")`. Zustand stores are tested via `store.getState()`/`store.setState()`.
+**Full test runs are slow (minutes each), so keep them few:**
+
+- **While working, run only the tests your change affects**: `npx --no-install vitest run path/to/file.test.ts` (several paths are fine), or `npx --no-install vitest related --run src/lib/changed.ts` for every test that imports a file (not for a widely imported one such as `paneTree.ts`: that is half the suite); in `src-tauri`, `cargo test -p abundio-core module_name`.
+- **Run the full suites once, when the work is finished and before pushing**: `pnpm test` if frontend code changed, `cargo test --workspace` if Rust changed, both if both did (or if a fixture they share did). After fixing a failure, rerun the tests that failed; repeat the full suite only if the fix reaches further than they do.
+- **Never run two test suites or builds at the same time**, also not in the background or through a subagent: they compete for the CPU and both get slower. Run them one after the other.
+- Save a long run's output to a file and search that, rather than running it again to see a different part.
+
+- **Frontend**: Tests live in `__tests__/` directories co-located with source (e.g., `src/lib/__tests__/`). Vitest runs `.test.ts` files in plain Node and `.test.tsx` files in jsdom (a simulated browser page, slow to set up). A `.test.ts` that needs `window`, `document` or `localStorage`, also through a store it imports, starts with `// @vitest-environment jsdom`; add that only when the test fails without it, or when the code under test checks `typeof window` / `typeof document` (in Node it would quietly take its no-browser branch). Mock Tauri IPC via `vi.mock("../ipc")`. Zustand stores are tested via `store.getState()`/`store.setState()`.
 - **Rust**: Tests use inline `#[cfg(test)]` modules at the bottom of each source file. Use `Connection::open_in_memory()` for database tests. Run `crate::migrations::run_migrations(&conn)` before creating a `WorkspaceStore` in tests.
 - Pure helper functions should be extracted into testable modules (e.g., `src/lib/paneTree.ts`) rather than kept as unexported file-local functions.
 

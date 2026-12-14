@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { sendNotification } from "@tauri-apps/plugin-notification";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 

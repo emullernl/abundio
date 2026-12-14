@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sweepSlotDraws } from "../../components/Terminal/FocusSweep";
 import { useSettingsStore } from "../../stores/settingsStore";

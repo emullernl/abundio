@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
