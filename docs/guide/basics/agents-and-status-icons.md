@@ -41,7 +41,7 @@ Some agents hand parts of their work to **subagents**. While they run, a small w
 
 You see the number in the pane's title bar, in the Agents list, on the tiles of the [Fleet Console](../features/fleet-console.md) and in the [Orchestrator](../features/orchestrator.md) graph. Tabs, Workspaces, the [Navigator](../features/navigator-and-command-palette.md) and the Orchestrator button show the total of all their agents, and each Agents tile in the bar at the top shows the total for the agents in that state.
 
-Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe and Antigravity do not, so they never show a number. Older versions of Copilot count by name only, so several with the same name count as one.
+Claude Code, Codex, Copilot, Grok Build, Kimi Code, OpenCode and Qwen Code report their subagents. Gemini, Mistral Vibe, Antigravity and Lumo Code do not, so they never show a number. Older versions of Copilot count by name only, so several with the same name count as one.
 
 If a number stays after the subagents are done, choose **Forget Running Subagents** in the pane menu (**⋯**) or in the agent's right-click menu in the Agents list. This only clears the number; it does not stop anything.
 
@@ -73,6 +73,8 @@ A terminal has no Ready state: when a command finishes well, its output is alrea
 For the built-in agents, Abundio adds small **status hooks** to each watched agent's own settings, so the agent itself reports when it starts working, waits for you and finishes. This is what makes **Waiting** possible. You can see exactly which file and which events for each agent in **Settings ▸ Agents** (expand the agent's row), and turn the hooks off with **Agent status hooks**.
 
 Some agents also announce their state to the terminal itself, with a status sequence made for that (OSC 7501). Mistral Vibe 3 does (its tab status setting must be on, which it is by default). Abundio then shows exactly what the agent says, at once, including a failed or cancelled turn. This works for any watched agent that sends it, also one you add yourself, and needs no hooks.
+
+Lumo Code announces less: that it works, that it waits for you, and that its turn is over. Its hooks tell Abundio whether the reply was finished. A finished reply shows as **Ready**. One that failed, or that you stopped, shows as **Idle**: Abundio cannot tell those two apart, so look at the pane. With the hooks off, the end of every turn shows as **Ready**.
 
 Without either, Abundio guesses from how much output the terminal produces. That shows Working and Idle well, but cannot tell when an agent is waiting for you.
 
