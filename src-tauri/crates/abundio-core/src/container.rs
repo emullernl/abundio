@@ -3069,7 +3069,9 @@ impl Containers {
             }
         }
         // The Abundio skill, always (ADR-0071), as plain copies.
-        for dir in [".agents/skills/abundio", ".claude/skills/abundio"] {
+        // Lumo reads only its own folder, which nobody else has.
+        let lumo = agents.iter().any(|a| a == "lumo").then_some(".lumo/skills/abundio");
+        for dir in [".agents/skills/abundio", ".claude/skills/abundio"].into_iter().chain(lumo) {
             crate::agent_skills::write_skill_copy(&staging.join(dir)).map_err(|e| e.to_string())?;
             for name in ["SKILL.md", crate::agent_skills::MARKER] {
                 let rel = Path::new(dir).join(name);
@@ -3926,7 +3928,7 @@ impl Containers {
     }
 
     /// Copy the user's Agent skills into the container: `~/.agents/skills`
-    /// and Claude Code's skills folder (links followed).
+    /// and Claude Code's and Lumo Code's own skills folders (links followed).
     pub fn copy_skills(&self, workspace_id: &str) -> Result<(), AbundioError> {
         let workspace_id = &self.owner(workspace_id);
         let target = self.exec_target(workspace_id)?.ok_or_else(|| {
@@ -3934,10 +3936,11 @@ impl Containers {
         })?;
         let home = dirs::home_dir().ok_or_else(|| AbundioError::NotFound("home folder".into()))?;
         let claude = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".claude"));
+        let lumo = home.join(crate::agent_hooks::lumo_home_rel());
         let me = self.clone();
         let ws = workspace_id.to_string();
         std::thread::spawn(move || {
-            for (parent, dest) in [(home.join(".agents"), ".agents"), (claude, ".claude")] {
+            for (parent, dest) in [(home.join(".agents"), ".agents"), (claude, ".claude"), (lumo, ".lumo")] {
                 if !parent.join("skills").is_dir() {
                     continue;
                 }

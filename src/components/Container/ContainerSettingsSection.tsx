@@ -540,8 +540,9 @@ export function ContainerSettingsSection({
 									color: "var(--fg-secondary)",
 								}}
 							>
-								Each time it starts, the skills in ~/.agents/skills and Claude
-								Code's skills folder are copied in, so updates here reach it.
+								Each time it starts, the skills in ~/.agents/skills, and in
+								Claude Code's and Lumo Code's own skills folders, are copied in,
+								so updates here reach it.
 							</span>
 						</div>
 					</div>

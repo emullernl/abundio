@@ -43,6 +43,11 @@ impl StartupProvisionGuard {
 /// because the Agent may wait for its hooks (ADR-0022). The stamps live beside
 /// the script, never in a shared folder such as `/tmp`; where they cannot be
 /// written (a container mounts the folder read-only), every one is sent.
+///
+/// `$3` = `session`: only the payload's session id is sent on (Lumo, whose
+/// `session_end` carries the whole conversation). The payload is one line of
+/// JSON, where a quote inside a text is escaped, so `"session_id":` is always
+/// a key; the payload's own is right after `event`, or the last one.
 const RELAY_SH: &str = r#"#!/bin/sh
 # Abundio agent status hook relay — auto-generated, do not edit.
 # Pure observer: always exits 0 with empty-JSON stdout, never influences the
@@ -74,6 +79,11 @@ if [ "$3" = sign ]; then
       printf '%s' "$body" | post "$1" "$2" >/dev/null 2>&1 &
     fi
   fi
+elif [ "$3" = session ]; then
+  id=$(LC_ALL=C sed -n \
+    -e 's/^{"event":"[a-z_]*","session_id":"\([A-Za-z0-9_.-]\{1,100\}\)".*/\1/p' -e t \
+    -e 's/.*"session_id" *: *"\([A-Za-z0-9_.-]\{1,100\}\)".*/\1/p' | head -n 1)
+  printf '{"session_id":"%s"}' "$id" | post "$1" "$2"
 else
   post "$1" "$2"
 fi
@@ -84,7 +94,7 @@ exit 0
 /// Sends with `curl.exe` (part of Windows), which starts faster than
 /// `Invoke-RestMethod` and takes the payload straight from the Agent: Windows
 /// PowerShell reads stdin in the console's code page, which garbles UTF-8. Only
-/// `sign` has to read it, so there both ways are set to UTF-8.
+/// `sign` and `session` have to read it, so there both ways are set to UTF-8.
 const RELAY_PS1: &str = r#"# Abundio agent status hook relay (PowerShell) — auto-generated, do not edit.
 # Pure observer: always exits 0 with empty-JSON stdout. No-op outside Abundio.
 if (-not $env:ABUNDIO_PTY_ID -or -not $env:ABUNDIO_HOOK_PORT) { '{}'; exit 0 }
@@ -94,9 +104,11 @@ $send = @(
   '--data-binary', '@-',
   "http://127.0.0.1:$($env:ABUNDIO_HOOK_PORT)/hook?event=$($args[0])&agent=$($args[1])&pty=$($env:ABUNDIO_PTY_ID)"
 )
-if ($args[2] -eq 'sign') {
+if ($args[2] -eq 'sign' -or $args[2] -eq 'session') {
   $utf8 = New-Object Text.UTF8Encoding $false
   $body = (New-Object IO.StreamReader ([Console]::OpenStandardInput()), $utf8).ReadToEnd()
+}
+if ($args[2] -eq 'sign') {
   # A subagent is alive: say so at most once a minute.
   if ($body -notmatch '"agent_?id"\s*:\s*"([A-Za-z0-9_.-]{1,100})"') { '{}'; exit 0 }
   try {
@@ -109,6 +121,12 @@ if ($args[2] -eq 'sign') {
   } catch { }
   $OutputEncoding = $utf8
   try { $body | curl.exe @send } catch { }
+} elseif ($args[2] -eq 'session') {
+  $id = ''
+  if ($body -match '^\{"event":"[a-z_]*","session_id":"([A-Za-z0-9_.-]{1,100})"') { $id = $Matches[1] }
+  elseif ($body -match '.*"session_id"\s*:\s*"([A-Za-z0-9_.-]{1,100})"') { $id = $Matches[1] }
+  $OutputEncoding = $utf8
+  try { ('{"session_id":"' + $id + '"}') | curl.exe @send } catch { }
 } else {
   try { curl.exe @send } catch { }
 }
@@ -1090,7 +1108,7 @@ fn curl_available() -> bool {
 /// agents (including a converted Aider) are intentionally absent — Abundio has no hook
 /// integration for them.
 const SUPPORTED_AGENTS: &[&str] = &[
-    "claude", "gemini", "qwen", "codex", "copilot", "opencode", "kimi", "grok", "vibe", "agy",
+    "claude", "gemini", "qwen", "codex", "copilot", "opencode", "kimi", "grok", "vibe", "agy", "lumo",
 ];
 
 /// Grok Build (xAI) hook events Abundio registers. Grok's hook system is a
@@ -1256,10 +1274,163 @@ fn vibe_hooks() -> VibeHooks {
 /// behind in the other. That entry is harmless: the relay is a no-op when
 /// Abundio isn't listening.
 fn vibe_home_rel() -> PathBuf {
-    match std::env::var_os("VIBE_HOME").map(PathBuf::from) {
+    moved_home_rel("VIBE_HOME", ".vibe")
+}
+
+/// Lumo's own folder: `$LUMO_HOME`, honoured as `VIBE_HOME` is, else
+/// `~/.lumo`.
+pub fn lumo_home_rel() -> PathBuf {
+    moved_home_rel("LUMO_HOME", ".lumo")
+}
+
+fn moved_home_rel(var: &str, default: &str) -> PathBuf {
+    match std::env::var_os(var).map(PathBuf::from) {
         Some(p) if p.is_absolute() => p,
-        _ => PathBuf::from(".vibe"),
+        _ => PathBuf::from(default),
     }
+}
+
+/// Lumo Code hook events Abundio registers (ADR-0091). They tell which
+/// session the pane is in and that a reply was finished; the rest of its
+/// status is on the terminal (a **Progress status**). The tool hooks are
+/// deliberately absent: Lumo waits for each.
+const LUMO_EVENTS: &[&str] = &["session_start", "user_prompt", "turn_end", "session_end"];
+
+/// Lumo's hook command. Lumo blocks a prompt when its hook exits with 2,
+/// which is also what `sh` (dash) exits with when the script is gone, so a
+/// hook left behind after Abundio must always end with 0 and say nothing. On
+/// Windows, where Lumo runs it in Git's bash or else in PowerShell (which has
+/// no `||`), a missing script exits with another code: a warning, not a block.
+fn lumo_command(relay: &Path, event: &str) -> String {
+    let cmd = format!("{} session", command_str(relay, event, "lumo"));
+    if cfg!(windows) {
+        cmd
+    } else {
+        format!("{cmd} >/dev/null 2>&1 || true")
+    }
+}
+
+/// An event name as Lumo reads it: `sessionStart` and `SessionStart` are
+/// `session_start`.
+fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// Take Abundio's hooks out of a list of Lumo hooks, also out of a Claude
+/// Code matcher group; a group left empty by that goes too.
+fn strip_lumo_hooks(list: &mut Vec<Value>, marker: &str) {
+    list.retain_mut(|hook| {
+        if hook.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(marker)) {
+            return false;
+        }
+        let Some(inner) = hook.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        let before = inner.len();
+        strip_lumo_hooks(inner, marker);
+        before == inner.len() || !inner.is_empty()
+    });
+}
+
+/// Replace Abundio's hooks in `list` by `wanted`. A list that has exactly
+/// those already, anywhere between the user's own, keeps its order. Whether
+/// it had any is the answer.
+fn set_lumo_hooks(list: &mut Vec<Value>, marker: &str, wanted: &[Value]) -> bool {
+    let mut users = list.clone();
+    strip_lumo_hooks(&mut users, marker);
+    let count = list.len() - users.len();
+    let mut rest = list.clone();
+    rest.retain(|hook| !wanted.contains(hook));
+    if count == wanted.len() && wanted.iter().all(|w| list.contains(w)) && rest == users {
+        return count > 0;
+    }
+    users.extend_from_slice(wanted);
+    *list = users;
+    count > 0
+}
+
+/// `root`, the content of Lumo's `hooks.json`, with Abundio's hooks (or
+/// without, `enabled` false), in the layout the file has: a list of hooks
+/// that each name their `event` (Lumo's own, and a new file's), or an object
+/// of lists keyed by event (Cursor's and Claude Code's), whose names Lumo
+/// takes in any of three spellings. `Err` for a file Lumo would not read.
+fn with_lumo_hooks(root: &Value, enabled: bool, relay: &Path) -> Result<Value, String> {
+    let marker = relay.to_string_lossy();
+    let mut root = root.clone();
+    let obj = root.as_object_mut().ok_or("is not a JSON object")?;
+    let mut hooks = obj.get("hooks").cloned().unwrap_or(Value::Null);
+    if hooks.is_null() {
+        if !enabled {
+            return Ok(root);
+        }
+        hooks = json!([]);
+    }
+    let nothing_left = match &mut hooks {
+        Value::Array(list) => {
+            let wanted: Vec<Value> = LUMO_EVENTS
+                .iter()
+                .filter(|_| enabled)
+                .map(|e| json!({ "event": e, "command": lumo_command(relay, e) }))
+                .collect();
+            set_lumo_hooks(list, &marker, &wanted) && list.is_empty()
+        }
+        Value::Object(by_event) => {
+            // Where each hook goes: the event's first spelling in the file.
+            let mut wanted: Vec<(String, Value)> = Vec::new();
+            for event in LUMO_EVENTS.iter().filter(|_| enabled) {
+                let name = by_event.keys().find(|k| snake_case(k) == *event).cloned();
+                let name = name.unwrap_or_else(|| event.to_string());
+                by_event.entry(name.clone()).or_insert_with(|| json!([]));
+                wanted.push((name, json!({ "command": lumo_command(relay, event) })));
+            }
+            let mut emptied = Vec::new();
+            for (name, list) in by_event.iter_mut() {
+                let list = list.as_array_mut().ok_or_else(|| format!("has a `{name}` that is not a list"))?;
+                let wanted: Vec<Value> = wanted.iter().filter(|(n, _)| n == name).map(|(_, hook)| hook.clone()).collect();
+                if set_lumo_hooks(list, &marker, &wanted) && list.is_empty() {
+                    emptied.push(name.clone());
+                }
+            }
+            if enabled {
+                false
+            } else {
+                by_event.retain(|name, _| !emptied.contains(name));
+                !emptied.is_empty() && by_event.is_empty()
+            }
+        }
+        _ => return Err("has a `hooks` that is neither a list nor an object".into()),
+    };
+    if nothing_left {
+        obj.remove("hooks");
+    } else {
+        obj.insert("hooks".into(), hooks);
+    }
+    Ok(root)
+}
+
+/// Merge (or strip) Abundio's hooks in Lumo's `hooks.json`, which the user
+/// also writes. A file that would not change is not written.
+fn provision_lumo_hooks(path: &Path, enabled: bool, relay: &Path) -> Result<(), AbundioError> {
+    let skipped = |why: String| io_err(format!("{} {why} — skipped hook provisioning", path.display()));
+    let root: Value = match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() && enabled => json!({}),
+        Ok(text) if text.trim().is_empty() => return Ok(()),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| skipped(format!("is not valid JSON ({e})")))?,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) if enabled => json!({}),
+        Err(_) => return Ok(()), // nothing to strip
+    };
+    let merged = with_lumo_hooks(&root, enabled, relay).map_err(skipped)?;
+    if merged == root {
+        return Ok(());
+    }
+    let serialized = serde_json::to_string_pretty(&merged).map_err(|e| io_err(e.to_string()))?;
+    write_atomic(path, &serialized)
 }
 
 /// The key Abundio owns in Antigravity's `~/.gemini/config/hooks.json`, whose
@@ -1436,6 +1607,8 @@ enum ConfigFormat {
     Toml,
     /// A JSON object of named hooks, Abundio's under one key (Antigravity).
     NamedJson,
+    /// Lumo's `hooks.json`, in any of the layouts it takes.
+    LumoJson,
 }
 
 /// Static provisioning facts for one supported agent.
@@ -1504,6 +1677,14 @@ impl Machine {
         match self {
             Machine::Host => vibe_home_rel(),
             Machine::Container(_) => PathBuf::from(".vibe"),
+        }
+    }
+
+    /// Lumo's folder, under the same rule.
+    fn lumo_home(self) -> PathBuf {
+        match self {
+            Machine::Host => lumo_home_rel(),
+            Machine::Container(_) => PathBuf::from(".lumo"),
         }
     }
 }
@@ -1614,6 +1795,14 @@ fn agent_descriptor_in(machine: Machine, agent_id: &str) -> Option<AgentDescript
             ownership: Ownership::Merged,
             format: ConfigFormat::NamedJson,
             events: owned_events(AGY_EVENTS),
+        }),
+        // Lumo's user hooks file, beside its config.toml. Honours LUMO_HOME.
+        "lumo" => Some(AgentDescriptor {
+            dir_rel: machine.lumo_home(),
+            config_rel: machine.lumo_home().join("hooks.json"),
+            ownership: Ownership::Merged,
+            format: ConfigFormat::LumoJson,
+            events: owned_events(LUMO_EVENTS),
         }),
         _ => None,
     }
@@ -1742,6 +1931,7 @@ fn provision_agent_in(
             ConfigFormat::NamedJson => {
                 provision_named_json(&path, enabled, agy_hook_entry(relay.primary()))
             }
+            ConfigFormat::LumoJson => provision_lumo_hooks(&path, enabled, relay.primary()),
         },
         Ownership::Owned => {
             if enabled {
@@ -1879,6 +2069,14 @@ fn config_state(home: &Path, relay: &RelayPaths, agent_id: &str) -> HookConfigSt
                         HookConfigState::Registered
                     }
                     Ok(_) => HookConfigState::NotRegistered,
+                },
+                ConfigFormat::LumoJson => match serde_json::from_str::<Value>(&text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|root| Ok(with_lumo_hooks(&root, true, relay.primary())? == root))
+                {
+                    Err(_) => HookConfigState::ConfigError,
+                    Ok(true) => HookConfigState::Registered,
+                    Ok(false) => HookConfigState::NotRegistered,
                 },
                 ConfigFormat::Toml => match text.parse::<toml_edit::DocumentMut>() {
                     Err(_) => HookConfigState::ConfigError,
@@ -2454,7 +2652,7 @@ mod tests {
     #[test]
     fn every_container_config_file_stays_inside_the_home_folder() {
         use std::path::Component;
-        let agents: Vec<String> = ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy"]
+        let agents: Vec<String> = ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy", "lumo"]
             .iter()
             .map(|a| a.to_string())
             .collect();
@@ -2463,6 +2661,7 @@ mod tests {
         // Whatever the Host's VIBE_HOME says.
         assert!(files.contains(&Path::new(".vibe").join("hooks.toml")), "{files:?}");
         assert_eq!(Machine::Container(inside(OpenCodeMajor::V2)).vibe_home(), Path::new(".vibe"));
+        assert!(files.contains(&Path::new(".lumo").join("hooks.json")), "{files:?}");
     }
 
     #[test]
@@ -3416,6 +3615,176 @@ command = "uv run python /path/to/guard-bash"
         fs::write(&hooks, b"{\"lint\": \"\xff\"}").unwrap();
         assert!(provision_agent(home.path(), &relay, "agy", true, false).is_err());
         assert_eq!(fs::read(&hooks).unwrap(), b"{\"lint\": \"\xff\"}");
+    }
+
+    /// A home with Lumo's folder, or `None` where `LUMO_HOME` points the
+    /// descriptor elsewhere.
+    fn lumo_home() -> Option<(tempfile::TempDir, RelayPaths, PathBuf)> {
+        if std::env::var_os("LUMO_HOME").is_some() {
+            return None;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let relay = test_relay(&home);
+        let hooks = home.path().join(".lumo").join("hooks.json");
+        fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        Some((home, relay, hooks))
+    }
+
+    fn json_file(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn lumo_gets_a_list_of_hooks_and_loses_only_abundios() {
+        let Some((home, relay, hooks)) = lumo_home() else { return };
+        provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+        let root = json_file(&hooks);
+        let list = root["hooks"].as_array().unwrap();
+        assert_eq!(list.iter().map(|h| h["event"].as_str().unwrap()).collect::<Vec<_>>(), LUMO_EVENTS);
+        assert_eq!(list[2]["command"], lumo_command(relay.primary(), "turn_end"));
+        assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::Registered);
+        provision_agent(home.path(), &relay, "lumo", false, false).unwrap();
+        assert_eq!(json_file(&hooks), json!({}));
+        assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::NotRegistered);
+    }
+
+    #[test]
+    fn lumo_hooks_keep_the_layout_and_the_hooks_of_the_user() {
+        let Some((home, relay, hooks)) = lumo_home() else { return };
+        for mine in [
+            json!({ "hooks": [{ "event": "turn_end", "command": "say done", "timeout_ms": 500 }], "other": 1 }),
+            // Cursor's and Claude Code's layouts, with their own spelling.
+            json!({ "version": 1, "hooks": { "sessionStart": [{ "command": "./a.sh", "timeout": 3 }], "afterFileEdit": [] } }),
+            json!({ "hooks": { "TurnEnd": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "b" }] }] } }),
+        ] {
+            fs::write(&hooks, mine.to_string()).unwrap();
+            provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+            let root = json_file(&hooks);
+            assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::Registered, "{root}");
+            let text = root.to_string();
+            assert_eq!(text.matches("abundio-hook").count(), LUMO_EVENTS.len(), "{text}");
+            if let Some(by_event) = root["hooks"].as_object() {
+                let names: Vec<String> = by_event.keys().map(|k| snake_case(k)).collect();
+                for event in LUMO_EVENTS {
+                    assert_eq!(names.iter().filter(|n| n == event).count(), 1, "{event} in {text}");
+                }
+            }
+            // Again: no second set, and nothing written.
+            let before = fs::metadata(&hooks).unwrap().modified().unwrap();
+            provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+            assert_eq!(fs::metadata(&hooks).unwrap().modified().unwrap(), before);
+            provision_agent(home.path(), &relay, "lumo", false, false).unwrap();
+            assert_eq!(json_file(&hooks), mine);
+        }
+    }
+
+    #[test]
+    fn a_lumo_hook_added_after_abundios_changes_nothing() {
+        let Some((home, relay, hooks)) = lumo_home() else { return };
+        for mine in [json!({ "hooks": [] }), json!({ "hooks": { "turnEnd": [] } })] {
+            fs::write(&hooks, mine.to_string()).unwrap();
+            provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+            let mut root = json_file(&hooks);
+            match &mut root["hooks"] {
+                Value::Array(list) => list.push(json!({ "event": "turn_end", "command": "say done" })),
+                by_event => by_event["turnEnd"].as_array_mut().unwrap().push(json!({ "command": "say done" })),
+            }
+            fs::write(&hooks, root.to_string()).unwrap();
+            assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::Registered, "{root}");
+            provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+            assert_eq!(fs::read_to_string(&hooks).unwrap(), root.to_string(), "not written again");
+            // Twice the same hook is not what Abundio writes.
+            if let Value::Array(list) = &mut root["hooks"] {
+                list.push(list[0].clone());
+                fs::write(&hooks, root.to_string()).unwrap();
+                assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::NotRegistered);
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_lumo_hook_is_written_again_and_one_moved_into_a_group_is_found() {
+        let Some((home, relay, hooks)) = lumo_home() else { return };
+        let marker = relay.primary().to_string_lossy().into_owned();
+        let old = json!({ "hooks": { "Stop": [], "turnEnd": [{ "hooks": [{ "command": format!("sh \"{marker}\" old lumo") }, { "command": "mine" }] }] } });
+        fs::write(&hooks, old.to_string()).unwrap();
+        assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::NotRegistered);
+        provision_agent(home.path(), &relay, "lumo", true, false).unwrap();
+        let root = json_file(&hooks);
+        assert_eq!(root["hooks"]["turnEnd"][0], json!({ "hooks": [{ "command": "mine" }] }));
+        assert_eq!(root["hooks"]["turnEnd"][1]["command"], lumo_command(relay.primary(), "turn_end"));
+    }
+
+    #[test]
+    fn a_lumo_hooks_file_abundio_cannot_read_is_left_alone() {
+        let Some((home, relay, hooks)) = lumo_home() else { return };
+        for bad in ["{ not json", "[]", r#"{"hooks":"x"}"#, r#"{"hooks":{"turn_end":{}}}"#] {
+            fs::write(&hooks, bad).unwrap();
+            for enabled in [true, false] {
+                assert!(provision_agent(home.path(), &relay, "lumo", enabled, false).is_err(), "{bad}");
+            }
+            assert_eq!(fs::read_to_string(&hooks).unwrap(), bad);
+            assert_eq!(config_state(home.path(), &relay, "lumo"), HookConfigState::ConfigError, "{bad}");
+        }
+        fs::write(&hooks, b"{\"hooks\": \"\xff\"}").unwrap();
+        assert!(provision_agent(home.path(), &relay, "lumo", true, false).is_err());
+    }
+
+    #[test]
+    fn lumo_without_its_folder_gets_nothing() {
+        if std::env::var_os("LUMO_HOME").is_some() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        provision_agent(home.path(), &test_relay(&home), "lumo", true, false).unwrap();
+        assert!(!home.path().join(".lumo").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lumo_hook_with_no_relay_never_blocks_a_prompt() {
+        for shell in ["sh", "bash", "dash"] {
+            let cmd = lumo_command(Path::new("/nonexistent/abundio-hook.sh"), "user_prompt");
+            let Ok(out) = std::process::Command::new(shell).arg("-c").arg(&cmd).output() else { continue };
+            assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "{shell}");
+        }
+    }
+
+    /// A conversation that talks about session ids: in a text, and as an
+    /// argument of a tool call.
+    const LUMO_SESSION_ENDS: [&str; 3] = [
+        r#"{"event":"session_end","messages":[{"content":"say \"session_id\":\"wrong\""},{"args":{"session_id":"wrong"}}],"session_id":"right-1","session_path":"/x"}"#,
+        r#"{"event":"session_end","session_id":"right-1","messages":[{"args":{"session_id":"wrong"}}]}"#,
+        r#"{"event":"session_end","messages":["été"],"session_id":"right-1"}"#,
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn the_relay_sends_only_the_session_id_of_a_lumo_hook() {
+        let run = RelayRun::new();
+        for (i, payload) in LUMO_SESSION_ENDS.iter().enumerate() {
+            run.hook(&["session_end", "lumo", "session"], payload);
+            let sent = run.sent(i + 1);
+            assert_eq!(sent[i * 2 + 1], r#"{"session_id":"right-1"}"#, "{payload}");
+            assert!(sent[i * 2].contains("event=session_end&agent=lumo&"));
+        }
+        // One it cannot read sends no id, and nothing of the payload.
+        run.hook(&["turn_end", "lumo", "session"], r#"{"session_id":"$(touch evil)","last_message":"x"}"#);
+        assert_eq!(run.sent(4)[7], r#"{"session_id":""}"#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_relay_sends_only_the_session_id_of_a_lumo_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = dir.path().join("abundio-hook.ps1");
+        fs::write(&relay, RELAY_PS1).unwrap();
+        for payload in LUMO_SESSION_ENDS {
+            let args = ["-File", relay.to_str().unwrap(), "session_end", "lumo", "session"];
+            let (url, _, body) = run_powershell_hook(&args, payload).unwrap();
+            assert_eq!(url, "/hook?event=session_end&agent=lumo&pty=p1");
+            assert_eq!(body.trim_end(), r#"{"session_id":"right-1"}"#);
+        }
     }
 
     #[test]
