@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Status-seam integration tests: drive the REAL ptyActivityStore actions through
 // the status reducer and the StatusChange seam into the turn tracker (the
 // noteState-level tests in agentTurnTracker.test.ts bypass this wiring).

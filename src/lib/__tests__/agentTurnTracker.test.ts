@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProfileStore } from "../../stores/profileStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";

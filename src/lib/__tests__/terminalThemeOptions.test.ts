@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { ITerminalOptions } from "@xterm/xterm";
 import { describe, expect, it, vi } from "vitest";
 

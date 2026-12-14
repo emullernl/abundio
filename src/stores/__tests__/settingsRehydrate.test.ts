@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * `terminalManager` imports this store, and the app's module graph enters
  * `terminalManager` first — so `persist` hydrates this store *during*

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * The **Waiting** guard, driven through the real status machine.
  *

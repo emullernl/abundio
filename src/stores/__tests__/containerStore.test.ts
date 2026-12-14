@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ContainerInfo } from "../../lib/types";
 import { CONTAINER_LOG_CAP, useContainerStore } from "../containerStore";

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import type { PaneNode, WorkspaceWithTabs } from "../../types";
 import { agentPanes, orchestratorWorkspace, workspaces } from "../fixtures";
