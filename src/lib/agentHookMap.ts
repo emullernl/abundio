@@ -569,7 +569,7 @@ const KIMI_TRANSCRIPT = /[\\/]agents[\\/]([^\\/]+)[\\/][^\\/]+$/;
  * - copilot: `agentId`; before that existed, start and stop had only the name.
  * - kimi: `SubagentStart`/`Stop` have no id, so the calls of the `Agent` tool are
  *   followed instead, each with its `tool_call_id`.
- * - vibe, agy: no Subagent start or stop exists, so they are not tracked.
+ * - vibe, agy, lumo: no Subagent start or stop exists, so they are not tracked.
  * - opencode (1.x): child sessions. `session.created`/`updated` with a
  *   `parentID` is a start; after that the id in the live set tells a child's
  *   events apart. It excludes known children rather than recognising the pane's
@@ -893,9 +893,27 @@ function vibeSessionStep(
 }
 
 /**
+ * Lumo Code's hooks only tell which session the pane is in. Its status comes
+ * from its **Progress status**, and what `turn_end` adds to that is decided
+ * where both are heard (Rust's `hook_apply.rs`, ADR-0091).
+ */
+function lumoStep(eventName: string): HookStep | undefined {
+	switch (eventName) {
+		case "session_start":
+		case "user_prompt":
+		case "turn_end":
+			return { kind: "sessionStart" };
+		case "session_end":
+			return { kind: "sessionEnd" };
+		default:
+			return undefined;
+	}
+}
+
+/**
  * Every rule between an Agent's hook arriving and the pane's status, in the
- * order they apply: OpenCode 2.x, Vibe's session hooks, Subagents, a Title-status Agent's hooks
- * before its title is live, OpenCode 1.x's compound keys and cancel gate,
+ * order they apply: OpenCode 2.x, Vibe's session hooks, Lumo's hooks,
+ * Subagents, a Title-status Agent's hooks before its title is live, OpenCode 1.x's compound keys and cancel gate,
  * then the per-Agent table. Pure: `status_store`'s Rust twin (`hook_route.rs`)
  * is held to it by `fixtures/hookRoute.json`.
  */
@@ -915,6 +933,12 @@ export function routeHookEvent(
 	if (agentId === "vibe") {
 		const step = vibeSessionStep(eventName, payload);
 		if (step) return { steps: [step], openCodeCancelled: keep };
+	}
+	if (agentId === "lumo") {
+		const step = lumoStep(eventName);
+		return step
+			? { steps: [step], openCodeCancelled: keep }
+			: { steps: [], openCodeCancelled: keep, dropped: "unmapped" };
 	}
 	const subagent = subagentRoute(agentId, eventName, payload, state);
 	if (subagent && !subagent.pass)

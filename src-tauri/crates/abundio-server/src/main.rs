@@ -490,6 +490,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     abundio_core::shell_integration::listen(&ptys, status.clone(), agents.clone(), events.clone());
     abundio_core::title_status::listen(&ptys, status.clone(), events.clone());
     abundio_core::program_status::listen(&ptys, status.clone(), events.clone());
+    abundio_core::progress_status::listen(&ptys, status.clone(), events.clone());
     {
         let ptys = ptys.clone();
         abundio_core::screen_status::listen(

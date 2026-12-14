@@ -15,11 +15,10 @@
 use std::sync::Arc;
 
 use crate::event_sink::{Events, EventsExt};
+use crate::osc_reader::OscReader;
 use crate::status_machine::StatusConfig;
 use crate::status_store::StatusStore;
 
-const ESC: u8 = 0x1b;
-const BEL: u8 = 0x07;
 const PREFIX: &[u8] = b"]7501;";
 
 /// How much of a report is kept. `msg` carries a base64 text of any length;
@@ -61,83 +60,18 @@ fn read_payload(payload: &[u8]) -> Option<ProgramStatus> {
     }
 }
 
-#[derive(Default)]
-enum At {
-    #[default]
-    Ground,
-    /// After an ESC, with this many bytes of `PREFIX` matched.
-    Prefix(usize),
-    Payload,
-    /// An ESC inside the payload: `\` ends the report, anything else breaks
-    /// it off.
-    PayloadEsc,
-}
+/// One PTY's reader (see `osc_reader.rs`).
+pub struct Parser(OscReader);
 
-/// One PTY's reader: it keeps its place between reads, so a report may be
-/// split anywhere.
-#[derive(Default)]
-pub struct Parser {
-    at: At,
-    payload: Vec<u8>,
+impl Default for Parser {
+    fn default() -> Self {
+        Self(OscReader::new(PREFIX, MAX_PAYLOAD))
+    }
 }
 
 impl Parser {
     pub fn parse(&mut self, data: &[u8]) -> Vec<ProgramStatus> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < data.len() {
-            if matches!(self.at, At::Ground) {
-                // The common case: skip straight to the next escape.
-                let Some(next) = data[i..].iter().position(|&b| b == ESC) else { break };
-                i += next + 1;
-                self.at = At::Prefix(0);
-                continue;
-            }
-            self.step(data[i], &mut out);
-            i += 1;
-        }
-        out
-    }
-
-    fn step(&mut self, b: u8, out: &mut Vec<ProgramStatus>) {
-        self.at = match self.at {
-            At::Prefix(n) if b == PREFIX[n] => {
-                if n + 1 == PREFIX.len() {
-                    self.payload.clear();
-                    At::Payload
-                } else {
-                    At::Prefix(n + 1)
-                }
-            }
-            At::PayloadEsc if b == b'\\' => {
-                out.extend(read_payload(&self.payload));
-                At::Ground
-            }
-            // Any other sequence; an ESC starts the next one.
-            At::Ground | At::Prefix(_) | At::PayloadEsc => {
-                if b == ESC {
-                    At::Prefix(0)
-                } else if matches!(self.at, At::PayloadEsc) && b == PREFIX[0] {
-                    At::Prefix(1)
-                } else {
-                    At::Ground
-                }
-            }
-            At::Payload => match b {
-                BEL => {
-                    out.extend(read_payload(&self.payload));
-                    At::Ground
-                }
-                ESC => At::PayloadEsc,
-                _ => {
-                    // A long message is cut off; the state before it counts.
-                    if self.payload.len() < MAX_PAYLOAD {
-                        self.payload.push(b);
-                    }
-                    At::Payload
-                }
-            },
-        };
+        self.0.parse(data, read_payload)
     }
 }
 
