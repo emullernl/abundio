@@ -534,7 +534,7 @@ const WS_DEFS: WsDef[] = [
 		name: "blog-engine",
 		base: "main",
 		branch: "feature/mdx-shortcodes",
-		tabs: one("Agent", a("grok", "active", "grokSession")),
+		tabs: one("Agent", a("lumo", "active", "lumoSession")),
 		git: [
 			["lib/mdx/shortcodes.ts", "A", 57, 0, "against_base"],
 			["content/posts/launch.mdx", "M", 14, 6, "unstaged"],
@@ -1610,6 +1610,7 @@ export const installedAgentCommands = new Set([
 	"grok",
 	"vibe",
 	"agy",
+	"lumo",
 ]);
 
 /** Per-agent hook footprint shown in Settings → Agents (demo, no real files). */
@@ -1743,6 +1744,13 @@ export const agentHookStatuses: AgentHookStatus[] = [
 			"PostToolUse (ask_question)",
 			"Stop",
 		],
+		state: "registered",
+	},
+	{
+		agentId: "lumo",
+		configPath: "~/.lumo/hooks.json",
+		ownership: "merged",
+		events: ["session_start", "user_prompt", "turn_end", "session_end"],
 		state: "registered",
 	},
 ];

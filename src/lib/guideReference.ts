@@ -186,6 +186,11 @@ export const AGENT_DOCS: Record<string, AgentDocs> = {
 		statusNote:
 			'Antigravity sends no hook while it waits for your approval ("Run this command?"), so Abundio reads that question from the pane\'s screen. Its hooks are written to `~/.gemini/config/hooks.json`, under one entry named `abundio`.',
 	},
+	lumo: {
+		url: "https://lumo.proton.me/",
+		statusNote:
+			"Lumo Code tells the terminal when it works, when it waits for you and when its turn is over, and Abundio shows that. A hook says whether the reply was finished. A reply that failed and one you stopped look the same to Abundio: both show as idle, not as an error. With Lumo's `LUMO_NO_PROGRESS` set, Abundio guesses from the terminal's output. Its hooks are written to `~/.lumo/hooks.json`, beside your own.",
+	},
 };
 
 export function supportedAgentsPage(agents: readonly CodingAgent[]): string {

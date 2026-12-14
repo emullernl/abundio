@@ -2407,9 +2407,9 @@ export const agentControl = {
 
 /** What is at one place the Abundio skill is installed (mirrors Rust
  *  `SkillEntryStatus`). `shared` is `~/.agents/skills/abundio`, read by every
- *  built-in Agent but Claude Code; `claude` is Claude Code's own entry. */
+ *  built-in Agent but two; `claude` and `lumo` are those Agents' own entries. */
 export interface AgentSkillStatus {
-	location: "shared" | "claude";
+	location: "shared" | "claude" | "lumo";
 	path: string;
 	state: "absent" | "installed" | "outdated" | "linked" | "conflict";
 }

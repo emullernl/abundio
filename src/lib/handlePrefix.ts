@@ -20,6 +20,7 @@ export const BUILTIN_HANDLE_PREFIXES: Readonly<Record<string, string>> = {
 	grok: "Grok",
 	vibe: "Mistral",
 	agy: "Antigravity",
+	lumo: "Lumo",
 };
 
 /** Room left in a 32-character handle for " " and a number up to 99999. */

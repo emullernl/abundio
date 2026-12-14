@@ -3,6 +3,7 @@ import {
 	hasTitleStatus,
 	readTitle,
 	readTitleStatus,
+	shownTitle,
 	titleStep,
 } from "../agentTitleMap";
 
@@ -34,6 +35,24 @@ describe("readTitleStatus (Mistral Vibe)", () => {
 		expect(hasTitleStatus("vibe")).toBe(true);
 		expect(hasTitleStatus("claude")).toBe(false);
 		expect(hasTitleStatus(undefined)).toBe(false);
+	});
+});
+
+describe("shownTitle", () => {
+	it("drops the star Lumo Code animates, and only that", () => {
+		for (const star of ["✧", "✦", "✶", "✷", "✸", "✱", "✺"])
+			expect(shownTitle(`${star} Lumo · waveform fix`)).toBe(
+				"Lumo · waveform fix",
+			);
+		for (const title of [
+			"Lumo · waveform fix",
+			"✳ Claude Code",
+			"✦ Lumo",
+			">> Lumo · x",
+			"a Lumo · x",
+			"",
+		])
+			expect(shownTitle(title)).toBe(title);
 	});
 });
 

@@ -129,7 +129,11 @@ describe("mockInvoke — Agent control", () => {
 			["b", 2],
 		]);
 		const status = await mockInvoke<{ state: string }[]>("agent_skill_status");
-		expect(status.map((s) => s.state)).toEqual(["installed", "linked"]);
+		expect(status.map((s) => s.state)).toEqual([
+			"installed",
+			"linked",
+			"linked",
+		]);
 		expect(await mockInvoke("agent_skill_provision_startup")).toBeUndefined();
 		expect(await mockInvoke("agent_handle_check")).toEqual({ ok: true });
 		expect(await mockInvoke("agent_handle_default")).toBe("Agent 1");
