@@ -66,7 +66,6 @@ describe("telemetryStore filter", () => {
 		expect(calls.totals[0][4]).toEqual(both);
 		expect(calls.listTurns[0][4]).toEqual(both);
 		// The menus are never filtered.
-		expect(calls.dimensions[0]).toEqual(["p1", 0, 10, null]);
 		expect(store().data?.dimensions.agents).toEqual(["claude"]);
 	});
 
@@ -107,6 +106,31 @@ describe("telemetryStore filter", () => {
 		store().clear();
 		expect(store().agentIds).toEqual([]);
 		expect(store().knownWorkspaces).toEqual({});
+	});
+
+	it("reads the menus once per range, not again for a filter change", async () => {
+		await store().load("p1", 0, 10, "day", null, "scope-a");
+		store().setAgentIds(["claude"]);
+		await store().load("p1", 0, 10, "day", null, "scope-a");
+		expect(calls.dimensions).toEqual([["p1", 0, 10, null]]);
+		expect(store().data?.dimensions.agents).toEqual(["claude"]);
+
+		await store().load("p1", 10, 20, "day", null, "scope-a");
+		expect(calls.dimensions).toHaveLength(2);
+		store().clear();
+		await store().load("p1", 10, 20, "day", null, "scope-a");
+		expect(calls.dimensions).toHaveLength(3);
+	});
+
+	it("does not send a request again while the same one runs", async () => {
+		const first = store().load("p1", 0, 10, "day", null, "scope-a");
+		await store().load("p1", 0, 10, "day", null, "scope-a");
+		await first;
+		expect(calls.totals).toHaveLength(1);
+		expect(store().loading).toBe(false);
+		// Once it is done, the same request is a refresh.
+		await store().load("p1", 0, 10, "day", null, "scope-a");
+		expect(calls.totals).toHaveLength(2);
 	});
 
 	it("drops a load still running when the overlay closes", async () => {

@@ -55,6 +55,11 @@ export function StatsWorkspaceBreakdown({
 							key={w.key}
 							onClick={() => onToggle(w.key)}
 							aria-pressed={picked.includes(w.key)}
+							title={
+								picked.includes(w.key)
+									? "Remove from the filter"
+									: "Add to the filter"
+							}
 							className="rounded bg-transparent hover:bg-[var(--bg-tertiary)]"
 							style={{
 								display: "flex",
@@ -69,7 +74,7 @@ export function StatsWorkspaceBreakdown({
 								opacity: isDimmed(w.key, picked) ? DIMMED_OPACITY : 1,
 							}}
 						>
-							<div
+							<span
 								style={{
 									display: "flex",
 									justifyContent: "space-between",
@@ -84,11 +89,7 @@ export function StatsWorkspaceBreakdown({
 										textOverflow: "ellipsis",
 										whiteSpace: "nowrap",
 									}}
-									title={
-										picked.includes(w.key)
-											? "Remove from the filter"
-											: "Add to the filter"
-									}
+									title={workspaceLabel(w.key, w.name)}
 								>
 									{workspaceLabel(w.key, w.name)}
 								</span>
@@ -104,18 +105,20 @@ export function StatsWorkspaceBreakdown({
 									{formatDuration(w.workingMs)} ·{" "}
 									{formatCompactCount(w.turnCount)}t
 								</span>
-							</div>
-							<div
+							</span>
+							<span
 								style={{
+									display: "block",
 									height: 6,
 									borderRadius: 3,
 									backgroundColor: "var(--bg-tertiary)",
 									overflow: "hidden",
 								}}
 							>
-								<div
+								<span
 									className="stats-bar-grow-x"
 									style={{
+										display: "block",
 										height: "100%",
 										width: `${(w.workingMs / max) * 100}%`,
 										minWidth: w.workingMs > 0 ? 3 : 0,
@@ -123,7 +126,7 @@ export function StatsWorkspaceBreakdown({
 										backgroundColor: "var(--accent)",
 									}}
 								/>
-							</div>
+							</span>
 						</button>
 					))
 				)}

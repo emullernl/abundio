@@ -80,6 +80,14 @@ interface TelemetryState {
  *  (e.g. the user switches range twice quickly). */
 let loadToken = 0;
 
+/** What the running load asks for, so the same request is not sent twice:
+ *  clearing the filter for a new scope makes the overlay ask again. */
+let runningRequest: string | null = null;
+
+/** The last menu contents and the Profile, range and Host they are of. They
+ *  ignore the filter, so a filter change reuses them. */
+let lastDimensions: { key: string; value: TelemetryDimensions } | null = null;
+
 const NO_FILTER = {
 	agentIds: [] as string[],
 	workspaceIds: [] as string[],
@@ -98,12 +106,22 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 	filterScope: null,
 
 	load: async (profileId, fromMs, toMs, bucket, hostId = null, scope) => {
-		const token = ++loadToken;
 		const nextScope = scope ?? `${hostId ?? ""}|${profileId}`;
 		if (get().filterScope !== nextScope) {
 			set({ ...NO_FILTER, filterScope: nextScope });
 		}
 		const { agentIds, workspaceIds } = get();
+		const dimensionsKey = JSON.stringify([profileId, fromMs, toMs, hostId]);
+		const request = JSON.stringify([
+			dimensionsKey,
+			bucket,
+			nextScope,
+			agentIds,
+			workspaceIds,
+		]);
+		if (request === runningRequest) return;
+		runningRequest = request;
+		const token = ++loadToken;
 		set({ profileId, fromMs, toMs, bucket, loading: true, error: null });
 		try {
 			const [timeSeries, byAgent, byWorkspace, totals, turns, dimensions] =
@@ -133,9 +151,13 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 						agentIds,
 						workspaceIds,
 					}),
-					telemetry.dimensions(profileId, fromMs, toMs, hostId),
+					lastDimensions?.key === dimensionsKey
+						? lastDimensions.value
+						: telemetry.dimensions(profileId, fromMs, toMs, hostId),
 				]);
 			if (token !== loadToken) return; // superseded
+			runningRequest = null;
+			lastDimensions = { key: dimensionsKey, value: dimensions };
 			const knownWorkspaces = { ...get().knownWorkspaces };
 			for (const w of dimensions.workspaces) {
 				knownWorkspaces[w.id ?? UNKNOWN_WORKSPACE_KEY] = w;
@@ -147,6 +169,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 			});
 		} catch (e) {
 			if (token !== loadToken) return;
+			runningRequest = null;
 			set({ error: String(e), loading: false });
 		}
 	},
@@ -158,6 +181,9 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 	clear: () => {
 		// Drop a load still running, or it would put its data back.
 		loadToken++;
+		runningRequest = null;
+		// Reopening reads the menus again: there may be new Turns.
+		lastDimensions = null;
 		set({
 			data: null,
 			error: null,

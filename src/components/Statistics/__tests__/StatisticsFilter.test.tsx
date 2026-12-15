@@ -166,4 +166,12 @@ describe("Statistics filter in the overlay", () => {
 		);
 		expect(sorted()).toBe("Wall");
 	});
+
+	it("shows a Workspace's full name in its breakdown tooltip", () => {
+		const name = filter().data?.dimensions.workspaces[0].name as string;
+		const row = find(ROW, name);
+		expect(row.title).toBe("Add to the filter");
+		expect(row.querySelector(`[title="${name}"]`)?.textContent).toBe(name);
+		expect(row.querySelector("div")).toBeNull();
+	});
 });
