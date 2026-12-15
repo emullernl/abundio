@@ -38,17 +38,17 @@ describe("applyAgentExit", () => {
 	it("drops agent mode and forgets the Agent so it does not relaunch", () => {
 		startAgent();
 
-		expect(applyAgentExit(PTY, PANE)).toBe(true);
+		applyAgentExit(PTY, PANE);
 
 		expect(entry().detectionMode).toBe("shell");
 		expect(usePtyActivityStore.getState().agentPtyIds.has(PTY)).toBe(false);
 		expect(stampAgentOnPane).toHaveBeenCalledWith(PANE, undefined);
 	});
 
-	it("is a no-op for a shell-mode PTY, leaving shell bookkeeping to the caller", () => {
+	it("is a no-op for a shell-mode PTY", () => {
 		usePtyActivityStore.getState().initPty(PTY);
 
-		expect(applyAgentExit(PTY, PANE)).toBe(false);
+		applyAgentExit(PTY, PANE);
 
 		expect(entry().detectionMode).toBe("shell");
 		expect(stampAgentOnPane).not.toHaveBeenCalled();
