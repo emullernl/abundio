@@ -248,11 +248,13 @@ pnpm run release 0.2.0        # bumps version, commits, creates v0.2.0 tag
 git push --follow-tags         # triggers CI build for all platforms
 ```
 
+For a beta, use a version like `0.3.0-beta.1`. Its release is marked as a pre-release, so only users who turned on **Get beta versions** are offered it. When the beta is good, release the same code as `0.3.0`. See [ADR-0092](docs/adr/0092-beta-channel-through-github-prereleases-chosen-in-the-app.md).
+
 This creates a draft [GitHub Release](../../releases) with macOS, Linux, and Windows artifacts. Review the draft on GitHub and publish when ready.
 
 ### Auto-updates
 
-Abundio has a built-in updater (see [`docs/adr/0014-in-app-updater.md`](docs/adr/0014-in-app-updater.md)). Installed copies check `releases/latest/download/latest.json`, download in the background, and **install the update the next time the app quits** — so running terminals and agents are never interrupted (an opt-in "Restart now" is offered too). Because the updater only sees **published, non-prerelease** releases, **clicking _Publish_ on the GitHub draft is the act that ships the update to all users.** Updates can be turned off per-install under **Settings → Updates**.
+Abundio has a built-in updater (see [`docs/adr/0014-in-app-updater.md`](docs/adr/0014-in-app-updater.md)). Installed copies check `releases/latest/download/latest.json`, download in the background, and **install the update the next time the app quits** — so running terminals and agents are never interrupted (an opt-in "Restart now" is offered too). Because the updater only sees **published, non-prerelease** releases, **clicking _Publish_ on the GitHub draft is the act that ships the update to all users** (a beta: to the users who asked for betas). Updates can be turned off per-install under **Settings → Updates**.
 
 The build signs each artifact with a dedicated Tauri updater key. This is separate from OS code-signing and is required for the updater to work — without it, signed-artifact verification fails.
 

@@ -132,8 +132,9 @@ See [Pull requests](../features/pull-requests.md) and [Git changes and worktrees
 
 ## Updates
 
-- **Version**: the version you have, with **Check for updates**. When an update is found it offers **Install update**; once downloaded, **Restart now** installs it straight away (this ends all running terminals and agents).
+- **Version**: the version you have, marked **(beta)** if it is one, with **Check for updates**. When an update is found it offers **Install update**; once downloaded, **Restart now** installs it straight away (this ends all running terminals and agents).
 - **Automatically check for updates**: checks at launch and from time to time. Updates download in the background and install the next time you quit, so running work is never interrupted. On by default.
+- **Get beta versions**: also offers [beta versions](../get-started/install.md#beta-versions), which come out before the normal release and may have bugs. Turning it on or off checks for updates at once. If you turn it off while you run a beta, you keep that version until a newer normal release comes out. Off by default, unless you installed a beta yourself.
 - **Notifications**: shown only if you skipped a version or chose Later; **Resume update prompts** brings the prompts back.
 - **Release notes** for recent versions.
 

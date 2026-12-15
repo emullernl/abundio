@@ -65,3 +65,11 @@ Abundio updates itself. It checks for a new version when it starts and from time
 Once the update is downloaded you can also click **Restart now** to install it at once. Restarting closes every window and ends all running terminals and agents; editors with unsaved changes ask you to save first.
 
 You can check by hand, see the release notes, or turn automatic checks off in **Settings ▸ Updates**. See [Settings](../reference/settings.md#updates).
+
+### Beta versions
+
+A beta is an early version of the next release, with a number like `2.3.0-beta.1`. To try betas, turn on **Get beta versions** in **Settings ▸ Updates**. Abundio then offers you the newest version, whether it is a beta or a normal release. Betas can have bugs.
+
+To stop, turn the switch off. You keep the version you have until a newer normal release comes out. Abundio never goes back to an older version.
+
+You can also download a beta yourself from the Releases page. The switch is then on by itself while you run that beta, unless you turned it off before.
