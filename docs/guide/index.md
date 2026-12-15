@@ -42,6 +42,7 @@ The building blocks you use every day.
 - [Navigator and command palette](features/navigator-and-command-palette.md): jump anywhere and run any command from the keyboard.
 - [Remote hosts](features/remote-hosts.md): run your agents on another machine.
 - [Containers](features/containers.md): run a Workspace's terminals and agents in a Docker container.
+- [Statistics](features/statistics.md): how much your agents worked, when and on what, filtered by Agent or Workspace.
 
 ## Reference
 

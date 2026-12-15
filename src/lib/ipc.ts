@@ -1367,6 +1367,44 @@ function onHost<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
 	return hostId ? joinedApi.callOn<T>(hostId, ...call) : invoke<T>(...call);
 }
 
+/** A **Statistics filter**: only Turns of one of `agentIds` and in one of
+ *  `workspaceIds`. A missing or empty list means no filter on that dimension.
+ *  `UNKNOWN_WORKSPACE_KEY` (`telemetryFilter.ts`) picks the Turns with no
+ *  Workspace id. */
+export interface TelemetryFilter {
+	agentIds?: readonly string[];
+	workspaceIds?: readonly string[];
+}
+
+/** A Workspace the filter menu lists: `id` null for Turns with none; the
+ *  name and folder of its latest Turn in the range. */
+export interface TelemetryWorkspace {
+	id: string | null;
+	name: string;
+	path: string;
+}
+
+/** What the filter menus list: the Agents and Workspaces with finished Turns
+ *  in the range, whatever the filter. */
+export interface TelemetryDimensions {
+	agents: string[];
+	workspaces: TelemetryWorkspace[];
+}
+
+/** The filter as command arguments: an empty list is left out. */
+function filterArgs(filter: TelemetryFilter): {
+	agentIds?: readonly string[];
+	workspaceIds?: readonly string[];
+} {
+	const out: {
+		agentIds?: readonly string[];
+		workspaceIds?: readonly string[];
+	} = {};
+	if (filter.agentIds?.length) out.agentIds = filter.agentIds;
+	if (filter.workspaceIds?.length) out.workspaceIds = filter.workspaceIds;
+	return out;
+}
+
 export const telemetry = {
 	/** Persist a finalized Turn (idempotent by id). */
 	recordTurn: (turn: AgentTurnRecord) =>
@@ -1381,6 +1419,7 @@ export const telemetry = {
 		bucket: TelemetryBucket,
 		groupBy: TelemetryGroupBy,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnBucket[]>(hostId, "telemetry_buckets", {
 			profileId,
@@ -1388,6 +1427,7 @@ export const telemetry = {
 			toMs,
 			bucket,
 			groupBy,
+			...filterArgs(filter),
 		}),
 
 	/** Overall totals for one Profile in the window. */
@@ -1396,11 +1436,13 @@ export const telemetry = {
 		fromMs: number,
 		toMs: number,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnTotals>(hostId, "telemetry_totals", {
 			profileId,
 			fromMs,
 			toMs,
+			...filterArgs(filter),
 		}),
 
 	/** Raw Turn rows (drill-down table), newest first. */
@@ -1409,8 +1451,24 @@ export const telemetry = {
 		fromMs: number,
 		toMs: number,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnRecord[]>(hostId, "telemetry_list_turns", {
+			profileId,
+			fromMs,
+			toMs,
+			...filterArgs(filter),
+		}),
+
+	/** The Agents and Workspaces with Turns in the window, for the filter
+	 *  menus. Ignores any filter. */
+	dimensions: (
+		profileId: string,
+		fromMs: number,
+		toMs: number,
+		hostId: string | null = null,
+	) =>
+		onHost<TelemetryDimensions>(hostId, "telemetry_dimensions", {
 			profileId,
 			fromMs,
 			toMs,

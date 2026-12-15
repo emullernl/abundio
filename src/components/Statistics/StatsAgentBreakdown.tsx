@@ -6,8 +6,22 @@ import {
 	formatDuration,
 	type KeyAggregate,
 } from "./statsCompute";
+import { isDimmed } from "./statsFilter";
 
-export function StatsAgentBreakdown({ agents }: { agents: KeyAggregate[] }) {
+/** Opacity of a row or bar outside the picked ones. */
+export const DIMMED_OPACITY = 0.35;
+
+/** Every Agent, following only the Workspace filter; with an Agent filter on
+ *  the unpicked ones are dimmed. A row click ticks or unticks its Agent. */
+export function StatsAgentBreakdown({
+	agents,
+	picked,
+	onToggle,
+}: {
+	agents: KeyAggregate[];
+	picked: readonly string[];
+	onToggle: (agentId: string) => void;
+}) {
 	const total = agents.reduce((s, a) => s + a.workingMs, 0);
 	const useTurns = total === 0;
 	const denom = useTurns ? agents.reduce((s, a) => s + a.turnCount, 0) : total;
@@ -50,6 +64,7 @@ export function StatsAgentBreakdown({ agents }: { agents: KeyAggregate[] }) {
 										style={{
 											width: `${pct}%`,
 											backgroundColor: agentColor(a.key, i),
+											opacity: isDimmed(a.key, picked) ? DIMMED_OPACITY : 1,
 										}}
 									/>
 								);
@@ -58,13 +73,29 @@ export function StatsAgentBreakdown({ agents }: { agents: KeyAggregate[] }) {
 						{/* Legend */}
 						<div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
 							{agents.map((a, i) => (
-								<div
+								<button
+									type="button"
 									key={a.key}
+									onClick={() => onToggle(a.key)}
+									aria-pressed={picked.includes(a.key)}
+									title={
+										picked.includes(a.key)
+											? "Remove from the filter"
+											: "Add to the filter"
+									}
+									className="rounded bg-transparent hover:bg-[var(--bg-tertiary)]"
 									style={{
 										display: "flex",
 										alignItems: "center",
 										gap: 9,
 										fontSize: 12,
+										width: "calc(100% + 8px)",
+										padding: "2px 4px",
+										margin: "-2px -4px",
+										border: "none",
+										cursor: "pointer",
+										textAlign: "left",
+										opacity: isDimmed(a.key, picked) ? DIMMED_OPACITY : 1,
 									}}
 								>
 									<span
@@ -90,7 +121,7 @@ export function StatsAgentBreakdown({ agents }: { agents: KeyAggregate[] }) {
 										{formatDuration(a.workingMs)} ·{" "}
 										{formatCompactCount(a.turnCount)}t
 									</span>
-								</div>
+								</button>
 							))}
 						</div>
 					</>
