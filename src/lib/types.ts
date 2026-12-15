@@ -223,13 +223,6 @@ export type PtyActivityType =
 	| { type: "commandStarted" }
 	| { type: "commandFinished" };
 
-/** A lifecycle hook event emitted by an Agent, relayed in via the hook server. */
-export interface AgentHookEvent {
-	agent: string;
-	event: string;
-	payload: string;
-}
-
 /**
  * System-wide resource usage (whole machine, not Abundio-specific — see
  * ADR-0011). Pushed on the `app-metrics` event. `cpuPercent` is total CPU load

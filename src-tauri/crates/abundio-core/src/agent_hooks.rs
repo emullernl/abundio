@@ -695,7 +695,7 @@ const OPENCODE_V1_HEADER: &str = "// Abundio agent status hook plugin — auto-g
 /// session (`self`), a Subagent of it (`child`), or foreign (dropped — every
 /// TUI on the server receives every session's events), and forwards the raw
 /// event name with `{ v: 2, scope, sessionID }`. The name→status table lives in
-/// the frontend (`agentHookMap.ts`). A session switch fires no event, so the
+/// `hook_route.rs` (`OPENCODE_V2_SELF`). A session switch fires no event, so the
 /// route is also polled; `abundio.session.shown` reports the switch. The same
 /// poll reports which Subagents run (`abundio.subagents`), so one whose stop
 /// was missed still goes: on every change, and once a minute while any run or
@@ -1130,15 +1130,15 @@ const SUPPORTED_AGENTS: &[&str] = &[
 /// Waiting would otherwise wedge until turn end. NOTE the in-tool-call
 /// ordering: `PreToolUse` fires BEFORE the permission gate (grok-build
 /// tool_calls.rs dispatches it ahead of `permissions.request_*`), so its
-/// frontend "resume" mapping (lift Waiting → Working, else a strict no-op —
+/// "resume" mapping (lift Waiting → Working, else a strict no-op —
 /// deliberately NOT "active", which would reset the working window on every
 /// tool call) can only heal the PREVIOUS tool's stale Waiting. The
-/// self-resolving modes are instead discriminated on the frontend via the
-/// envelope's `permissionMode` field (auto/bypassPermissions
-/// permission_prompts map to "resume", see agentHookMap.ts).
+/// self-resolving modes are instead told apart by the envelope's
+/// `permissionMode` field (auto/bypassPermissions permission_prompts map to
+/// "resume", see `map_hook_event` in hook_route.rs).
 /// `PermissionDenied` gives
 /// the authoritative resume out of Waiting on a deny; `Stop` carries
-/// `reason: end_turn|cancelled|error` which the frontend branches on (a
+/// `reason: end_turn|cancelled|error` which `map_hook_event` branches on (a
 /// cancelled turn goes to Idle, not Ready).
 /// Verified against github.com/xai-org/grok-build (xai-grok-hooks/src/event.rs,
 /// xai-grok-shell acp_session_impl) and the bundled user guide.
@@ -2700,7 +2700,7 @@ mod tests {
 
     #[test]
     fn opencode_plugin_forwards_event_properties() {
-        // The payload lets the frontend tell child (subagent) sessions apart
+        // The payload lets `hook_route.rs` tell child (subagent) sessions apart
         // from the pane's own session (ADR-0022).
         let src = opencode_plugin();
         assert!(src.contains("event.properties"));

@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import type { TitleStatus } from "../lib/agentTitleMap";
 import { sendNotification } from "../lib/desktop";
 import { sameJson } from "../lib/layoutOps";
 import { findPaneLocation, isPaneVisible } from "../lib/notificationRouter";
@@ -13,6 +12,7 @@ import {
 	type Subagent,
 	type SubagentEvent,
 	statusReducer,
+	type TitleStatus,
 } from "../lib/statusReducer";
 import {
 	hasPendingStatusOps,
@@ -134,13 +134,6 @@ export function peekPreErrorState(ptyId: string): "working" | "waiting" | null {
 	return preErrorStates.get(ptyId) ?? null;
 }
 
-/** Whether `id` is a live Subagent of this PTY — used by the translator to
- *  route OpenCode child-session events (their `session.idle` payload carries
- *  no `parentID`, so set membership is the discriminator). */
-export function hasActiveSubagent(ptyId: string, id: string): boolean {
-	return subagentState.get(ptyId)?.subagents.some((s) => s.id === id) ?? false;
-}
-
 /** Output reached an agent-mode pane while the store runs a **Cancel check**
  *  of its own (no Rust: tests, the browser demo). The reducer decides whether
  *  it only pushes the quiet window back or shows the Agent carried on
@@ -200,6 +193,8 @@ interface PtyActivityState_Store {
 	initPty: (ptyId: string, mode?: PtyDetectionMode) => void;
 	recordOutput: (ptyId: string) => void;
 	setShellCommandRunning: (ptyId: string, running: boolean) => void;
+	/** A failed command or PTY. Only tests call it: the app takes this from Rust, and the recording Rust
+	 *  replays (`statusShadowStore.test.ts`) needs it. */
 	recordError: (ptyId: string) => void;
 	recordExitSuccess: (ptyId: string) => void;
 	markIdle: (ptyId: string) => void;
@@ -218,13 +213,16 @@ interface PtyActivityState_Store {
 			| "attach",
 		startsTurn?: boolean,
 	) => void;
-	/** A **Title status** change in the Agent's terminal title (ADR-0047). */
+	/** A **Title status** change in the Agent's terminal title (ADR-0047).
+	 *  Only tests call it: the app takes this from Rust, and the recording Rust
+	 *  replays (`statusShadowStore.test.ts`) needs it. */
 	applyTitleStatus: (
 		ptyId: string,
 		status: TitleStatus,
 		startsTurn: boolean,
 	) => void;
-	/** The title ended the Turn and no turn-finished hook followed: → Idle. */
+	/** The title ended the Turn and no turn-finished hook followed: → Idle.
+	 *  Called only by tests, as `applyTitleStatus`. */
 	titleTurnEnded: (ptyId: string) => void;
 	clearWaiting: (ptyId: string) => void;
 	clearActive: (ptyId: string) => void;

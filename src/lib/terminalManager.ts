@@ -10,7 +10,6 @@ import { agentsForPane, hostOfWorkspace } from "../stores/hostAgentsStore";
 import { isNotConnectedError } from "../stores/hostLinkStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import {
-	hasActiveSubagent,
 	noteCancelCheckOutput,
 	peekPreErrorState,
 	touchLastOutput,
@@ -20,26 +19,14 @@ import { useSettingsStore } from "../stores/settingsStore";
 import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { classifyShellExit, recordThresholdHit } from "./activityGate";
+import { recordThresholdHit } from "./activityGate";
 import { setShellIntegrationSeen } from "./agentControl/integrationSeen";
-import { type HookTransition, routeHookEvent } from "./agentHookMap";
 import {
 	activityAction,
 	applyAgentExit,
-	applySessionEnd,
-	isSessionEnd,
 	noteSessionEnd,
 } from "./agentModeEvents";
-import { agentSessionIdFrom } from "./agentSessionId";
 import { matchTitleToAgent } from "./agents";
-import {
-	NO_TITLE_TRACK,
-	shownTitle,
-	TITLE_TURN_END_GRACE_MS,
-	type TitleTrack,
-	titleChange,
-	titleGraceEnded,
-} from "./agentTitleMap";
 import { currentWindowLabel } from "./appWindow";
 import { writeClipboardText } from "./clipboard";
 import {
@@ -92,6 +79,7 @@ import {
 } from "./revealHold";
 import { ShellIntegrationParser } from "./shellIntegration";
 import { shiftEnterSequence } from "./shiftEnter";
+import { shownTitle } from "./shownTitle";
 import { registerSnapshot, unregisterSnapshot } from "./snapshotRegistry";
 import { isCancelKey } from "./statusReducer";
 import { isRustStatusAuthority } from "./statusSync";
@@ -134,9 +122,6 @@ import { createWriteBatcher, type WriteBatcher } from "./writeBatcher";
  * a process restart, which is fine — startup provisioning re-covers everything.
  */
 const ensuredAgentsThisSession = new Set<string>();
-
-/** OpenCode 1.x PTYs whose last turn was cancelled — see `openCodeCancelGate`. */
-const openCodeCancelledPtys = new Set<string>();
 
 /** Per PTY: what to do with a hook Rust applied (`agent-hook-applied`). One
  *  Window-wide listener, started with the first terminal. */
@@ -668,13 +653,6 @@ export interface ManagedTerminal {
 	 *  cleaning it. Cleared on that `command_start`, or when the filter window
 	 *  ends, so it can never exempt the Agent's own redraws later. */
 	awaitingTypedAgentStart: boolean;
-	/** What this agent session's titles have said (**Title status**, ADR-0047;
-	 *  `agentTitleMap` `titleChange`). Where Rust is the authority it reads the
-	 *  titles itself (`title_status.rs`) and this stays empty. */
-	titleTrack: TitleTrack;
-	/** The grace window after the title ended a Turn, waiting for the
-	 *  turn-finished hook before calling it a cancel or failure. */
-	titleTurnEndTimer: ReturnType<typeof setTimeout> | null;
 	/** Output chunks waiting to be written to xterm as one batch. See
 	 *  `writeBatcher.ts` for why a frame alone cannot be trusted to drain it. */
 	writes: WriteBatcher;
@@ -1015,18 +993,7 @@ async function startBackgroundTracking(ptyId: string) {
 				}
 			});
 	const unlistenStatus = await pty.onStatus(ptyId, (status) => {
-		// Rust sees the exit first and its status arrives as `status-updates`
-		// (phase 6d); only tests and the demo record it here.
-		if (status.type === "exited" && !isRustStatusAuthority()) {
-			// Telemetry finalizes this Turn as a pty_exit off the StatusChange cause
-			// (recordExitSuccess/recordError below) — no inline call needed.
-			const actStore = usePtyActivityStore.getState();
-			if (status.code !== 0 && status.code !== null) {
-				actStore.recordError(ptyId);
-			} else {
-				actStore.recordExitSuccess(ptyId);
-			}
-		}
+		// The exit's effect on the status comes from Rust (`exit_update`).
 		useWorkspaceStore.getState().setPtyStatus(ptyId, status);
 	});
 	backgroundTrackers.set(ptyId, { unlistenOutput, unlistenStatus });
@@ -1217,16 +1184,6 @@ function scheduleWebglReconcile(): void {
 			if (reconcileWebgl(1)) scheduleWebglReconcile();
 		});
 	});
-}
-
-/** Forget a pane's **Title status** — a new agent session, or none. (Rust
- *  forgets its own when the PTY's Agent or mode changes.) */
-function resetTitleStatus(managed: ManagedTerminal): void {
-	managed.titleTrack = NO_TITLE_TRACK;
-	if (managed.titleTurnEndTimer) {
-		clearTimeout(managed.titleTurnEndTimer);
-		managed.titleTurnEndTimer = null;
-	}
 }
 
 /** Mark which terminal is the one receiving input — the Focused tile in the
@@ -1661,8 +1618,6 @@ export async function createTerminal(
 		refused: false,
 		containerRefusal: null,
 		awaitingTypedAgentStart: false,
-		titleTrack: NO_TITLE_TRACK,
-		titleTurnEndTimer: null,
 		writes: createWriteBatcher((data) => term.write(data)),
 		queuedAltScreen: false,
 		wantedMouseModes: new Set(),
@@ -2064,457 +2019,285 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				.stampAgentSessionOnPane(paneId, notice.agent, notice.sessionId);
 		}
 	});
-	const [unlistenOutput, unlistenActivity, unlistenStatus, unlistenHook] =
-		await Promise.all([
-			pty.onOutput(currentPtyId, (data) => {
-				// A remote pane's screen after this Window fell behind (phase 9
-				// skip-ahead): it replaces everything the terminal had.
-				const snapshot = resyncSnapshot(data);
-				if (snapshot) {
-					console.info(
-						`[skip-ahead] ${paneId}: drawing the Host's screen (${snapshot.length} bytes)`,
-					);
-					if (managed.startupBuffer) managed.startupBuffer.length = 0;
-					managed.restoreData = null;
-					// The output still waiting to be written is older than the
-					// snapshot, which replaces it; RIS (ESC c) clears the terminal
-					// in step with what xterm has already been given.
-					managed.writes.discard();
-					const ris = new Uint8Array([0x1b, 0x63]);
-					const replace = new Uint8Array(ris.length + snapshot.length);
-					replace.set(ris);
-					replace.set(snapshot, ris.length);
-					managed.writes.push(replace);
-					managed.queuedAltScreen = scanAlternateScreen(snapshot, false).after;
-					return;
-				}
-				// Always parse and strip shell integration sequences in both modes,
-				// so command_end is detected even while in agent mode.
-				const { cleaned, commands } = shellIntegration.parse(data);
-				if (commands.length > 0 && !managed.shellIntegrationSeen) {
-					managed.shellIntegrationSeen = true;
-					setShellIntegrationSeen(paneId, true);
-				}
+	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
+		pty.onOutput(currentPtyId, (data) => {
+			// A remote pane's screen after this Window fell behind (phase 9
+			// skip-ahead): it replaces everything the terminal had.
+			const snapshot = resyncSnapshot(data);
+			if (snapshot) {
+				console.info(
+					`[skip-ahead] ${paneId}: drawing the Host's screen (${snapshot.length} bytes)`,
+				);
+				if (managed.startupBuffer) managed.startupBuffer.length = 0;
+				managed.restoreData = null;
+				// The output still waiting to be written is older than the
+				// snapshot, which replaces it; RIS (ESC c) clears the terminal
+				// in step with what xterm has already been given.
+				managed.writes.discard();
+				const ris = new Uint8Array([0x1b, 0x63]);
+				const replace = new Uint8Array(ris.length + snapshot.length);
+				replace.set(ris);
+				replace.set(snapshot, ris.length);
+				managed.writes.push(replace);
+				managed.queuedAltScreen = scanAlternateScreen(snapshot, false).after;
+				return;
+			}
+			// Always parse and strip shell integration sequences in both modes,
+			// so command_end is detected even while in agent mode.
+			const { cleaned, commands } = shellIntegration.parse(data);
+			if (commands.length > 0 && !managed.shellIntegrationSeen) {
+				managed.shellIntegrationSeen = true;
+				setShellIntegrationSeen(paneId, true);
+			}
 
-				// Cache store state once per chunk to avoid repeated getState() calls
-				const actState = usePtyActivityStore.getState();
-				const entry = actState.activities[currentPtyId];
-				const isAgentMode = entry?.detectionMode === "agent";
+			// Cache store state once per chunk to avoid repeated getState() calls
+			const actState = usePtyActivityStore.getState();
+			const entry = actState.activities[currentPtyId];
+			const isAgentMode = entry?.detectionMode === "agent";
 
-				// The task script's command_end before its command_start: setup
-				// failed and the Agent never ran. Forget the Agent the seed
-				// stamped, or it would auto-launch on the next start, and hand
-				// the pane over as a plain shell. Checked before the
-				// command_start test below, which would otherwise clear the flag.
-				if (taskSetupFailed(managed.awaitingTaskStart, commands)) {
-					managed.awaitingTaskStart = false;
-					disarmFilterResets(managed);
-					useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
-				}
-				// The task script's command_start: the Agent starts now, so stop
-				// stripping clears and cursor-home moves — they are its first frame.
-				if (
-					managed.awaitingTaskStart &&
-					commands.some((c) => c.type === "command_start")
-				) {
-					managed.awaitingTaskStart = false;
-					disarmFilterResets(managed);
-				}
-				// A typed launch's command_start: from here on the output is the
-				// Agent's, so its clears and cursor-home moves pass through.
-				if (
-					managed.awaitingTypedAgentStart &&
-					commands.some((c) => c.type === "command_start")
-				) {
-					managed.awaitingTypedAgentStart = false;
-				}
+			// The task script's command_end before its command_start: setup
+			// failed and the Agent never ran. Forget the Agent the seed
+			// stamped, or it would auto-launch on the next start, and hand
+			// the pane over as a plain shell. Checked before the
+			// command_start test below, which would otherwise clear the flag.
+			if (taskSetupFailed(managed.awaitingTaskStart, commands)) {
+				managed.awaitingTaskStart = false;
+				disarmFilterResets(managed);
+				useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
+			}
+			// The task script's command_start: the Agent starts now, so stop
+			// stripping clears and cursor-home moves — they are its first frame.
+			if (
+				managed.awaitingTaskStart &&
+				commands.some((c) => c.type === "command_start")
+			) {
+				managed.awaitingTaskStart = false;
+				disarmFilterResets(managed);
+			}
+			// A typed launch's command_start: from here on the output is the
+			// Agent's, so its clears and cursor-home moves pass through.
+			if (
+				managed.awaitingTypedAgentStart &&
+				commands.some((c) => c.type === "command_start")
+			) {
+				managed.awaitingTypedAgentStart = false;
+			}
 
-				if (managed.startupBuffer) {
-					managed.startupBuffer.push(cleaned);
-				} else {
-					// `isAgentMode` is read before this chunk's command_start is
-					// processed below, so a *manually typed* agent is only seen as
-					// one from its next chunk: if a filter window is open, the chunk
-					// carrying its command_start still loses its clears. Accepted:
-					// it takes a non-alternate-screen agent (Claude Code) typed within
-					// a filter window (at most 1.5 s after a projection or tab
-					// switch), and only that one chunk. Likewise the launch-into-a-live-shell
-					// paths (CommandPalette, TerminalSlot) set agent mode without
-					// `awaitingTypedAgentStart`, so the shell's pre-agent output is
-					// exempt there — the safe direction for #207, unlike
-					// `flushStartupBuffer`.
-					const output =
-						managed.filterResets &&
-						shouldStripResets({
-							agentMode: isAgentMode,
-							alternateScreen: isAlternateScreenOutput(
-								altScreenBeforeChunk(managed),
-								cleaned,
-							),
-							awaitingAgentStart:
-								managed.awaitingTaskStart || managed.awaitingTypedAgentStart,
-						})
-							? stripResetSequences(cleaned)
-							: cleaned;
-					scheduleWrite(managed, output);
-				}
+			if (managed.startupBuffer) {
+				managed.startupBuffer.push(cleaned);
+			} else {
+				// `isAgentMode` is read before this chunk's command_start is
+				// processed below, so a *manually typed* agent is only seen as
+				// one from its next chunk: if a filter window is open, the chunk
+				// carrying its command_start still loses its clears. Accepted:
+				// it takes a non-alternate-screen agent (Claude Code) typed within
+				// a filter window (at most 1.5 s after a projection or tab
+				// switch), and only that one chunk. Likewise the launch-into-a-live-shell
+				// paths (CommandPalette, TerminalSlot) set agent mode without
+				// `awaitingTypedAgentStart`, so the shell's pre-agent output is
+				// exempt there — the safe direction for #207, unlike
+				// `flushStartupBuffer`.
+				const output =
+					managed.filterResets &&
+					shouldStripResets({
+						agentMode: isAgentMode,
+						alternateScreen: isAlternateScreenOutput(
+							altScreenBeforeChunk(managed),
+							cleaned,
+						),
+						awaitingAgentStart:
+							managed.awaitingTaskStart || managed.awaitingTypedAgentStart,
+					})
+						? stripResetSequences(cleaned)
+						: cleaned;
+				scheduleWrite(managed, output);
+			}
 
-				// Process shell integration commands (agent detection + shell
-				// activity). Where Rust is the authority it reads them from the
-				// PTY itself and applies their status (shell_integration.rs,
-				// phase 6d-4); the Window keeps its own bookkeeping only.
+			// Process shell integration commands (agent detection + shell
+			// activity) for the Window's own bookkeeping. Their effect on the
+			// status is Rust's, which reads them from the PTY itself
+			// (`StatusStore::shell_commands`).
+			for (const cmd of commands) {
+				if (cmd.type === "cwd_change") {
+					actState.setCwd(currentPtyId, cmd.path ?? "");
+					if (cmd.path) {
+						useWorkspaceStore.getState().stampCwdOnPane(paneId, cmd.path);
+					}
+					continue;
+				}
+				if (cmd.type === "command_start") {
+					// Agent detection from command text. noteAgentFromHost mutates
+					// the store, so we have to track the transition with a
+					// local flag — the captured `isAgentMode` from the top of
+					// this chunk is now stale.
+					let nowIsAgent = isAgentMode;
+					if (cmd.commandText) {
+						// The Agents of this pane's Host (ADR-0064).
+						const agents = agentsForPane(paneId);
+						const matched = matchTitleToAgent(cmd.commandText, agents);
+						if (matched) {
+							actState.noteAgentFromHost(currentPtyId, matched.id);
+							// Persist the agent identity onto the layout so a
+							// manually-typed agent re-runs after a restart, mirroring
+							// the cwd stamp above.
+							useWorkspaceStore.getState().stampAgentOnPane(paneId, matched.id);
+							nowIsAgent = true;
+							// Manually-typed launch (not via the picker): register
+							// this agent's hooks if missing. Best-effort and once
+							// per session — the agent already read its config, so
+							// this only takes effect on its NEXT run. See ADR-0003.
+							if (
+								useSettingsStore.getState().agentHooksEnabled &&
+								!ensuredAgentsThisSession.has(matched.id)
+							) {
+								// Only cache on success — a transient failure here must
+								// not permanently suppress retries for the session, since
+								// a re-typed command is the user's only recourse.
+								agentHooks
+									.ensure(matched.id, true)
+									.then(() => {
+										ensuredAgentsThisSession.add(matched.id);
+									})
+									.catch((err) => {
+										console.error("[agentHooks] ensure failed:", err);
+									});
+							}
+						}
+					}
+					if (!nowIsAgent) {
+						actState.setRunningCommand(currentPtyId, cmd.commandText ?? "");
+					}
+				} else if (cmd.type === "command_end") {
+					actState.setRunningCommand(currentPtyId, null);
+					managed.startupShellReady = true;
+					tryFlushStartup(managed);
+					// The Agent's own command ended: forget the Agent.
+					applyAgentExit(currentPtyId, paneId, true);
+				}
+			}
+
+			// Agent mode: activity tracking. Where Rust is the authority it
+			// runs this on the PTY's output itself (phase 6d-5); the counters
+			// here then only feed the debug activity meter.
+			if (isAgentMode) {
 				const statusFromRust = isRustStatusAuthority();
-				for (const cmd of commands) {
-					if (cmd.type === "cwd_change") {
-						actState.setCwd(currentPtyId, cmd.path ?? "");
-						if (cmd.path) {
-							useWorkspaceStore.getState().stampCwdOnPane(paneId, cmd.path);
-						}
-						continue;
-					}
-					if (cmd.type === "command_start") {
-						// Agent detection from command text. setAgentPty mutates
-						// the store, so we have to track the transition with a
-						// local flag — the captured `isAgentMode` from the top of
-						// this chunk is now stale.
-						let nowIsAgent = isAgentMode;
-						if (cmd.commandText) {
-							// The Agents of this pane's Host (ADR-0064).
-							const agents = agentsForPane(paneId);
-							const matched = matchTitleToAgent(cmd.commandText, agents);
-							if (matched) {
-								resetTitleStatus(managed);
-								if (statusFromRust) {
-									actState.noteAgentFromHost(currentPtyId, matched.id);
-								} else {
-									actState.setAgentPty(currentPtyId, matched.id);
-								}
-								// Persist the agent identity onto the layout so a
-								// manually-typed agent re-runs after a restart, mirroring
-								// the cwd stamp above.
-								useWorkspaceStore
-									.getState()
-									.stampAgentOnPane(paneId, matched.id);
-								nowIsAgent = true;
-								// Manually-typed launch (not via the picker): register
-								// this agent's hooks if missing. Best-effort and once
-								// per session — the agent already read its config, so
-								// this only takes effect on its NEXT run. See ADR-0003.
-								if (
-									useSettingsStore.getState().agentHooksEnabled &&
-									!ensuredAgentsThisSession.has(matched.id)
-								) {
-									// Only cache on success — a transient failure here must
-									// not permanently suppress retries for the session, since
-									// a re-typed command is the user's only recourse.
-									agentHooks
-										.ensure(matched.id, true)
-										.then(() => {
-											ensuredAgentsThisSession.add(matched.id);
-										})
-										.catch((err) => {
-											console.error("[agentHooks] ensure failed:", err);
-										});
-								}
-							}
-						}
-						if (!nowIsAgent) {
-							actState.setRunningCommand(currentPtyId, cmd.commandText ?? "");
-						}
-						// Critical: the !nowIsAgent guard keeps us from setting
-						// shellCommandRunning=true for the agent's own command_start.
-						// If that flag stays true, the idle scanner will never
-						// transition active → ready (purple) for the agent.
-						if (!statusFromRust && !managed.suppressActivity && !nowIsAgent) {
-							actState.setShellCommandRunning(currentPtyId, true);
-							actState.recordOutput(currentPtyId);
-						}
-					} else if (cmd.type === "command_end") {
-						actState.setRunningCommand(currentPtyId, null);
-						managed.startupShellReady = true;
-						tryFlushStartup(managed);
-						// Exit agent mode when the command finishes (reads fresh state,
-						// since setAgentPty above may have mutated it).
-						const wasAgentMode = applyAgentExit(
-							currentPtyId,
-							paneId,
-							statusFromRust,
-						);
-						if (wasAgentMode) resetTitleStatus(managed);
-						const freshState = usePtyActivityStore.getState();
-						if (!statusFromRust && !managed.suppressActivity && !wasAgentMode) {
-							freshState.setShellCommandRunning(currentPtyId, false);
-							const outcome = classifyShellExit(cmd.exitCode);
-							if (outcome === "error") {
-								freshState.recordError(currentPtyId);
-							} else {
-								// Shell-mode success: skip the Ready hop entirely.
-								// recordExitSuccess routes shells straight to Idle.
-								freshState.recordExitSuccess(currentPtyId);
-							}
-						}
-					}
+				const now = Date.now();
+				// Not the echo of the user's own typing (the input gate).
+				if (!statusFromRust && now - managed.lastInputAt > INPUT_GATE_MS) {
+					noteCancelCheckOutput(currentPtyId, now);
 				}
-
-				// Agent mode: activity tracking. Where Rust is the authority it
-				// runs this on the PTY's output itself (phase 6d-5); the counters
-				// here then only feed the debug activity meter.
-				if (isAgentMode) {
-					const now = Date.now();
-					// Not the echo of the user's own typing (the input gate).
-					if (!statusFromRust && now - managed.lastInputAt > INPUT_GATE_MS) {
-						noteCancelCheckOutput(currentPtyId, now);
-					}
-					if (entry?.hookDriven) {
-						// Hook-driven PTYs trust hook events for state transitions.
-						// Just keep lastOutput fresh so the idle-scanner backstop
-						// only fires on a genuinely stuck agent (a dropped Stop).
-						if (!statusFromRust) touchLastOutput(currentPtyId, now);
-					} else if (
-						!managed.suppressActivity &&
-						now - managed.lastInputAt > INPUT_GATE_MS
+				if (entry?.hookDriven) {
+					// Hook-driven PTYs trust hook events for state transitions.
+					// Just keep lastOutput fresh so the idle-scanner backstop
+					// only fires on a genuinely stuck agent (a dropped Stop).
+					if (!statusFromRust) touchLastOutput(currentPtyId, now);
+				} else if (
+					!managed.suppressActivity &&
+					now - managed.lastInputAt > INPUT_GATE_MS
+				) {
+					if (
+						managed.lastOutputChunkAt &&
+						now - managed.lastOutputChunkAt > INACTIVITY_RESET_MS
 					) {
-						if (
-							managed.lastOutputChunkAt &&
-							now - managed.lastOutputChunkAt > INACTIVITY_RESET_MS
-						) {
-							managed.bytesSinceIdle = 0;
-							// Note: do NOT clear thresholdHitTimes here. Agents
-							// naturally pause for several seconds between bursts
-							// while thinking; the sliding window in
-							// recordThresholdHit handles pruning at its own
-							// (longer) cadence. Wiping hits on every 3s gap would
-							// prevent the count from ever reaching the threshold.
-						}
-						managed.lastOutputChunkAt = now;
-						managed.bytesSinceIdle += cleaned.length;
+						managed.bytesSinceIdle = 0;
+						// Note: do NOT clear thresholdHitTimes here. Agents
+						// naturally pause for several seconds between bursts
+						// while thinking; the sliding window in
+						// recordThresholdHit handles pruning at its own
+						// (longer) cadence. Wiping hits on every 3s gap would
+						// prevent the count from ever reaching the threshold.
+					}
+					managed.lastOutputChunkAt = now;
+					managed.bytesSinceIdle += cleaned.length;
 
-						if (entry?.state === "active") {
-							if (!statusFromRust) touchLastOutput(currentPtyId, now);
-						} else if (managed.bytesSinceIdle >= ACTIVITY_BYTE_THRESHOLD) {
-							managed.bytesSinceIdle = 0;
-							const result = recordThresholdHit(managed.thresholdHitTimes, now);
-							managed.thresholdHitTimes = result.hitTimes;
-							if (result.fire && !statusFromRust) {
-								usePtyActivityStore.getState().recordOutput(currentPtyId);
-							}
+					if (entry?.state === "active") {
+						if (!statusFromRust) touchLastOutput(currentPtyId, now);
+					} else if (managed.bytesSinceIdle >= ACTIVITY_BYTE_THRESHOLD) {
+						managed.bytesSinceIdle = 0;
+						const result = recordThresholdHit(managed.thresholdHitTimes, now);
+						managed.thresholdHitTimes = result.hitTimes;
+						if (result.fire && !statusFromRust) {
+							usePtyActivityStore.getState().recordOutput(currentPtyId);
 						}
 					}
 				}
-			}),
+			}
+		}),
 
-			pty.onActivity(currentPtyId, (activity) => {
-				// The child-process poll (shells without integration). See
-				// activityAction: an agent-mode commandFinished is the Agent
-				// process exiting, handled even while suppressActivity is set.
-				const actStore = usePtyActivityStore.getState();
-				const entry = actStore.activities[currentPtyId];
-				const action = activityAction(
-					activity.type,
-					entry?.detectionMode,
-					managed.suppressActivity,
-				);
-				if (action === "agentExit") {
-					applyAgentExit(currentPtyId, paneId);
-					resetTitleStatus(managed);
-					return;
+		pty.onActivity(currentPtyId, (activity) => {
+			// The child-process poll (shells without integration). See
+			// activityAction: an agent-mode commandFinished is the Agent
+			// process exiting, handled even while suppressActivity is set.
+			const actStore = usePtyActivityStore.getState();
+			const entry = actStore.activities[currentPtyId];
+			const action = activityAction(
+				activity.type,
+				entry?.detectionMode,
+				managed.suppressActivity,
+			);
+			if (action === "agentExit") {
+				applyAgentExit(currentPtyId, paneId);
+				return;
+			}
+			if (action === "ignore" || !entry) return;
+			if (activity.type === "commandStarted") {
+				actStore.setShellCommandRunning(currentPtyId, true);
+				actStore.recordOutput(currentPtyId);
+			} else if (activity.type === "commandFinished") {
+				actStore.setShellCommandRunning(currentPtyId, false);
+				if (entry.state === "active") {
+					// Shells skip the Ready hop — recordExitSuccess routes a
+					// shell-mode PTY straight to Idle regardless of focus.
+					actStore.recordExitSuccess(currentPtyId);
 				}
-				if (action === "ignore" || !entry) return;
-				if (activity.type === "commandStarted") {
-					actStore.setShellCommandRunning(currentPtyId, true);
-					actStore.recordOutput(currentPtyId);
-				} else if (activity.type === "commandFinished") {
-					actStore.setShellCommandRunning(currentPtyId, false);
-					if (entry.state === "active") {
-						// Shells skip the Ready hop — recordExitSuccess routes a
-						// shell-mode PTY straight to Idle regardless of focus.
-						actStore.recordExitSuccess(currentPtyId);
-					}
-				}
-			}),
+			}
+		}),
 
-			pty.onStatus(currentPtyId, (status) => {
-				// Rust sees the exit first and its status arrives as
-				// `status-updates` (phase 6d); only tests and the demo record it.
-				if (status.type === "exited" && !isRustStatusAuthority()) {
-					// Telemetry finalizes this Turn as a pty_exit off the StatusChange
-					// cause (recordExitSuccess/recordError below) — no inline call.
-					// Set activity state BEFORE setPtyStatus to avoid subscriber race
-					const actStore = usePtyActivityStore.getState();
-					const outcome = classifyShellExit(status.code);
-					if (outcome === "error") {
-						actStore.recordError(currentPtyId);
-					} else {
-						// Clean exit: shell goes to Idle, agent (if this PTY was in
-						// agent mode at exit time) goes to Ready. recordExitSuccess
-						// branches per detectionMode.
-						actStore.recordExitSuccess(currentPtyId);
-					}
-				}
-				useWorkspaceStore.getState().setPtyStatus(currentPtyId, status);
-			}),
+		pty.onStatus(currentPtyId, (status) => {
+			// The exit's effect on the status comes from Rust (`exit_update`).
+			useWorkspaceStore.getState().setPtyStatus(currentPtyId, status);
+		}),
 
-			pty.onHook(currentPtyId, (hookEvent) => {
-				// Rust applies hooks where the PTY runs (phase 6d) and sends
-				// `agent-hook-applied`; only tests and the demo route them here.
-				if (isRustStatusAuthority()) return;
-				console.debug(
-					"[abundio:hook] frontend received",
-					hookEvent.agent,
-					hookEvent.event,
-					"pty=",
-					currentPtyId,
-				);
-				// The payload carries `toolName` on tool-scoped events (mapHookEvent
-				// special-cases tools like exit_plan_mode) and the Subagent identity
-				// on subagent lifecycle events.
-				let payload: unknown;
-				try {
-					payload = JSON.parse(hookEvent.payload);
-				} catch {
-					// payload is not JSON — leave undefined
-				}
-				// A hook event proves an agent runs in this PTY — adopt agent mode
-				// even if title-based detection missed it, and persist the agent
-				// identity so a hook-detected agent re-runs after a restart.
-				// Idempotent: stampAgentOnPane no-ops when already stamped.
-				const adoptAgent = () => {
-					usePtyActivityStore
-						.getState()
-						.setAgentPty(currentPtyId, hookEvent.agent);
-					useWorkspaceStore
-						.getState()
-						.stampAgentOnPane(paneId, hookEvent.agent);
-					// After the stamp above: the session is kept only on a pane
-					// running this Agent. Never on a Session end, which does not
-					// adopt (ADR-0050). No write when the id is unchanged.
-					const sessionId = agentSessionIdFrom(
-						hookEvent.agent,
-						hookEvent.event,
-						payload,
-					);
-					if (sessionId) {
-						useWorkspaceStore
-							.getState()
-							.stampAgentSessionOnPane(paneId, hookEvent.agent, sessionId);
-					}
-				};
-				const applyTransition = (
-					transition: HookTransition,
-					turnStart: boolean,
-				) => {
-					if (isSessionEnd(transition)) {
-						// A Session end (`/clear`, or a real exit — Copilot's payload
-						// cannot tell them apart). Handled before adoption: it must
-						// never put an exited Agent's PTY back into agent mode.
-						applySessionEnd(currentPtyId);
-						return;
-					}
-					adoptAgent();
-					usePtyActivityStore
-						.getState()
-						.applyHookEvent(currentPtyId, transition, turnStart);
-				};
-				// Every routing rule, in order (agentHookMap.ts routeHookEvent,
-				// mirrored in Rust's hook_route.rs).
-				const route = routeHookEvent(
-					hookEvent.agent,
-					hookEvent.event,
-					payload,
-					{
-						hasSubagent: (id) => hasActiveSubagent(currentPtyId, id),
-						subagentsRunning:
-							(usePtyActivityStore.getState().subagentCounts[currentPtyId]
-								?.count ?? 0) > 0,
-						titleStatusSeen: managed.titleTrack.seen,
-						openCodeCancelled: openCodeCancelledPtys.has(currentPtyId),
-					},
-				);
-				if (route.openCodeCancelled) openCodeCancelledPtys.add(currentPtyId);
-				else openCodeCancelledPtys.delete(currentPtyId);
-				if (route.dropped) {
-					console.debug(
-						"[abundio:hook] dropped",
-						route.dropped,
-						hookEvent.agent,
-						hookEvent.event,
-					);
-				}
-				for (const step of route.steps) {
-					switch (step.kind) {
-						case "sessionStart":
-							adoptAgent();
-							break;
-						case "sessionEnd":
-							// A Session end (`/clear`, or a real exit — Copilot's
-							// payload cannot tell them apart): it must never put an
-							// exited Agent's PTY back into agent mode.
-							applySessionEnd(currentPtyId);
-							break;
-						case "transition":
-							applyTransition(step.transition, step.turnStart);
-							break;
-						case "subagentSeen":
-							// A late sign of life must not put an exited Agent's
-							// PTY back into agent mode, so it adopts nothing.
-							usePtyActivityStore
-								.getState()
-								.applySubagentEvent(currentPtyId, step);
-							break;
-						default:
-							// A subagent hook proves an agent runs here as much as
-							// any hook. Its set holds the Ready flip while delegated
-							// work runs (ADR-0022).
-							adoptAgent();
-							usePtyActivityStore
-								.getState()
-								.applySubagentEvent(currentPtyId, step);
-							break;
-					}
-				}
-			}),
-
-			// Spawn PTY concurrently with listener registration — listeners use
-			// event names that include the ptyId, so they won't miss output even
-			// if spawn completes first (Tauri buffers events until listen resolves).
-			...(isNewPty && !containerBlock
-				? [
-						spawnNewPty(
-							{
-								cwd,
-								cols: term.cols,
-								rows: term.rows,
-								// This computer's shell setting is for this computer;
-								// a pane on a Host starts its Host's (ADR-0064).
-								shell:
-									hostOfWorkspace(
-										useWorkspaceStore.getState().findWorkspaceForPane(paneId)
-											?.id,
-									) === null
-										? (useSettingsStore.getState().shellPath ?? undefined)
-										: undefined,
-								logId: paneId,
-								ptyId: currentPtyId,
-								// Resolved from the pane's OWN workspace, not the active
-								// one: TerminalPool mounts panes for every opened
-								// workspace, so a background pane would otherwise be
-								// labelled — and given the environment of — whichever
-								// workspace happens to be in front.
-								...ownerSpawnContext(paneId),
-								windowLabel: currentWindowLabel(),
-							},
-							pendingTask,
-							managed,
-						).catch((err) => {
-							const reason =
-								folderMissingReason(err) ?? containerUnavailableReason(err);
-							if (!reason) throw err;
-							refusedReason = reason;
-							return currentPtyId;
-						}),
-					]
-				: []),
-		]);
+		// Spawn PTY concurrently with listener registration — listeners use
+		// event names that include the ptyId, so they won't miss output even
+		// if spawn completes first (Tauri buffers events until listen resolves).
+		...(isNewPty && !containerBlock
+			? [
+					spawnNewPty(
+						{
+							cwd,
+							cols: term.cols,
+							rows: term.rows,
+							// This computer's shell setting is for this computer;
+							// a pane on a Host starts its Host's (ADR-0064).
+							shell:
+								hostOfWorkspace(
+									useWorkspaceStore.getState().findWorkspaceForPane(paneId)?.id,
+								) === null
+									? (useSettingsStore.getState().shellPath ?? undefined)
+									: undefined,
+							logId: paneId,
+							ptyId: currentPtyId,
+							// Resolved from the pane's OWN workspace, not the active
+							// one: TerminalPool mounts panes for every opened
+							// workspace, so a background pane would otherwise be
+							// labelled — and given the environment of — whichever
+							// workspace happens to be in front.
+							...ownerSpawnContext(paneId),
+							windowLabel: currentWindowLabel(),
+						},
+						pendingTask,
+						managed,
+					).catch((err) => {
+						const reason =
+							folderMissingReason(err) ?? containerUnavailableReason(err);
+						if (!reason) throw err;
+						refusedReason = reason;
+						return currentPtyId;
+					}),
+				]
+			: []),
+	]);
 
 	if (refusedReason) {
 		managed.refused = true;
@@ -2578,37 +2361,8 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	}
 
 	const onTitleSub = term.onTitleChange((title) => {
-		const actStore = usePtyActivityStore.getState();
-		actStore.setTitle(paneId, shownTitle(title));
-		// **Title status** (ADR-0047): an agent-mode pane whose Agent announces
-		// its state in the title. Rust reads it from its own screen where it is
-		// the authority (phase 6d-3). Replayed scrollback is a dead session's title.
-		if (isRustStatusAuthority()) return;
-		if (managed.restoring || !actStore.agentPtyIds.has(currentPtyId)) return;
-		const change = titleChange(
-			managed.titleTrack,
-			actStore.detectedAgentIds[currentPtyId],
-			title,
-		);
-		managed.titleTrack = change.track;
-		if (!change.dispatch) return;
-		if (managed.titleTurnEndTimer) {
-			clearTimeout(managed.titleTurnEndTimer);
-			managed.titleTurnEndTimer = null;
-		}
-		actStore.applyTitleStatus(
-			currentPtyId,
-			change.dispatch.status,
-			change.dispatch.startsTurn,
-		);
-		if (change.awaitTurnEnd) {
-			const ptyId = currentPtyId;
-			managed.titleTurnEndTimer = setTimeout(() => {
-				managed.titleTurnEndTimer = null;
-				managed.titleTrack = titleGraceEnded(managed.titleTrack);
-				usePtyActivityStore.getState().titleTurnEnded(ptyId);
-			}, TITLE_TURN_END_GRACE_MS);
-		}
+		// A **Title status** (ADR-0047) is Rust's to read, from its own screen.
+		usePtyActivityStore.getState().setTitle(paneId, shownTitle(title));
 	});
 
 	// NOTE: a click in the terminal is handled by TerminalSlot's onMouseDown, which
@@ -2628,11 +2382,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		unlistenOutput();
 		unlistenActivity();
 		unlistenStatus();
-		unlistenHook();
 		hookNoticeHandlers.delete(currentPtyId);
 		onDataSub.dispose();
 		onTitleSub.dispose();
-		resetTitleStatus(managed);
 		managed.writes.flush();
 	};
 

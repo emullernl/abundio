@@ -1,10 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-	applyLayoutOps,
-	diffLayout,
-	type LayoutOp,
-	sameLayout,
-} from "../layoutOps";
+import { diffLayout, type LayoutOp, sameLayout } from "../layoutOps";
 import {
 	clearAgentSessions,
 	clearSpawnedBy,
@@ -239,12 +234,6 @@ function generate(): Case[] {
 describe("layout ops", () => {
 	const cases = generate();
 
-	it("turn every edit into ops that rebuild it", () => {
-		for (const c of cases) {
-			expect(applyLayoutOps(c.base, c.ops)).toEqual(c.next);
-		}
-	});
-
 	it("cover every kind of op", () => {
 		const kinds = new Set(cases.flatMap((c) => c.ops.map((o) => o.op)));
 		expect(kinds).toEqual(new Set(["set", "replace", "patch"]));
@@ -279,15 +268,6 @@ describe("layout ops", () => {
 		expect(
 			diffLayout(t, json(setCwd(setCwd(t, "a", "/x"), "a", undefined))),
 		).toEqual([]);
-	});
-
-	it("refuse ops on a node that is gone", () => {
-		const t: PaneNode = { type: "terminal", id: "a", ptyId: "" };
-		expect(
-			applyLayoutOps(t, [
-				{ op: "patch", id: "zz", set: { cwd: "/" }, unset: [] },
-			]),
-		).toBeNull();
 	});
 
 	it("compare layouts whatever their key order", () => {

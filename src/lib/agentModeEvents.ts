@@ -2,11 +2,10 @@
 // **Agent-mode PTY** and **Session end** in GLOSSARY.md.
 //
 // applyAgentExit — the Agent PROCESS is gone. The only way out of agent mode.
-// applySessionEnd — the Agent's *session* ended. Never leaves agent mode.
+// noteSessionEnd — the Agent's *session* ended. Never leaves agent mode.
 
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import type { HookTransition } from "./agentHookMap";
 import { onSessionEnd as trackSessionEnd } from "./agentTurnTracker";
 import type { PtyDetectionMode } from "./types";
 
@@ -36,42 +35,11 @@ export function applyAgentExit(
 	return true;
 }
 
-/**
- * An Agent's **Session end** hook — mapped to the "sessionReset" transition by
- * agentHookMap. Not a process exit: Claude Code and Copilot both fire it on
- * `/clear`, which starts a new session in the same process, and Copilot's
- * payload says `reason: "user_exit"` for `/clear` and `/exit` alike. So it:
- * - always finalizes the open Turn — applyAgentExit drops agent mode without
- *   doing so, and this hook may land on either side of it;
- * - never leaves agent mode or forgets the stamped Agent — that is
- *   applyAgentExit's job alone;
- * - never ADOPTS agent mode, unlike every other hook: arriving just after the
- *   Agent exited, it must not resurrect it;
- * - still in agent mode (the `/clear` case), lands on Idle rather than Ready:
- *   the user just acted in the pane, so there is nothing unacknowledged.
- */
-export function applySessionEnd(ptyId: string): void {
-	void trackSessionEnd(ptyId);
-	const store = usePtyActivityStore.getState();
-	if (store.activities[ptyId]?.detectionMode === "agent") {
-		store.applyHookEvent(ptyId, "idle");
-	}
-}
-
-/** A Session end Rust applied (phase 6d): only Turn telemetry's half here,
- *  its status arrives from Rust. */
+/** A **Session end** hook Rust applied (`hook_apply.rs`): closes the open Turn
+ *  in telemetry, since applyAgentExit drops agent mode without doing so. Its
+ *  status arrives from Rust. Not an exit: `/clear` fires it too. */
 export function noteSessionEnd(ptyId: string): void {
 	void trackSessionEnd(ptyId);
-}
-
-/** Whether a PTY's hook listener takes the Session end path. It must be
- *  checked BEFORE adoption: every other hook puts the PTY into agent mode and
- *  stamps the Agent, and a Session end landing just after the Agent exited must
- *  not resurrect it. */
-export function isSessionEnd(
-	transition: HookTransition,
-): transition is "sessionReset" {
-	return transition === "sessionReset";
 }
 
 /** What a PTY's activity listener does with a child-process poll event (the

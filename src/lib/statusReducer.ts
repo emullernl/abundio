@@ -17,14 +17,17 @@
 // until the app-wide rename lands.
 
 import { classifyShellExit, recordThresholdHit } from "./activityGate";
-import type { TitleStatus } from "./agentTitleMap";
 
 export type StatusDotState = "idle" | "working" | "waiting" | "ready" | "error";
 export type StatusMode = "agent" | "shell";
 
-/** A hook-driven transition, as resolved by `mapHookEvent` on the translator
- *  side. A **Session end** hook maps to "sessionReset", which the translator
- *  turns into an "idle" hook; it never leaves agent mode — only the shell's
+/** What an Agent's terminal title says about its Turn (**Title status**,
+ *  ADR-0047; read in Rust, `title_status.rs`). "none" means the title carries
+ *  no status: the Turn is over, or the Agent is not announcing one. */
+export type TitleStatus = "working" | "waiting" | "none";
+
+/** A hook-driven transition, as Rust resolves it
+ *  (`hook_route.rs`). A **Session end** hook arrives as an "idle" hook; it never leaves agent mode — only the shell's
  *  `command_end` does, as the `agentExited` event.
  *  "idle" is an authoritative user-cancel (Kimi's `Interrupt`): straight to
  *  Idle — not Ready, the user just acted so nothing is unacknowledged — and
@@ -161,8 +164,8 @@ export const SUBAGENT_SILENCE_MS = 2 * 60 * 60_000;
 export const SUBAGENT_LIST_GRACE_MS = 10_000;
 
 export type StatusEvent =
-	// Hook-driven transition (the translator resolved it via `mapHookEvent`).
-	// `startsTurn` marks the events that may open a **Turn** (`isTurnStartEvent`),
+	// Hook-driven transition (resolved in Rust, `hook_route.rs`).
+	// `startsTurn` marks the events that may open a **Turn** (`is_turn_start` there),
 	// which is narrower than `transition === "working"` — permission replies and
 	// token streaming also resolve to Working mid-Turn. Turn telemetry rides it
 	// (ADR-0027), and the reducer reads it to tell a new prompt, which clears a
@@ -188,8 +191,8 @@ export type StatusEvent =
 	| { kind: "output"; bytes: number; now: number }
 	// A pre-classified keystroke.
 	| { kind: "keystroke"; key: KeystrokeKey; now: number }
-	// A Subagent started / stopped (subagent lifecycle hooks — these bypass
-	// `mapHookEvent` because they carry an id, not a transition). ADR-0022.
+	// A Subagent started / stopped (subagent lifecycle hooks — they
+	// carry an id, not a transition). ADR-0022.
 	// `listed`: its Agent sends a list of its running Subagents.
 	| {
 			kind: "subagentStarted";

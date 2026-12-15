@@ -875,12 +875,10 @@ impl StatusStore {
         TitleOutcome { update: self.apply_from_host(pty_id, event, config), grace }
     }
 
-    /// What the PTY's shell reported (shell integration, phase 6d-4), as the
-    /// Window's output handler applied it: a typed Agent enters agent mode
-    /// (`setAgentPty`); another command is Working (`setShellCommandRunning`,
-    /// `recordOutput`); its end is an Error or a clean finish
-    /// (`classifyShellExit`), and an Agent's end leaves agent mode
-    /// (`applyAgentExit`). What the owning Window should take.
+    /// What the PTY's shell reported (shell integration, phase 6d-4): a typed
+    /// Agent enters agent mode; another command is Working; its end is an Error
+    /// or a clean finish, and an Agent's end leaves agent mode. What the owning
+    /// Window should take.
     pub fn shell_commands(
         &self,
         pty_id: &str,

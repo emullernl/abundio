@@ -5,15 +5,13 @@
 
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::status_machine::StatusEvent;
 
 /// A hook's transition; [`HookTransition::status`] gives the status
 /// machine's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookTransition {
     /// Working.
     Active,
@@ -60,20 +58,17 @@ impl HookTransition {
 /// One step a hook drives. A transition and a Subagent step
 /// also prove an Agent runs in the pane; a Session end and a Subagent's sign
 /// of life, which can come late, never do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookStep {
     Transition { transition: HookTransition, turn_start: bool },
     SubagentStarted {
         agent_id: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         listed: bool,
     },
     SubagentStopped { agent_id: String },
     SubagentsListed {
         agent_ids: Vec<String>,
         adds: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
     },
     SubagentListMissing,
@@ -104,14 +99,12 @@ impl HookStep {
 }
 
 /// What routing decided.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRoute {
     pub steps: Vec<HookStep>,
     /// The new OpenCode 1.x cancel flag.
     pub open_code_cancelled: bool,
     /// Why nothing happens, when nothing does (for the debug log).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<String>,
 }
 
@@ -1618,54 +1611,5 @@ mod tests {
             assert_eq!(id_in("claude", "Stop", payload.clone()), None, "{payload}");
         }
         assert_eq!(id_in("custom", "Stop", json!({ "session_id": ID })), None);
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Expected {
-        #[serde(flatten)]
-        route: HookRoute,
-        session_id: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Case {
-        agent: String,
-        event: String,
-        payload: Value,
-        live: Vec<String>,
-        title_status_seen: bool,
-        open_code_cancelled: bool,
-        expected: Expected,
-    }
-
-    #[derive(Deserialize)]
-    struct Fixture {
-        cases: Vec<Case>,
-    }
-
-    #[test]
-    fn routes_every_case_as_the_window_does() {
-        let raw = include_str!("../../../../src/lib/__tests__/fixtures/hookRoute.json");
-        let fixture: Fixture = serde_json::from_str(raw).unwrap();
-        assert!(fixture.cases.len() > 2000);
-        for c in &fixture.cases {
-            let live = |id: &str| c.live.iter().any(|l| l == id);
-            let got = route(
-                &c.agent,
-                &c.event,
-                &c.payload,
-                &RouteState {
-                    has_subagent: &live,
-                    subagents_running: !c.live.is_empty(),
-                    title_status_seen: c.title_status_seen,
-                    open_code_cancelled: c.open_code_cancelled,
-                },
-            );
-            let what = format!("{} {} {}", c.agent, c.event, c.payload);
-            assert_eq!(got, c.expected.route, "{what}");
-            assert_eq!(session_id(&c.agent, &c.event, &c.payload), c.expected.session_id, "{what}");
-        }
     }
 }

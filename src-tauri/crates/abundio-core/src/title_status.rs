@@ -10,8 +10,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::event_sink::{Events, EventsExt};
 use crate::status_machine::{StatusConfig, TitleStatus};
 use crate::status_store::StatusStore;
@@ -69,8 +67,7 @@ fn read_title(agent: Option<&str>, title: &str) -> Option<(TitleStatus, bool)> {
 /// What one agent session's titles have said so far: the last Title status,
 /// whether a prefix proved tab status is on, and, while the grace window runs,
 /// the busy status before the title went bare.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TitleTrack {
     pub status: Option<TitleStatus>,
     pub seen: bool,
@@ -78,8 +75,7 @@ pub struct TitleTrack {
 }
 
 /// The Title status to hand the status machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dispatch {
     pub status: TitleStatus,
     pub starts_turn: bool,
@@ -89,8 +85,7 @@ pub struct Dispatch {
 /// window still running; `await_turn_end` starts one, because the title lost
 /// its status and so the Turn ended, but not *how*: the Agent's turn-finished
 /// hook means Ready, and without one it was cancelled or failed (Idle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TitleChange {
     pub track: TitleTrack,
     pub dispatch: Option<Dispatch>,
@@ -269,56 +264,6 @@ mod tests {
         for agent in [Some("claude"), None] {
             let c = change(TitleTrack::default(), agent, ">> busy");
             assert_eq!((c.dispatch, c.track), (None, TitleTrack::default()));
-        }
-    }
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Step {
-        Title { title: String, expected: TitleChange },
-        Grace {
-            #[serde(rename = "graceEnded")]
-            _grace: bool,
-            expected: GraceExpected,
-        },
-    }
-
-    #[derive(Deserialize)]
-    struct GraceExpected {
-        track: TitleTrack,
-    }
-
-    #[derive(Deserialize)]
-    struct Case {
-        agent: Option<String>,
-        steps: Vec<Step>,
-    }
-
-    #[derive(Deserialize)]
-    struct Fixture {
-        cases: Vec<Case>,
-    }
-
-    #[test]
-    fn replays_the_windows_title_rules() {
-        let raw = include_str!("../../../../src/lib/__tests__/fixtures/titleStatus.json");
-        let fixture: Fixture = serde_json::from_str(raw).unwrap();
-        assert!(fixture.cases.len() > 100);
-        for (n, case) in fixture.cases.iter().enumerate() {
-            let mut track = TitleTrack::default();
-            for (i, step) in case.steps.iter().enumerate() {
-                match step {
-                    Step::Title { title, expected } => {
-                        let got = change(track, case.agent.as_deref(), title);
-                        assert_eq!(&got, expected, "case {n} step {i}: {title:?}");
-                        track = got.track;
-                    }
-                    Step::Grace { expected, .. } => {
-                        track = grace_ended(track);
-                        assert_eq!(track, expected.track, "case {n} step {i}: grace");
-                    }
-                }
-            }
         }
     }
 
