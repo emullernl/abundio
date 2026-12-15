@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { updates, updates as updatesIpc } from "../../lib/ipc";
+import { betaUpdatesOn, isBetaVersion } from "../../lib/releaseNotes";
 import { useSettingsStore } from "../../stores/settingsStore";
 import {
 	isDownloadingElsewhere,
@@ -28,6 +29,8 @@ export function UpdatesSection() {
 	const [confirmRestart, setConfirmRestart] = useState(false);
 	const autoCheck = useSettingsStore((s) => s.autoCheckUpdatesEnabled);
 	const setAutoCheck = useSettingsStore((s) => s.setAutoCheckUpdatesEnabled);
+	const betaChoice = useSettingsStore((s) => s.betaUpdates);
+	const setBetaUpdates = useUpdateStore((s) => s.setBetaUpdates);
 
 	const setProgress = useUpdateStore((s) => s.setProgress);
 
@@ -38,6 +41,8 @@ export function UpdatesSection() {
 			.then(setCurrentVersion)
 			.catch(() => setCurrentVersion(""));
 	}, []);
+
+	const betaOn = betaUpdatesOn(betaChoice, currentVersion);
 
 	// The Settings window is its own JS context and its store starts empty, so
 	// adopt the app-global Rust updater state on mount — otherwise a download
@@ -160,7 +165,9 @@ export function UpdatesSection() {
 									marginTop: 2,
 								}}
 							>
-								{currentVersion ? `v${currentVersion}` : "—"}
+								{currentVersion
+									? `v${currentVersion}${isBetaVersion(currentVersion) ? " (beta)" : ""}`
+									: "—"}
 							</div>
 						</div>
 						{status === "ready" ? (
@@ -196,11 +203,14 @@ export function UpdatesSection() {
 							<button
 								type="button"
 								onClick={() => {
-									check({ manual: true });
 									// A manual check is the user asking for the current
 									// truth, so spend a request rather than serving the
-									// hourly cache.
-									fetchNotes({ refresh: true });
+									// hourly cache. On the Beta channel the check reads
+									// the same list: refresh it there, once, and let the
+									// notes share it.
+									const checked = check({ manual: true, refresh: true });
+									if (betaOn) checked.then(() => fetchNotes());
+									else fetchNotes({ refresh: true });
 								}}
 								disabled={busy}
 								className="rounded-md transition-colors"
@@ -291,6 +301,16 @@ export function UpdatesSection() {
 						onChange={setAutoCheck}
 						label="Automatically check for updates"
 						description="Checks on launch and periodically. Updates download in the background and install the next time you quit — your running terminals and agents are never interrupted."
+					/>
+				</div>
+
+				<div>
+					<SectionLabel>Beta Versions</SectionLabel>
+					<ToggleRow
+						checked={betaOn}
+						onChange={setBetaUpdates}
+						label="Get beta versions"
+						description="Try new versions before everyone else. Betas may have bugs. If you turn this off, you keep your version until a newer normal release comes out."
 					/>
 				</div>
 

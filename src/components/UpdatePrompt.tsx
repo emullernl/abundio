@@ -2,6 +2,8 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Download, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
 import { openExternal } from "../lib/desktop";
+import { isBetaVersion } from "../lib/releaseNotes";
+import { useSettingsStore } from "../stores/settingsStore";
 import { releaseNotesUrl, useUpdateStore } from "../stores/updateStore";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -24,7 +26,19 @@ export function UpdatePrompt() {
 	const skipVersion = useUpdateStore((s) => s.skipVersion);
 	const whatsNew = useUpdateStore((s) => s.whatsNew);
 
+	const betaChoice = useSettingsStore((s) => s.betaUpdates);
+
 	const [confirmRestart, setConfirmRestart] = useState(false);
+
+	// Leaving the Beta channel in Settings drops a Beta on offer in Rust, and
+	// this Window is not told (only Settings hears `updater-state-changed`).
+	// A downloaded one still installs on quit, so "ready" stays. Only a plain
+	// "off" counts: a new Window may not know the choice yet.
+	const withdrawn =
+		status === "available" &&
+		info != null &&
+		isBetaVersion(info.version) &&
+		betaChoice === false;
 
 	// Both cards claim the bottom-right corner. The What's new card wins while
 	// it is up: it is a one-time "you just upgraded" moment, whereas this prompt
@@ -32,6 +46,7 @@ export function UpdatePrompt() {
 	// back also means neither card has to know the other's height. See ADR-0036.
 	const visible =
 		!dismissed &&
+		!withdrawn &&
 		whatsNew == null &&
 		info != null &&
 		(status === "available" || status === "downloading" || status === "ready");

@@ -9,7 +9,10 @@ vi.mock("../../lib/ipc", () => ({
 		status: vi.fn(() => Promise.resolve([])),
 	},
 	agentHooks: { provisionStartup: vi.fn().mockResolvedValue(undefined) },
-	updates: { setAutoCheck: vi.fn().mockResolvedValue(undefined) },
+	updates: {
+		setAutoCheck: vi.fn().mockResolvedValue(undefined),
+		setBeta: vi.fn().mockResolvedValue(undefined),
+	},
 	pr: { setConfig: vi.fn().mockResolvedValue(undefined) },
 	listen: vi.fn().mockResolvedValue(() => {}),
 	invoke: vi.fn(),

@@ -145,6 +145,10 @@ interface SettingsState {
 	systemReduceTransparency: boolean | null;
 	/** Whether the app checks for updates on launch + periodically. */
 	autoCheckUpdatesEnabled: boolean;
+	/** The user's *Get beta versions* choice. Null until they make one, which
+	 *  counts as on only while a Beta is running: read it through
+	 *  `betaUpdatesOn`. See ADR-0092. */
+	betaUpdates: boolean | null;
 	/** Update version the user chose to skip; suppresses its prompt until a
 	 *  newer release ships. Null when nothing is skipped. */
 	skippedUpdateVersion: string | null;
@@ -243,6 +247,8 @@ interface SettingsState {
 	setAgentsListGrouped: (grouped: boolean) => void;
 	setGitChangesTreeView: (enabled: boolean) => void;
 	setAutoCheckUpdatesEnabled: (enabled: boolean) => void;
+	/** Resolves once Rust follows the choice, so a check can come right after. */
+	setBetaUpdates: (enabled: boolean) => Promise<void>;
 	setSkippedUpdateVersion: (version: string | null) => void;
 	setUpdateSnoozedUntil: (until: number | null) => void;
 	setPrPollEnabled: (enabled: boolean) => void;
@@ -331,6 +337,7 @@ export const PERSISTED_KEYS = [
 	"focusSweep",
 	"reduceTransparency",
 	"autoCheckUpdatesEnabled",
+	"betaUpdates",
 	"skippedUpdateVersion",
 	"updateSnoozedUntil",
 	"prPollEnabled",
@@ -402,6 +409,7 @@ const PERSISTED_DEFAULTS: {
 	focusSweep: boolean;
 	reduceTransparency: ReduceTransparencyChoice;
 	autoCheckUpdatesEnabled: boolean;
+	betaUpdates: boolean | null;
 	skippedUpdateVersion: string | null;
 	updateSnoozedUntil: number | null;
 	prPollEnabled: boolean;
@@ -451,6 +459,7 @@ const PERSISTED_DEFAULTS: {
 		focusSweep: true,
 		reduceTransparency: "system" as ReduceTransparencyChoice,
 		autoCheckUpdatesEnabled: true,
+		betaUpdates: null as boolean | null,
 		skippedUpdateVersion: null as string | null,
 		updateSnoozedUntil: null as number | null,
 		prPollEnabled: true,
@@ -627,6 +636,10 @@ const PERSISTED_DEFAULTS: {
 				typeof s.autoCheckUpdatesEnabled === "boolean"
 					? s.autoCheckUpdatesEnabled
 					: defaults.autoCheckUpdatesEnabled,
+			betaUpdates:
+				typeof s.betaUpdates === "boolean"
+					? s.betaUpdates
+					: defaults.betaUpdates,
 			skippedUpdateVersion:
 				typeof s.skippedUpdateVersion === "string"
 					? s.skippedUpdateVersion
@@ -768,6 +781,9 @@ function applyRehydratedSettings(state: SettingsState | undefined): void {
 			state?.blockMouseReporting ?? PERSISTED_DEFAULTS.blockMouseReporting,
 		),
 	);
+	// The update channel, before the auto-check flag below lets a background
+	// check run (ADR-0092).
+	updates.setBeta(state?.betaUpdates ?? null).catch(() => {});
 	// Sync the Rust-side auto-check flag with the persisted setting on
 	// startup. Rust defaults this OFF and waits for this explicit push
 	// (see updater.rs), so always send the value — not only when
@@ -824,6 +840,7 @@ export const useSettingsStore = create<SettingsState>()(
 			reduceTransparency: PERSISTED_DEFAULTS.reduceTransparency,
 			systemReduceTransparency: readRememberedSystemValue(),
 			autoCheckUpdatesEnabled: PERSISTED_DEFAULTS.autoCheckUpdatesEnabled,
+			betaUpdates: PERSISTED_DEFAULTS.betaUpdates,
 			skippedUpdateVersion: PERSISTED_DEFAULTS.skippedUpdateVersion,
 			updateSnoozedUntil: PERSISTED_DEFAULTS.updateSnoozedUntil,
 			prPollEnabled: PERSISTED_DEFAULTS.prPollEnabled,
@@ -1061,6 +1078,12 @@ export const useSettingsStore = create<SettingsState>()(
 					console.error("[updates] setAutoCheck failed:", err);
 				});
 				set({ autoCheckUpdatesEnabled });
+			},
+			setBetaUpdates: (betaUpdates) => {
+				set({ betaUpdates });
+				return updates.setBeta(betaUpdates, true).catch((err) => {
+					console.error("[updates] setBeta failed:", err);
+				});
 			},
 			setSkippedUpdateVersion: (skippedUpdateVersion) =>
 				set({ skippedUpdateVersion }),

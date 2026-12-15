@@ -21,7 +21,10 @@ vi.mock("../../lib/ipc", () => ({
 		status: vi.fn(() => Promise.resolve([])),
 	},
 	agentHooks: { provisionStartup: vi.fn().mockResolvedValue(undefined) },
-	updates: { setAutoCheck: vi.fn().mockResolvedValue(undefined) },
+	updates: {
+		setAutoCheck: vi.fn().mockResolvedValue(undefined),
+		setBeta: vi.fn().mockResolvedValue(undefined),
+	},
 	pr: { setConfig: vi.fn().mockResolvedValue(undefined) },
 	listen: vi.fn().mockResolvedValue(() => {}),
 	invoke: vi.fn(),
@@ -47,6 +50,8 @@ it("applies every rehydrated setting when terminalManager is imported first", as
 	// These sit at the END of the handler, so they only fire if nothing above
 	// them threw.
 	expect(updates.setAutoCheck).toHaveBeenCalled();
+	// Null, not false: Rust decides from the running version (ADR-0092).
+	expect(updates.setBeta).toHaveBeenCalledWith(null);
 	expect(pr.setConfig).toHaveBeenCalledWith(false, 5);
 });
 

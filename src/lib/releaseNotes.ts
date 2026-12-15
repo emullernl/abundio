@@ -46,16 +46,16 @@ export interface ReleaseNotesView {
 	showOlderLink: boolean;
 }
 
-/** Splits `major.minor.patch`. Null for anything else — `scripts/release.sh`
- *  tags nothing else, so a version with a suffix is not one we can place.
- *  Mirrors `parse_version` in updater.rs; duplicated deliberately rather than
- *  spending an IPC round-trip on a three-integer compare (ADR-0036). */
-function parseVersion(version: string): [number, number, number] | null {
-	const parts = version.split(".");
-	if (parts.length !== 3) return null;
-	const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : Number.NaN));
-	if (nums.some(Number.isNaN)) return null;
-	return [nums[0], nums[1], nums[2]];
+/** Reads `major.minor.patch`, with an optional `-beta.N` (N from 1), into
+ *  numbers that compare in turn; a normal release sorts after its betas. Null
+ *  for anything else — `scripts/release.sh` tags nothing else. Mirrors
+ *  `parse_version` in updater.rs; duplicated deliberately rather than spending
+ *  an IPC round-trip on an integer compare (ADR-0036). */
+function parseVersion(version: string): number[] | null {
+	const m = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.([1-9]\d*))?$/.exec(version);
+	if (!m) return null;
+	const beta = m[4] === undefined ? Number.POSITIVE_INFINITY : Number(m[4]);
+	return [Number(m[1]), Number(m[2]), Number(m[3]), beta];
 }
 
 /** -1, 0 or 1. Unparseable versions sort as equal, so they never claim to be
@@ -64,10 +64,39 @@ export function compareVersions(a: string, b: string): number {
 	const pa = parseVersion(a);
 	const pb = parseVersion(b);
 	if (!pa || !pb) return 0;
-	for (let i = 0; i < 3; i++) {
+	for (let i = 0; i < pa.length; i++) {
 		if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
 	}
 	return 0;
+}
+
+/** Whether `version` is a **Beta** (`x.y.z-beta.N`). */
+export function isBetaVersion(version: string): boolean {
+	const parsed = parseVersion(version);
+	return parsed !== null && parsed[3] !== Number.POSITIVE_INFINITY;
+}
+
+/** Whether the user is on the **Beta channel** (ADR-0092): their own choice,
+ *  and without one only while a Beta is running. Mirrors `beta_channel` in
+ *  updater.rs. */
+export function betaUpdatesOn(
+	choice: boolean | null,
+	runningVersion: string,
+): boolean {
+	return choice ?? isBetaVersion(runningVersion);
+}
+
+/** The releases this user may see: betas only on the Beta channel, but always
+ *  the one they are running, or its notes would be reported as never
+ *  published. */
+export function visibleReleases(
+	releases: ReleaseNote[],
+	runningVersion: string,
+	showBetas: boolean,
+): ReleaseNote[] {
+	return releases.filter(
+		(r) => showBetas || !r.beta || r.version === runningVersion,
+	);
 }
 
 function entry(
@@ -90,8 +119,8 @@ export function selectReleaseNotes(
 	/**
 	 * Whether GitHub had releases beyond the page we fetched. Comes from Rust,
 	 * counted before filtering — the frontend cannot derive it, because a full
-	 * page of 30 can arrive here as a handful of entries once prereleases and
-	 * non-semver tags are dropped.
+	 * page of 30 can arrive here as a handful of entries once hidden betas and
+	 * unreadable tags are dropped.
 	 */
 	hasMore = false,
 ): ReleaseNotesView {
@@ -121,14 +150,15 @@ export function selectReleaseNotes(
 		};
 	}
 
-	// Nothing published at all — a brand new repository, or a fetch that came
-	// back empty. Nothing to anchor against.
+	// Nothing to show — a brand new repository, a fetch that came back empty,
+	// or a full page of nothing but hidden betas. Only the last one has more
+	// releases behind it, the running version's own perhaps among them.
 	if (sorted.length === 0) {
 		return {
 			heading: "Release notes",
 			entries: [],
-			missingCurrentVersion: currentVersion,
-			showOlderLink: false,
+			missingCurrentVersion: hasMore ? null : currentVersion,
+			showOlderLink: hasMore,
 		};
 	}
 
@@ -192,6 +222,7 @@ export function releaseNoteForVersion(
 			body: "",
 			publishedAt: null,
 			url: releaseNotesUrl(version),
+			beta: isBetaVersion(version),
 		}
 	);
 }
