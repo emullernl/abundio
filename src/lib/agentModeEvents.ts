@@ -15,24 +15,21 @@ import type { PtyDetectionMode } from "./types";
  * they are mutually exclusive by shell type: shell integration's `command_end`
  * (zsh, bash, PowerShell), and the backend's child-process poll
  * `commandFinished` (every other shell). Drops agent mode and forgets the
- * stamped Agent so it does NOT auto-relaunch next time. Returns whether the PTY
- * was in agent mode, since the caller's shell-mode bookkeeping must then skip.
+ * stamped Agent so it does NOT auto-relaunch next time. Does nothing for a PTY
+ * that is not in agent mode.
  */
 export function applyAgentExit(
 	ptyId: string,
 	paneId: string,
 	statusFromHost = false,
-): boolean {
+): void {
 	const store = usePtyActivityStore.getState();
-	// Gate on what clearAgentPty itself gates on, so `true` always means the
-	// PTY really left agent mode.
-	if (!store.agentPtyIds.has(ptyId)) return false;
+	if (!store.agentPtyIds.has(ptyId)) return;
 	// Where Rust read the end itself (shell integration), only the Window's
 	// bookkeeping is left; the status arrives from Rust.
 	if (statusFromHost) store.noteAgentExitFromHost(ptyId);
 	else store.clearAgentPty(ptyId);
 	useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
-	return true;
 }
 
 /** A **Session end** hook Rust applied (`hook_apply.rs`): closes the open Turn
