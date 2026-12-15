@@ -70,6 +70,8 @@ If the container cannot start, the panel says why, with **Retry**. Abundio stops
 
 Your Agents' logins on your computer are never copied into a container, and logins made inside are never copied out. Sign in to each Agent once inside the container, as you would on a new machine. The login is kept in the container's home folder until you reset the container.
 
+Lumo Code signs in through the browser, which a container does not have. Run `lumo login --no-browser` in the container's terminal and open the address it prints on your computer.
+
 ## The Container tab
 
 With the container on, **Workspace settings ▸ Container** shows:
@@ -77,8 +79,8 @@ With the container on, **Workspace settings ▸ Container** shows:
 - **State**, the container's name, where its image comes from, and its Dockerfiles.
 - **Agents**: each Agent's version while the container runs. **Update Agents** installs their newest releases in the running container and keeps their status icons working, without a restart. An Agent that is already open keeps its old version until you start it again.
 - **Firewall** and **Ports** (see below).
-- **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it.
-- **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside.
+- **Copy my skills into the container** (on by default): each time the container starts, your Agent skills are copied in, so updates reach it. These are the skills in `~/.agents/skills` and in Claude Code's and Lumo Code's own skills folders.
+- **Copy my MCP servers into the container** (on by default): each time it starts, your Agents' MCP servers are copied in, with the keys in their settings, so code in the container can read those keys. Servers that cannot run in the container are left out, with the reason shown. A server you signed in to in the browser needs signing in again inside. A Lumo Code server whose key is in your computer's keychain is left out: add it again inside.
 - **Copy now** copies skills and MCP servers at once.
 - **Reset container** removes the container and its home folder: anything installed there, Agent sessions, logins and copied skills. **Your project folder is never touched.** The container is built again the next time the Workspace opens, on the Docker context in use. When a newer image is available, the tab says so; reset to use it.
 

@@ -58,6 +58,15 @@ const EXTRA_EVENTS: Record<string, string[]> = {
 	],
 	vibe: ["pre_tool", "post_tool", "session_start", "session_end"],
 	agy: ["PostInvocation", "Nope"],
+	lumo: [
+		"session_start",
+		"user_prompt",
+		"turn_end",
+		"session_end",
+		"pre_tool",
+		"post_tool",
+		"turn_start",
+	],
 	nobody: ["Stop"],
 };
 

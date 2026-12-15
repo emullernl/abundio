@@ -7,6 +7,7 @@ import geminiIconUrl from "../assets/agent-icons/gemini.svg";
 import githubIconUrl from "../assets/agent-icons/github.svg";
 import grokIconUrl from "../assets/agent-icons/grok.svg";
 import kimiIconUrl from "../assets/agent-icons/kimi.svg";
+import lumoIconUrl from "../assets/agent-icons/lumo.svg";
 import opencodeIconUrl from "../assets/agent-icons/opencode.svg";
 import qwenIconUrl from "../assets/agent-icons/qwen.svg";
 import terminalIconUrl from "../assets/agent-icons/terminal.jpg";
@@ -37,6 +38,8 @@ import vibeIconUrl from "../assets/agent-icons/vibe.svg";
 //                        and dark)
 //   - agy.svg          → antigravity.google/favicon.svg (the Antigravity arch
 //                        on a round tile that follows the colour scheme)
+//   - lumo.svg         → lumo.proton.me favicon (the Lumo cat's face; one
+//                        misspelt attribute corrected)
 //   - terminal.jpg     → iterm2.com (for the "New Terminal" option)
 
 interface IconProps {
@@ -76,6 +79,7 @@ const KimiIcon = brandImg(kimiIconUrl, "Kimi");
 const GrokIcon = brandImg(grokIconUrl, "Grok");
 const VibeIcon = brandImg(vibeIconUrl, "Mistral Vibe");
 const AntigravityIcon = brandImg(agyIconUrl, "Antigravity");
+const LumoIcon = brandImg(lumoIconUrl, "Lumo Code");
 
 export const TerminalBrandIcon = brandImg(terminalIconUrl, "New Terminal");
 
@@ -110,6 +114,8 @@ export function getAgentIconComponent(
 			return VibeIcon;
 		case "agy":
 			return AntigravityIcon;
+		case "lumo":
+			return LumoIcon;
 		default:
 			return undefined;
 	}

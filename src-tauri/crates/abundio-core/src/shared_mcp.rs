@@ -8,9 +8,9 @@
 //!   server removed on the Host is removed inside only when Abundio copied it
 //!   (the record at [`RECORD`] in the container home).
 //! - A server is skipped, with its reason, when its command is not found in
-//!   the container, an argument names a path the container cannot see, or
-//!   its URL points at the Host's own localhost. Paths inside the Workspace
-//!   folder are translated to where it is mounted ([`PathMap`]), so this works
+//!   the container, an argument names a path the container cannot see, it
+//!   uses a secret Lumo keeps in the Host's keychain, or its URL points at
+//!   the Host's own localhost. Paths inside the Workspace folder are translated to where it is mounted ([`PathMap`]), so this works
 //!   from macOS, Linux and Windows Hosts alike.
 //!
 //! No Docker, no Tauri: the container and the Host are traits, so every rule
@@ -145,6 +145,14 @@ pub const MCP_TABLE: &[McpFile] = &[
         host: home(".gemini/config/mcp_config.json"),
         host_alt: None,
         container_path: ".gemini/config/mcp_config.json",
+        layout: Layout::JsonMap("mcpServers"),
+        per_folder: false,
+    },
+    McpFile {
+        agent: "lumo",
+        host: moved("LUMO_HOME", "mcp.json", ".lumo/mcp.json"),
+        host_alt: None,
+        container_path: ".lumo/mcp.json",
         layout: Layout::JsonMap("mcpServers"),
         per_folder: false,
     },
@@ -493,6 +501,9 @@ fn folder_entry<'a>(obj: &'a mut Map<String, Value>, folder: &str) -> &'a mut Ma
 /// it to work, each with the reason it is skipped otherwise. `Err` is a
 /// reason to skip it outright.
 fn adapt(server: &Value, map: &PathMap) -> Result<(Value, Vec<(String, String)>), String> {
+    if uses_keychain(server) {
+        return Err("it uses a secret Lumo keeps in this computer's keychain".into());
+    }
     let mut v = server.clone();
     let mut asks = Vec::new();
     for key in ["url", "httpUrl", "serverUrl"] {
@@ -542,6 +553,17 @@ fn adapt(server: &Value, map: &PathMap) -> Result<(Value, Vec<(String, String)>)
         v["cwd"] = Value::String(t);
     }
     Ok((v, asks))
+}
+
+/// Whether a server needs a `${secret:NAME}`: Lumo fills it in from the
+/// keychain of the computer where the user added the server.
+fn uses_keychain(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains("${secret:"),
+        Value::Array(a) => a.iter().any(uses_keychain),
+        Value::Object(o) => o.values().any(uses_keychain),
+        _ => false,
+    }
 }
 
 /// `(command, args, whether the command is an array)`: OpenCode keeps
@@ -1014,6 +1036,7 @@ pub fn agent_label(agent: &str) -> &str {
         "grok" => "Grok Build",
         "vibe" => "Mistral Vibe",
         "agy" => "Antigravity",
+        "lumo" => "Lumo Code",
         other => other,
     }
 }
@@ -1087,6 +1110,23 @@ mod tests {
         let mut h = FakeHost::default();
         h.configs.insert(agent, config.to_string());
         h
+    }
+
+    #[test]
+    fn lumo_servers_are_copied_except_those_with_a_secret_in_the_keychain() {
+        let host = host_with(
+            "lumo",
+            r#"{"mcpServers":{
+                "linear":{"url":"https://mcp.linear.app/mcp"},
+                "gh":{"command":"npx","args":["-y","x"],"env":{"TOKEN":"${GITHUB_TOKEN}"}},
+                "sentry":{"url":"https://mcp.sentry.dev","headers":{"Authorization":"Bearer ${secret:token}"}}}}"#,
+        );
+        let c = FakeContainer::default();
+        let r = copy_servers(&agents(&["lumo"]), &host, &c, &FakeProbe(vec![]), HOME, &mac());
+        assert_eq!(r.copied.iter().map(|s| s.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["linear", "gh"]));
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].name, "sentry");
+        assert!(r.skipped[0].reason.contains("keychain"), "{}", r.skipped[0].reason);
     }
 
     #[test]
@@ -1308,7 +1348,7 @@ mod tests {
 
     #[test]
     fn every_built_in_agent_has_one_row() {
-        let ids = ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy"];
+        let ids = ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy", "lumo"];
         for id in ids {
             assert_eq!(MCP_TABLE.iter().filter(|f| f.agent == id).count(), 1, "{id}");
         }

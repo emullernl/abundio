@@ -76,6 +76,7 @@ export function skillBadge(
 const SKILL_LOCATION_LABEL: Record<AgentSkillStatus["location"], string> = {
 	shared: "Shared",
 	claude: "Claude",
+	lumo: "Lumo",
 };
 
 /** **Agent control** (ADR-0054): the master switch, which lives in Rust so

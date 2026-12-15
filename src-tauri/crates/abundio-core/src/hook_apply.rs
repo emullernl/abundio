@@ -91,6 +91,12 @@ pub fn apply(
             }
         }
     }
+    if agent == "lumo" {
+        if let Some(why) = not_the_panes_lumo(status, pty_id, event, &payload) {
+            route.steps.clear();
+            route.dropped = Some(why.to_string());
+        }
+    }
 
     let adopted =
         route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd | HookStep::SubagentSeen { .. }));
@@ -99,6 +105,7 @@ pub fn apply(
     if _gate.is_some() {
         status.forget_screen_wait(pty_id);
     }
+    let unread = if agent == "lumo" { status.progress_unread(pty_id) } else { None };
     if adopted {
         // The hook proves which Agent runs here; its titles are read by it.
         if program_seen {
@@ -108,6 +115,9 @@ pub fn apply(
         }
     }
     let mut updates = Vec::new();
+    if let Some(said) = unread.filter(|_| adopted) {
+        updates = status.progress_status_gated(pty_id, said, now, config).updates;
+    }
     let mut push = |u: Option<StatusUpdate>| updates.extend(u);
     let is_agent = |s: &StatusStore| s.view(pty_id).is_some_and(|v| v.mode == Mode::Agent);
     for step in &route.steps {
@@ -150,6 +160,24 @@ pub fn apply(
     if adopted && agent == "vibe" && event == "session_start" {
         status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
     }
+    if agent == "lumo" && route.dropped.is_none() {
+        if event == "session_end" {
+            status.progress_session_end(pty_id);
+        } else {
+            status.progress_hook(pty_id, hook_route::session_id(agent, event, &payload));
+        }
+        match event {
+            "user_prompt" => {
+                status.progress_prompt(pty_id);
+                status.progress_hook_turn(pty_id, true);
+            }
+            "turn_end" => {
+                status.progress_hook_turn(pty_id, false);
+                push(status.progress_turn_end(pty_id, now, config));
+            }
+            _ => {}
+        }
+    }
     Applied {
         notice: HookNotice {
             pty_id: pty_id.to_string(),
@@ -189,6 +217,23 @@ fn not_the_panes_vibe(
     let in_agent_mode = status.view(pty_id).is_some_and(|v| v.mode == Mode::Agent);
     let other = status.agent(pty_id).is_some_and(|a| a != "vibe");
     (session_event && !program_seen && in_agent_mode && other).then_some("other_agent")
+}
+
+/// Why a Lumo hook is not from the Lumo the pane runs, if so: one started by
+/// an Agent in its own pane fires its hooks with that pane's environment.
+fn not_the_panes_lumo(status: &StatusStore, pty_id: &str, event: &str, payload: &Value) -> Option<&'static str> {
+    let in_agent_mode = status.view(pty_id).is_some_and(|v| v.mode == Mode::Agent);
+    if let Some(other) = status.agent(pty_id).filter(|a| in_agent_mode && a != "lumo") {
+        // A custom Agent may wrap Lumo: then the pane itself shows Lumo's
+        // progress as a prompt begins. An inner `lumo -p` shows none.
+        let custom = !crate::host_settings::BUILTIN_AGENT_IDS.contains(&other.as_str());
+        let wraps_lumo = custom && event == "user_prompt" && status.progress_unread(pty_id).is_some();
+        return (!wraps_lumo).then_some("other_agent");
+    }
+    let session = payload.get("session_id").and_then(Value::as_str)?;
+    status
+        .is_inner_session(pty_id, session, event == "session_start", event == "session_end")
+        .then_some("nested_session")
 }
 
 fn hook(t: HookTransition, now: i64, starts_turn: Option<bool>) -> StatusEvent {
@@ -450,5 +495,175 @@ mod tests {
         s.set_agent("p", Some("vibe".into()));
         assert!(s.program_status_seen("p"), "the same Vibe still says its state");
         assert_eq!(s.main_session("p").as_deref(), Some("s1"));
+    }
+
+    use crate::progress_status::Progress;
+
+    fn lumo(s: &StatusStore, event: &str, id: &str, now: i64) -> Applied {
+        hook_in(s, "lumo", event, &format!(r#"{{"session_id":"{id}"}}"#), now)
+    }
+
+    fn progress(s: &StatusStore, said: Progress, now: i64) -> DotState {
+        s.progress_status("p", said, now, &StatusConfig::default());
+        s.view("p").unwrap().state
+    }
+
+    #[test]
+    fn a_lumo_turn_as_recorded() {
+        let s = store_with(Mode::Shell);
+        let a = lumo(&s, "session_start", "a", 1);
+        assert!(a.notice.adopted);
+        assert_eq!(a.notice.session_id.as_deref(), Some("a"));
+        let v = s.view("p").unwrap();
+        // Without the progress sequence the output heuristic stays on.
+        assert_eq!((v.mode, v.state, v.hook_driven), (Mode::Agent, DotState::Idle, false));
+        assert_eq!(progress(&s, Progress::Working, 2), DotState::Working);
+        lumo(&s, "user_prompt", "a", 3);
+        assert_eq!(progress(&s, Progress::Waiting, 4), DotState::Waiting);
+        assert_eq!(progress(&s, Progress::Working, 5), DotState::Working);
+        assert!(lumo(&s, "turn_end", "a", 6).updates.is_empty());
+        assert_eq!(progress(&s, Progress::Over, 7), DotState::Ready);
+        // It quits: the end is said once more.
+        let end = lumo(&s, "session_end", "a", 8);
+        assert!(end.notice.session_end && !end.notice.adopted);
+        assert_eq!(progress(&s, Progress::Over, 9), DotState::Idle);
+    }
+
+    #[test]
+    fn a_lumo_with_a_queued_message_stays_working_between_replies() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        progress(&s, Progress::Working, 2);
+        for (event, now) in [("user_prompt", 3), ("turn_end", 4), ("user_prompt", 5), ("turn_end", 6)] {
+            lumo(&s, event, "a", now);
+            assert_eq!(s.view("p").unwrap().state, DotState::Working, "{event} {now}");
+        }
+        assert_eq!(progress(&s, Progress::Over, 7), DotState::Ready);
+    }
+
+    #[test]
+    fn a_lumo_turn_end_without_a_progress_status_moves_nothing() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        assert!(lumo(&s, "turn_end", "a", 2).updates.is_empty());
+        assert!(!s.view("p").unwrap().hook_driven);
+    }
+
+    #[test]
+    fn a_lumo_run_inside_the_panes_lumo_is_ignored() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        progress(&s, Progress::Working, 2);
+        lumo(&s, "user_prompt", "a", 3);
+        for event in ["session_start", "user_prompt", "turn_end", "session_end"] {
+            let a = lumo(&s, event, "inner", 4);
+            assert_eq!(a.notice.dropped.as_deref(), Some("nested_session"), "{event}");
+            assert!(!a.notice.adopted && !a.notice.session_end && a.updates.is_empty());
+        }
+        assert_eq!(s.main_session("p").as_deref(), Some("a"));
+        // The pane's own Turn is cancelled: the inner `turn_end` did not finish it.
+        assert!(s.progress_status("p", Progress::Over, 5, &StatusConfig::default()).grace.is_some());
+    }
+
+    #[test]
+    fn a_custom_agent_that_wraps_lumo_becomes_one_at_its_first_prompt() {
+        let s = store_with(Mode::Agent);
+        s.set_agent("p", Some("my-lumo".into()));
+        assert_eq!(lumo(&s, "session_start", "a", 1).notice.dropped.as_deref(), Some("other_agent"));
+        // A prompt with no progress in the pane is an inner Lumo's.
+        assert_eq!(lumo(&s, "user_prompt", "x", 2).notice.dropped.as_deref(), Some("other_agent"));
+        progress(&s, Progress::Working, 3);
+        let a = lumo(&s, "user_prompt", "a", 4);
+        assert_eq!((a.notice.adopted, a.notice.session_id.as_deref()), (true, Some("a")));
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
+        assert_eq!(progress(&s, Progress::Waiting, 5), DotState::Waiting);
+        lumo(&s, "turn_end", "a", 6);
+        assert_eq!(progress(&s, Progress::Over, 7), DotState::Ready);
+        // A built-in Agent never does, whatever it draws.
+        let s = store_with(Mode::Agent);
+        s.set_agent("p", Some("claude".into()));
+        progress(&s, Progress::Working, 1);
+        assert_eq!(lumo(&s, "user_prompt", "a", 2).notice.dropped.as_deref(), Some("other_agent"));
+    }
+
+    #[test]
+    fn a_new_lumo_after_a_lost_session_end_is_the_panes_own() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        progress(&s, Progress::Working, 2);
+        lumo(&s, "turn_end", "a", 3);
+        progress(&s, Progress::Over, 4);
+        let a = lumo(&s, "session_start", "b", 5);
+        assert_eq!((a.notice.dropped, a.notice.session_id.as_deref()), (None, Some("b")));
+        progress(&s, Progress::Working, 6);
+        lumo(&s, "turn_end", "b", 7);
+        assert_eq!(progress(&s, Progress::Over, 8), DotState::Ready);
+    }
+
+    #[test]
+    fn without_a_progress_status_the_panes_own_hooks_tell_an_inner_lumo() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        // Its Turn at work: a Lumo started now is the Agent's.
+        lumo(&s, "user_prompt", "a", 2);
+        assert_eq!(lumo(&s, "session_start", "inner", 3).notice.dropped.as_deref(), Some("nested_session"));
+        lumo(&s, "turn_end", "a", 4);
+        // Its Turn over, the end of `a` lost: a new Lumo is the pane's own.
+        let b = lumo(&s, "session_start", "b", 5);
+        assert_eq!((b.notice.dropped, b.notice.session_id.as_deref()), (None, Some("b")));
+        assert_eq!(s.main_session("p").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_panes_own_session_end_forgets_its_inner_lumos() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        progress(&s, Progress::Working, 2);
+        lumo(&s, "session_start", "inner", 3);
+        assert!(s.is_inner_session("p", "inner", false, false));
+        // The inner run's end was lost: the pane's own end forgets it.
+        lumo(&s, "session_end", "a", 4);
+        assert!(!s.is_inner_session("p", "inner", false, false));
+    }
+
+    #[test]
+    fn a_turn_sent_on_by_the_users_own_hook_is_not_finished_when_cancelled() {
+        for asks in [false, true] {
+            let s = store_with(Mode::Shell);
+            lumo(&s, "session_start", "a", 1);
+            progress(&s, Progress::Working, 2);
+            lumo(&s, "turn_end", "a", 3);
+            if asks {
+                progress(&s, Progress::Waiting, 4);
+            } else {
+                s.input("p", b"\x1b", 4);
+            }
+            assert!(s.progress_status("p", Progress::Over, 5, &StatusConfig::default()).grace.is_some(), "{asks}");
+        }
+    }
+
+    #[test]
+    fn a_forked_or_rewound_lumo_session_is_the_panes_own() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        let a = lumo(&s, "user_prompt", "b", 2);
+        assert_eq!(a.notice.session_id.as_deref(), Some("b"));
+        assert_eq!(s.main_session("p").as_deref(), Some("b"));
+        assert!(lumo(&s, "session_end", "b", 3).notice.session_end);
+        // The next Lumo in the same pane starts anew.
+        assert!(lumo(&s, "session_start", "c", 4).notice.adopted);
+    }
+
+    #[test]
+    fn a_lumo_hook_in_another_agents_pane_does_not_take_it() {
+        let s = store_with(Mode::Shell);
+        hook_in(&s, "claude", "UserPromptSubmit", r#"{"session_id":"c"}"#, 1);
+        for event in ["session_start", "user_prompt", "turn_end", "session_end"] {
+            let a = lumo(&s, event, "a", 2);
+            assert_eq!(a.notice.dropped.as_deref(), Some("other_agent"), "{event}");
+            assert!(a.updates.is_empty());
+        }
+        assert_eq!(s.agent("p").as_deref(), Some("claude"));
+        assert_eq!(s.view("p").unwrap().state, DotState::Working);
     }
 }

@@ -32,7 +32,7 @@ pub trait ContainerFiles {
 
 /// The variables Agents honour to move their config folders.
 const VARS: &[&str] =
-    &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GROK_HOME", "KIMI_CODE_HOME", "VIBE_HOME", "COPILOT_HOME"];
+    &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "GROK_HOME", "KIMI_CODE_HOME", "VIBE_HOME", "COPILOT_HOME", "LUMO_HOME"];
 
 /// The Host user's home and the overrides in effect.
 pub struct HostHome {

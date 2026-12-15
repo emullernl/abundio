@@ -204,6 +204,7 @@ pub fn agent_sites(agent: &str) -> &'static [&'static str] {
         // Its installer gets uv from astral.sh, Python from GitHub and
         // Vibe itself from PyPI.
         "vibe" => &["mistral.ai", "astral.sh", "github.com", "githubusercontent.com", "pypi.org", "pythonhosted.org"],
+        "lumo" => &["proton.me", "protondownload.com"],
         _ => &[],
     }
 }
@@ -434,6 +435,16 @@ mod tests {
             assert!(open(&["claude", "vibe"], site), "{site}");
             assert!(!open(&["claude"], site), "{site}");
         }
+    }
+
+    #[test]
+    fn lumos_sites_are_open_while_lumo_is_on() {
+        let f = Firewall { mode: FirewallMode::Allow, ..Default::default() };
+        let e = f.effective(&["lumo".to_string()]);
+        for site in ["lumo.proton.me", "account.proton.me", "lumo.protondownload.com"] {
+            assert_eq!(e.verdict(site), Verdict::Resolve, "{site}");
+        }
+        assert_eq!(f.effective(&[]).verdict("lumo.proton.me"), Verdict::Refuse);
     }
 
     #[test]

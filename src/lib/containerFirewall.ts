@@ -99,6 +99,7 @@ export const AGENT_SITES: Record<string, string[]> = {
 		"pypi.org",
 		"pythonhosted.org",
 	],
+	lumo: ["proton.me", "protondownload.com"],
 };
 
 /** The sites always allowed in Allow list mode for these Agents. */

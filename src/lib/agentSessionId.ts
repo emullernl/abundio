@@ -33,6 +33,7 @@ export function agentSessionIdFrom(
 		case "codex":
 		case "qwen":
 		case "kimi":
+		case "lumo":
 			return str(p.session_id);
 		case "vibe":
 			// A rewound session has a parent too, but no Subagent fires this one.

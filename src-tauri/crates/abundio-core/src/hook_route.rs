@@ -571,6 +571,17 @@ fn vibe_session_step(event: &str, p: &Value) -> Option<HookStep> {
     }
 }
 
+/// `lumoStep`: Lumo's hooks only tell which session the pane is in. Its
+/// status comes from its Progress status; what `turn_end` adds to that is
+/// decided where both are heard (`hook_apply.rs`, ADR-0091).
+fn lumo_step(event: &str) -> Option<HookStep> {
+    match event {
+        "session_start" | "user_prompt" | "turn_end" => Some(HookStep::SessionStart),
+        "session_end" => Some(HookStep::SessionEnd),
+        _ => None,
+    }
+}
+
 /// `routeHookEvent`. `payload` is the parsed hook JSON (`Null` when it was
 /// not JSON).
 pub fn route(agent: &str, event: &str, payload: &Value, state: &RouteState) -> HookRoute {
@@ -590,6 +601,12 @@ pub fn route(agent: &str, event: &str, payload: &Value, state: &RouteState) -> H
         if let Some(step) = vibe_session_step(event, payload) {
             return done(vec![step], keep, None);
         }
+    }
+    if agent == "lumo" {
+        return match lumo_step(event) {
+            Some(step) => done(vec![step], keep, None),
+            None => done(vec![], keep, Some("unmapped")),
+        };
     }
     let mut steps = match subagent_route(agent, event, payload, state) {
         Some(route) if !route.pass => return done(route.steps, keep, None),
@@ -630,7 +647,7 @@ pub fn session_id(agent: &str, event: &str, payload: &Value) -> Option<String> {
     }
     let p = Some(payload);
     let id = match agent {
-        "claude" | "gemini" | "codex" | "qwen" | "kimi" => nonempty(p, "session_id"),
+        "claude" | "gemini" | "codex" | "qwen" | "kimi" | "lumo" => nonempty(p, "session_id"),
         // A rewound session has a parent too, but no Subagent fires this one.
         "vibe" if event == "session_start" => nonempty(p, "session_id"),
         "vibe" => match nonempty(p, "parent_session_id") {

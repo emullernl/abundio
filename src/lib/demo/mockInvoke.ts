@@ -486,6 +486,11 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 					path: "~/.claude/skills/abundio",
 					state: "linked",
 				},
+				{
+					location: "lumo",
+					path: "~/.lumo/skills/abundio",
+					state: "linked",
+				},
 			];
 
 		// ── Agent Turn telemetry — synthesised demo dataset ──

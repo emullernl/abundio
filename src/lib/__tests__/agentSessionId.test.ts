@@ -5,7 +5,15 @@ const ID = "46f60052-b165-4f82-ba51-c42baebb9d3a";
 
 describe("agentSessionIdFrom", () => {
 	it("reads session_id for the snake_case Agents", () => {
-		for (const agent of ["claude", "gemini", "codex", "qwen", "kimi", "vibe"]) {
+		for (const agent of [
+			"claude",
+			"gemini",
+			"codex",
+			"qwen",
+			"kimi",
+			"vibe",
+			"lumo",
+		]) {
 			expect(
 				agentSessionIdFrom(agent, "Stop", {
 					session_id: ID,

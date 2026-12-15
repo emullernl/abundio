@@ -182,6 +182,21 @@ const vibeSession = [
 	"",
 ].join("\r\n");
 
+/** Lumo Code — agent working. */
+const lumoSession = [
+	`${DIM}~/code/blog-engine${RESET} ${GREEN}❯${RESET} lumo`,
+	"",
+	`${MAGENTA}✦${RESET} ${BOLD}Lumo Code${RESET} ${DIM}v0.6.7${RESET}`,
+	`${DIM}  /Users/demo/code/blog-engine · feature/mdx-shortcodes${RESET}`,
+	"",
+	`${GREY}> Add a figure shortcode with a caption.${RESET}`,
+	"",
+	`${MAGENTA}✦${RESET} Adding the shortcode beside the existing ones.`,
+	`${GREEN}    lib/mdx/shortcodes.ts (+57 −0)${RESET}`,
+	`${DIM}  Running pnpm test mdx …${RESET}`,
+	"",
+].join("\r\n");
+
 /** OpenAI Codex CLI — run failed (error, red). */
 const codexSession = [
 	`${DIM}~/code/infra-terraform${RESET} ${GREEN}❯${RESET} codex`,
@@ -308,6 +323,7 @@ export const TRANSCRIPTS: Record<string, string> = {
 	kimiSession,
 	grokSession,
 	vibeSession,
+	lumoSession,
 	codexSession,
 	opencodeSession,
 	qwenSession,

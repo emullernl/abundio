@@ -89,16 +89,46 @@ struct TitleEntry {
     /// there is one, its titles, the output heuristic and the Cancel check
     /// no longer move the pane.
     program: Option<crate::program_status::ProgramStatus>,
-    /// The main session Vibe said it opened (`session_start`), until it ends.
+    /// What Lumo's progress sequence and hooks have said this agent session.
+    progress: ProgressTrack,
+    /// The main session Vibe or Lumo said it opened (`session_start`), until
+    /// it ends.
     session: Option<String>,
     /// Bumped whenever a grace window must no longer end the Turn.
     grace: u64,
+}
+
+/// One agent session's **Progress status** (ADR-0091).
+#[derive(Default)]
+struct ProgressTrack {
+    /// The last one announced. Once there is one, the output heuristic and
+    /// the Cancel check no longer move the pane.
+    last: Option<crate::progress_status::Progress>,
+    /// Whether any of its hooks arrived: only then does a Turn's end without
+    /// a `turn_end` mean a cancel or a failure.
+    hooks_heard: bool,
+    /// `turn_end` came while the Turn still showed as running: its end means
+    /// Ready. A queued message starts the next Turn with no end between.
+    finished: bool,
+    /// The Turn's end came without a `turn_end`: the grace window runs.
+    awaiting: bool,
+    /// Sessions of Lumos started inside the pane's own one.
+    inner: Vec<String>,
+    /// The pane's own Lumo sent `user_prompt` and no `turn_end` since: what
+    /// tells a Turn at work when there is no Progress status
+    /// (`LUMO_NO_PROGRESS`).
+    hook_turn: bool,
+    /// The pane's Agent is not known to mean its status by this, but said it
+    /// is busy: kept for when a hook shows that it is one that does (a custom
+    /// Agent that wraps Lumo).
+    unread: Option<crate::progress_status::Progress>,
 }
 
 impl TitleEntry {
     fn reset(&mut self) {
         self.track = Default::default();
         self.program = None;
+        self.progress = Default::default();
         self.session = None;
         self.grace += 1;
     }
@@ -110,6 +140,14 @@ pub struct TitleOutcome {
     pub update: Option<StatusUpdate>,
     /// A grace window to run: call `title_grace_ended` with this after
     /// `title_status::TURN_END_GRACE_MS`.
+    pub grace: Option<u64>,
+}
+
+/// What a Progress status did (`StatusStore::progress_status`).
+#[derive(Debug, Default)]
+pub struct ProgressOutcome {
+    pub updates: Vec<StatusUpdate>,
+    /// A grace window to run, as in `TitleOutcome`.
     pub grace: Option<u64>,
 }
 
@@ -512,7 +550,7 @@ impl StatusStore {
         self.titles.get(pty_id).and_then(|t| t.agent.clone())
     }
 
-    /// The main session of the Vibe in the PTY, if it said which.
+    /// The main session of the Vibe or Lumo in the PTY, if it said which.
     pub fn main_session(&self, pty_id: &str) -> Option<String> {
         self.titles.get(pty_id).and_then(|t| t.session.clone())
     }
@@ -546,6 +584,8 @@ impl StatusStore {
             let mut t = self.titles.entry(pty_id.to_string()).or_default();
             // A Turn end read from a title before this is decided here now.
             t.grace += 1;
+            t.progress.last = None;
+            t.progress.awaiting = false;
             t.program.replace(said)
         };
         if !said.busy() && prev == Some(said) {
@@ -563,6 +603,174 @@ impl StatusStore {
             P::Error => ended(Transition::Error),
         };
         events.into_iter().filter_map(|e| self.apply_from_host(pty_id, e, config)).collect()
+    }
+
+    /// Whether this agent session has announced a **Progress status**.
+    pub fn progress_seen(&self, pty_id: &str) -> bool {
+        self.titles.get(pty_id).is_some_and(|t| t.progress.last.is_some())
+    }
+
+    /// The PTY's Agent announced a **Progress status** (ADR-0091): read in
+    /// agent mode only, for an Agent that means its status by it, and not
+    /// once it shows a Program status. Busy and paused are applied as a busy
+    /// title is. The end of a Turn is Ready when its `turn_end` hook came, or
+    /// when no hook ever did (they are off: better one Ready too many than
+    /// never one). Otherwise the hook gets the grace window to arrive, and
+    /// then it was a cancel or a failure: Idle.
+    pub fn progress_status(
+        &self,
+        pty_id: &str,
+        said: crate::progress_status::Progress,
+        now: i64,
+        config: &StatusConfig,
+    ) -> ProgressOutcome {
+        // A hook decides on the same facts: one at a time.
+        let _gate = self.screen_gate();
+        self.progress_status_gated(pty_id, said, now, config)
+    }
+
+    /// `progress_status`, called with the `screen_gate` held.
+    pub fn progress_status_gated(
+        &self,
+        pty_id: &str,
+        said: crate::progress_status::Progress,
+        now: i64,
+        config: &StatusConfig,
+    ) -> ProgressOutcome {
+        use crate::progress_status::Progress as P;
+        use crate::status_machine::{TitleStatus, Transition};
+        let Some(view) = self.view(pty_id).filter(|v| v.mode == Mode::Agent) else {
+            return ProgressOutcome::default();
+        };
+        let (prev, ready, grace) = {
+            let Some(mut t) = self.titles.get_mut(pty_id) else { return ProgressOutcome::default() };
+            if t.program.is_some() || !t.agent.as_deref().is_some_and(crate::progress_status::has_progress_status) {
+                t.progress.unread = said.busy().then_some(said);
+                return ProgressOutcome::default();
+            }
+            let prev = t.progress.last.replace(said);
+            let was_busy = prev.is_some_and(P::busy);
+            if said.busy() {
+                t.grace += 1;
+                t.progress.awaiting = false;
+                // A question after `turn_end`: the user's own hook sent Lumo
+                // back to work.
+                if !was_busy || said == P::Waiting {
+                    t.progress.finished = false;
+                }
+            }
+            let ended = was_busy && !said.busy();
+            let ready = ended && (std::mem::take(&mut t.progress.finished) || !t.progress.hooks_heard);
+            if ended {
+                t.grace += 1;
+                t.progress.awaiting = !ready;
+            }
+            (prev, ready, (ended && !ready).then_some(t.grace))
+        };
+        let title = |status, starts_turn| StatusEvent::Title { status, now, starts_turn: Some(starts_turn) };
+        let hook = |transition| StatusEvent::Hook { transition, now, starts_turn: Some(false) };
+        let was_busy = prev.is_some_and(P::busy);
+        let events = match said {
+            // Said again, as Lumo does when its title changes.
+            P::Working if prev == Some(said) && view.state == DotState::Working => vec![],
+            P::Waiting if prev == Some(said) && view.state == DotState::Waiting => vec![],
+            P::Working => vec![title(TitleStatus::Working, !was_busy)],
+            P::Waiting => vec![title(TitleStatus::Waiting, false)],
+            P::Over if ready => vec![title(TitleStatus::None, false), hook(Transition::Ready)],
+            P::Over if was_busy => vec![title(TitleStatus::None, false)],
+            P::Over if prev.is_some() => vec![],
+            // The first word, with no Turn before it: whatever the output
+            // heuristic made of the Agent's start is over.
+            P::Over if view.state == DotState::Working => vec![hook(Transition::Idle)],
+            P::Over => vec![hook(Transition::Attach)],
+        };
+        ProgressOutcome {
+            updates: events.into_iter().filter_map(|e| self.apply_from_host(pty_id, e, config)).collect(),
+            grace,
+        }
+    }
+
+    /// What the PTY's Agent last said it is busy with, while that was not
+    /// read as its status.
+    pub fn progress_unread(&self, pty_id: &str) -> Option<crate::progress_status::Progress> {
+        self.titles.get(pty_id).and_then(|t| t.progress.unread)
+    }
+
+    /// A hook of the pane's own Lumo, `session` open in it.
+    pub fn progress_hook(&self, pty_id: &str, session: Option<String>) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.hooks_heard = true;
+            if session.is_some() {
+                t.session = session;
+            }
+        }
+    }
+
+    /// Lumo's `user_prompt`, or a Cancel key: a reply that was finished is
+    /// not the last one.
+    pub fn progress_prompt(&self, pty_id: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.finished = false;
+        }
+    }
+
+    /// Lumo's `turn_end`: the reply is finished. The Turn's end, which
+    /// follows at once, shows it as Ready; here only when that came first.
+    /// Called with the `screen_gate` held.
+    pub fn progress_turn_end(&self, pty_id: &str, now: i64, config: &StatusConfig) -> Option<StatusUpdate> {
+        {
+            let mut t = self.titles.get_mut(pty_id)?;
+            if t.progress.last.is_some_and(crate::progress_status::Progress::busy) {
+                t.progress.finished = true;
+            }
+            if !std::mem::take(&mut t.progress.awaiting) {
+                return None;
+            }
+            t.grace += 1;
+        }
+        let event = StatusEvent::Hook { transition: crate::status_machine::Transition::Ready, now, starts_turn: Some(false) };
+        self.apply_from_host(pty_id, event, config)
+    }
+
+    /// Whether `session` belongs to a Lumo started inside the pane's own one
+    /// (`lumo -p …`, run by the Agent). It opens its session while the
+    /// pane's is still open and at work; an id the pane's own Lumo moves to
+    /// (a fork, a rewind) is never announced with a start. One that starts
+    /// while the pane's Turn is over is a new Lumo there, after one whose
+    /// `session_end` never came. With no Progress status the pane's own
+    /// hooks tell whether its Turn is at work.
+    pub fn is_inner_session(&self, pty_id: &str, session: &str, starts: bool, ends: bool) -> bool {
+        let Some(mut t) = self.titles.get_mut(pty_id) else { return false };
+        if t.session.as_deref() == Some(session) {
+            return false;
+        }
+        let known = t.progress.inner.iter().any(|s| s == session);
+        let at_work = t.progress.last.map_or(t.progress.hook_turn, crate::progress_status::Progress::busy);
+        if ends {
+            t.progress.inner.retain(|s| s != session);
+        } else if starts && t.session.is_some() && !known && at_work {
+            t.progress.inner.push(session.to_string());
+            return true;
+        }
+        known
+    }
+
+    /// A hook of the pane's own Lumo that opens (`user_prompt`) or closes
+    /// (`turn_end`) a Turn.
+    pub fn progress_hook_turn(&self, pty_id: &str, open: bool) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.hook_turn = open;
+        }
+    }
+
+    /// The pane's own Lumo ended its session: no Turn of it runs, and the
+    /// Lumos it started are over with it, also those whose end was lost.
+    pub fn progress_session_end(&self, pty_id: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.session = None;
+            t.progress.hook_turn = false;
+            t.progress.inner.clear();
+        }
     }
 
     /// Which Agent the PTY runs. A different one starts its titles afresh.
@@ -737,7 +945,7 @@ impl StatusStore {
     /// Only on a busy Agent, or one a Mid-turn failure turned red: a Cancel
     /// key Agent control sends into a Ready or failed pane must not
     /// acknowledge it for the user. No check either once the Agent announces
-    /// its own state (a Program status): it says so itself when it stops. An
+    /// its own state (a Program or Progress status): it says so itself when it stops. An
     /// update only when the key acknowledged a Mid-turn failure.
     pub fn input(&self, pty_id: &str, data: &[u8], now: i64) -> Option<StatusUpdate> {
         if data == b"\x1b[I" || data == b"\x1b[O" {
@@ -756,8 +964,11 @@ impl StatusStore {
         if !crate::status_machine::is_cancel_key(data) || !starts_check {
             return None;
         }
+        // Cancelled after a `turn_end` that did not end the Turn (the user's
+        // own hook sent Lumo back to work): not a finished reply any more.
+        self.progress_prompt(pty_id);
         use crate::status_machine::Key;
-        let key = if self.program_status_seen(pty_id) { Key::Other } else { Key::Cancel };
+        let key = if self.program_status_seen(pty_id) || self.progress_seen(pty_id) { Key::Other } else { Key::Cancel };
         let event = StatusEvent::Keystroke { key, now };
         self.by_host(self.apply_change(pty_id, event, &self.config()))
     }
@@ -803,6 +1014,7 @@ impl StatusStore {
                 return None;
             }
             t.track = crate::title_status::grace_ended(t.track);
+            t.progress.awaiting = false;
         }
         if !self.has(pty_id) {
             return None;
@@ -1758,6 +1970,169 @@ mod tests {
         assert!(store.title_changed("p", ">> Vibe", 3, &config).update.is_some());
         let shell = shell_pane();
         assert!(shell.program_status("p", P::Working, 1, &config).is_empty());
+    }
+
+    use crate::progress_status::Progress;
+
+    fn lumo_pane() -> StatusStore {
+        let store = agent_pane();
+        store.set_agent("p", Some("lumo".into()));
+        store
+    }
+
+    fn progress(store: &StatusStore, said: Progress, now: i64) -> DotState {
+        store.progress_status("p", said, now, &StatusConfig::default());
+        store.view("p").unwrap().state
+    }
+
+    #[test]
+    fn a_progress_status_works_waits_and_ends() {
+        let store = lumo_pane();
+        assert_eq!(progress(&store, Progress::Working, 1), DotState::Working);
+        assert_eq!(progress(&store, Progress::Waiting, 2), DotState::Waiting);
+        assert_eq!(progress(&store, Progress::Working, 3), DotState::Working);
+        // No hook was ever heard: hooks are off, so an end is Ready at once.
+        assert_eq!(progress(&store, Progress::Over, 4), DotState::Ready);
+        // Said again as the title changes: what the user saw stays seen.
+        store.apply("p", &StatusEvent::Click, &StatusConfig::default());
+        assert_eq!(progress(&store, Progress::Over, 5), DotState::Idle);
+    }
+
+    #[test]
+    fn only_a_new_turn_after_an_end_starts_one() {
+        let store = lumo_pane();
+        let starts = |said, now| {
+            store
+                .progress_status("p", said, now, &StatusConfig::default())
+                .updates
+                .iter()
+                .any(|u| u.change.as_ref().is_some_and(|c| crate::status_machine::event_starts_turn(&c.cause)))
+        };
+        assert!(starts(Progress::Working, 1));
+        assert!(!starts(Progress::Waiting, 2));
+        assert!(!starts(Progress::Working, 3));
+        assert!(!starts(Progress::Working, 4));
+        assert!(!starts(Progress::Over, 5));
+        assert!(starts(Progress::Working, 6));
+    }
+
+    #[test]
+    fn a_progress_status_said_again_tells_the_window_nothing() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        for said in [Progress::Working, Progress::Waiting, Progress::Over] {
+            store.progress_status("p", said, 1, &config);
+            assert!(store.progress_status("p", said, 2, &config).updates.is_empty(), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn with_hooks_an_end_without_turn_end_waits_then_shows_idle() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", Some("s".into()));
+        progress(&store, Progress::Working, 1);
+        let o = store.progress_status("p", Progress::Over, 2, &config);
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        store.title_grace_ended("p", o.grace.unwrap(), 3, &config).unwrap();
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        // Too late now.
+        assert!(store.progress_turn_end("p", 4, &config).is_none());
+        // A new Turn within the window cancels it.
+        progress(&store, Progress::Working, 5);
+        let grace = store.progress_status("p", Progress::Over, 6, &config).grace.unwrap();
+        progress(&store, Progress::Working, 7);
+        assert!(store.title_grace_ended("p", grace, 8, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+    }
+
+    #[test]
+    fn a_turn_end_on_either_side_of_the_end_is_ready() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        // First the hook, as Lumo sends it: nothing shows yet.
+        assert!(store.progress_turn_end("p", 2, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert_eq!(progress(&store, Progress::Over, 3), DotState::Ready);
+        // Then the end, with the hook late.
+        progress(&store, Progress::Working, 4);
+        let grace = store.progress_status("p", Progress::Over, 5, &config).grace.unwrap();
+        store.progress_turn_end("p", 6, &config).unwrap();
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+        assert!(store.title_grace_ended("p", grace, 7, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn a_queued_message_cancelled_after_a_finished_reply_is_not_ready() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        store.progress_turn_end("p", 2, &config);
+        store.progress_prompt("p");
+        assert!(store.progress_status("p", Progress::Over, 3, &config).grace.is_some());
+    }
+
+    #[test]
+    fn a_progress_status_makes_the_guesses_stand_down() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        for said in [Progress::Working, Progress::Waiting] {
+            let state = progress(&store, said, 10_000);
+            assert!(store.input("p", b"\x1b", 20_000).is_none());
+            assert!(store.tick_updates(90_000, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, state);
+        }
+        progress(&store, Progress::Over, 100_000);
+        store.apply("p", &StatusEvent::Click, &config);
+        for t in 0..20 {
+            assert!(store.output("p", 5000, 110_000 + t * 200).is_none());
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_first_end_settles_what_the_output_heuristic_made_of_the_start() {
+        let store = lumo_pane();
+        for t in 0..20 {
+            store.output("p", 5000, 10_000 + t * 200);
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert_eq!(progress(&store, Progress::Over, 20_000), DotState::Idle);
+        assert!(store.view("p").unwrap().hook_driven);
+    }
+
+    #[test]
+    fn a_progress_sequence_counts_only_for_a_lumo_in_agent_mode() {
+        // A build tool or another Agent draws its own progress bar.
+        for store in [agent_pane(), vibe_pane(), shell_pane()] {
+            let before = store.view("p");
+            progress(&store, Progress::Working, 1);
+            assert_eq!(store.view("p"), before);
+            assert!(!store.progress_seen("p"));
+        }
+        // It ends with the agent session.
+        let store = lumo_pane();
+        progress(&store, Progress::Working, 1);
+        store.apply_from_host("p", StatusEvent::AgentExited, &StatusConfig::default());
+        assert!(!store.progress_seen("p"));
+    }
+
+    #[test]
+    fn a_program_status_takes_over_from_a_progress_status() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        let grace = store.progress_status("p", Progress::Over, 2, &config).grace.unwrap();
+        assert_eq!(say(&store, P::Working, 3), DotState::Working);
+        assert!(store.title_grace_ended("p", grace, 4, &config).is_none());
+        assert_eq!(progress(&store, Progress::Waiting, 5), DotState::Working);
+        assert!(store.progress_turn_end("p", 6, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
     }
 
     #[test]

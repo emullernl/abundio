@@ -105,6 +105,17 @@ export const BUILTIN_AGENTS: CodingAgent[] = [
 		builtin: true,
 		enabled: true,
 	},
+	{
+		// Proton's Lumo Code. A bare prompt keeps it interactive (`-p` is
+		// one-shot).
+		id: "lumo",
+		name: "Lumo Code",
+		command: "lumo",
+		taskArgs: ["{prompt}"],
+		resumeArgs: ["--resume", "{session}"],
+		builtin: true,
+		enabled: true,
+	},
 ];
 
 /**

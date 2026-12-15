@@ -34,6 +34,7 @@ import { agentSessionIdFrom } from "./agentSessionId";
 import { matchTitleToAgent } from "./agents";
 import {
 	NO_TITLE_TRACK,
+	shownTitle,
 	TITLE_TURN_END_GRACE_MS,
 	type TitleTrack,
 	titleChange,
@@ -2578,7 +2579,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 
 	const onTitleSub = term.onTitleChange((title) => {
 		const actStore = usePtyActivityStore.getState();
-		actStore.setTitle(paneId, title);
+		actStore.setTitle(paneId, shownTitle(title));
 		// **Title status** (ADR-0047): an agent-mode pane whose Agent announces
 		// its state in the title. Rust reads it from its own screen where it is
 		// the authority (phase 6d-3). Replayed scrollback is a dead session's title.

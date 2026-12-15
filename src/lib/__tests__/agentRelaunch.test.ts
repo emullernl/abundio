@@ -32,6 +32,10 @@ describe("agentRelaunchCommandFor", () => {
 		expect(cmd("agy", { sessionId: ID })).toBe(`agy --conversation ${ID}`);
 	});
 
+	it("resumes a Lumo session by id", () => {
+		expect(cmd("lumo", { sessionId: ID })).toBe(`lumo --resume ${ID}`);
+	});
+
 	it("starts fresh with no id: there is no continue-latest fallback", () => {
 		for (const a of BUILTIN_AGENTS) {
 			expect(cmd(a.id), a.id).toBe(a.command);

@@ -34,6 +34,7 @@
 //! | grok | `curl -fsSL https://x.ai/cli/install.sh \| bash` | `~/.grok/bin/grok` | medium |
 //! | vibe | `curl -LsSf https://mistral.ai/vibe/install.sh \| bash` (installs uv, then `uv tool install mistral-vibe`) | `~/.local/bin/vibe` | medium |
 //! | agy | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | `~/.local/bin/agy` | medium |
+//! | lumo | `curl -fsSL https://lumo.protondownload.com/code/latest/install.sh \| bash` | `~/.local/bin/lumo` | medium |
 //!
 //! Every one of them ships for both amd64 and arm64 Linux today, so
 //! `install_line` answers for both; the `Arch` parameter is where an Agent
@@ -281,6 +282,13 @@ fn how(agent: &str) -> Option<How> {
         "grok" => How::Script { url: "https://x.ai/cli/install.sh", curl_flags: "-fsSL", env: "", args: "", bin: ".grok/bin/grok" },
         "vibe" => How::Script { url: "https://mistral.ai/vibe/install.sh", curl_flags: "-LsSf", env: "", args: "", bin: ".local/bin/vibe" },
         "agy" => How::Script { url: "https://antigravity.google/cli/install.sh", curl_flags: "-fsSL", env: "", args: "", bin: ".local/bin/agy" },
+        "lumo" => How::Script {
+            url: "https://lumo.protondownload.com/code/latest/install.sh",
+            curl_flags: "-fsSL",
+            env: "",
+            args: "",
+            bin: ".local/bin/lumo",
+        },
         _ => return None,
     })
 }

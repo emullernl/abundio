@@ -42,6 +42,7 @@ pub use abundio_core::env_vars_commands;
 pub mod tauri_sink;
 pub use abundio_core::status_store;
 pub use abundio_core::program_status;
+pub use abundio_core::progress_status;
 pub use abundio_core::title_status;
 pub use abundio_core::events;
 pub use abundio_core::file_explorer;
@@ -1226,6 +1227,12 @@ pub fn run() {
             // And the status an Agent announces itself with OSC 7501
             // (Mistral Vibe 3), which its titles then yield to (ADR-0090).
             program_status::listen(
+                &app.state::<PtyManager>(),
+                status_store.clone(),
+                app.state::<event_sink::Events>().inner().clone(),
+            );
+            // And what Lumo Code says with the progress sequence (ADR-0091).
+            progress_status::listen(
                 &app.state::<PtyManager>(),
                 status_store.clone(),
                 app.state::<event_sink::Events>().inner().clone(),

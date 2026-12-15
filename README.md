@@ -6,7 +6,7 @@ A GPU-accelerated terminal multiplexer desktop app built with [Tauri v2](https:/
 
 *The name comes from the Latin _abundō_ ("to overflow, abound") — Abundio is built for an **abundance of productivity**, giving you room to run an abundance of terminals, agents, and parallel work without leaving your project.*
 
-Each **workspace** is bound to a project folder, with split panes and tabs of fast terminals, an editor, git and pull requests around them. Abundio has **first-class support for AI coding agents** (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe and Antigravity): it finds the ones you have installed and shows, live, which are working, which are done and which are waiting for you.
+Each **workspace** is bound to a project folder, with split panes and tabs of fast terminals, an editor, git and pull requests around them. Abundio has **first-class support for AI coding agents** (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity and Lumo Code): it finds the ones you have installed and shows, live, which are working, which are done and which are waiting for you.
 
 **📖 Read the [Abundio documentation](https://emullernl.github.io/abundio/docs/)** to get started and to look up any feature.
 
