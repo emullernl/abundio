@@ -114,6 +114,10 @@ struct ProgressTrack {
     awaiting: bool,
     /// Sessions of Lumos started inside the pane's own one.
     inner: Vec<String>,
+    /// The pane's own Lumo sent `user_prompt` and no `turn_end` since: what
+    /// tells a Turn at work when there is no Progress status
+    /// (`LUMO_NO_PROGRESS`).
+    hook_turn: bool,
     /// The pane's Agent is not known to mean its status by this, but said it
     /// is busy: kept for when a hook shows that it is one that does (a custom
     /// Agent that wraps Lumo).
@@ -733,20 +737,40 @@ impl StatusStore {
     /// pane's is still open and at work; an id the pane's own Lumo moves to
     /// (a fork, a rewind) is never announced with a start. One that starts
     /// while the pane's Turn is over is a new Lumo there, after one whose
-    /// `session_end` never came.
+    /// `session_end` never came. With no Progress status the pane's own
+    /// hooks tell whether its Turn is at work.
     pub fn is_inner_session(&self, pty_id: &str, session: &str, starts: bool, ends: bool) -> bool {
         let Some(mut t) = self.titles.get_mut(pty_id) else { return false };
         if t.session.as_deref() == Some(session) {
             return false;
         }
         let known = t.progress.inner.iter().any(|s| s == session);
+        let at_work = t.progress.last.map_or(t.progress.hook_turn, crate::progress_status::Progress::busy);
         if ends {
             t.progress.inner.retain(|s| s != session);
-        } else if starts && t.session.is_some() && !known && !t.progress.last.is_some_and(|p| !p.busy()) {
+        } else if starts && t.session.is_some() && !known && at_work {
             t.progress.inner.push(session.to_string());
             return true;
         }
         known
+    }
+
+    /// A hook of the pane's own Lumo that opens (`user_prompt`) or closes
+    /// (`turn_end`) a Turn.
+    pub fn progress_hook_turn(&self, pty_id: &str, open: bool) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.hook_turn = open;
+        }
+    }
+
+    /// The pane's own Lumo ended its session: no Turn of it runs, and the
+    /// Lumos it started are over with it, also those whose end was lost.
+    pub fn progress_session_end(&self, pty_id: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.session = None;
+            t.progress.hook_turn = false;
+            t.progress.inner.clear();
+        }
     }
 
     /// Which Agent the PTY runs. A different one starts its titles afresh.

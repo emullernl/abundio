@@ -96,8 +96,10 @@ exit 0
 /// PowerShell reads stdin in the console's code page, which garbles UTF-8. Only
 /// `sign` and `session` have to read it, so there both ways are set to UTF-8.
 const RELAY_PS1: &str = r#"# Abundio agent status hook relay (PowerShell) — auto-generated, do not edit.
-# Pure observer: always exits 0 with empty-JSON stdout. No-op outside Abundio.
-if (-not $env:ABUNDIO_PTY_ID -or -not $env:ABUNDIO_HOOK_PORT) { '{}'; exit 0 }
+# Pure observer: always exits 0 with empty-JSON stdout (nothing at all for
+# `session`: Lumo adds a hook's output to the prompt). No-op outside Abundio.
+$say = if ($args[2] -eq 'session') { $null } else { '{}' }
+if (-not $env:ABUNDIO_PTY_ID -or -not $env:ABUNDIO_HOOK_PORT) { $say; exit 0 }
 $send = @(
   '-s', '-m', '2', '-o', 'NUL', '--noproxy', '127.0.0.1', '-X', 'POST',
   '-H', "X-Abundio-Token: $($env:ABUNDIO_HOOK_TOKEN)",
@@ -130,7 +132,7 @@ if ($args[2] -eq 'sign') {
 } else {
   try { curl.exe @send } catch { }
 }
-'{}'
+$say
 exit 0
 "#;
 
@@ -1301,6 +1303,9 @@ const LUMO_EVENTS: &[&str] = &["session_start", "user_prompt", "turn_end", "sess
 /// hook left behind after Abundio must always end with 0 and say nothing. On
 /// Windows, where Lumo runs it in Git's bash or else in PowerShell (which has
 /// no `||`), a missing script exits with another code: a warning, not a block.
+/// There nothing is redirected, as no one spelling works in both shells, so
+/// the PowerShell relay itself prints nothing for `session`: Lumo adds a
+/// hook's output to the prompt (`{}` most likely as nothing; not tried).
 fn lumo_command(relay: &Path, event: &str) -> String {
     let cmd = format!("{} session", command_str(relay, event, "lumo"));
     if cfg!(windows) {
@@ -2795,7 +2800,9 @@ mod tests {
         });
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}", "the Agent reads this as no decision");
+        // Lumo adds a hook's output to the prompt: for it, nothing at all.
+        let said = if args.last() == Some(&"session") { "" } else { "{}" };
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), said, "the Agent reads this as no decision");
         rx.try_recv().ok()
     }
 

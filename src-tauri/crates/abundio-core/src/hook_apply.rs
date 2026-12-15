@@ -162,13 +162,19 @@ pub fn apply(
     }
     if agent == "lumo" && route.dropped.is_none() {
         if event == "session_end" {
-            status.set_main_session(pty_id, None);
+            status.progress_session_end(pty_id);
         } else {
             status.progress_hook(pty_id, hook_route::session_id(agent, event, &payload));
         }
         match event {
-            "user_prompt" => status.progress_prompt(pty_id),
-            "turn_end" => push(status.progress_turn_end(pty_id, now, config)),
+            "user_prompt" => {
+                status.progress_prompt(pty_id);
+                status.progress_hook_turn(pty_id, true);
+            }
+            "turn_end" => {
+                status.progress_hook_turn(pty_id, false);
+                push(status.progress_turn_end(pty_id, now, config));
+            }
             _ => {}
         }
     }
@@ -592,6 +598,32 @@ mod tests {
         progress(&s, Progress::Working, 6);
         lumo(&s, "turn_end", "b", 7);
         assert_eq!(progress(&s, Progress::Over, 8), DotState::Ready);
+    }
+
+    #[test]
+    fn without_a_progress_status_the_panes_own_hooks_tell_an_inner_lumo() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        // Its Turn at work: a Lumo started now is the Agent's.
+        lumo(&s, "user_prompt", "a", 2);
+        assert_eq!(lumo(&s, "session_start", "inner", 3).notice.dropped.as_deref(), Some("nested_session"));
+        lumo(&s, "turn_end", "a", 4);
+        // Its Turn over, the end of `a` lost: a new Lumo is the pane's own.
+        let b = lumo(&s, "session_start", "b", 5);
+        assert_eq!((b.notice.dropped, b.notice.session_id.as_deref()), (None, Some("b")));
+        assert_eq!(s.main_session("p").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_panes_own_session_end_forgets_its_inner_lumos() {
+        let s = store_with(Mode::Shell);
+        lumo(&s, "session_start", "a", 1);
+        progress(&s, Progress::Working, 2);
+        lumo(&s, "session_start", "inner", 3);
+        assert!(s.is_inner_session("p", "inner", false, false));
+        // The inner run's end was lost: the pane's own end forgets it.
+        lumo(&s, "session_end", "a", 4);
+        assert!(!s.is_inner_session("p", "inner", false, false));
     }
 
     #[test]
