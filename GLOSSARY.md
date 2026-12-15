@@ -388,6 +388,9 @@ _Avoid_: conversation, run.
 **Statistics overlay**: A per-**Window**, full-area surface that covers the **workspace stack** (terminals stay alive behind it via the portal registry) to show agent **Turn** telemetry — working-vs-wall-clock time, lines changed, per-agent and per-workspace breakdowns, an activity heatmap, and recent Turns — for the Window's **Active profile** over a selectable range (week/month/year/all). Launched from the one interactive control on the **Overview bar**; closed with its own button or Esc. Profile-scoped, so it refetches when the Active profile changes. See ADR-0018.
 _Avoid_: dashboard, stats panel (collides with retired "panel"), stats view/screen (collides with **Tab**).
 
+**Statistics filter**: What narrows the **Statistics overlay** to some **Agents** and/or some **Workspaces** (several of each; none ticked means all; both must match). Picked from two menus in its header or by clicking a row of a breakdown. Kept while the range or period changes; cleared when the overlay closes, the Active profile changes or another Joined profile is picked. Each breakdown ignores its own filter: it keeps every item and dims the unpicked ones. Turns with no Workspace are one choice, "Unknown workspace"; a deleted Workspace is listed under its recorded name.
+_Avoid_: stats filter preset, saved filter (there are none).
+
 **Workspace view**: The ordinary way a **Window** shows its work — the **Left sidebar**, the **Active workspace**'s Tab bar and pane layout, and the **Right sidebar**. Named only as the counterpart of the **Fleet Console** and the **Orchestrator view**; these three are the Window's only views, and exactly one is on screen. Not a **Tab** (which must never be called a "view").
 _Avoid_: normal mode, main view, workspace mode.
 

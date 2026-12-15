@@ -69,6 +69,12 @@ const SHOTS = [
 	{ name: "git-changes", actions: ["toggle-right-sidebar-git"] },
 	{ name: "navigator", actions: ["open-navigator"] },
 	{ name: "new-task", actions: ["new-task"] },
+	// The overlay with a Statistics filter on: Claude Code only.
+	{
+		name: "statistics",
+		actions: ["toggle-statistics-overlay"],
+		run: async () => (await import("/src/stores/telemetryStore.ts")).useTelemetryStore.getState().setAgentIds(["claude"]),
+	},
 ];
 
 function startDemo() {
