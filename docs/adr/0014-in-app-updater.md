@@ -38,3 +38,7 @@ Other rules that follow from this:
 - A check that finds nothing newer than the running app (for example, a pulled release) drops a held *available* release. It never touches a *staged* one, and a failed check changes nothing.
 - A check result that is no newer than the staged release is never held as *available*.
 - Opening the Updates section checks even when an Update is held, still at most once every 5 minutes. An open Settings window re-reads the state whenever Rust's held state changes.
+
+## Addendum: pre-releases reach users on the Beta channel
+
+`releases/latest` is no longer the only address checked. A user on the **Beta channel** is offered the newest published release including pre-releases. See ADR-0092. For everyone else this ADR holds unchanged.
