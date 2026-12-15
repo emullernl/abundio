@@ -30,8 +30,8 @@ and 30 s of silence billed into `workingMs` and `durationMs`.
 
 **Only an authoritative turn-start signal may open a Turn on a hook-driven pane.** `noteState`
 opens a Turn on any arrival at Working; once `hookDriven`, it now requires a hook the Agent's
-own vocabulary defines as *a prompt was submitted* — `isTurnStartEvent` / `TURN_START_EVENTS` in
-`agentHookMap.ts`, carried through the seam as `startsTurn` on the hook cause.
+own vocabulary defines as *a prompt was submitted* — `is_turn_start` in
+`hook_route.rs`, carried through the seam as `startsTurn` on the hook cause.
 
 The narrower test matters: `transition === "working"` would **not** have been "a turn-start
 hook". Permission replies resolve to Working too (`PermissionResult` on kimi, `PermissionDenied`

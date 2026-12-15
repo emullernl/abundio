@@ -408,8 +408,8 @@ export function initAgentTurnTracker(): void {
 			// also fire on a shell `command_end`/`commandFinished`; there the PTY is in
 			// shell mode, so the detectionMode gate routes it to noteState below —
 			// keeping a lingering Turn open (as on `main`) rather than finalizing it as a
-			// pty_exit. Session end stays an explicit trackSessionEnd in terminalManager's
-			// sessionReset path; clearAgentPty, fired by a shell command_end that drops
+			// pty_exit. Session end stays an explicit trackSessionEnd
+			// (agentModeEvents' noteSessionEnd); clearAgentPty, fired by a shell command_end that drops
 			// agent mode, must NOT finalize a Turn.
 			if (
 				next.detectionMode === "agent" &&

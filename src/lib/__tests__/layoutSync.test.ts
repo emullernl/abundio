@@ -1,6 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { applyLayoutOps, type LayoutOp } from "../layoutOps";
-import type { PaneNode } from "../types";
+import type { LayoutOp } from "../layoutOps";
+
+type Node = Record<string, unknown>;
+
+/** The node `id` in `tree`. */
+function find(tree: Node, id: string): Node | null {
+	if (tree.id === id) return tree;
+	if (tree.type !== "split") return null;
+	return find(tree.first as Node, id) ?? find(tree.second as Node, id);
+}
+
+/** What these tests need of `layout_ops.rs`: `set` and `patch`, or null when
+ *  an op names a node that is gone. */
+function applyOps(layout: unknown, ops: LayoutOp[]): Node | null {
+	let root = structuredClone(layout) as Node;
+	for (const op of ops) {
+		if (op.op === "set") {
+			root = structuredClone(op.layout) as unknown as Node;
+			continue;
+		}
+		if (op.op !== "patch") throw new Error(`not in this stand-in: ${op.op}`);
+		const node = find(root, op.id);
+		if (!node) return null;
+		for (const k of op.unset) delete node[k];
+		Object.assign(node, op.set);
+	}
+	return root;
+}
 
 /** A stand-in for `layout_store.rs`: applies ops, all or nothing. */
 const rust = vi.hoisted(() => ({
@@ -15,7 +41,7 @@ vi.mock("../ipc", () => ({
 			rust.calls.push({ tabId, ops });
 			if (rust.hold) await rust.hold;
 			const e = rust.tabs.get(tabId) ?? { layout: null, version: 1 };
-			const next = applyLayoutOps(e.layout as PaneNode, ops);
+			const next = applyOps(e.layout, ops);
 			if (next) {
 				e.layout = next;
 				e.version += 1;

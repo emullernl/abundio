@@ -3,8 +3,7 @@
 //! Each Agent (Claude Code, Copilot, etc.) is provisioned with a hook that runs
 //! the `abundio-hook` relay script; the relay POSTs the hook payload here. This
 //! server validates a per-launch token, then hands the event to its
-//! [`HookHost`] (in the app: the `agent-hook-{ptyId}` event the Window drives
-//! the status indicator from).
+//! [`HookHost`] (which applies it to the pane's status, `hook_apply.rs`).
 //!
 //! Bound to `127.0.0.1` only. The relay correlates events to a PTY via the
 //! `ABUNDIO_PTY_ID` env var injected at PTY spawn.
@@ -163,8 +162,8 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 /// attacker who can hammer the loopback port. The listener is already locked
 /// down (loopback + UUID token + custom header), but defense-in-depth: a
 /// timing leak here would hand a same-user process the token after a few
-/// hundred thousand requests, which is enough to drive arbitrary
-/// `agent-hook-*` events into the renderer.
+/// hundred thousand requests, which is enough to send arbitrary hooks to any
+/// pane's status.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -211,15 +210,14 @@ fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
 /// status transition).
 const MAX_HOOK_BODY: u64 = 8 * 1024 * 1024;
 
-/// Longest string value forwarded to the webview. Every field the frontend
-/// reads (`toolName`, `reason`, `message`, Subagent ids, OpenCode's `v`) is
+/// Longest string value kept of a hook's payload. Every field a rule
+/// (`hook_route.rs`) reads (`toolName`, `reason`, `message`, Subagent ids, OpenCode's `v`) is
 /// short; the long strings are tool output and file contents, which nothing
-/// reads but which used to be copied several times and eval'd into the webview
-/// on every tool call.
+/// reads.
 const MAX_FORWARDED_STRING: usize = 4 * 1024;
 
 /// Shorten every long string value in `value`, keeping the JSON structure so
-/// the frontend can still parse it and read its short fields.
+/// it can still be parsed and its short fields read.
 fn shorten_long_strings(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(s) if s.len() > MAX_FORWARDED_STRING => {
@@ -344,7 +342,7 @@ fn handle_request(app: &Host, token: &str, mut request: tiny_http::Request) {
     let _ = request.respond(tiny_http::Response::from_string("{}"));
 
     // `toolName` (when the payload carries it) disambiguates tool-scoped events
-    // like Copilot's preToolUse — the frontend uses it to special-case tools
+    // like Copilot's preToolUse — `hook_route.rs` uses it to special-case tools
     // that block on the user (exit_plan_mode, multiple-choice questions).
     let (forwarded, tool) = if oversized {
         (String::new(), String::new())

@@ -29,7 +29,6 @@ import type { LayoutState } from "./layoutSync";
 import type { PdfPosition } from "./pdfView";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
-	AgentHookEvent,
 	AgentVersion,
 	AppMetrics,
 	AvailableShell,
@@ -608,7 +607,6 @@ export const pty = {
 			callback(event.payload),
 		),
 
-	/** Agent lifecycle hook events relayed in via the loopback hook server. */
 	/** An Agent's hook, applied in Rust (phase 6d): what this Window keeps
 	 *  besides the status, which follows as `status-updates`. */
 	onHookApplied: (
@@ -622,14 +620,6 @@ export const pty = {
 				if (sentByOwnerOf(p.fromHost, "pty", p.ptyId, { unknownOk: true }))
 					callback(p);
 			},
-		),
-
-	onHook: (
-		ptyId: string,
-		callback: (hookEvent: AgentHookEvent) => void,
-	): Promise<UnlistenFn> =>
-		listen<AgentHookEvent>(`agent-hook-${ptyId}`, (event) =>
-			callback(event.payload),
 		),
 
 	readLog: async (logId: string): Promise<Uint8Array | null> => {

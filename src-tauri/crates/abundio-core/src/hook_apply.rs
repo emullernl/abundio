@@ -1,8 +1,6 @@
 //! An Agent's hook, applied where the PTY runs (docs/plans/remote-hosts.md
 //! phase 6d): routed (`hook_route.rs`), then each step applied to the status
-//! store with the same guards the Window's store had (`ptyActivityStore`:
-//! `setAgentPty`, `applyHookEvent`, `applySubagentEvent`, and
-//! `applySessionEnd`). The Host keeps the status with no Window.
+//! store. The Host keeps the status with no Window.
 //!
 //! What only a Window keeps (which Agent a pane runs, for its icon and the
 //! Turn tracker; the Agent and its session id in the layout; a Session end
@@ -123,6 +121,8 @@ pub fn apply(
     for step in &route.steps {
         match step {
             HookStep::SessionEnd => {
+                // Never adopts: landing just after the Agent exited, it must not
+                // bring it back.
                 if is_agent(status) {
                     push(status.apply_from_host(pty_id, hook(HookTransition::Idle, now, None), config));
                 }
@@ -305,8 +305,11 @@ mod tests {
 
         let agent = store_with(Mode::Agent);
         hook_in(&agent, "claude", "UserPromptSubmit", "{}", 10);
-        hook_in(&agent, "claude", "SessionEnd", "{}", 20);
-        assert_eq!(agent.view("p").unwrap().state, DotState::Idle);
+        let a = hook_in(&agent, "claude", "SessionEnd", "{}", 20);
+        assert!(a.notice.session_end);
+        // Still in agent mode: `/clear` fires it too.
+        let v = agent.view("p").unwrap();
+        assert_eq!((v.mode, v.state), (Mode::Agent, DotState::Idle));
     }
 
     #[test]
