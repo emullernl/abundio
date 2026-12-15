@@ -19,6 +19,19 @@ import { DEMO_FALLBACK, encodeBase64, TRANSCRIPTS } from "./transcripts";
 
 type Args = Record<string, unknown> | undefined;
 
+/** A telemetry command's Statistics filter arguments. */
+function demoFilter(args: Record<string, unknown>): {
+	agentIds?: string[];
+	workspaceIds?: string[];
+} {
+	const list = (v: unknown) =>
+		Array.isArray(v) ? v.map((x) => String(x)) : undefined;
+	return {
+		agentIds: list(args.agentIds),
+		workspaceIds: list(args.workspaceIds),
+	};
+}
+
 const warned = new Set<string>();
 /** Log a dev-facing warning at most once per key, so a contributor poking at a
  *  demo-disabled command isn't spammed (or left wondering why nothing happens). */
@@ -501,15 +514,24 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				Number(args.toMs ?? 0),
 				String(args.bucket ?? "day"),
 				String(args.groupBy ?? "none"),
+				demoFilter(args),
 			);
 		case "telemetry_totals":
 			return telemetry.telemetryTotals(
 				String(args.profileId ?? ""),
 				Number(args.fromMs ?? 0),
 				Number(args.toMs ?? 0),
+				demoFilter(args),
 			);
 		case "telemetry_list_turns":
 			return telemetry.telemetryListTurns(
+				String(args.profileId ?? ""),
+				Number(args.fromMs ?? 0),
+				Number(args.toMs ?? 0),
+				demoFilter(args),
+			);
+		case "telemetry_dimensions":
+			return telemetry.telemetryDimensions(
 				String(args.profileId ?? ""),
 				Number(args.fromMs ?? 0),
 				Number(args.toMs ?? 0),

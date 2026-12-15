@@ -263,6 +263,94 @@ impl GroupBy {
     }
 }
 
+/// The key a **Statistics filter** uses for Turns with no Workspace id
+/// (`workspace_id` NULL). Real ids are UUIDs, so it can never clash; the
+/// overlay's `aggregateBy` uses the same key for that row.
+pub const UNKNOWN_WORKSPACE_KEY: &str = "(unknown)";
+
+/// A **Statistics filter**: the Turns whose Agent is one of `agent_ids` and
+/// whose Workspace is one of `workspace_ids`. An empty list means no filter on
+/// that dimension. Every value is bound as a parameter, never put in the SQL.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnFilter {
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+}
+
+impl TurnFilter {
+    pub fn new(agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>>) -> TurnFilter {
+        TurnFilter {
+            agent_ids: agent_ids.unwrap_or_default(),
+            workspace_ids: workspace_ids.unwrap_or_default(),
+        }
+    }
+
+    /// `AND …` clauses for this filter, pushing their values onto `params`
+    /// and numbering placeholders after the ones already there.
+    fn where_sql(&self, params: &mut Vec<rusqlite::types::Value>) -> String {
+        let mut sql = String::new();
+        if !self.agent_ids.is_empty() {
+            let marks = push_params(params, self.agent_ids.iter());
+            sql.push_str(&format!(" AND agent_id IN ({marks})"));
+        }
+        if !self.workspace_ids.is_empty() {
+            let unknown = self.workspace_ids.iter().any(|w| w == UNKNOWN_WORKSPACE_KEY);
+            let known: Vec<&String> =
+                self.workspace_ids.iter().filter(|w| *w != UNKNOWN_WORKSPACE_KEY).collect();
+            let mut parts = Vec::new();
+            if !known.is_empty() {
+                parts.push(format!("workspace_id IN ({})", push_params(params, known.into_iter())));
+            }
+            if unknown {
+                parts.push("workspace_id IS NULL".to_string());
+            }
+            sql.push_str(&format!(" AND ({})", parts.join(" OR ")));
+        }
+        sql
+    }
+}
+
+/// Pushes `values` as text parameters and returns their `?N` placeholders.
+fn push_params<'a>(
+    params: &mut Vec<rusqlite::types::Value>,
+    values: impl Iterator<Item = &'a String>,
+) -> String {
+    let mut marks = Vec::new();
+    for v in values {
+        params.push(rusqlite::types::Value::Text(v.clone()));
+        marks.push(format!("?{}", params.len()));
+    }
+    marks.join(", ")
+}
+
+/// The base parameters every telemetry query binds as ?1..?3.
+fn range_params(profile_id: &str, from_ms: i64, to_ms: i64) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    vec![Value::Text(profile_id.to_string()), Value::Integer(from_ms), Value::Integer(to_ms)]
+}
+
+/// One Workspace a **Statistics filter** can pick: its id (`None`: Turns with
+/// no Workspace id), and the name and folder of its latest Turn in the range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryWorkspace {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+}
+
+/// What the **Statistics filter** menus list: the Agents and Workspaces with
+/// finished Turns in the range, whatever the filter.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryDimensions {
+    pub agents: Vec<String>,
+    pub workspaces: Vec<TelemetryWorkspace>,
+}
+
 /// A Profile's **Workspace restore** list (ADR-0052), as `restore_set`
 /// returns it: only Workspaces whose folder still exists, in sidebar order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1244,8 +1332,11 @@ impl WorkspaceStore {
         to_ms: i64,
         bucket: Bucket,
         group_by: GroupBy,
+        filter: &TurnFilter,
     ) -> Result<Vec<AgentTurnBucket>, AbundioError> {
         let fmt = bucket.strftime();
+        let mut params = range_params(profile_id, from_ms, to_ms);
+        let filter_sql = filter.where_sql(&mut params);
         let (dim_select, dim_group) = match group_by {
             GroupBy::None => ("NULL AS agent_id, NULL AS workspace_id, NULL AS workspace_name", ""),
             GroupBy::Agent => (
@@ -1271,14 +1362,14 @@ impl WorkspaceStore {
                     COALESCE(SUM(permission_requests_count), 0) AS total_permission_requests,
                     COALESCE(SUM(error_count), 0) AS total_errors
              FROM agent_turn
-             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
              GROUP BY bucket{dim_group}
              ORDER BY bucket ASC"
         );
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params![profile_id, from_ms, to_ms], |row| {
+            .query_map(rusqlite::params_from_iter(params), |row| {
                 Ok(AgentTurnBucket {
                     bucket: row.get(0)?,
                     agent_id: row.get(1)?,
@@ -1306,9 +1397,11 @@ impl WorkspaceStore {
         profile_id: &str,
         from_ms: i64,
         to_ms: i64,
+        filter: &TurnFilter,
     ) -> Result<AgentTurnTotals, AbundioError> {
-        let conn = self.conn.lock().unwrap();
-        let totals = conn.query_row(
+        let mut params = range_params(profile_id, from_ms, to_ms);
+        let filter_sql = filter.where_sql(&mut params);
+        let sql = format!(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN lines_added IS NOT NULL THEN 1 ELSE 0 END), 0),
                     COUNT(DISTINCT session_id),
@@ -1317,8 +1410,12 @@ impl WorkspaceStore {
                     COALESCE(SUM(permission_requests_count), 0),
                     COALESCE(SUM(error_count), 0), COALESCE(MAX(duration_ms), 0)
              FROM agent_turn
-             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL",
-            rusqlite::params![profile_id, from_ms, to_ms],
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}"
+        );
+        let conn = self.conn.lock().unwrap();
+        let totals = conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(params),
             |row| {
                 Ok(AgentTurnTotals {
                     turn_count: row.get(0)?,
@@ -1345,22 +1442,59 @@ impl WorkspaceStore {
         profile_id: &str,
         from_ms: i64,
         to_ms: i64,
+        filter: &TurnFilter,
     ) -> Result<Vec<AgentTurnRecord>, AbundioError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut params = range_params(profile_id, from_ms, to_ms);
+        let filter_sql = filter.where_sql(&mut params);
+        let sql = format!(
             "SELECT id, session_id, profile_id, workspace_id, workspace_path, workspace_name,
                     agent_id, pty_id, started_at, ended_at, duration_ms, working_ms, waiting_ms,
                     end_reason, permission_requests_count, error_count,
                     lines_added, lines_deleted, files_changed,
                     git_added_start, git_deleted_start, git_added_end, git_deleted_end, created_at
              FROM agent_turn
-             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL
-             ORDER BY started_at DESC",
-        )?;
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
+             ORDER BY started_at DESC"
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(rusqlite::params![profile_id, from_ms, to_ms], Self::row_to_agent_turn)?
+            .query_map(rusqlite::params_from_iter(params), Self::row_to_agent_turn)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// The Agents and Workspaces with finished Turns of one Profile in the
+    /// `[from_ms, to_ms)` window, for the **Statistics filter** menus. Ignores
+    /// any filter. A Workspace carries the name and folder of its latest Turn
+    /// (SQLite takes the bare columns from the row holding the `MAX`).
+    pub fn agent_turn_dimensions(
+        &self,
+        profile_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<TelemetryDimensions, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT agent_id FROM agent_turn
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL
+             ORDER BY agent_id",
+        )?;
+        let agents = stmt
+            .query_map(rusqlite::params![profile_id, from_ms, to_ms], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT workspace_id, workspace_name, workspace_path, MAX(started_at) FROM agent_turn
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL
+             GROUP BY workspace_id
+             ORDER BY workspace_name COLLATE NOCASE, workspace_id",
+        )?;
+        let workspaces = stmt
+            .query_map(rusqlite::params![profile_id, from_ms, to_ms], |row| {
+                Ok(TelemetryWorkspace { id: row.get(0)?, name: row.get(1)?, path: row.get(2)? })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TelemetryDimensions { agents, workspaces })
     }
 
     fn row_to_agent_turn(row: &rusqlite::Row) -> rusqlite::Result<AgentTurnRecord> {
@@ -2358,7 +2492,7 @@ mod tests {
         store.record_agent_turn(&turn("x", "p2", "claude", MAR_10_MS, 9999)).unwrap();
 
         let buckets = store
-            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::None)
+            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::None, &TurnFilter::default())
             .unwrap();
         assert_eq!(buckets.len(), 2, "two distinct local days");
         // March bucket: two turns, durations 1000+2000.
@@ -2374,7 +2508,7 @@ mod tests {
         store.record_agent_turn(&turn("a", DEFAULT_PID, "claude", MAR_10_MS, 1000)).unwrap();
         store.record_agent_turn(&turn("b", DEFAULT_PID, "gemini", MAR_10_MS, 2000)).unwrap();
         let buckets = store
-            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Month, GroupBy::Agent)
+            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Month, GroupBy::Agent, &TurnFilter::default())
             .unwrap();
         assert_eq!(buckets.len(), 2, "one row per agent in the month");
         assert!(buckets.iter().all(|b| b.bucket.len() == 7)); // YYYY-MM
@@ -2400,7 +2534,7 @@ mod tests {
         store.record_agent_turn(&open).unwrap();
 
         let buckets = store
-            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::None)
+            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::None, &TurnFilter::default())
             .unwrap();
         assert_eq!(buckets.len(), 1);
         let b = &buckets[0];
@@ -2414,7 +2548,7 @@ mod tests {
         let store = test_store();
         store.record_agent_turn(&turn("a", DEFAULT_PID, "claude", MAR_10_MS, 1000)).unwrap();
         store.record_agent_turn(&turn("b", DEFAULT_PID, "gemini", APR_10_MS, 5000)).unwrap();
-        let totals = store.agent_turn_totals(DEFAULT_PID, 0, i64::MAX).unwrap();
+        let totals = store.agent_turn_totals(DEFAULT_PID, 0, i64::MAX, &TurnFilter::default()).unwrap();
         assert_eq!(totals.turn_count, 2);
         assert_eq!(totals.session_count, 2);
         assert_eq!(totals.total_duration_ms, 6000);
@@ -2427,10 +2561,132 @@ mod tests {
         let store = test_store();
         store.record_agent_turn(&turn("old", DEFAULT_PID, "claude", MAR_10_MS, 1000)).unwrap();
         store.record_agent_turn(&turn("new", DEFAULT_PID, "claude", APR_10_MS, 1000)).unwrap();
-        let rows = store.list_agent_turns(DEFAULT_PID, 0, i64::MAX).unwrap();
+        let rows = store.list_agent_turns(DEFAULT_PID, 0, i64::MAX, &TurnFilter::default()).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "new");
         assert_eq!(rows[1].id, "old");
         assert!(rows[0].created_at > 0, "created_at populated by DB default");
+    }
+
+    // ── Statistics filter ──
+
+    /// A Turn of `agent` in Workspace `ws` (`None`: no Workspace id).
+    fn turn_in(id: &str, agent: &str, ws: Option<&str>, start_ms: i64, dur_ms: i64) -> AgentTurnRecord {
+        let mut t = turn(id, DEFAULT_PID, agent, start_ms, dur_ms);
+        t.workspace_id = ws.map(String::from);
+        t.workspace_name = ws.map(|w| w.to_uppercase()).unwrap_or_else(|| "?".into());
+        t.workspace_path = format!("/tmp/{}", ws.unwrap_or("none"));
+        t
+    }
+
+    fn filter(agents: &[&str], workspaces: &[&str]) -> TurnFilter {
+        TurnFilter {
+            agent_ids: agents.iter().map(|s| s.to_string()).collect(),
+            workspace_ids: workspaces.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// claude/w1, claude/w2, gemini/w1, codex/no workspace, and another
+    /// Profile's claude/w1 that must never show.
+    fn filter_store() -> WorkspaceStore {
+        let store = test_store();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO profiles (id, name, position) VALUES ('p2','Other',1)", [])
+            .unwrap();
+        store.record_agent_turn(&turn_in("a", "claude", Some("w1"), MAR_10_MS, 1000)).unwrap();
+        store.record_agent_turn(&turn_in("b", "claude", Some("w2"), MAR_10_MS + 1000, 2000)).unwrap();
+        store.record_agent_turn(&turn_in("c", "gemini", Some("w1"), MAR_10_MS + 2000, 4000)).unwrap();
+        store.record_agent_turn(&turn_in("d", "codex", None, MAR_10_MS + 3000, 8000)).unwrap();
+        let mut other = turn_in("x", "claude", Some("w1"), MAR_10_MS, 16000);
+        other.profile_id = "p2".into();
+        store.record_agent_turn(&other).unwrap();
+        store
+    }
+
+    fn listed_ids(store: &WorkspaceStore, f: &TurnFilter) -> Vec<String> {
+        let mut ids: Vec<String> =
+            store.list_agent_turns(DEFAULT_PID, 0, i64::MAX, f).unwrap().into_iter().map(|t| t.id).collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn empty_filter_lists_every_turn_of_the_profile() {
+        let store = filter_store();
+        assert_eq!(listed_ids(&store, &filter(&[], &[])), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn filter_by_agents_by_workspaces_and_by_both() {
+        let store = filter_store();
+        assert_eq!(listed_ids(&store, &filter(&["claude"], &[])), ["a", "b"]);
+        assert_eq!(listed_ids(&store, &filter(&["claude", "codex"], &[])), ["a", "b", "d"]);
+        assert_eq!(listed_ids(&store, &filter(&[], &["w1"])), ["a", "c"]);
+        assert_eq!(listed_ids(&store, &filter(&["claude"], &["w1"])), ["a"]);
+        assert!(listed_ids(&store, &filter(&["gemini"], &["w2"])).is_empty());
+    }
+
+    #[test]
+    fn unknown_workspace_key_matches_only_turns_without_a_workspace() {
+        let store = filter_store();
+        assert_eq!(listed_ids(&store, &filter(&[], &[UNKNOWN_WORKSPACE_KEY])), ["d"]);
+        assert_eq!(listed_ids(&store, &filter(&[], &[UNKNOWN_WORKSPACE_KEY, "w2"])), ["b", "d"]);
+        assert!(listed_ids(&store, &filter(&["claude"], &[UNKNOWN_WORKSPACE_KEY])).is_empty());
+    }
+
+    #[test]
+    fn filter_values_are_bound_not_spliced() {
+        let store = filter_store();
+        let evil = filter(&["claude') OR 1=1 --"], &[]);
+        assert!(listed_ids(&store, &evil).is_empty());
+    }
+
+    #[test]
+    fn totals_and_buckets_follow_the_filter() {
+        let store = filter_store();
+        let f = filter(&["claude"], &[]);
+        let totals = store.agent_turn_totals(DEFAULT_PID, 0, i64::MAX, &f).unwrap();
+        assert_eq!(totals.turn_count, 2);
+        assert_eq!(totals.total_duration_ms, 3000, "the other Profile's Turn is never counted");
+        let by_ws = store
+            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::Workspace, &f)
+            .unwrap();
+        let mut keys: Vec<_> = by_ws.iter().map(|b| b.workspace_id.clone()).collect();
+        keys.sort();
+        assert_eq!(keys, [Some("w1".to_string()), Some("w2".to_string())]);
+        let none = store
+            .agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Day, GroupBy::None, &filter(&[], &["w1"]))
+            .unwrap();
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].turn_count, 2);
+        assert_eq!(none[0].total_duration_ms, 5000);
+    }
+
+    #[test]
+    fn dimensions_list_agents_and_workspaces_in_range() {
+        let store = filter_store();
+        // A later Turn renames w1: the menu shows the latest name and folder.
+        let mut renamed = turn_in("e", "claude", Some("w1"), APR_10_MS, 1000);
+        renamed.workspace_name = "Renamed".into();
+        renamed.workspace_path = "/tmp/renamed".into();
+        store.record_agent_turn(&renamed).unwrap();
+
+        let dims = store.agent_turn_dimensions(DEFAULT_PID, 0, i64::MAX).unwrap();
+        assert_eq!(dims.agents, ["claude", "codex", "gemini"]);
+        let w1 = dims.workspaces.iter().find(|w| w.id.as_deref() == Some("w1")).unwrap();
+        assert_eq!((w1.name.as_str(), w1.path.as_str()), ("Renamed", "/tmp/renamed"));
+        assert!(dims.workspaces.iter().any(|w| w.id.is_none()), "Turns with no Workspace are one choice");
+        assert_eq!(dims.workspaces.len(), 3);
+
+        // Only March: gemini and codex are there, the rename is not.
+        let march = store.agent_turn_dimensions(DEFAULT_PID, 0, APR_10_MS - 1).unwrap();
+        let w1 = march.workspaces.iter().find(|w| w.id.as_deref() == Some("w1")).unwrap();
+        assert_eq!(w1.name, "W1");
+        let april = store.agent_turn_dimensions(DEFAULT_PID, APR_10_MS - 1, i64::MAX).unwrap();
+        assert_eq!(april.agents, ["claude"]);
+        assert_eq!(april.workspaces.len(), 1);
     }
 }

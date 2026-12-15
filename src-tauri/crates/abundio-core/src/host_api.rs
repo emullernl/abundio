@@ -762,22 +762,37 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(host.workspaces.record_agent_turn(&a!(c, raw, { turn: crate::workspace_store::AgentTurnRecord }).turn)?)?
         }
         "telemetry_list_turns" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
-            json(host.workspaces.list_agent_turns(&a.profile_id, a.from_ms, a.to_ms)?)?
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.list_agent_turns(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_totals" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
-            json(host.workspaces.agent_turn_totals(&a.profile_id, a.from_ms, a.to_ms)?)?
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.agent_turn_totals(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_buckets" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, bucket: String, group_by: String });
+            let a = a!(c, raw, {
+                profile_id: String,
+                from_ms: i64,
+                to_ms: i64,
+                bucket: String,
+                group_by: String,
+                agent_ids: Option<Vec<String>>,
+                workspace_ids: Option<Vec<String>>,
+            });
             json(host.workspaces.agent_turn_buckets(
                 &a.profile_id,
                 a.from_ms,
                 a.to_ms,
                 crate::workspace_store::Bucket::parse(&a.bucket)?,
                 crate::workspace_store::GroupBy::parse(&a.group_by)?,
+                &crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids),
             )?)?
+        }
+        "telemetry_dimensions" => {
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
+            json(host.workspaces.agent_turn_dimensions(&a.profile_id, a.from_ms, a.to_ms)?)?
         }
 
         // ── The Orchestrator ──
