@@ -305,8 +305,11 @@ mod tests {
 
         let agent = store_with(Mode::Agent);
         hook_in(&agent, "claude", "UserPromptSubmit", "{}", 10);
-        hook_in(&agent, "claude", "SessionEnd", "{}", 20);
-        assert_eq!(agent.view("p").unwrap().state, DotState::Idle);
+        let a = hook_in(&agent, "claude", "SessionEnd", "{}", 20);
+        assert!(a.notice.session_end);
+        // Still in agent mode: `/clear` fires it too.
+        let v = agent.view("p").unwrap();
+        assert_eq!((v.mode, v.state), (Mode::Agent, DotState::Idle));
     }
 
     #[test]

@@ -9,7 +9,7 @@ import {
 } from "../agentHookMap";
 import { agentSessionIdFrom } from "../agentSessionId";
 import fixture from "./fixtures/hookRoute.json";
-import recorded from "./fixtures/subagentHooks.json";
+import recorded from "../../../src-tauri/crates/abundio-core/fixtures/subagent_hooks.json";
 
 /**
  * Every Agent's hook events, with the payload shapes and pane states each

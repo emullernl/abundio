@@ -6,6 +6,7 @@ import {
 	sameLayout,
 } from "../layoutOps";
 import {
+	clearAgentSessions,
 	clearSpawnedBy,
 	collectPaneIds,
 	collectTerminalIds,
@@ -111,6 +112,7 @@ function edit(rand: () => number, t: PaneNode): PaneNode {
 			"move",
 			"agent",
 			"session",
+			"clearSessions",
 			"spawned",
 			"handle",
 			"clearSpawned",
@@ -158,6 +160,8 @@ function edit(rand: () => number, t: PaneNode): PaneNode {
 			);
 		case "session":
 			return setAgentSessionId(t, term, "claude", id("sess"));
+		case "clearSessions":
+			return clearAgentSessions(t);
 		case "spawned":
 			return markSpawned(
 				t,

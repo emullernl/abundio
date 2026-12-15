@@ -20,7 +20,7 @@ import {
 	OPENCODE_V1_EVENTS,
 	OPENCODE_V2_EVENTS,
 } from "./fixtures/opencodeEvents";
-import recorded from "./fixtures/subagentHooks.json";
+import recorded from "../../../src-tauri/crates/abundio-core/fixtures/subagent_hooks.json";
 
 /** The steps of one hook, with these Subagents live. */
 function steps(
