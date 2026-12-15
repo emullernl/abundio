@@ -123,6 +123,28 @@ describe("buildPayload", () => {
 		);
 	});
 
+	it("labels a beta and says how to get betas", () => {
+		const normal = buildPayload(release, REPO).embeds[0];
+		const beta = buildPayload(
+			{ ...release, name: "Abundio v2.2.0-beta.1", prerelease: true },
+			REPO,
+		).embeds[0];
+		expect(beta.title).toBe("Beta: Abundio v2.2.0-beta.1");
+		expect(beta.color).not.toBe(normal.color);
+		expect(beta.description).toContain("Get beta versions");
+		expect(normal.description).not.toContain("Get beta versions");
+	});
+
+	it("keeps a long beta's last line within Discord's limit", () => {
+		const { description } = buildPayload(
+			{ ...release, prerelease: true, body: "- item\n".repeat(2000) },
+			REPO,
+		).embeds[0];
+		expect(description.length).toBeLessThanOrEqual(DESCRIPTION_LIMIT);
+		expect(description).toContain("read the full notes");
+		expect(description.endsWith("Settings ▸ Updates.")).toBe(true);
+	});
+
 	it("never pings", () => {
 		const payload = buildPayload({ ...release, body: "@everyone" }, REPO);
 		expect(payload.allowed_mentions).toEqual({ parse: [] });

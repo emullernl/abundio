@@ -33,6 +33,7 @@ vi.mock("../ReleaseNotesMarkdown", () => ({
 }));
 
 import type { ReleaseNote } from "../../../lib/ipc";
+import { useSettingsStore } from "../../../stores/settingsStore";
 import { useUpdateStore } from "../../../stores/updateStore";
 import { ReleaseNotesSection } from "../ReleaseNotesSection";
 
@@ -42,6 +43,7 @@ function release(version: string): ReleaseNote {
 		body: `notes for ${version}`,
 		publishedAt: null,
 		url: `https://example.test/${version}`,
+		beta: version.includes("-beta."),
 	};
 }
 
@@ -61,6 +63,7 @@ async function render(currentVersion: string) {
 
 beforeEach(() => {
 	releaseNotes.mockReset();
+	useSettingsStore.setState({ betaUpdates: null });
 	useUpdateStore.setState({
 		notes: null,
 		notesStatus: "idle",
@@ -111,6 +114,14 @@ describe("ReleaseNotesSection", () => {
 		expect(versions).toEqual(["v0.6.0", "v0.5.0", "v0.4.0"]);
 		expect(container.textContent).toContain("What's new since 0.4.0");
 		expect(container.textContent).toContain("you're running this");
+	});
+
+	it("lists betas only for a user on the Beta channel", async () => {
+		releaseNotes.mockResolvedValue(page(["0.5.0-beta.1", "0.4.0"]));
+		await render("0.4.0");
+		expect(container.textContent).not.toContain("0.5.0-beta.1");
+		await act(async () => useSettingsStore.setState({ betaUpdates: true }));
+		expect(container.textContent).toContain("v0.5.0-beta.1");
 	});
 
 	it("expands exactly one release by default", async () => {
@@ -208,6 +219,7 @@ describe("ReleaseNotesSection", () => {
 					currentVersion: "0.4.0",
 					body: "bundled notes",
 					date: null,
+					beta: false,
 				},
 			});
 			await render("0.4.0");

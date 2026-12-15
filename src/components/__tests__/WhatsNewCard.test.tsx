@@ -25,6 +25,7 @@ const NOTE = {
 	body: "Fixed the thing",
 	publishedAt: null,
 	url: "https://example.test/1.2.3",
+	beta: false,
 };
 
 describe("WhatsNewCard", () => {

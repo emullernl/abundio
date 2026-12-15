@@ -2,7 +2,9 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { check, status, releaseNotes } = vi.hoisted(() => ({
+const { check, status, releaseNotes, setBeta, appVersion } = vi.hoisted(() => ({
+	setBeta: vi.fn(),
+	appVersion: vi.fn(),
 	check: vi.fn(),
 	status: vi.fn(),
 	releaseNotes: vi.fn(),
@@ -15,8 +17,9 @@ vi.mock("../../../lib/ipc", () => ({
 		releaseNotes: (refresh: boolean) => releaseNotes(refresh),
 		markVersionSeen: () => Promise.resolve(),
 		setAutoCheck: () => Promise.resolve(),
+		setBeta,
 		onDownloadProgress: () => Promise.resolve(() => {}),
-		appVersion: () => Promise.resolve("1.0.0"),
+		appVersion,
 	},
 	agentSkill: {
 		provision: vi.fn(() => Promise.resolve()),
@@ -39,6 +42,7 @@ vi.mock("../ReleaseNotesMarkdown", () => ({
 	ReleaseNotesMarkdown: ({ body }: { body: string }) => <div>{body}</div>,
 }));
 
+import { useSettingsStore } from "../../../stores/settingsStore";
 import { useUpdateStore } from "../../../stores/updateStore";
 import { UpdatesSection } from "../UpdatesSection";
 
@@ -47,6 +51,7 @@ const note = (version: string) => ({
 	body: `notes for ${version}`,
 	publishedAt: null,
 	url: `https://example.test/${version}`,
+	beta: version.includes("-beta."),
 });
 
 let container: HTMLDivElement;
@@ -69,6 +74,9 @@ async function unmount() {
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	setBeta.mockResolvedValue(undefined);
+	appVersion.mockResolvedValue("1.0.0");
+	useSettingsStore.setState({ betaUpdates: null });
 	useUpdateStore.setState({
 		status: "idle",
 		info: null,
@@ -85,6 +93,82 @@ beforeEach(() => {
 
 afterEach(async () => {
 	if (container?.isConnected) await unmount();
+});
+
+describe("Get beta versions (ADR-0092)", () => {
+	const beta = {
+		version: "1.1.0-beta.1",
+		currentVersion: "1.0.0",
+		body: null,
+		date: null,
+		beta: true,
+	};
+	// The switch is the button in the innermost row holding its label.
+	const betaSwitch = () =>
+		[...container.querySelectorAll("div")]
+			.filter((el) => el.textContent?.startsWith("Get beta versions"))
+			.map((el) => el.querySelector("button"))
+			.filter((el) => el !== null)
+			.pop() as HTMLElement;
+	const click = (el: HTMLElement) =>
+		act(async () => {
+			el.click();
+		});
+
+	it("marks a running beta in the Version row, and only a beta", async () => {
+		check.mockResolvedValue(null);
+		await mount();
+		expect(container.textContent).not.toContain("(beta)");
+		await unmount();
+		appVersion.mockResolvedValue("1.1.0-beta.1");
+		await mount();
+		expect(container.textContent).toContain("v1.1.0-beta.1 (beta)");
+	});
+
+	it("switches the channel, then checks at once", async () => {
+		check.mockResolvedValue(null);
+		await mount();
+		check.mockClear();
+		check.mockResolvedValue(beta);
+		await click(betaSwitch());
+		expect(setBeta).toHaveBeenCalledWith(true, true);
+		expect(useSettingsStore.getState().betaUpdates).toBe(true);
+		expect(check).toHaveBeenCalledTimes(1);
+		// A fresh list, not one cached before the beta came out.
+		expect(check).toHaveBeenCalledWith(true);
+		expect(setBeta.mock.invocationCallOrder[0]).toBeLessThan(
+			check.mock.invocationCallOrder[0],
+		);
+		expect(container.textContent).toContain(
+			"Version 1.1.0-beta.1 is available.",
+		);
+	});
+
+	it("refreshes the release list once, through the check", async () => {
+		useSettingsStore.setState({ betaUpdates: true });
+		check.mockResolvedValue(null);
+		await mount();
+		releaseNotes.mockClear();
+		const button = [...container.querySelectorAll("button")].find(
+			(b) => b.textContent === "Check for updates",
+		);
+		await click(button as HTMLElement);
+		expect(check).toHaveBeenLastCalledWith(true);
+		expect(releaseNotes.mock.calls).toEqual([[false]]);
+	});
+
+	it("refreshes the notes itself when Rust refused the check", async () => {
+		useSettingsStore.setState({ betaUpdates: true });
+		check.mockResolvedValue(null);
+		await mount();
+		releaseNotes.mockClear();
+		check.mockRejectedValue("E_UPDATE_DOWNLOADING: already downloading");
+		const button = [...container.querySelectorAll("button")].find(
+			(b) => b.textContent === "Check for updates",
+		);
+		await click(button as HTMLElement);
+		expect(releaseNotes.mock.calls).toEqual([[true]]);
+	});
 });
 
 describe("UpdatesSection (issue #200)", () => {
@@ -105,6 +189,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(container.textContent).toContain("Version 1.1.0 is available.");
@@ -124,6 +209,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(releaseNotes).toHaveBeenCalledTimes(1);
@@ -136,6 +222,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(releaseNotes).toHaveBeenCalledWith(true);
@@ -154,6 +241,7 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: null,
 		});
@@ -170,6 +258,7 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: null,
 		});
@@ -186,12 +275,14 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: {
 				version: "1.2.0",
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 		});
 		check.mockResolvedValue(null);
@@ -216,12 +307,14 @@ describe("UpdatesSection (issue #200)", () => {
 					currentVersion: "1.0.0",
 					body: null,
 					date: null,
+					beta: false,
 				},
 				staged: {
 					version: "1.1.0",
 					currentVersion: "1.0.0",
 					body: null,
 					date: null,
+					beta: false,
 				},
 			});
 		});

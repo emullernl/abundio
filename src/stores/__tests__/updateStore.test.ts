@@ -7,6 +7,7 @@ const {
 	installNow,
 	status,
 	setAutoCheck,
+	setBeta,
 	provision,
 	releaseNotes,
 } = vi.hoisted(() => ({
@@ -16,6 +17,7 @@ const {
 	installNow: vi.fn(),
 	status: vi.fn(),
 	setAutoCheck: vi.fn(() => Promise.resolve()),
+	setBeta: vi.fn(() => Promise.resolve()),
 	provision: vi.fn(() => Promise.resolve()),
 }));
 
@@ -27,6 +29,7 @@ vi.mock("../../lib/ipc", () => ({
 		installNow,
 		status,
 		setAutoCheck,
+		setBeta,
 		releaseNotes,
 		onUpdateAvailable: vi.fn(),
 		onDownloadProgress: vi.fn(),
@@ -56,6 +59,7 @@ const info = (version: string) => ({
 	currentVersion: "1.0.0",
 	body: null,
 	date: null,
+	beta: false,
 });
 
 const NOTHING = { staged: null, available: null };
@@ -542,12 +546,52 @@ describe("updateStore.check sets lastCheckedAt", () => {
 	});
 });
 
+describe("updateStore.setBetaUpdates (ADR-0092)", () => {
+	beforeEach(() => {
+		reset();
+		check.mockReset();
+		status.mockReset();
+		setBeta.mockClear();
+	});
+
+	it("takes a beta off offer when the channel is left", async () => {
+		useUpdateStore.setState({
+			status: "available",
+			info: info("1.4.0-beta.1"),
+			lastCheckedAt: Date.now(),
+		});
+		// Rust drops it as soon as it hears the choice.
+		status.mockResolvedValue(NOTHING);
+		check.mockResolvedValue(null);
+		await useUpdateStore.getState().setBetaUpdates(false);
+		expect(setBeta).toHaveBeenCalledWith(false, true);
+		// The 5-minute limit on opening the page does not apply.
+		expect(check).toHaveBeenCalledTimes(1);
+		expect(useUpdateStore.getState().status).toBe("uptodate");
+	});
+
+	it("keeps a downloaded beta, which still installs on quit", async () => {
+		status.mockResolvedValue(stagedOnly("1.4.0-beta.1"));
+		check.mockResolvedValue(null);
+		await useUpdateStore.getState().setBetaUpdates(false);
+		expect(useUpdateStore.getState().status).toBe("ready");
+	});
+
+	it("leaves a download in progress alone", async () => {
+		useUpdateStore.setState({ status: "downloading" });
+		await useUpdateStore.getState().setBetaUpdates(false);
+		expect(setBeta).toHaveBeenCalledWith(false, true);
+		expect(check).not.toHaveBeenCalled();
+	});
+});
+
 describe("updateStore.refreshNotesIfStale", () => {
 	const note = (version: string) => ({
 		version,
 		body: "",
 		publishedAt: null,
 		url: "",
+		beta: false,
 	});
 
 	beforeEach(() => {

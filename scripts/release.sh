@@ -4,13 +4,15 @@ set -euo pipefail
 if [[ $# -ne 1 ]]; then
   echo "Usage: pnpm run release <version>"
   echo "Example: pnpm run release 0.2.0"
+  echo "A beta:  pnpm run release 0.3.0-beta.1"
   exit 1
 fi
 
 VERSION="$1"
 
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Error: Version must be in semver format (e.g., 1.2.3)"
+# A beta counts from 1 (ADR-0092). The app reads exactly these two forms.
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ ]]; then
+  echo "Error: Version must look like 1.2.3 or 1.2.3-beta.1"
   exit 1
 fi
 

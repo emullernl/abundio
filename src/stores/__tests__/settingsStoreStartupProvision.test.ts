@@ -17,6 +17,7 @@ vi.mock("../../lib/ipc", () => ({
 	},
 	updates: {
 		setAutoCheck: vi.fn(() => Promise.resolve()),
+		setBeta: vi.fn(() => Promise.resolve()),
 	},
 	pr: {
 		setConfig: vi.fn(() => Promise.resolve()),

@@ -14,6 +14,7 @@ vi.mock("../../lib/ipc", () => ({
 	},
 	updates: {
 		setAutoCheck: vi.fn(() => Promise.resolve()),
+		setBeta: vi.fn(() => Promise.resolve()),
 	},
 }));
 vi.mock("../../lib/themes", () => ({

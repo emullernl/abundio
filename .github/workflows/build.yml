@@ -88,6 +88,26 @@ jobs:
           done
           ls -l src-tauri/resources/server
 
+      # A Beta (tag vX.Y.Z-beta.N, ADR-0092) is marked as a pre-release. An MSI
+      # version may hold only numbers, so the MSI gets X.Y.Z.N as its own.
+      - name: Read the release channel
+        id: channel
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          prerelease=false
+          args=""
+          if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
+            prerelease=true
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              printf '{"bundle":{"windows":{"wix":{"version":"%s.%s"}}}}\n' \
+                "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" > beta-msi.conf.json
+              args="--config beta-msi.conf.json"
+            fi
+          fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
         env:
@@ -99,12 +119,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.channel.outputs.args }}
           tauriScript: ${{ matrix.tauri-script }}
           tagName: ${{ github.ref_name }}
           releaseName: "Abundio v__VERSION__"
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ steps.channel.outputs.prerelease }}
 
   # The headless server a Host runs (docs/plans/remote-hosts.md phase 8e):
   # built for each Host platform and handed to the `build` job, which

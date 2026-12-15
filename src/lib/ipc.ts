@@ -1830,6 +1830,8 @@ export interface UpdateInfo {
 	currentVersion: string;
 	body: string | null;
 	date: string | null;
+	/** A Beta (ADR-0092), also one that only GitHub's mark makes so. */
+	beta: boolean;
 }
 
 /** A snapshot of the app-global updater state. Mirrors the Rust `UpdaterStatus`.
@@ -1853,11 +1855,13 @@ export interface ReleaseNote {
 	body: string;
 	publishedAt: string | null;
 	url: string;
+	/** A Beta (ADR-0092). Hidden off the Beta channel by `visibleReleases`. */
+	beta: boolean;
 }
 
 /** One page of release notes. `hasMore` is computed Rust-side **before**
- *  prereleases and non-semver tags are filtered out, so a full page of 30 can
- *  arrive here as a handful of entries and still report `true`. It is what lets
+ *  unreadable tags are filtered out, so a full page of 30 can arrive here as
+ *  fewer entries and still report `true`. It is what lets
  *  `selectReleaseNotes` tell "your version fell off the page" apart from "your
  *  version was never published". See ADR-0036. */
 export interface ReleaseNotesPage {
@@ -1873,8 +1877,11 @@ export interface UpdateDownloadProgress {
 
 export const updates = {
 	/** Manually check for an update. Resolves to null when up to date.
-	 *  Stashes any found update Rust-side for a subsequent `download()`. */
-	check: () => invoke<UpdateInfo | null>("updater_check"),
+	 *  Stashes any found update Rust-side for a subsequent `download()`.
+	 *  `refresh` makes the Beta channel read a fresh releases list, which
+	 *  `releaseNotes()` then shares. */
+	check: (refresh = false) =>
+		invoke<UpdateInfo | null>("updater_check", { refresh }),
 
 	/** Download the pending update and stage it for install (on quit, or via
 	 *  `installNow`). Emits progress via `onDownloadProgress`. */
@@ -1891,9 +1898,18 @@ export const updates = {
 	setAutoCheck: (enabled: boolean) =>
 		invoke<void>("updater_set_auto_check", { enabled }),
 
-	/** Published release notes, newest first — one page, prereleases dropped.
+	/** The user's *Get beta versions* choice, null when never made. Rust works
+	 *  out the channel from it and the running version (ADR-0092). Only with
+	 *  `toggled`, the user flipping the switch, does it replace a choice Rust
+	 *  already knows: a new Window's stored copy can be empty or stale. Resolves
+	 *  to the choice Rust follows. */
+	setBeta: (choice: boolean | null, toggled = false) =>
+		invoke<boolean | null>("updater_set_beta", { choice, toggled }),
+
+	/** Published release notes, newest first — one page, betas marked.
 	 *  Cached app-globally for an hour; `refresh` spends a request to bypass it.
-	 *  Which entries are shown is decided by `selectReleaseNotes`. */
+	 *  Which entries are shown is decided by `visibleReleases` and
+	 *  `selectReleaseNotes`. */
 	releaseNotes: (refresh = false) =>
 		invoke<ReleaseNotesPage>("updater_release_notes", { refresh }),
 

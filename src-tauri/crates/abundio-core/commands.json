@@ -62,12 +62,13 @@
 		"joined_profiles_list": { "args": { "profileId": true }, "demo": "answer" },
 		"host_start": { "args": { "hostId": true, "restart": true, "agents": true, "noService?": true }, "demo": "inert" },
 		"host_uninstall": { "args": { "hostId": true }, "demo": "inert" },
-		"updater_check": { "demo": "answer" },
+		"updater_check": { "args": { "refresh?": true }, "demo": "answer" },
 		"updater_download": { "demo": "inert" },
 		"updater_install_now": { "demo": "inert" },
 		"updater_mark_version_seen": { "demo": "inert" },
 		"updater_release_notes": { "args": { "refresh?": true }, "demo": "answer" },
 		"updater_set_auto_check": { "args": { "enabled": true }, "demo": "inert" },
+		"updater_set_beta": { "args": { "choice?": true, "toggled?": true }, "demo": "inert" },
 		"updater_status": { "demo": "answer" }
 	},
 	"ownCommand": {

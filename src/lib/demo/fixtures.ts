@@ -73,6 +73,7 @@ export const appReleaseNote = {
 	body: "## ✨ New\n- **Fleet Console** — every agent in the Window on one grid.\n- **New task** — start an agent on a described task or a GitHub issue.\n\n## 🐛 Fixed\n- Full-screen TUIs keep their layout when a pane is moved.",
 	publishedAt: "2026-01-01T00:00:00Z",
 	url: `https://github.com/emullernl/abundio/releases/tag/v${appVersion}`,
+	beta: false,
 };
 
 // ── Declarative workspace model ──

@@ -13,9 +13,16 @@ Run every step in order. Do not skip the final question.
 
 ```bash
 git fetch --tags --quiet
-TAG=$(git tag --list 'v*' --sort=-v:refname | head -1)
-PREV=$(git tag --list 'v*' --sort=-v:refname | sed -n 2p)
+TAG=$(git tag --list 'v*' --sort=-creatordate | head -1)
+# Highest version first, with each beta below its normal release.
+OLDER=$(git -c versionsort.suffix=-beta. tag --list 'v*' --sort=-v:refname | awk -v tag="$TAG" 'below; $0 == tag { below = 1 }')
+case "$TAG" in
+  *-beta.*) PREV=$(head -1 <<<"$OLDER") ;;
+  *) PREV=$(grep -v -- '-beta\.' <<<"$OLDER" | head -1) ;;
+esac
 ```
+
+`$TAG` is the tag made last, not the highest version: a `v2.2.1` can be tagged after `v2.3.0-beta.1`. A **beta** (`vX.Y.Z-beta.N`, ADR-0092) covers what changed since the tag before it, beta or not. A **normal release** covers everything since the last normal release, betas included, because most users never saw their notes. Reuse the text of those betas' notes where it still holds.
 
 Tell the user in one line which range you are covering (`$PREV..$TAG`). If `$TAG` is not on the remote yet (`git ls-remote --tags origin "$TAG"` prints nothing), stop and tell them to run `git push --follow-tags` first.
 
@@ -78,6 +85,8 @@ Before asking about publishing, make sure the whole workflow is done, not just t
 ## 6. Ask whether to publish
 
 Use `AskUserQuestion`: "The notes are on the draft release <TAG> (<URL>). Publish it now?", with the options **Publish now** and **Keep as draft**.
+
+For a beta, first check that the release is marked as a pre-release (`gh release view "$TAG" --json isPrerelease`); if it is not, stop and tell the user, because publishing it would offer the beta to everyone. Say in the question that only users who turned on betas get it.
 
 - **Publish now:** `gh release edit "$TAG" --draft=false`, then confirm with `gh release view "$TAG" --json isDraft,url` and give the user the URL. Publishing makes the release public and lets the app's updater offer it, so never do it without this yes.
 - **Keep as draft:** leave it, and tell the user the release URL so they can publish it themselves later.

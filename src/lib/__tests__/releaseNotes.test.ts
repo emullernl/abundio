@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { ReleaseNote } from "../ipc";
 import {
+	betaUpdatesOn,
 	compareVersions,
+	isBetaVersion,
 	missingNotesReason,
 	notesMissingVersion,
 	releaseNoteForVersion,
 	selectReleaseNotes,
+	visibleReleases,
 } from "../releaseNotes";
 
 function release(version: string, body = `notes for ${version}`): ReleaseNote {
@@ -14,6 +17,7 @@ function release(version: string, body = `notes for ${version}`): ReleaseNote {
 		body,
 		publishedAt: null,
 		url: `https://example.test/${version}`,
+		beta: isBetaVersion(version),
 	};
 }
 
@@ -308,12 +312,64 @@ describe("missingNotesReason", () => {
 	});
 });
 
+describe("beta versions (ADR-0092)", () => {
+	it("orders betas before their normal release", () => {
+		expect(compareVersions("2.3.0-beta.2", "2.3.0-beta.1")).toBe(1);
+		expect(compareVersions("2.3.0-beta.10", "2.3.0-beta.9")).toBe(1);
+		expect(compareVersions("2.3.0", "2.3.0-beta.10")).toBe(1);
+		expect(compareVersions("2.3.0-beta.1", "2.2.9")).toBe(1);
+		expect(compareVersions("2.3.0-beta.1", "2.3.0-beta.1")).toBe(0);
+	});
+
+	it("reads only -beta.N, with N from 1", () => {
+		expect(isBetaVersion("2.3.0-beta.1")).toBe(true);
+		for (const bad of [
+			"2.3.0",
+			"2.3.0-beta",
+			"2.3.0-beta.0",
+			"2.3.0-beta.01",
+			"2.3.0-rc.1",
+			"2.3-beta.1",
+			"",
+		]) {
+			expect(isBetaVersion(bad), bad).toBe(false);
+		}
+	});
+
+	it("is on by choice, or without one while a beta runs", () => {
+		expect(betaUpdatesOn(null, "2.3.0")).toBe(false);
+		expect(betaUpdatesOn(null, "2.3.0-beta.1")).toBe(true);
+		expect(betaUpdatesOn(false, "2.3.0-beta.1")).toBe(false);
+		expect(betaUpdatesOn(true, "2.3.0")).toBe(true);
+	});
+
+	const versions = (running: string, showBetas: boolean) =>
+		visibleReleases(
+			[release("2.3.0-beta.2"), release("2.3.0-beta.1"), release("2.2.0")],
+			running,
+			showBetas,
+		).map((r) => r.version);
+
+	it("shows betas only on the channel, but always the running one", () => {
+		expect(versions("2.2.0", true)).toHaveLength(3);
+		expect(versions("2.2.0", false)).toEqual(["2.2.0"]);
+		expect(versions("2.3.0-beta.1", false)).toEqual(["2.3.0-beta.1", "2.2.0"]);
+	});
+
+	it("does not call a version unpublished when a full page was all hidden betas", () => {
+		const view = selectReleaseNotes("2.2.0", [], true);
+		expect(view.missingCurrentVersion).toBeNull();
+		expect(view.showOlderLink).toBe(true);
+	});
+});
+
 describe("notesMissingVersion", () => {
 	const note = (version: string) => ({
 		version,
 		body: "",
 		publishedAt: null,
 		url: "",
+		beta: false,
 	});
 	const page = { releases: [note("1.2.0"), note("1.1.0")], hasMore: false };
 
