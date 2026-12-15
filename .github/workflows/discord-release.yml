@@ -2,7 +2,7 @@ name: Announce release on Discord
 
 # Posts a release's notes to the Discord release channel when it is published.
 # CI creates releases as drafts, so this fires on the manual Publish click.
-# Edits after publishing do not post again. Prereleases are skipped.
+# Edits after publishing do not post again. Betas (prereleases) are labelled.
 # Run it by hand to (re)announce a published release.
 
 on:
@@ -19,7 +19,6 @@ permissions:
 
 jobs:
   announce:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
