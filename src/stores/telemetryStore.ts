@@ -4,18 +4,23 @@ import {
 	type AgentTurnRecord,
 	type AgentTurnTotals,
 	type TelemetryBucket,
+	type TelemetryDimensions,
+	type TelemetryWorkspace,
 	telemetry,
 } from "../lib/ipc";
+import { UNKNOWN_WORKSPACE_KEY } from "../lib/telemetryFilter";
 
 /** Statistics overlay data, scoped to one Profile and a `[fromMs, toMs)` window.
- *  All five queries are fetched together when the overlay opens, the range
- *  changes, or the active Profile switches. See ADR-0018. */
+ *  All queries are fetched together when the overlay opens, the range or the
+ *  **Statistics filter** changes, or the active Profile switches. See ADR-0018. */
 export interface TelemetryData {
 	/** Date-bucketed series (groupBy "none") — drives the activity chart. */
 	timeSeries: AgentTurnBucket[];
-	/** Date×agent rows — summed per agent client-side for the agent breakdown. */
+	/** Date×agent rows — summed per agent client-side for the agent breakdown.
+	 *  Follows only the Workspace filter, so every Agent stays listed. */
 	byAgent: AgentTurnBucket[];
-	/** Date×workspace rows — summed per workspace for the workspace breakdown. */
+	/** Date×workspace rows — summed per workspace for the workspace breakdown.
+	 *  Follows only the Agent filter, so every Workspace stays listed. */
 	byWorkspace: AgentTurnBucket[];
 	/** Overall totals for the summary cards. */
 	totals: AgentTurnTotals;
@@ -23,6 +28,9 @@ export interface TelemetryData {
 	 *  table. For very large ranges this loads every Turn in the window; v1
 	 *  accepts that for a personal dataset. */
 	turns: AgentTurnRecord[];
+	/** What the filter menus list: Agents and Workspaces with Turns in the
+	 *  range, ignoring the filter. */
+	dimensions: TelemetryDimensions;
 }
 
 interface TelemetryState {
@@ -34,8 +42,21 @@ interface TelemetryState {
 	error: string | null;
 	data: TelemetryData | null;
 
-	/** Fetch every query for the given Profile + window + granularity. A newer
-	 *  call supersedes an in-flight one (stale results are dropped). */
+	/** The **Statistics filter**: picked Agent ids and Workspace keys (a
+	 *  Workspace id, or `UNKNOWN_WORKSPACE_KEY`). Empty means all. */
+	agentIds: string[];
+	workspaceIds: string[];
+	/** Every Workspace a filter menu has listed since the filter was last
+	 *  reset, by key: names a picked Workspace in a range where it has no
+	 *  Turns. */
+	knownWorkspaces: Record<string, TelemetryWorkspace>;
+	/** Whose statistics the filter belongs to (see `load`'s `scope`). */
+	filterScope: string | null;
+
+	/** Fetch every query for the given Profile + window + granularity, with
+	 *  the current filter. A newer call supersedes an in-flight one (stale
+	 *  results are dropped). A `scope` other than the last one's (another
+	 *  Profile or Host) first clears the filter. */
 	load: (
 		profileId: string,
 		fromMs: number,
@@ -43,7 +64,15 @@ interface TelemetryState {
 		bucket: TelemetryBucket,
 		/** A Joined profile's Host; `null`: the Window's own backend. */
 		hostId?: string | null,
+		/** Whose statistics these are; defaults to the Host and Profile. The
+		 *  overlay adds the Window's Active profile, so switching it clears
+		 *  the filter even while a Joined profile is shown. */
+		scope?: string,
 	) => Promise<void>;
+	setAgentIds: (ids: string[]) => void;
+	setWorkspaceIds: (ids: string[]) => void;
+	clearFilters: () => void;
+	/** Drop the data and the filter: the overlay closed. */
 	clear: () => void;
 }
 
@@ -51,7 +80,13 @@ interface TelemetryState {
  *  (e.g. the user switches range twice quickly). */
 let loadToken = 0;
 
-export const useTelemetryStore = create<TelemetryState>((set) => ({
+const NO_FILTER = {
+	agentIds: [] as string[],
+	workspaceIds: [] as string[],
+	knownWorkspaces: {} as Record<string, TelemetryWorkspace>,
+};
+
+export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 	profileId: null,
 	fromMs: null,
 	toMs: null,
@@ -59,15 +94,28 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
 	loading: false,
 	error: null,
 	data: null,
+	...NO_FILTER,
+	filterScope: null,
 
-	load: async (profileId, fromMs, toMs, bucket, hostId = null) => {
+	load: async (profileId, fromMs, toMs, bucket, hostId = null, scope) => {
 		const token = ++loadToken;
+		const nextScope = scope ?? `${hostId ?? ""}|${profileId}`;
+		if (get().filterScope !== nextScope) {
+			set({ ...NO_FILTER, filterScope: nextScope });
+		}
+		const { agentIds, workspaceIds } = get();
 		set({ profileId, fromMs, toMs, bucket, loading: true, error: null });
 		try {
-			const [timeSeries, byAgent, byWorkspace, totals, turns] =
+			const [timeSeries, byAgent, byWorkspace, totals, turns, dimensions] =
 				await Promise.all([
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId),
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId),
+					telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId, {
+						agentIds,
+						workspaceIds,
+					}),
+					// Each breakdown ignores its own filter.
+					telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId, {
+						workspaceIds,
+					}),
 					telemetry.buckets(
 						profileId,
 						fromMs,
@@ -75,13 +123,26 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
 						bucket,
 						"workspace",
 						hostId,
+						{ agentIds },
 					),
-					telemetry.totals(profileId, fromMs, toMs, hostId),
-					telemetry.listTurns(profileId, fromMs, toMs, hostId),
+					telemetry.totals(profileId, fromMs, toMs, hostId, {
+						agentIds,
+						workspaceIds,
+					}),
+					telemetry.listTurns(profileId, fromMs, toMs, hostId, {
+						agentIds,
+						workspaceIds,
+					}),
+					telemetry.dimensions(profileId, fromMs, toMs, hostId),
 				]);
 			if (token !== loadToken) return; // superseded
+			const knownWorkspaces = { ...get().knownWorkspaces };
+			for (const w of dimensions.workspaces) {
+				knownWorkspaces[w.id ?? UNKNOWN_WORKSPACE_KEY] = w;
+			}
 			set({
-				data: { timeSeries, byAgent, byWorkspace, totals, turns },
+				data: { timeSeries, byAgent, byWorkspace, totals, turns, dimensions },
+				knownWorkspaces,
 				loading: false,
 			});
 		} catch (e) {
@@ -90,5 +151,19 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
 		}
 	},
 
-	clear: () => set({ data: null, error: null, loading: false }),
+	setAgentIds: (agentIds) => set({ agentIds }),
+	setWorkspaceIds: (workspaceIds) => set({ workspaceIds }),
+	clearFilters: () => set({ agentIds: [], workspaceIds: [] }),
+
+	clear: () => {
+		// Drop a load still running, or it would put its data back.
+		loadToken++;
+		set({
+			data: null,
+			error: null,
+			loading: false,
+			...NO_FILTER,
+			filterScope: null,
+		});
+	},
 }));

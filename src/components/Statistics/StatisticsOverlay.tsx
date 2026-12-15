@@ -1,5 +1,6 @@
 import { BarChart3, Info, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { hasOverlay } from "../../hooks/useEscapeKey";
 import { useShortcutLabel } from "../../hooks/useShortcutLabel";
 import { useJoinedStore } from "../../stores/joinedStore";
 import { useProfileStore } from "../../stores/profileStore";
@@ -8,12 +9,20 @@ import { useWindowUiStore } from "../../stores/windowUiStore";
 import { Select } from "../PromptActions/Select";
 import { StatsActivityChart } from "./StatsActivityChart";
 import { StatsAgentBreakdown } from "./StatsAgentBreakdown";
+import { StatsFilterMenu } from "./StatsFilterMenu";
 import { StatsHeatmap } from "./StatsHeatmap";
 import { StatsRangeControls } from "./StatsRangeControls";
 import { StatsSummaryCards } from "./StatsSummaryCards";
 import { StatsTurnsTable } from "./StatsTurnsTable";
 import { StatsWorkspaceBreakdown } from "./StatsWorkspaceBreakdown";
 import { aggregateBy, densifyBuckets } from "./statsCompute";
+import {
+	agentOptions,
+	emptyState,
+	pickedOnly,
+	toggleKey as toggleFilterKey,
+	workspaceOptions,
+} from "./statsFilter";
 import { computeRange, type StatsPeriod } from "./statsRange";
 
 /** Animations + reduced-motion fallback, scoped to the overlay. */
@@ -57,10 +66,12 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 	}, [open]);
 
 	// Esc closes the overlay. Capture phase so it beats xterm's own handlers.
+	// This runs before `useEscapeKey`'s listener on `document`, so it leaves the
+	// key to an open menu (the filter menus, the Profile picker).
 	useEffect(() => {
 		if (!open) return;
 		const onKey = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
+			if (e.key === "Escape" && !hasOverlay()) {
 				e.stopPropagation();
 				setOpen(false);
 			}
@@ -78,27 +89,62 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 	const loading = useTelemetryStore((s) => s.loading);
 	const error = useTelemetryStore((s) => s.error);
 	const load = useTelemetryStore((s) => s.load);
+	const clear = useTelemetryStore((s) => s.clear);
 
+	// The Statistics filter: kept across range changes, cleared on close
+	// (here) and when whose statistics these are changes (`load`'s scope).
+	const agentIds = useTelemetryStore((s) => s.agentIds);
+	const workspaceIds = useTelemetryStore((s) => s.workspaceIds);
+	const knownWorkspaces = useTelemetryStore((s) => s.knownWorkspaces);
+	const setAgentIds = useTelemetryStore((s) => s.setAgentIds);
+	const setWorkspaceIds = useTelemetryStore((s) => s.setWorkspaceIds);
+	const clearFilters = useTelemetryStore((s) => s.clearFilters);
+	const filterActive = agentIds.length > 0 || workspaceIds.length > 0;
+
+	useEffect(() => {
+		if (!open) clear();
+	}, [open, clear]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: `load` reads the filter from the store; it is listed so a filter change loads again
 	useEffect(() => {
 		if (!open || !statsProfileId) return;
 		// A Joined profile's are on its Host, named by it: its id alone may
 		// be this Window's own Profile's (the seeded Default id).
+		const hostId = picked?.hostId ?? null;
 		load(
 			statsProfileId,
 			range.fromMs,
 			range.toMs,
 			range.bucket,
-			picked?.hostId ?? null,
+			hostId,
+			`${activeProfileId ?? ""}|${hostId ?? ""}|${statsProfileId}`,
 		);
 	}, [
 		open,
+		activeProfileId,
 		statsProfileId,
 		picked?.hostId,
 		range.fromMs,
 		range.toMs,
 		range.bucket,
+		agentIds,
+		workspaceIds,
 		load,
 	]);
+
+	const agentMenu = useMemo(
+		() => agentOptions(data?.dimensions.agents ?? [], agentIds),
+		[data, agentIds],
+	);
+	const workspaceMenu = useMemo(
+		() =>
+			workspaceOptions(
+				data?.dimensions.workspaces ?? [],
+				workspaceIds,
+				knownWorkspaces,
+			),
+		[data, workspaceIds, knownWorkspaces],
+	);
 
 	const timeSeries = useMemo(
 		() =>
@@ -120,11 +166,17 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 		() => (data ? aggregateBy(data.byWorkspace, "workspace") : []),
 		[data],
 	);
-	const topAgent = byAgent[0] ?? null;
+	// The top-Agent card counts the fully filtered Turns: the Agent breakdown
+	// ignores the Agent filter, so narrow it to the picked Agents here.
+	const filteredAgents = useMemo(
+		() => pickedOnly(byAgent, agentIds),
+		[byAgent, agentIds],
+	);
+	const topAgent = filteredAgents[0] ?? null;
 	const topAgentShare = useMemo(() => {
-		const total = byAgent.reduce((s, a) => s + a.workingMs, 0);
+		const total = filteredAgents.reduce((s, a) => s + a.workingMs, 0);
 		return topAgent && total ? topAgent.workingMs / total : 0;
-	}, [byAgent, topAgent]);
+	}, [filteredAgents, topAgent]);
 
 	if (!open) return null;
 
@@ -133,7 +185,8 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 		setOffset(0);
 	};
 
-	const empty = data && data.totals.turnCount === 0 && !loading;
+	const empty =
+		data && !loading ? emptyState(data.totals.turnCount, filterActive) : "none";
 
 	return (
 		<div
@@ -158,7 +211,9 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 				style={{
 					display: "flex",
 					alignItems: "center",
-					gap: 16,
+					// A narrow Window puts the period controls on a second row.
+					flexWrap: "wrap",
+					gap: "8px 16px",
 					padding: "12px 18px",
 					borderBottom: "1px solid var(--border)",
 					flexShrink: 0,
@@ -204,6 +259,22 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 							</span>
 						)
 					)}
+				</div>
+
+				<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+					<StatsFilterMenu
+						name="Agents"
+						options={agentMenu}
+						picked={agentIds}
+						onChange={setAgentIds}
+					/>
+					<StatsFilterMenu
+						name="Workspaces"
+						options={workspaceMenu}
+						picked={workspaceIds}
+						onChange={setWorkspaceIds}
+					/>
+					{filterActive && <ClearFiltersButton onClick={clearFilters} />}
 				</div>
 
 				<div style={{ marginLeft: "auto" }}>
@@ -254,7 +325,14 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 						<Centered>Couldn’t load statistics: {error}</Centered>
 					) : !data && loading ? (
 						<Centered>Loading…</Centered>
-					) : empty ? (
+					) : empty === "no-match" ? (
+						<Centered>
+							No agent activity for this filter in {range.label.toLowerCase()}.
+							<div style={{ marginTop: 12 }}>
+								<ClearFiltersButton onClick={clearFilters} />
+							</div>
+						</Centered>
+					) : empty === "no-activity" ? (
 						<Centered>
 							No agent activity in {profileName ?? "this profile"} for{" "}
 							{range.label.toLowerCase()}.
@@ -286,8 +364,18 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 									gap: 22,
 								}}
 							>
-								<StatsAgentBreakdown agents={byAgent} />
-								<StatsWorkspaceBreakdown workspaces={byWorkspace} />
+								<StatsAgentBreakdown
+									agents={byAgent}
+									picked={agentIds}
+									onToggle={(id) => setAgentIds(toggleFilterKey(agentIds, id))}
+								/>
+								<StatsWorkspaceBreakdown
+									workspaces={byWorkspace}
+									picked={workspaceIds}
+									onToggle={(key) =>
+										setWorkspaceIds(toggleFilterKey(workspaceIds, key))
+									}
+								/>
 							</div>
 							<StatsHeatmap
 								turns={data.turns}
@@ -306,6 +394,26 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 				</div>
 			</div>
 		</div>
+	);
+}
+
+function ClearFiltersButton({ onClick }: { onClick: () => void }) {
+	return (
+		<button
+			type="button"
+			onClick={onClick}
+			className="rounded-md bg-transparent text-[var(--accent)] hover:bg-[var(--bg-tertiary)]"
+			style={{
+				height: 28,
+				padding: "0 10px",
+				fontSize: 12,
+				border: "none",
+				cursor: "pointer",
+				whiteSpace: "nowrap",
+			}}
+		>
+			Clear filters
+		</button>
 	);
 }
 
