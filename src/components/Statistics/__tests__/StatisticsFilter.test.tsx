@@ -50,15 +50,17 @@ const overlayOpen = () => useWindowUiStore.getState().statisticsOverlayOpen;
 let root: Root;
 let container: HTMLDivElement;
 
-/** The element of `role` whose text starts with `text`. */
-function find(role: "button" | "option", text: string): HTMLElement {
-	const selector = role === "button" ? "button" : '[role="option"]';
+/** The first element matching `selector` whose text starts with `text`. */
+function find(selector: string, text: string): HTMLElement {
 	const el = [...document.querySelectorAll<HTMLElement>(selector)].find((e) =>
 		e.textContent?.trim().startsWith(text),
 	);
-	if (!el) throw new Error(`no ${role} "${text}"`);
+	if (!el) throw new Error(`no ${selector} "${text}"`);
 	return el;
 }
+const OPTION = '[role="option"]';
+/** A breakdown row; a menu's button may show the same name. */
+const ROW = "button[aria-pressed]";
 const listbox = () => document.querySelector('[role="listbox"]');
 
 /** Runs `fn`, then lets the queries it caused finish. */
@@ -87,7 +89,7 @@ beforeEach(async () => {
 	document.body.appendChild(container);
 	root = createRoot(container);
 	await settle(() => root.render(<StatisticsOverlay topOffset={0} />));
-	await click(find("button", "All"));
+	await click(find("button", "Year"));
 	expect(filter().data?.turns.length).toBeGreaterThan(0);
 });
 
@@ -99,14 +101,14 @@ afterEach(async () => {
 
 describe("Statistics filter in the overlay", () => {
 	it("stays open for several picks, and Escape closes only the menu", async () => {
-		await click(find("button", "Agents"));
-		await click(find("option", "Claude Code"));
+		await click(find("button", "All agents"));
+		await click(find(OPTION, "Claude Code"));
 		// The page behind scrolls by itself when its content gets shorter.
-		const row = find("button", "Claude Code");
+		const row = find(ROW, "Claude Code");
 		await settle(() => {
 			row.parentElement?.dispatchEvent(new Event("scroll"));
 		});
-		await click(find("option", "Gemini CLI"));
+		await click(find(OPTION, "Gemini CLI"));
 		expect(filter().agentIds).toEqual(["claude", "gemini"]);
 
 		await pressEscape(listbox() as Element);
@@ -120,9 +122,9 @@ describe("Statistics filter in the overlay", () => {
 	});
 
 	it("ticks and unticks from a breakdown row", async () => {
-		await click(find("button", "Claude Code"));
+		await click(find(ROW, "Claude Code"));
 		expect(filter().agentIds).toEqual(["claude"]);
-		const row = find("button", "Claude Code");
+		const row = find(ROW, "Claude Code");
 		expect(row.getAttribute("aria-pressed")).toBe("true");
 		await click(row);
 		expect(filter().agentIds).toEqual([]);
@@ -136,5 +138,32 @@ describe("Statistics filter in the overlay", () => {
 		await click(find("button", "Clear filters"));
 		expect(filter().agentIds).toEqual([]);
 		expect(container.textContent).toContain("By agent");
+	});
+
+	it("pages through every Turn, and a filter goes back to the first page", async () => {
+		const total = filter().data?.turns.length ?? 0;
+		const step = (name: string) =>
+			click(
+				document.querySelector(`button[aria-label="${name}"]`) as HTMLElement,
+			);
+		expect(total).toBeGreaterThan(50);
+		expect(container.textContent).toContain(`1–25 of ${total}`);
+		await step("Next page");
+		expect(container.textContent).toContain(`26–50 of ${total}`);
+		await step("Last page");
+		expect(container.textContent).toContain(`–${total} of ${total}`);
+		await click(find(ROW, "Claude Code"));
+		expect(container.textContent).toContain("1–25 of");
+	});
+
+	it("sorts by a column header", async () => {
+		const sorted = () =>
+			document.querySelector('button[aria-label$="sorted descending"]')
+				?.textContent;
+		expect(sorted()).toBe("Started");
+		await click(
+			document.querySelector('[aria-label="Sort by Wall"]') as HTMLElement,
+		);
+		expect(sorted()).toBe("Wall");
 	});
 });

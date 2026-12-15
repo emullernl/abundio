@@ -1,6 +1,14 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { STATS_PERIODS, type StatsPeriod, type StatsRange } from "./statsRange";
 
+/** Every control in the overlay's header and toolbar has this height. */
+export const CONTROL_HEIGHT = 28;
+
+/** A bordered group of joined buttons. */
+export const GROUP_CLASS =
+	"flex items-center rounded-md border border-[var(--border)] bg-[var(--bg-secondary)]";
+export const GROUP_STYLE = { height: CONTROL_HEIGHT, padding: 2 } as const;
+
 export function StatsRangeControls({
 	period,
 	onPeriodChange,
@@ -15,45 +23,18 @@ export function StatsRangeControls({
 	range: StatsRange;
 }) {
 	return (
-		<div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-			{/* Period segments */}
-			<div
-				style={{
-					display: "flex",
-					gap: 2,
-					padding: 2,
-					borderRadius: 7,
-					border: "1px solid var(--border)",
-					backgroundColor: "var(--bg-secondary)",
-				}}
-			>
-				{STATS_PERIODS.map((p) => {
-					const active = p.id === period;
-					return (
-						<button
-							key={p.id}
-							type="button"
-							onClick={() => onPeriodChange(p.id)}
-							style={{
-								fontSize: 11,
-								padding: "4px 12px",
-								borderRadius: 5,
-								border: "none",
-								cursor: "pointer",
-								color: active ? "var(--bg-primary)" : "var(--fg-secondary)",
-								backgroundColor: active ? "var(--accent)" : "transparent",
-								fontWeight: active ? 600 : 400,
-							}}
-						>
-							{p.label}
-						</button>
-					);
-				})}
-			</div>
-
-			{/* Stepper */}
-			{range.steppable ? (
-				<div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+		<div
+			style={{
+				display: "flex",
+				flexWrap: "wrap",
+				alignItems: "center",
+				gap: 8,
+			}}
+		>
+			{/* The stepper comes first, so the segments stay put when "All",
+			    which has nothing to step through, hides it. */}
+			{range.steppable && (
+				<div className={GROUP_CLASS} style={GROUP_STYLE}>
 					<StepButton
 						onClick={() => onOffsetChange(offset - 1)}
 						label="Previous"
@@ -62,11 +43,12 @@ export function StatsRangeControls({
 					</StepButton>
 					<span
 						style={{
-							minWidth: 130,
+							minWidth: 92,
+							padding: "0 4px",
 							textAlign: "center",
 							fontSize: 12,
+							whiteSpace: "nowrap",
 							color: "var(--fg-primary)",
-							fontFamily: "var(--font-mono)",
 							fontVariantNumeric: "tabular-nums",
 						}}
 					>
@@ -80,16 +62,40 @@ export function StatsRangeControls({
 						<ChevronRight size={15} />
 					</StepButton>
 				</div>
-			) : (
-				<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-					{range.label}
-				</span>
 			)}
+			<div className={GROUP_CLASS} style={{ ...GROUP_STYLE, gap: 2 }}>
+				{STATS_PERIODS.map((p) => {
+					const active = p.id === period;
+					return (
+						<button
+							key={p.id}
+							type="button"
+							aria-pressed={active}
+							onClick={() => onPeriodChange(p.id)}
+							className={`rounded ${
+								active
+									? "bg-[var(--accent)] text-[var(--bg-primary)]"
+									: "bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--fg-primary)]"
+							}`}
+							style={{
+								height: "100%",
+								fontSize: 12,
+								padding: "0 11px",
+								border: "none",
+								cursor: "pointer",
+								fontWeight: active ? 600 : 400,
+							}}
+						>
+							{p.label}
+						</button>
+					);
+				})}
+			</div>
 		</div>
 	);
 }
 
-function StepButton({
+export function StepButton({
 	children,
 	onClick,
 	label,
@@ -106,16 +112,11 @@ function StepButton({
 			onClick={onClick}
 			disabled={disabled}
 			aria-label={label}
+			className="flex items-center justify-center rounded bg-transparent text-[var(--fg-secondary)] enabled:hover:bg-[var(--bg-tertiary)] enabled:hover:text-[var(--fg-primary)]"
 			style={{
-				display: "flex",
-				alignItems: "center",
-				justifyContent: "center",
-				width: 26,
-				height: 26,
-				borderRadius: 6,
-				border: "1px solid var(--border)",
-				backgroundColor: "var(--bg-secondary)",
-				color: "var(--fg-secondary)",
+				width: 24,
+				height: "100%",
+				border: "none",
 				cursor: disabled ? "default" : "pointer",
 				opacity: disabled ? 0.35 : 1,
 			}}

@@ -11,7 +11,7 @@ import { StatsActivityChart } from "./StatsActivityChart";
 import { StatsAgentBreakdown } from "./StatsAgentBreakdown";
 import { StatsFilterMenu } from "./StatsFilterMenu";
 import { StatsHeatmap } from "./StatsHeatmap";
-import { StatsRangeControls } from "./StatsRangeControls";
+import { CONTROL_HEIGHT, StatsRangeControls } from "./StatsRangeControls";
 import { StatsSummaryCards } from "./StatsSummaryCards";
 import { StatsTurnsTable } from "./StatsTurnsTable";
 import { StatsWorkspaceBreakdown } from "./StatsWorkspaceBreakdown";
@@ -206,108 +206,124 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 			{/* biome-ignore lint/security/noDangerouslySetInnerHtml: static, no user data */}
 			<style dangerouslySetInnerHTML={{ __html: OVERLAY_STYLES }} />
 
-			{/* Header */}
+			{/* Header: whose statistics, and close, which stays in this corner
+			    however narrow the Window is. */}
 			<header
 				style={{
 					display: "flex",
 					alignItems: "center",
-					// A narrow Window puts the period controls on a second row.
-					flexWrap: "wrap",
-					gap: "8px 16px",
-					padding: "12px 18px",
-					borderBottom: "1px solid var(--border)",
+					gap: 10,
+					padding: "12px 18px 0",
 					flexShrink: 0,
 				}}
 			>
-				<div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-					<BarChart3 size={16} style={{ color: "var(--accent)" }} />
-					<span
+				<BarChart3
+					size={16}
+					style={{ color: "var(--accent)", flexShrink: 0 }}
+				/>
+				<h2
+					style={{
+						fontSize: 14,
+						fontWeight: 600,
+						color: "var(--fg-primary)",
+					}}
+				>
+					Statistics
+				</h2>
+				{joinedEntries.length > 0 ? (
+					<Select
+						aria-label="Profile"
+						value={picked ? picked.hostId : ""}
+						options={[
+							{ value: "", label: profileName ?? "This profile" },
+							...joinedEntries.map((e) => ({
+								value: e.hostId,
+								label: `☁ ${e.hostName} · ${e.remoteProfileName}`,
+							})),
+						]}
+						onChange={setPickedHost}
+						className="rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)]"
 						style={{
-							fontSize: 14,
-							fontWeight: 600,
-							color: "var(--fg-primary)",
+							height: CONTROL_HEIGHT,
+							maxWidth: 260,
+							paddingLeft: 10,
+							fontSize: 12,
 						}}
-					>
-						Statistics
-					</span>
-					{joinedEntries.length > 0 ? (
-						<div style={{ minWidth: 200 }}>
-							<Select
-								value={picked ? picked.hostId : ""}
-								options={[
-									{ value: "", label: profileName ?? "This profile" },
-									...joinedEntries.map((e) => ({
-										value: e.hostId,
-										label: `☁ ${e.hostName} · ${e.remoteProfileName}`,
-									})),
-								]}
-								onChange={setPickedHost}
-							/>
-						</div>
-					) : (
-						profileName && (
-							<span
-								style={{
-									fontSize: 10.5,
-									padding: "2px 8px",
-									borderRadius: 4,
-									backgroundColor: "var(--bg-tertiary)",
-									color: "var(--fg-secondary)",
-								}}
-							>
-								{profileName}
-							</span>
-						)
-					)}
-				</div>
-
-				<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-					<StatsFilterMenu
-						name="Agents"
-						options={agentMenu}
-						picked={agentIds}
-						onChange={setAgentIds}
 					/>
-					<StatsFilterMenu
-						name="Workspaces"
-						options={workspaceMenu}
-						picked={workspaceIds}
-						onChange={setWorkspaceIds}
-					/>
-					{filterActive && <ClearFiltersButton onClick={clearFilters} />}
-				</div>
-
-				<div style={{ marginLeft: "auto" }}>
-					<StatsRangeControls
-						period={period}
-						onPeriodChange={changePeriod}
-						offset={offset}
-						onOffsetChange={setOffset}
-						range={range}
-					/>
-				</div>
-
+				) : (
+					profileName && (
+						<span
+							className="truncate"
+							style={{ fontSize: 12, color: "var(--fg-secondary)" }}
+						>
+							{profileName}
+						</span>
+					)
+				)}
 				<button
 					type="button"
 					onClick={() => setOpen(false)}
 					aria-label="Close statistics"
 					title={toggleKey ? `Close (Esc · ${toggleKey})` : "Close (Esc)"}
+					className="flex items-center justify-center rounded-md shrink-0 bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--fg-primary)]"
 					style={{
-						display: "flex",
-						alignItems: "center",
-						justifyContent: "center",
-						width: 28,
-						height: 28,
-						borderRadius: 6,
-						border: "1px solid var(--border)",
-						backgroundColor: "transparent",
-						color: "var(--fg-secondary)",
+						marginLeft: "auto",
+						width: CONTROL_HEIGHT,
+						height: CONTROL_HEIGHT,
+						border: "none",
 						cursor: "pointer",
 					}}
 				>
 					<X size={16} />
 				</button>
 			</header>
+
+			{/* Toolbar: what is counted on the left, when on the right. Too narrow
+			    for both, the second group moves below, still at the left edge. */}
+			<div
+				role="toolbar"
+				aria-label="Filters and period"
+				style={{
+					display: "flex",
+					flexWrap: "wrap",
+					alignItems: "center",
+					justifyContent: "space-between",
+					gap: "8px 16px",
+					padding: "10px 18px 12px",
+					borderBottom: "1px solid var(--border)",
+					flexShrink: 0,
+				}}
+			>
+				<div
+					style={{
+						display: "flex",
+						flexWrap: "wrap",
+						alignItems: "center",
+						gap: 8,
+					}}
+				>
+					<StatsFilterMenu
+						name="agents"
+						options={agentMenu}
+						picked={agentIds}
+						onChange={setAgentIds}
+					/>
+					<StatsFilterMenu
+						name="workspaces"
+						options={workspaceMenu}
+						picked={workspaceIds}
+						onChange={setWorkspaceIds}
+					/>
+					{filterActive && <ClearFiltersButton onClick={clearFilters} />}
+				</div>
+				<StatsRangeControls
+					period={period}
+					onPeriodChange={changePeriod}
+					offset={offset}
+					onOffsetChange={setOffset}
+					range={range}
+				/>
+			</div>
 
 			{/* Body */}
 			<div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
@@ -385,6 +401,17 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 							/>
 							<StatsTurnsTable
 								turns={data.turns}
+								now={now}
+								resetKey={[
+									activeProfileId,
+									picked?.hostId,
+									statsProfileId,
+									period,
+									offset,
+									...agentIds,
+									"/",
+									...workspaceIds,
+								].join("|")}
 								profileName={profileName}
 								rangeLabel={range.label}
 							/>
@@ -404,8 +431,8 @@ function ClearFiltersButton({ onClick }: { onClick: () => void }) {
 			onClick={onClick}
 			className="rounded-md bg-transparent text-[var(--accent)] hover:bg-[var(--bg-tertiary)]"
 			style={{
-				height: 28,
-				padding: "0 10px",
+				height: CONTROL_HEIGHT,
+				padding: "0 8px",
 				fontSize: 12,
 				border: "none",
 				cursor: "pointer",

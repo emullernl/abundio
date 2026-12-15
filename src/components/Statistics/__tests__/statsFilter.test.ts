@@ -136,8 +136,10 @@ describe("emptyState", () => {
 });
 
 describe("menuLabel", () => {
-	it("adds the count of picks", () => {
-		expect(menuLabel("Agents", 0)).toBe("Agents");
-		expect(menuLabel("Agents", 2)).toBe("Agents · 2");
+	it("says what is shown: all, the one by name, or how many", () => {
+		const options = agentOptions(["claude", "codex"], []);
+		expect(menuLabel("agents", options, [])).toBe("All agents");
+		expect(menuLabel("agents", options, ["claude"])).toBe("Claude Code");
+		expect(menuLabel("agents", options, ["claude", "codex"])).toBe("2 agents");
 	});
 });

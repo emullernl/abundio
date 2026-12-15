@@ -125,9 +125,16 @@ export function emptyState(
 	return filterActive ? "no-match" : "no-activity";
 }
 
-/** The closed menu's text: "Agents" or "Agents · 2". */
-export function menuLabel(name: string, picked: number): string {
-	return picked > 0 ? `${name} · ${picked}` : name;
+/** The closed menu's text says what is shown: "All agents", the one picked
+ *  item by name, or "3 agents". */
+export function menuLabel(
+	name: string,
+	options: readonly FilterOption[],
+	picked: readonly string[],
+): string {
+	if (picked.length === 0) return `All ${name}`;
+	if (picked.length > 1) return `${picked.length} ${name}`;
+	return options.find((o) => o.key === picked[0])?.label ?? picked[0];
 }
 
 /** A breakdown's rows narrowed to its picked keys (all of them when none is

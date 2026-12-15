@@ -11,6 +11,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { Check, ChevronDown } from "../Icons";
+import { CONTROL_HEIGHT } from "./StatsRangeControls";
 import { type FilterOption, menuLabel, toggleKey } from "./statsFilter";
 
 const ROW_HEIGHT = 28;
@@ -44,7 +45,7 @@ export function StatsFilterMenu({
 	picked,
 	onChange,
 }: {
-	/** "Agents" or "Workspaces". */
+	/** "agents" or "workspaces". */
 	name: string;
 	options: FilterOption[];
 	picked: readonly string[];
@@ -214,16 +215,14 @@ export function StatsFilterMenu({
 				aria-haspopup="listbox"
 				aria-expanded={open}
 				aria-controls={open ? `${uid}-list` : undefined}
-				className={`flex items-center gap-1.5 rounded-md border ${
-					filtered
-						? "border-[var(--accent)] text-[var(--fg-primary)]"
-						: "border-[var(--border)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+				className={`flex items-center gap-1.5 rounded-md border bg-[var(--bg-secondary)] text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)] ${
+					filtered ? "border-[var(--accent)]" : "border-[var(--border)]"
 				}`}
 				style={{
-					height: 28,
+					height: CONTROL_HEIGHT,
+					maxWidth: 220,
 					padding: "0 8px 0 10px",
 					fontSize: 12,
-					backgroundColor: "transparent",
 					cursor: "pointer",
 					whiteSpace: "nowrap",
 				}}
@@ -235,8 +234,12 @@ export function StatsFilterMenu({
 					}
 				}}
 			>
-				{menuLabel(name, picked.length)}
-				<span aria-hidden="true" style={{ lineHeight: 0 }}>
+				<span className="truncate">{menuLabel(name, options, picked)}</span>
+				<span
+					aria-hidden="true"
+					className="shrink-0 text-[var(--fg-secondary)]"
+					style={{ lineHeight: 0 }}
+				>
 					<ChevronDown />
 				</span>
 			</button>
@@ -249,7 +252,7 @@ export function StatsFilterMenu({
 						id={`${uid}-list`}
 						role="listbox"
 						aria-multiselectable="true"
-						aria-label={name}
+						aria-label={`Filter by ${name}`}
 						aria-activedescendant={`${uid}-row-${active}`}
 						tabIndex={0}
 						className="fixed rounded-lg overflow-y-auto"
@@ -270,7 +273,7 @@ export function StatsFilterMenu({
 						}}
 						onKeyDown={onListKeyDown}
 					>
-						{row(0, `All ${name.toLowerCase()}`, !filtered)}
+						{row(0, `All ${name}`, !filtered)}
 						{options.map((o, i) =>
 							row(i + 1, o.label, picked.includes(o.key), o.hint),
 						)}
