@@ -59,6 +59,7 @@ const info = (version: string) => ({
 	currentVersion: "1.0.0",
 	body: null,
 	date: null,
+	beta: false,
 });
 
 const NOTHING = { staged: null, available: null };

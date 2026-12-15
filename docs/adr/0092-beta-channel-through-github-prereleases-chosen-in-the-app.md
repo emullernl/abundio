@@ -20,6 +20,6 @@ A good Beta becomes a normal release by tagging the same code again as `X.Y.Z`. 
 - A Beta counts as one when GitHub marks it as a pre-release **or** its version says `-beta.N`, so forgetting either does not push it to everyone's release notes. The fixed address follows only GitHub's mark, which CI sets from the tag, so the app also refuses a `-beta.N` version from it when the user is off the channel.
 - A user who never touched the switch is on the channel only while running a Beta. Someone who installs one by hand keeps getting fixes for it, and leaves with the normal release.
 - The `.deb` of `2.3.0-beta.1` sorts *after* `2.3.0` for Debian. The updater installs with `dpkg -i`, which allows it and prints a warning; installing the newer file by hand with `apt` may call it a downgrade.
-- Every Window sends its stored choice to Rust when its settings load, and a new Window's storage can be empty or stale. So Rust keeps the first choice it hears, and only the switch itself changes it.
+- Every Window sends its stored choice to Rust when its settings load, and a new Window's storage can be empty or stale. So Rust keeps the choice in the database's `settings` table, only the switch itself changes it, and a Window with another copy takes Rust's.
 - When the check had to fall back and found nothing, Settings says betas could not be checked, not "up to date".
 - Turning the switch on reads a fresh list of releases. People turn it on because a Beta was just announced, and the cached list can be an hour old.

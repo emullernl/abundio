@@ -101,6 +101,7 @@ describe("Get beta versions (ADR-0092)", () => {
 		currentVersion: "1.0.0",
 		body: null,
 		date: null,
+		beta: true,
 	};
 	// The switch is the button in the innermost row holding its label.
 	const betaSwitch = () =>
@@ -155,6 +156,19 @@ describe("Get beta versions (ADR-0092)", () => {
 		expect(check).toHaveBeenLastCalledWith(true);
 		expect(releaseNotes.mock.calls).toEqual([[false]]);
 	});
+
+	it("refreshes the notes itself when Rust refused the check", async () => {
+		useSettingsStore.setState({ betaUpdates: true });
+		check.mockResolvedValue(null);
+		await mount();
+		releaseNotes.mockClear();
+		check.mockRejectedValue("E_UPDATE_DOWNLOADING: already downloading");
+		const button = [...container.querySelectorAll("button")].find(
+			(b) => b.textContent === "Check for updates",
+		);
+		await click(button as HTMLElement);
+		expect(releaseNotes.mock.calls).toEqual([[true]]);
+	});
 });
 
 describe("UpdatesSection (issue #200)", () => {
@@ -175,6 +189,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(container.textContent).toContain("Version 1.1.0 is available.");
@@ -194,6 +209,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(releaseNotes).toHaveBeenCalledTimes(1);
@@ -206,6 +222,7 @@ describe("UpdatesSection (issue #200)", () => {
 			currentVersion: "1.0.0",
 			body: null,
 			date: null,
+			beta: false,
 		});
 		await mount();
 		expect(releaseNotes).toHaveBeenCalledWith(true);
@@ -224,6 +241,7 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: null,
 		});
@@ -240,6 +258,7 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: null,
 		});
@@ -256,12 +275,14 @@ describe("UpdatesSection (issue #200)", () => {
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 			available: {
 				version: "1.2.0",
 				currentVersion: "1.0.0",
 				body: null,
 				date: null,
+				beta: false,
 			},
 		});
 		check.mockResolvedValue(null);
@@ -286,12 +307,14 @@ describe("UpdatesSection (issue #200)", () => {
 					currentVersion: "1.0.0",
 					body: null,
 					date: null,
+					beta: false,
 				},
 				staged: {
 					version: "1.1.0",
 					currentVersion: "1.0.0",
 					body: null,
 					date: null,
+					beta: false,
 				},
 			});
 		});

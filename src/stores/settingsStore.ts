@@ -783,7 +783,17 @@ function applyRehydratedSettings(state: SettingsState | undefined): void {
 	);
 	// The update channel, before the auto-check flag below lets a background
 	// check run (ADR-0092).
-	updates.setBeta(state?.betaUpdates ?? null).catch(() => {});
+	// Rust keeps the choice; this Window's copy may be stale, so take Rust's,
+	// unless the user flipped the switch while we asked.
+	const sentBeta = state?.betaUpdates ?? null;
+	updates
+		.setBeta(sentBeta)
+		.then((followed) => {
+			if (typeof followed !== "boolean" || followed === sentBeta) return;
+			if (useSettingsStore.getState().betaUpdates !== sentBeta) return;
+			useSettingsStore.setState({ betaUpdates: followed });
+		})
+		.catch(() => {});
 	// Sync the Rust-side auto-check flag with the persisted setting on
 	// startup. Rust defaults this OFF and waits for this explicit push
 	// (see updater.rs), so always send the value — not only when
@@ -1081,9 +1091,12 @@ export const useSettingsStore = create<SettingsState>()(
 			},
 			setBetaUpdates: (betaUpdates) => {
 				set({ betaUpdates });
-				return updates.setBeta(betaUpdates, true).catch((err) => {
-					console.error("[updates] setBeta failed:", err);
-				});
+				return updates.setBeta(betaUpdates, true).then(
+					() => {},
+					(err) => {
+						console.error("[updates] setBeta failed:", err);
+					},
+				);
 			},
 			setSkippedUpdateVersion: (skippedUpdateVersion) =>
 				set({ skippedUpdateVersion }),

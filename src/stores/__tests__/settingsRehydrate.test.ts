@@ -197,3 +197,17 @@ it("keeps a stored PR list split and defaults a missing one", async () => {
 	({ useSettingsStore } = await import("../settingsStore"));
 	expect(useSettingsStore.getState().rightSidebarPrReviewShare).toBe(0.5);
 });
+
+it("takes Rust's beta choice over a stale stored copy", async () => {
+	const { updates } = await import("../../lib/ipc");
+	const { useSettingsStore } = await import("../settingsStore");
+	localStorage.setItem(
+		"abundio-settings",
+		JSON.stringify({ state: { betaUpdates: true }, version: 18 }),
+	);
+	vi.mocked(updates.setBeta).mockResolvedValueOnce(false);
+	await useSettingsStore.persist.rehydrate();
+	await vi.waitFor(() =>
+		expect(useSettingsStore.getState().betaUpdates).toBe(false),
+	);
+});

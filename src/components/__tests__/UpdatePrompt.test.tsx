@@ -21,7 +21,13 @@ let root: Root;
 const offer = (version: string, status: "available" | "ready") =>
 	useUpdateStore.setState({
 		status,
-		info: { version, currentVersion: "1.0.0", body: null, date: null },
+		info: {
+			version,
+			currentVersion: "1.0.0",
+			body: null,
+			date: null,
+			beta: version !== "1.1.0",
+		},
 		staged: null,
 		dismissed: false,
 		whatsNew: null,
@@ -57,6 +63,8 @@ describe("UpdatePrompt and the Beta channel (ADR-0092)", () => {
 
 	it("withdraws a beta on offer once betas are off", () => {
 		expect(shown("1.1.0-beta.1", "available", false)).toBe(false);
+		// Only GitHub's mark makes this one a beta.
+		expect(shown("1.2.0", "available", false)).toBe(false);
 	});
 
 	it("still shows a downloaded beta and any normal release", () => {

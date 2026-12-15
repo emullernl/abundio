@@ -219,6 +219,7 @@ describe("ReleaseNotesSection", () => {
 					currentVersion: "0.4.0",
 					body: "bundled notes",
 					date: null,
+					beta: false,
 				},
 			});
 			await render("0.4.0");

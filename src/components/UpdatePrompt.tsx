@@ -2,7 +2,6 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Download, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
 import { openExternal } from "../lib/desktop";
-import { isBetaVersion } from "../lib/releaseNotes";
 import { useSettingsStore } from "../stores/settingsStore";
 import { releaseNotesUrl, useUpdateStore } from "../stores/updateStore";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -35,10 +34,7 @@ export function UpdatePrompt() {
 	// A downloaded one still installs on quit, so "ready" stays. Only a plain
 	// "off" counts: a new Window may not know the choice yet.
 	const withdrawn =
-		status === "available" &&
-		info != null &&
-		isBetaVersion(info.version) &&
-		betaChoice === false;
+		status === "available" && info != null && info.beta && betaChoice === false;
 
 	// Both cards claim the bottom-right corner. The What's new card wins while
 	// it is up: it is a one-time "you just upgraded" moment, whereas this prompt

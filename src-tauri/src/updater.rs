@@ -53,6 +53,11 @@ const RATE_LIMIT_FALLBACK_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60 * 60);
 /// `settings` key holding the newest version whose notes the user has seen.
 const LAST_SEEN_VERSION_KEY: &str = "last_seen_version";
+/// `settings` key holding the *Get beta versions* choice: `on` or `off`, absent
+/// until the user makes one. See `adopt_choice`.
+const BETA_CHOICE_KEY: &str = "beta_updates";
+/// How often a check starts over because the channel was switched meanwhile.
+const MAX_CHECK_ATTEMPTS: usize = 3;
 
 /// Update metadata surfaced to the frontend. Mirrors the relevant fields of
 /// `tauri_plugin_updater::Update`.
@@ -63,6 +68,8 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub body: Option<String>,
     pub date: Option<String>,
+    /// A **Beta**, also one that only GitHub's mark makes so. See `offers_beta`.
+    pub beta: bool,
 }
 
 /// A snapshot of the app-global updater state, for a Window to hydrate from.
@@ -170,8 +177,8 @@ struct UpdaterInner {
     pending: Option<Update>,
     /// Downloaded installer bytes + the matching `Update`, ready to install.
     staged: Option<(Update, Vec<u8>)>,
-    /// The user's *Get beta versions* choice, as far as any Window told us. See
-    /// `adopt_choice`.
+    /// The user's *Get beta versions* choice, once read from the `settings`
+    /// table or heard from a Window. See `adopt_choice`.
     beta_choice: Option<bool>,
     /// A `download` is in flight. Between taking `pending` and setting `staged`
     /// the state holds neither, so without this a second caller would be told
@@ -262,12 +269,44 @@ fn is_beta(version: &str) -> bool {
 /// Which choice to follow when a Window sends one. Only the switch itself
 /// (`toggled`) may change a known choice: every Window also sends its stored
 /// copy when its settings load, and a new Window's storage can be empty or
-/// stale, which must not take the user off the channel.
+/// stale, which must not move the user to the other channel. The known choice
+/// is kept in the database, so this holds across restarts too.
 fn adopt_choice(known: Option<bool>, sent: Option<bool>, toggled: bool) -> Option<bool> {
     if toggled {
         sent
     } else {
         known.or(sent)
+    }
+}
+
+fn choice_from_setting(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the release on offer is a Beta: by its version, or because the
+/// releases list says GitHub marks it as a pre-release.
+fn offers_beta(version: &str, releases: &[ReleaseNote]) -> bool {
+    is_beta(version) || releases.iter().any(|r| r.beta && r.version == version)
+}
+
+impl UpdaterInner {
+    fn is_beta_update(&self, update: &Update) -> bool {
+        let releases = self.notes.as_ref().map_or(&[][..], |(_, page)| &page.releases);
+        offers_beta(&update.version, releases)
+    }
+
+    fn info(&self, update: &Update) -> UpdateInfo {
+        UpdateInfo {
+            version: update.version.clone(),
+            current_version: update.current_version.clone(),
+            body: update.body.clone(),
+            date: update.date.map(|d| d.to_string()),
+            beta: self.is_beta_update(update),
+        }
     }
 }
 
@@ -548,9 +587,9 @@ fn settle_found(inner: &mut UpdaterInner, found: Found) -> (Option<UpdateInfo>, 
         inner.pending.as_ref().map(|u| u.version.as_str()),
         found.as_ref().map(|u| u.version.as_str()),
     ) {
-        return (inner.pending.as_ref().map(to_info), false);
+        return (inner.pending.as_ref().map(|u| inner.info(u)), false);
     }
-    let info = found.as_ref().map(to_info);
+    let info = found.as_ref().map(|u| inner.info(u));
     let version = found.as_ref().map(|u| u.version.clone());
     let staged_version = inner.staged.as_ref().map(|(u, _)| u.version.clone());
     let held_version = inner.pending.as_ref().map(|u| u.version.clone());
@@ -561,15 +600,6 @@ fn settle_found(inner: &mut UpdaterInner, found: Found) -> (Option<UpdateInfo>, 
         staged_version.as_deref(),
     );
     (info.filter(|_| settled.stored), settled.changed)
-}
-
-fn to_info(update: &Update) -> UpdateInfo {
-    UpdateInfo {
-        version: update.version.clone(),
-        current_version: update.current_version.clone(),
-        body: update.body.clone(),
-        date: update.date.map(|d| d.to_string()),
-    }
 }
 
 /// The result of asking GitHub for an Update.
@@ -626,13 +656,14 @@ async fn check_beta(app: &AppHandle, refresh: bool) -> Result<Option<Update>, St
 /// Asks GitHub for an Update on the user's channel. `refresh` bypasses the
 /// hourly cache of the releases list, which only the Beta channel reads.
 ///
-/// Repeats when the channel was switched while it was on the network, or the
-/// answer for the old channel would be held as if it were the new one's.
+/// Starts over when the channel was switched while it was on the network, or
+/// the answer for the old channel would be held as if it were the new one's.
 async fn find_update(app: &AppHandle, refresh: bool) -> Result<Found, String> {
     let on_beta = || {
         app.try_state::<UpdaterState>()
             .is_some_and(|s| s.beta.load(Ordering::Relaxed))
     };
+    let mut attempt = 1;
     loop {
         let beta = on_beta();
         let result = if beta {
@@ -654,9 +685,10 @@ async fn find_update(app: &AppHandle, refresh: bool) -> Result<Found, String> {
                 complete: true,
             })
         };
-        if on_beta() == beta {
+        if on_beta() == beta || attempt == MAX_CHECK_ATTEMPTS {
             return result;
         }
+        attempt += 1;
     }
 }
 
@@ -957,7 +989,7 @@ pub async fn updater_download(
             }
             Err(e) => {
                 // Unless the user left the Beta channel meanwhile.
-                if state.beta.load(Ordering::Relaxed) || !is_beta(&update.version) {
+                if state.beta.load(Ordering::Relaxed) || !inner.is_beta_update(&update) {
                     inner.pending = Some(update);
                 }
                 Err(AbundioError::InvalidOperation(format!(
@@ -1012,8 +1044,8 @@ pub async fn updater_status(
 ) -> Result<UpdaterStatus, AbundioError> {
     let inner = state.inner.lock().unwrap();
     Ok(UpdaterStatus {
-        staged: inner.staged.as_ref().map(|(update, _)| to_info(update)),
-        available: inner.pending.as_ref().map(to_info),
+        staged: inner.staged.as_ref().map(|(update, _)| inner.info(update)),
+        available: inner.pending.as_ref().map(|u| inner.info(u)),
     })
 }
 
@@ -1031,7 +1063,8 @@ pub async fn updater_set_auto_check(
 
 /// Follows the user's *Get beta versions* choice; `None` means they never made
 /// one (see `beta_channel`). Sent when a Window's settings load, and with
-/// `toggled` when the user flips the switch (see `adopt_choice`).
+/// `toggled` when the user flips the switch (see `adopt_choice`). Returns the
+/// choice now followed, so a Window with a stale copy can correct itself.
 ///
 /// Leaving the channel drops a Beta that is on offer at once, without waiting
 /// for a check that may fail. A downloaded one is kept and still installs on
@@ -1040,20 +1073,33 @@ pub async fn updater_set_auto_check(
 pub async fn updater_set_beta(
     app: AppHandle,
     state: State<'_, UpdaterState>,
+    store: State<'_, WorkspaceStore>,
     choice: Option<bool>,
     toggled: Option<bool>,
-) -> Result<(), AbundioError> {
-    let dropped = {
+) -> Result<Option<bool>, AbundioError> {
+    let (followed, dropped) = {
+        // Held while reading and writing the setting, so two Windows cannot
+        // save their choices in another order than they were followed.
         let mut inner = state.inner.lock().unwrap();
-        inner.beta_choice = adopt_choice(inner.beta_choice, choice, toggled.unwrap_or(false));
+        let stored = choice_from_setting(store.get_setting(BETA_CHOICE_KEY)?.as_deref());
+        let known = inner.beta_choice.or(stored);
+        let followed = adopt_choice(known, choice, toggled.unwrap_or(false));
+        if let Some(on) = followed.filter(|_| followed != stored) {
+            store.set_setting(BETA_CHOICE_KEY, if on { "on" } else { "off" })?;
+        }
+        inner.beta_choice = followed;
         let beta = beta_channel(inner.beta_choice, &app.package_info().version.to_string());
         state.beta.store(beta, Ordering::Relaxed);
-        !beta && inner.pending.take_if(|u| is_beta(&u.version)).is_some()
+        let drop = !beta && inner.pending.as_ref().is_some_and(|u| inner.is_beta_update(u));
+        if drop {
+            inner.pending = None;
+        }
+        (followed, drop)
     };
     if dropped {
         let _ = app.emit(STATE_CHANGED_EVENT, ());
     }
-    Ok(())
+    Ok(followed)
 }
 
 /// Returns the published release notes, newest first — one page, with betas
@@ -1297,6 +1343,25 @@ mod tests {
         assert_eq!(adopt_choice(Some(true), None, false), Some(true));
         assert_eq!(adopt_choice(Some(true), Some(false), false), Some(true));
         assert_eq!(adopt_choice(Some(true), Some(false), true), Some(false));
+    }
+
+    #[test]
+    fn reads_the_stored_choice() {
+        assert_eq!(choice_from_setting(Some("on")), Some(true));
+        assert_eq!(choice_from_setting(Some("off")), Some(false));
+        assert_eq!(choice_from_setting(None), None);
+        assert_eq!(choice_from_setting(Some("?")), None);
+    }
+
+    /// A plain version that only GitHub's mark makes a Beta counts too.
+    #[test]
+    fn a_marked_plain_version_is_offered_as_a_beta() {
+        let releases = parsed(
+            r#"[{"tag_name":"v0.4.1","prerelease":true},{"tag_name":"v0.4.0"}]"#,
+        );
+        assert!(offers_beta("0.4.1", &releases));
+        assert!(!offers_beta("0.4.0", &releases));
+        assert!(offers_beta("0.5.0-beta.1", &[]));
     }
 
     #[test]

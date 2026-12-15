@@ -207,9 +207,17 @@ export function UpdatesSection() {
 									// truth, so spend a request rather than serving the
 									// hourly cache. On the Beta channel the check reads
 									// the same list: refresh it there, once, and let the
-									// notes share it.
+									// notes share it. Rust refuses the check while another
+									// Window downloads, before reading the list.
 									const checked = check({ manual: true, refresh: true });
-									if (betaOn) checked.then(() => fetchNotes());
+									if (betaOn)
+										checked.then(() =>
+											fetchNotes({
+												refresh: isDownloadingElsewhere(
+													useUpdateStore.getState().error,
+												),
+											}),
+										);
 									else fetchNotes({ refresh: true });
 								}}
 								disabled={busy}

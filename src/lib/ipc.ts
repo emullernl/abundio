@@ -1830,6 +1830,8 @@ export interface UpdateInfo {
 	currentVersion: string;
 	body: string | null;
 	date: string | null;
+	/** A Beta (ADR-0092), also one that only GitHub's mark makes so. */
+	beta: boolean;
 }
 
 /** A snapshot of the app-global updater state. Mirrors the Rust `UpdaterStatus`.
@@ -1899,9 +1901,10 @@ export const updates = {
 	/** The user's *Get beta versions* choice, null when never made. Rust works
 	 *  out the channel from it and the running version (ADR-0092). Only with
 	 *  `toggled`, the user flipping the switch, does it replace a choice Rust
-	 *  already knows: a new Window's stored copy can be empty or stale. */
+	 *  already knows: a new Window's stored copy can be empty or stale. Resolves
+	 *  to the choice Rust follows. */
 	setBeta: (choice: boolean | null, toggled = false) =>
-		invoke<void>("updater_set_beta", { choice, toggled }),
+		invoke<boolean | null>("updater_set_beta", { choice, toggled }),
 
 	/** Published release notes, newest first — one page, betas marked.
 	 *  Cached app-globally for an hour; `refresh` spends a request to bypass it.
