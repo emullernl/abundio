@@ -18,5 +18,5 @@ Mistral Vibe's hooks (`pre_tool`, `post_tool`, `post_agent`) cannot drive the st
 - Vibe Subagents inherit the parent's hooks and fire `post_agent` when they finish, so every event carrying a `parent_session_id` is dropped. Background Subagents that outlive the parent's Turn are therefore not shown (contrast ADR-0022).
 - Only `post_agent` is registered. Vibe awaits every hook before continuing, so tool hooks would add a curl round-trip to each tool call.
 - Hook provisioning merges one named entry (`abundio-post_agent`) into `$VIBE_HOME/hooks.toml` or `~/.vibe/hooks.toml`, never `config.toml`. Vibe ignores unknown keys, unlike Kimi, but a duplicate `name` is dropped (first wins, project file first), hence the prefix.
-- The title rules live in a per-Agent table (`agentTitleMap.ts`), so another Agent with a title protocol is a data change.
+- The title rules live in a per-Agent table (`title_status.rs`), so another Agent with a title protocol is a data change.
 - Coupling: the strings are Vibe internals (`_RUNNING_INDICATOR`, `_WAITING_INDICATOR`, `NOTIFICATION_TITLE_SUFFIXES`). A change there silently drops Vibe back to the byte heuristic. That fails safe, because the turn-finished hook is then ignored too.
