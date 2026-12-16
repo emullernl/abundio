@@ -274,7 +274,6 @@ impl ServerHost {
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
                 containers: &self.containers,
-                outlives_app: true,
                 events: &self.events,
                 clients: &self.clients,
                 files: &self.files,

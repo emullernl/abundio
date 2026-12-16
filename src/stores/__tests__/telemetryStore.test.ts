@@ -75,6 +75,23 @@ describe("telemetryStore filter", () => {
 		expect(store().data?.dimensions.agents).toEqual(["claude"]);
 	});
 
+	it("reads everything again on reload, with the same range and filter", async () => {
+		store().reload();
+		expect(calls.totals).toHaveLength(0);
+		await store().load("p1", 0, 10, "day", "box", "scope-a");
+		store().setAgentIds(["claude"]);
+		for (const list of Object.values(calls)) list.length = 0;
+		store().reload();
+		await vi.waitFor(() => expect(store().loading).toBe(false));
+		expect(calls.totals).toEqual([
+			["p1", 0, 10, "box", { agentIds: ["claude"], workspaceIds: [] }],
+		]);
+		expect(calls.dimensions).toHaveLength(1);
+		store().clear();
+		store().reload();
+		expect(calls.totals).toHaveLength(1);
+	});
+
 	it("keeps the filter when only the range changes", async () => {
 		await store().load("p1", 0, 10, "day", null, "scope-a");
 		store().setAgentIds(["claude"]);

@@ -54,14 +54,14 @@ Models read and write text in small pieces called **tokens**. For each Turn, Abu
 
 Work that an Agent hands to its Subagents is included, under the model that did it. A cancelled Turn counts what it had used so far.
 
-The numbers come from the files in which each Agent records its own sessions. Abundio keeps only the numbers and the names of the models, never any text. They appear a few seconds after a Turn ends; for Grok Build it can take two minutes. If the Agent or a Subagent works on after that, the numbers go up a little later.
+The numbers come from the files in which each Agent records its own sessions. Abundio keeps only the numbers and the names of the models, never any text. They appear a few seconds after a Turn ends, also while Statistics is open; for Grok Build it can take two minutes. Until then the Turn says **not measured**. If the Agent or a Subagent works on after that, the numbers go up a little later.
 
 A Turn says **not measured** when Abundio could not read all of it. It never shows a part of the tokens, or 0. This is the case for:
 
 - Turns from before Abundio counted tokens
 - Gemini CLI, OpenCode before version 2, and Agents you added yourself
 - an Agent that runs another Agent inside its own pane, or a Turn in which you changed to another session
-- a Turn still running on a remote Host when you quit Abundio
+- a Turn still running when you quit Abundio or close its window
 - Lumo Code, when you cancel it while a Subagent is running, and Mistral Vibe, when it uses one of your own agent types as a Subagent
 - an Agent whose new version records its sessions in a way Abundio does not know yet
 

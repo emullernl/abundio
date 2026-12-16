@@ -329,6 +329,11 @@ fn codex_adds_its_subagents_threads_and_command_checks() {
         &child,
         &[codex_meta("child", "main", Some("main")), codex_record("10:00:06", "c1", Some("gpt-a"), [30, 0, 0, 3])],
     );
+    // Days before the session began are not looked at: there can be thousands.
+    lines(
+        dir.path().join("sessions/2025/12/31/rollout-x-old.jsonl"),
+        &[codex_meta("old", "main", Some("main")), codex_record("10:00:06", "o1", Some("gpt-a"), [5000, 0, 0, 5])],
+    );
     // A fork has the same root but is the user's own, and so is another session.
     lines(
         day.join("rollout-x-fork.jsonl"),

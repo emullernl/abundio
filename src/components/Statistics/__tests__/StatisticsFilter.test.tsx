@@ -2,12 +2,21 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const saved = vi.hoisted(() => ({ fire: () => {}, listening: false }));
+
 vi.mock("../../../lib/ipc", async (importOriginal) => {
 	const demo = await import("../../../lib/demo/telemetry");
 	type Filter = Parameters<typeof demo.telemetryTotals>[3];
 	return {
 		...(await importOriginal<typeof import("../../../lib/ipc")>()),
 		telemetry: {
+			onTokensSaved: async (callback: () => void) => {
+				saved.fire = callback;
+				saved.listening = true;
+				return () => {
+					saved.listening = false;
+				};
+			},
 			buckets: async (
 				p: string,
 				from: number,
@@ -172,6 +181,22 @@ describe("Statistics filter in the overlay", () => {
 			document.querySelector('[aria-label="Sort by Wall"]') as HTMLElement,
 		);
 		expect(sorted()).toBe("Wall");
+	});
+
+	it("reads once more when Turns' tokens were saved, until it closes", async () => {
+		const before = filter().data;
+		await settle(() => {
+			saved.fire();
+			saved.fire();
+		});
+		expect(filter().data).toBe(before);
+		await act(async () => {
+			await vi.waitFor(() => expect(filter().data).not.toBe(before));
+		});
+		await settle(() =>
+			useWindowUiStore.getState().setStatisticsOverlayOpen(false),
+		);
+		expect(saved.listening).toBe(false);
 	});
 
 	it("lists models for the filtered Turns, as no filter of its own", async () => {

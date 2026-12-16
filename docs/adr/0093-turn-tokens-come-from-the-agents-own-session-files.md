@@ -32,5 +32,5 @@ So when a Turn ends, the **Host** that runs the pane reads that record, in Rust,
 - Two sessions in one Turn (an Agent that runs another Agent in its own pane, or `/clear` in the middle) are not measured, because whose tokens are whose cannot be told.
 - What an Agent does not write down cannot be counted, such as the small call that gives a session its title. What it does write down counts, such as a compaction, so a total can differ a little from the one an Agent shows.
 - Vibe does not write down which model a Subagent ran. It runs its parent's, unless it was started as one of the user's agent types, which can name another: such a Turn is not measured. A Lumo Subagent is named only by the result of the call that ran it, so a Turn cancelled while one was running is not measured either.
-- A Turn that is still at work on a remote Host when the app quits is not measured: the Agent goes on, and nobody is there to see its end.
+- A Turn still at work when the app quits or its Window closes is not measured: the Agent is stopped in the middle of a reply it never writes down or, on a remote Host, goes on with nobody there to see its end.
 - Gemini CLI, custom Agents and OpenCode before version 2 are not measured.

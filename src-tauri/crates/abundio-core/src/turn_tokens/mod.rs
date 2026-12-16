@@ -45,6 +45,10 @@ pub struct ModelTokens {
     pub output: i64,
 }
 
+/// Sent to every Window when a Turn's tokens were saved, seconds after it
+/// ended. Payload-free: an open Statistics overlay reads again.
+pub const SAVED_EVENT: &str = "turn-tokens-saved";
+
 /// Why a Turn's tokens cannot be known. Never shown; for the debug log.
 pub type Unknown = String;
 

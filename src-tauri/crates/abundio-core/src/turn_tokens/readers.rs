@@ -126,8 +126,14 @@ pub fn codex(session: &SessionRef, window: Window) -> Result<Found, Unknown> {
         ms.is_none_or(|ms| ms + 1000 >= window.since)
     };
     let mut files = vec![main.clone()];
-    let days = entries(&sessions).into_iter().flat_map(|y| entries(&y)).flat_map(|m| entries(&m));
-    for file in days.flat_map(|d| entries(&d)) {
+    // A Subagent never began before its session, so older days are not looked
+    // at. It may be from an earlier Turn, so this Turn's days are not enough.
+    // One day more: the folders are named in local time, which can change.
+    let mut days: Vec<_> =
+        entries(&sessions).into_iter().flat_map(|y| entries(&y)).flat_map(|m| entries(&m)).collect();
+    days.sort();
+    let first = days.iter().position(|d| Some(d.as_path()) == main.parent()).ok_or("no day folder")?;
+    for file in days[first.saturating_sub(1)..].iter().flat_map(|d| entries(d)) {
         if file == main || !named(&file).starts_with("rollout-") || !changed_since(&file) {
             continue;
         }

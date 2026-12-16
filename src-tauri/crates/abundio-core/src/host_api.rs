@@ -64,8 +64,6 @@ pub struct Host<'a> {
     pub waits: &'a crate::control_protocol::WaitGraph,
     /// This Host's **Container workspaces** (ADR-0071).
     pub containers: &'a crate::container::Containers,
-    /// Whether its PTYs go on when the app quits (an Abundio server's do).
-    pub outlives_app: bool,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -766,22 +764,22 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                 tokens: Option<crate::turn_tokens::FinishedTurn>,
             });
             host.workspaces.record_agent_turn(&a.turn)?;
-            let quitting = a.turn.end_reason.as_deref() == Some("app_quit");
-            // Where the Agent works on after the app, the Turn is not over
-            // and nobody will see its end: what it used so far is a part.
-            if let Some(finished) = a.tokens.filter(|_| !(quitting && host.outlives_app)) {
+            // The Window or the app closed on a Turn still at work. Its Agent
+            // is stopped in the middle of a reply, or works on with nobody to
+            // see the end (a remote Host): what it used so far is a part.
+            let cut_off = a.turn.end_reason.as_deref() == Some("app_quit");
+            if let Some(finished) = a.tokens.filter(|_| !cut_off) {
                 let containers = host.containers.clone();
+                let events = host.events.clone();
                 let id = a.turn.id;
                 crate::turn_tokens::finish(
                     host.status.turns().clone(),
                     crate::turn_tokens::Place { containers: containers.clone(), workspace_id: a.turn.workspace_id },
                     (a.turn.pty_id, a.turn.agent_id),
                     finished,
-                    quitting,
-                    move |models| {
-                        if let Err(e) = containers.db().set_turn_tokens(&id, models) {
-                            log::warn!("[tokens] cannot save a Turn's tokens: {e}");
-                        }
+                    move |models| match containers.db().set_turn_tokens(&id, models) {
+                        Ok(()) => events.broadcast(crate::turn_tokens::SAVED_EVENT, ()),
+                        Err(e) => log::warn!("[tokens] cannot save a Turn's tokens: {e}"),
                     },
                 );
             }
@@ -1306,7 +1304,6 @@ mod tests {
         pending: &w.pending,
         waits: &w.waits,
         containers: &w.containers,
-            outlives_app: false,
     }
     }
 

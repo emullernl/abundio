@@ -487,6 +487,13 @@ describe("which Turn starts a Turn took in, for its tokens (ADR-0093)", () => {
 		);
 	});
 
+	it("opens no Turn by this Window's own clock", () => {
+		register("ptyT", "paneT", "claude", "idle", false);
+		// The Window's own callers never say that a Turn started.
+		store().applyHookEvent("ptyT", "active");
+		expect(__openTurnCountForTests()).toBe(0);
+	});
+
 	it("sends none for a Turn no start was announced for", async () => {
 		register("ptyT", "paneT", "claude", "idle", false);
 		noteState("ptyT", "active");

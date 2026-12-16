@@ -2,6 +2,7 @@ import { BarChart3, Info, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { hasOverlay } from "../../hooks/useEscapeKey";
 import { useShortcutLabel } from "../../hooks/useShortcutLabel";
+import { telemetry } from "../../lib/ipc";
 import { useJoinedStore } from "../../stores/joinedStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useTelemetryStore } from "../../stores/telemetryStore";
@@ -40,6 +41,9 @@ const OVERLAY_STYLES = `
   .stats-overlay-in, .stats-reveal, .stats-bar-grow, .stats-bar-grow-x { animation: none; }
 }
 `;
+
+/** Several Turns may end together: read once for all of them. */
+const TOKENS_SAVED_DELAY_MS = 300;
 
 export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 	const toggleKey = useShortcutLabel("toggle-statistics-overlay");
@@ -105,6 +109,21 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 	useEffect(() => {
 		if (!open) clear();
 	}, [open, clear]);
+
+	// A Turn's tokens are saved a little after it ended: show them then.
+	const reload = useTelemetryStore((s) => s.reload);
+	useEffect(() => {
+		if (!open) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const unlisten = telemetry.onTokensSaved(() => {
+			clearTimeout(timer);
+			timer = setTimeout(reload, TOKENS_SAVED_DELAY_MS);
+		});
+		return () => {
+			clearTimeout(timer);
+			unlisten.then((fn) => fn()).catch(() => {});
+		};
+	}, [open, reload]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: `load` reads the filter from the store; it is listed so a filter change loads again
 	useEffect(() => {

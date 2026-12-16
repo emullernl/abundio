@@ -1337,7 +1337,9 @@ export interface ModelUsage {
 }
 
 /** Which of a pane's Turn starts a recorded Turn took in, in the Host's time,
- *  so the Host can read its tokens. */
+ *  so the Host can read its tokens. Both must be the Host's own event
+ *  times, given back as they came: it finds a Turn start by its exact time,
+ *  so one by this computer's clock makes the Turn "not measured". */
 export interface TurnTokenSpan {
 	since: number;
 	lastStart: number;
@@ -1437,6 +1439,11 @@ function filterArgs(filter: TelemetryFilter): {
 }
 
 export const telemetry = {
+	/** Fires in every Window when a Host saved a Turn's tokens, seconds after
+	 *  the Turn ended. Payload-free: the receiver reads again. */
+	onTokensSaved: (callback: () => void) =>
+		listen<unknown>("turn-tokens-saved", () => callback()),
+
 	/** Persist a finalized Turn (idempotent by id). With `tokens`, its Host
 	 *  then reads and saves the tokens it used. */
 	recordTurn: (turn: AgentTurnRecord, tokens?: TurnTokenSpan) =>

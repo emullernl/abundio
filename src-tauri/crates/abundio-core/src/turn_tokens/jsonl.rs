@@ -55,11 +55,13 @@ pub fn lines_in(
         if start == 0 || reaches_back(&lines, window.since - SLACK_MS, &time_of) {
             return pick(&lines, window, needles, &time_of);
         }
-        if size >= MAX_READ {
-            return Err("the Turn wrote too much to read".into());
-        }
-        size *= 4;
+        size = next_size(size).ok_or("the Turn wrote too much to read")?;
     }
+}
+
+/// How much to read after `size` was not enough; never over [`MAX_READ`].
+fn next_size(size: u64) -> Option<u64> {
+    (size < MAX_READ).then(|| (size * 4).min(MAX_READ))
 }
 
 /// Whether the first lines that have a time are all from before `before`.
@@ -104,4 +106,16 @@ pub fn first_line(path: &Path) -> Option<Value> {
     let mut bytes = Vec::new();
     std::fs::File::open(path).ok()?.take(4 * FIRST_READ).read_to_end(&mut bytes).ok()?;
     serde_json::from_slice(bytes.split(|b| *b == b'\n').next()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_grows_to_the_limit_and_never_over_it() {
+        let sizes: Vec<u64> = std::iter::successors(Some(FIRST_READ), |s| next_size(*s)).collect();
+        assert_eq!(sizes.last(), Some(&MAX_READ));
+        assert!(sizes.iter().all(|s| *s <= MAX_READ));
+    }
 }

@@ -185,14 +185,14 @@ pub struct ModelUsage {
     pub tokens_cached: i64,
 }
 
-/// A Turn's token sums beside its row, for the rollups. `tokens_in` includes
-/// what was written to the cache; what was read from it is apart.
-const WITH_TOKENS: &str = "agent_turn LEFT JOIN (
-        SELECT turn_id, SUM(input + cache_write) AS tokens_in, SUM(output) AS tokens_out, SUM(cache_read) AS tokens_cached
-        FROM agent_turn_tokens GROUP BY turn_id
-    ) ON turn_id = id";
-const TOKEN_SUMS: &str = "COALESCE(SUM(tokens_measured), 0), COALESCE(SUM(tokens_in), 0),
-                    COALESCE(SUM(tokens_out), 0), COALESCE(SUM(tokens_cached), 0)";
+/// Token sums for the rollups. `tokens_in` includes what was written to the
+/// cache; what was read from it is apart. Looked up per Turn, so only the
+/// Turns in the range are read: a join with sums of the whole table took 20
+/// times as long for a week out of many.
+const TOKEN_SUMS: &str = "COALESCE(SUM(tokens_measured), 0),
+                    COALESCE(SUM((SELECT SUM(input + cache_write) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0),
+                    COALESCE(SUM((SELECT SUM(output) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0),
+                    COALESCE(SUM((SELECT SUM(cache_read) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0)";
 
 /// A bucketed aggregate row (one per date bucket, optionally per agent or
 /// per workspace). All sums are NULL-safe (overlap Turns with NULL line counts
@@ -1462,7 +1462,7 @@ impl WorkspaceStore {
                     COALESCE(SUM(permission_requests_count), 0) AS total_permission_requests,
                     COALESCE(SUM(error_count), 0) AS total_errors,
                     {TOKEN_SUMS}
-             FROM {WITH_TOKENS}
+             FROM agent_turn
              WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
              GROUP BY bucket{dim_group}
              ORDER BY bucket ASC"
@@ -1515,7 +1515,7 @@ impl WorkspaceStore {
                     COALESCE(SUM(permission_requests_count), 0),
                     COALESCE(SUM(error_count), 0), COALESCE(MAX(duration_ms), 0),
                     {TOKEN_SUMS}
-             FROM {WITH_TOKENS}
+             FROM agent_turn
              WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}"
         );
         let conn = self.conn.lock().unwrap();

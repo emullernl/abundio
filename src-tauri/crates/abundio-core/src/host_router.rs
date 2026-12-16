@@ -303,6 +303,7 @@ const HOST_EVENTS: &[&str] = &[
     crate::prompt_actions::PROMPT_ACTIONS_CHANGED,
     "status-updates",
     "tabs-changed",
+    crate::turn_tokens::SAVED_EVENT,
     "workspaces-changed",
     "worktree-removals-changed",
     "worktrees-changed",

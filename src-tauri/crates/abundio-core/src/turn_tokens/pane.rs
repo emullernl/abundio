@@ -58,7 +58,8 @@ struct MarkRequest {
     session: SessionRef,
 }
 
-/// The finished Turn the Window saved, in the Host's time.
+/// The finished Turn the Window saved. Both are the Host's own event times,
+/// given back as they came: a Turn start is found by its exact time.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FinishedTurn {
@@ -314,26 +315,19 @@ fn waits(agent: &str) -> &'static [u64] {
 /// did not wait for is done.
 const LATER: &[u64] = &[30, 120, 300];
 
-/// Read the tokens of a Turn just saved and give them to `save`, again when
-/// more came in before the next Turn. In the background, unless the app is
-/// quitting: then one try, now.
+/// Read the tokens of a Turn just saved, in the background, and give them to
+/// `save`, again when more came in before the next Turn.
 pub fn finish(
     turns: Arc<PaneTurns>,
     place: Place,
     (pty_id, agent): (String, String),
     turn: FinishedTurn,
-    quitting: bool,
     save: impl Fn(&[ModelTokens]) + Send + 'static,
 ) {
     if !is_measured(&agent) {
         return;
     }
-    let work = move || measure(&turns, &place, (&pty_id, &agent), &turn, quitting, save);
-    if quitting {
-        work();
-    } else {
-        std::thread::spawn(work);
-    }
+    std::thread::spawn(move || measure(&turns, &place, (&pty_id, &agent), &turn, save));
 }
 
 fn measure(
@@ -341,7 +335,6 @@ fn measure(
     place: &Place,
     (pty_id, agent): (&str, &str),
     turn: &FinishedTurn,
-    quitting: bool,
     save: impl Fn(&[ModelTokens]),
 ) {
     let waits = waits(agent);
@@ -352,13 +345,6 @@ fn measure(
         over.set(matches!(ask, Ask::Read { until_ago: Some(_), .. }));
         parse_answer(&place.ask(&ask)?).map_err(|why| format!("{agent}: {why}"))
     };
-    if quitting {
-        match read() {
-            Ok(Some(models)) => save(&models),
-            other => log::debug!("[tokens] not measured at quit: {other:?}"),
-        }
-        return;
-    }
     let saved = match settled(waits, read, std::thread::sleep) {
         Ok(models) => models,
         Err(why) => return log::debug!("[tokens] a Turn was not measured: {why}"),
