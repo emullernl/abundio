@@ -950,6 +950,9 @@ const deferredScanCause = new Map<string, StatusEvent>();
 /** The newest update Rust made by itself that arrived while the pane had
  *  changes in flight, per pane. */
 const deferredUpdates = new Map<string, StatusUpdate>();
+/** The last Turn start among the updates held back: a later one in the same
+ *  wait must not hide it (it is a **Turn** boundary, not only a status). */
+const deferredTurnStart = new Map<string, StatusEvent>();
 /** The newest change Rust made by itself that has reached this Window, per
  *  pane, whether it was applied, deferred or overtaken. */
 const heardHostSeq = new Map<string, number>();
@@ -1018,7 +1021,11 @@ export function applyRustUpdate(
 			// is the newer view.
 			const held = deferredUpdates.get(u.ptyId);
 			if (!held || held.seq < u.seq) deferredUpdates.set(u.ptyId, u);
-			if (u.change) deferredScanCause.set(u.ptyId, u.change.cause);
+			if (u.change) {
+				deferredScanCause.set(u.ptyId, u.change.cause);
+				if (eventStartsTurn(u.change.cause))
+					deferredTurnStart.set(u.ptyId, u.change.cause);
+			}
 		} else {
 			appliedSeq.set(u.ptyId, u.seq);
 		}
@@ -1040,8 +1047,31 @@ export function applyRustUpdate(
 		u.hostSeq != null &&
 		u.hostSeq > (heardHostSeq.get(u.ptyId) ?? 0);
 	const local = statusView(u.ptyId);
+	// A Turn start from Rust reaches the seam even when nothing else changed,
+	// as one of the Window's own does in `applyStatusEvent`: a prompt sent while the
+	// Agent still works is the next Turn's start all the same.
+	const hostChange = fromScan
+		? u.change?.cause
+		: unheardHost
+			? u.hostCause
+			: undefined;
+	const turnStart =
+		hostChange && eventStartsTurn(hostChange)
+			? hostChange
+			: deferredTurnStart.get(u.ptyId);
+	deferredTurnStart.delete(u.ptyId);
 	if (viewsEqual(local, u.view)) {
 		deferredScanCause.delete(u.ptyId);
+		const entry = usePtyActivityStore.getState().activities[u.ptyId];
+		if (turnStart && entry?.state === "active") {
+			const same = snap(entry);
+			emitStatusChange({
+				ptyId: u.ptyId,
+				prev: same,
+				next: same,
+				cause: turnStart,
+			});
+		}
 		return;
 	}
 	const prevEntry = usePtyActivityStore.getState().activities[u.ptyId];
@@ -1091,7 +1121,9 @@ export function applyRustUpdate(
 	if (!prevEntry || !nextEntry) return;
 	const prevSnap = snap(prevEntry);
 	const nextSnap = snap(nextEntry);
+	const started = nextSnap.state === "active" ? turnStart : undefined;
 	if (
+		!started &&
 		prevSnap.state === nextSnap.state &&
 		prevSnap.detectionMode === nextSnap.detectionMode &&
 		prevSnap.hookDriven === nextSnap.hookDriven
@@ -1102,7 +1134,7 @@ export function applyRustUpdate(
 		ptyId: u.ptyId,
 		prev: prevSnap,
 		next: nextSnap,
-		cause: cause ?? { kind: "focus" },
+		cause: started ?? cause ?? { kind: "focus" },
 	});
 }
 

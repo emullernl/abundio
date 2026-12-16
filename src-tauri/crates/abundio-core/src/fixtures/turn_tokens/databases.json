@@ -1,0 +1,207 @@
+{
+ "antigravity": [
+  {
+   "model": "gemini-4-hydrogen",
+   "usage": {
+    "1": 1525,
+    "2": 11524,
+    "3": 184,
+    "6": 24,
+    "9": 134,
+    "10": 50
+   }
+  },
+  {
+   "model": "gemini-4-hydrogen",
+   "usage": {
+    "1": 1525,
+    "2": 2415,
+    "3": 155,
+    "5": 9475,
+    "6": 24,
+    "9": 74,
+    "10": 81
+   }
+  },
+  {
+   "model": "gemini-4-hydrogen",
+   "usage": {
+    "1": 1525,
+    "2": 2297,
+    "3": 42,
+    "5": 9841,
+    "6": 24,
+    "9": 40,
+    "10": 2
+   }
+  },
+  {
+   "model": "gemini-4-hydrogen",
+   "usage": {
+    "1": 1525,
+    "2": 12321,
+    "3": 156,
+    "6": 24,
+    "9": 75,
+    "10": 81
+   }
+  },
+  {
+   "model": "gemini-4-hydrogen",
+   "usage": {
+    "1": 1525,
+    "2": 2298,
+    "3": 21,
+    "5": 10272,
+    "6": 24,
+    "9": 18,
+    "10": 3
+   }
+  }
+ ],
+ "opencode": [
+  {
+   "session": "ses_1",
+   "at": 1767607200000,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "tool-calls",
+    "tokens": {
+     "input": 8625,
+     "output": 117,
+     "reasoning": 1,
+     "cache": {
+      "read": 2560,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_1",
+   "at": 1767607201622,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "stop",
+    "tokens": {
+     "input": 8697,
+     "output": 6,
+     "reasoning": 0,
+     "cache": {
+      "read": 2688,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_1",
+   "at": 1767607280851,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "tool-calls",
+    "tokens": {
+     "input": 158,
+     "output": 115,
+     "reasoning": 209,
+     "cache": {
+      "read": 11264,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_1",
+   "at": 1767607285225,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "stop",
+    "tokens": {
+     "input": 481,
+     "output": 85,
+     "reasoning": 0,
+     "cache": {
+      "read": 11392,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_1",
+   "at": 1767607313706,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "error"
+   }
+  },
+  {
+   "session": "ses_2",
+   "at": 1767607354725,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "tool-calls",
+    "tokens": {
+     "input": 8450,
+     "output": 124,
+     "reasoning": 73,
+     "cache": {
+      "read": 2688,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_2",
+   "at": 1767607359779,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "stop",
+    "tokens": {
+     "input": 328,
+     "output": 6,
+     "reasoning": 0,
+     "cache": {
+      "read": 11136,
+      "write": 0
+     }
+    }
+   }
+  },
+  {
+   "session": "ses_2",
+   "at": 1767607364882,
+   "data": {
+    "model": {
+     "id": "deepseek-v4.1-flash-free"
+    },
+    "finish": "stop",
+    "tokens": {
+     "input": 131,
+     "output": 25,
+     "reasoning": 86,
+     "cache": {
+      "read": 11392,
+      "write": 0
+     }
+    }
+   }
+  }
+ ]
+}

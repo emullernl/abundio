@@ -40,6 +40,9 @@ enum Command {
     Ports,
     /// In a container: carry stdin and stdout to `127.0.0.1:<port>`.
     Forward { port: u16 },
+    /// In a container: answer one question about a Turn's tokens, from
+    /// stdin, out of the Agents' own files there.
+    TurnTokens,
     /// Beside a Docker engine: the Container firewall's DNS resolver.
     Dns { dir: PathBuf, port: u16 },
     Version,
@@ -52,6 +55,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("version" | "--version" | "-V") => Ok(Command::Version),
         Some("ports") if args.len() == 1 => Ok(Command::Ports),
         Some("ports") => Err("ports takes no options".into()),
+        Some("turn-tokens") if args.len() == 1 => Ok(Command::TurnTokens),
+        Some("turn-tokens") => Err("turn-tokens takes no options".into()),
         Some("forward") => match &args[1..] {
             [port] => match port.parse::<u16>() {
                 Ok(p) if p != 0 => Ok(Command::Forward { port: p }),
@@ -104,6 +109,7 @@ const HELP: &str = "abundio-server: Abundio on a Host with no window.
   abundio-server ports                  In a container: print the listening TCP ports as a JSON
                                         line, {\"ports\":[3000]}, at start and on every change.
   abundio-server forward <port>         In a container: carry stdin and stdout to 127.0.0.1:<port>.
+  abundio-server turn-tokens            In a container: what an Agent used in one Turn, as JSON.
 
 Logs go to stderr; set ABUNDIO_LOG=debug for more.";
 
@@ -268,6 +274,7 @@ impl ServerHost {
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
                 containers: &self.containers,
+                outlives_app: true,
                 events: &self.events,
                 clients: &self.clients,
                 files: &self.files,
@@ -534,6 +541,13 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     };
     containers.set_hook_port(hooks.port);
     containers.remove_orphans();
+    {
+        let (ptys, containers) = (ptys.clone(), containers.clone());
+        abundio_core::turn_tokens::start_marking(status.turns().clone(), move |pty| abundio_core::turn_tokens::Place {
+            containers: containers.clone(),
+            workspace_id: ptys.workspace_of(pty),
+        });
+    }
     connections.use_port_streams(Arc::new(containers.clone()));
     let host = Arc::new(ServerHost {
         workspaces: workspaces.clone(),
@@ -639,6 +653,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::TurnTokens => {
+            if let Err(e) = abundio_core::turn_tokens::answer_stdin() {
+                eprintln!("abundio-server turn-tokens: {e}");
+                std::process::exit(6);
+            }
+        }
         Command::Ports => {
             exit_when_stdin_ends();
             let mut out = std::io::stdout().lock();
@@ -717,6 +737,8 @@ mod tests {
         assert!(parse_args(&args(&["serve"])).is_err());
         assert_eq!(parse_args(&args(&["ports"])), Ok(Command::Ports));
         assert!(parse_args(&args(&["ports", "x"])).is_err());
+        assert_eq!(parse_args(&args(&["turn-tokens"])), Ok(Command::TurnTokens));
+        assert!(parse_args(&args(&["turn-tokens", "x"])).is_err());
         assert_eq!(parse_args(&args(&["forward", "5173"])), Ok(Command::Forward { port: 5173 }));
         for bad in [&["forward"][..], &["forward", "0"], &["forward", "70000"], &["forward", "x"], &["forward", "1", "2"]] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");

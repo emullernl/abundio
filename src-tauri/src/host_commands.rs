@@ -77,6 +77,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         pending: &pending,
         waits: &waits,
         containers: &containers,
+        outlives_app: false,
     })
 }
 

@@ -200,6 +200,11 @@ impl PtyManager {
             .collect()
     }
 
+    /// The Workspace a PTY was started in.
+    pub fn workspace_of(&self, pty_id: &str) -> Option<String> {
+        self.spawn_contexts.get(pty_id).map(|c| c.workspace_id.clone())
+    }
+
     pub fn read_screen(
         &self,
         pty_id: &str,

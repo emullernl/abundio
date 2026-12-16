@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const calls = vi.hoisted(() => ({
 	buckets: [] as unknown[][],
 	totals: [] as unknown[][],
+	models: [] as unknown[][],
 	listTurns: [] as unknown[][],
 	dimensions: [] as unknown[][],
 }));
@@ -16,6 +17,10 @@ vi.mock("../../lib/ipc", () => ({
 		totals: vi.fn(async (...args: unknown[]) => {
 			calls.totals.push(args);
 			return { turnCount: 0 };
+		}),
+		models: vi.fn(async (...args: unknown[]) => {
+			calls.models.push(args);
+			return [];
 		}),
 		listTurns: vi.fn(async (...args: unknown[]) => {
 			calls.listTurns.push(args);
@@ -65,6 +70,7 @@ describe("telemetryStore filter", () => {
 		expect(bucketsFilter("workspace")).toEqual({ agentIds: ["claude"] });
 		expect(calls.totals[0][4]).toEqual(both);
 		expect(calls.listTurns[0][4]).toEqual(both);
+		expect(calls.models[0][4]).toEqual(both);
 		// The menus are never filtered.
 		expect(store().data?.dimensions.agents).toEqual(["claude"]);
 	});

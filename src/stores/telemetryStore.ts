@@ -3,6 +3,7 @@ import {
 	type AgentTurnBucket,
 	type AgentTurnRecord,
 	type AgentTurnTotals,
+	type ModelUsage,
 	type TelemetryBucket,
 	type TelemetryDimensions,
 	type TelemetryWorkspace,
@@ -22,6 +23,8 @@ export interface TelemetryData {
 	/** Date×workspace rows — summed per workspace for the workspace breakdown.
 	 *  Follows only the Agent filter, so every Workspace stays listed. */
 	byWorkspace: AgentTurnBucket[];
+	/** Tokens per model, largest first. Follows both filters: it is not one. */
+	byModel: ModelUsage[];
 	/** Overall totals for the summary cards. */
 	totals: AgentTurnTotals;
 	/** Raw Turns — feed the hour×weekday heatmap (startedAt) and the recent-Turns
@@ -124,37 +127,48 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 		const token = ++loadToken;
 		set({ profileId, fromMs, toMs, bucket, loading: true, error: null });
 		try {
-			const [timeSeries, byAgent, byWorkspace, totals, turns, dimensions] =
-				await Promise.all([
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					// Each breakdown ignores its own filter.
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId, {
-						workspaceIds,
-					}),
-					telemetry.buckets(
-						profileId,
-						fromMs,
-						toMs,
-						bucket,
-						"workspace",
-						hostId,
-						{ agentIds },
-					),
-					telemetry.totals(profileId, fromMs, toMs, hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					telemetry.listTurns(profileId, fromMs, toMs, hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					lastDimensions?.key === dimensionsKey
-						? lastDimensions.value
-						: telemetry.dimensions(profileId, fromMs, toMs, hostId),
-				]);
+			const [
+				timeSeries,
+				byAgent,
+				byWorkspace,
+				byModel,
+				totals,
+				turns,
+				dimensions,
+			] = await Promise.all([
+				telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				// Each breakdown ignores its own filter.
+				telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId, {
+					workspaceIds,
+				}),
+				telemetry.buckets(
+					profileId,
+					fromMs,
+					toMs,
+					bucket,
+					"workspace",
+					hostId,
+					{ agentIds },
+				),
+				telemetry.models(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				telemetry.totals(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				telemetry.listTurns(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				lastDimensions?.key === dimensionsKey
+					? lastDimensions.value
+					: telemetry.dimensions(profileId, fromMs, toMs, hostId),
+			]);
 			if (token !== loadToken) return; // superseded
 			runningRequest = null;
 			lastDimensions = { key: dimensionsKey, value: dimensions };
@@ -163,7 +177,15 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 				knownWorkspaces[w.id ?? UNKNOWN_WORKSPACE_KEY] = w;
 			}
 			set({
-				data: { timeSeries, byAgent, byWorkspace, totals, turns, dimensions },
+				data: {
+					timeSeries,
+					byAgent,
+					byWorkspace,
+					byModel,
+					totals,
+					turns,
+					dimensions,
+				},
 				knownWorkspaces,
 				loading: false,
 			});

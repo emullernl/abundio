@@ -1334,6 +1334,14 @@ pub fn run() {
                 }
             }
             containers.remove_orphans();
+            {
+                let (handle, containers) = (app.handle().clone(), containers.clone());
+                let turns = app.state::<std::sync::Arc<status_store::StatusStore>>().turns().clone();
+                abundio_core::turn_tokens::start_marking(turns, move |pty| abundio_core::turn_tokens::Place {
+                    containers: containers.clone(),
+                    workspace_id: handle.state::<pty_manager::PtyManager>().workspace_of(pty),
+                });
+            }
             app.manage(containers);
 
             // Always refresh the relay scripts on disk so they match this

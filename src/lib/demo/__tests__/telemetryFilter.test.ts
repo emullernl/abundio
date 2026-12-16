@@ -3,6 +3,7 @@ import { ACTIVE_PROFILE_ID } from "../fixtures";
 import {
 	telemetryDimensions,
 	telemetryListTurns,
+	telemetryModels,
 	telemetryTotals,
 } from "../telemetry";
 
@@ -26,6 +27,13 @@ describe("demo telemetry honours the Statistics filter", () => {
 		expect(byAgent.length).toBeGreaterThan(0);
 		expect(byAgent.length).toBeLessThan(all.length);
 		expect(byAgent.every((t) => t.agentId === agent)).toBe(true);
+		const models = telemetryModels(ACTIVE_PROFILE_ID, 0, NOW);
+		const totals = telemetryTotals(ACTIVE_PROFILE_ID, 0, NOW);
+		expect(models.reduce((n, m) => n + m.tokensIn, 0)).toBe(
+			totals.totalTokensIn,
+		);
+		expect(totals.tokenTurnCount).toBeGreaterThan(0);
+		expect(totals.tokenTurnCount).toBeLessThan(totals.turnCount);
 		const both = telemetryTotals(ACTIVE_PROFILE_ID, 0, NOW, {
 			agentIds: [agent],
 			workspaceIds: [ws],

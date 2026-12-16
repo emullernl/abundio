@@ -452,3 +452,58 @@ describe("applying Rust's status updates", () => {
 		expect(usePtyActivityStore.getState().activities.p.state).toBe("ready");
 	});
 });
+
+describe("a Turn start from Rust while the Agent already works", () => {
+	const s = () => usePtyActivityStore.getState();
+	const start = (now: number) => ({
+		kind: "hook" as const,
+		transition: "working" as const,
+		startsTurn: true,
+		now,
+	});
+	const change = (now: number): StatusUpdate["change"] => {
+		const same = {
+			state: "working",
+			mode: "agent",
+			hookDriven: true,
+		} as unknown as NonNullable<StatusUpdate["change"]>["prev"];
+		return { prev: same, next: same, cause: start(now) };
+	};
+	let seen: StatusChange[] = [];
+	let stop = () => {};
+
+	beforeEach(() => {
+		s().removePty("p");
+		pending.ids.clear();
+		workingAgent(0);
+		seen = [];
+		stop();
+		stop = subscribeStatusChange((c) => {
+			seen.push(c);
+		});
+	});
+
+	it("is announced, though nothing else changed", () => {
+		applyRustUpdate(update("p", __statusViewForTests("p"), change(5)), true);
+		expect(seen.map((c) => c.cause)).toEqual([start(5)]);
+		const later = { ...__statusViewForTests("p"), lastActivityAt: 9 };
+		applyRustUpdate(update("p", later as StatusView, change(6)), true);
+		expect(seen[seen.length - 1]?.cause).toEqual(start(6));
+	});
+
+	it("is not lost when it was held back behind a later update", () => {
+		pending.ids.add("p");
+		const view = __statusViewForTests("p");
+		applyRustUpdate(update("p", view, change(5)), true);
+		applyRustUpdate(update("p", view), true);
+		expect(seen).toEqual([]);
+		pending.ids.clear();
+		applyHeldRustUpdate("p");
+		expect(seen.map((c) => c.cause)).toEqual([start(5)]);
+	});
+
+	it("is not announced twice for the Window's own start", () => {
+		applyRustUpdate(update("p", __statusViewForTests("p"), change(5)), false);
+		expect(seen).toEqual([]);
+	});
+});

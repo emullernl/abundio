@@ -64,6 +64,8 @@ pub struct Host<'a> {
     pub waits: &'a crate::control_protocol::WaitGraph,
     /// This Host's **Container workspaces** (ADR-0071).
     pub containers: &'a crate::container::Containers,
+    /// Whether its PTYs go on when the app quits (an Abundio server's do).
+    pub outlives_app: bool,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -759,7 +761,36 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(())?
         }
         "telemetry_record_turn" => {
-            json(host.workspaces.record_agent_turn(&a!(c, raw, { turn: crate::workspace_store::AgentTurnRecord }).turn)?)?
+            let a = a!(c, raw, {
+                turn: crate::workspace_store::AgentTurnRecord,
+                tokens: Option<crate::turn_tokens::FinishedTurn>,
+            });
+            host.workspaces.record_agent_turn(&a.turn)?;
+            let quitting = a.turn.end_reason.as_deref() == Some("app_quit");
+            // Where the Agent works on after the app, the Turn is not over
+            // and nobody will see its end: what it used so far is a part.
+            if let Some(finished) = a.tokens.filter(|_| !(quitting && host.outlives_app)) {
+                let containers = host.containers.clone();
+                let id = a.turn.id;
+                crate::turn_tokens::finish(
+                    host.status.turns().clone(),
+                    crate::turn_tokens::Place { containers: containers.clone(), workspace_id: a.turn.workspace_id },
+                    (a.turn.pty_id, a.turn.agent_id),
+                    finished,
+                    quitting,
+                    move |models| {
+                        if let Err(e) = containers.db().set_turn_tokens(&id, models) {
+                            log::warn!("[tokens] cannot save a Turn's tokens: {e}");
+                        }
+                    },
+                );
+            }
+            json(())?
+        }
+        "telemetry_models" => {
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.agent_turn_models(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_list_turns" => {
             let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
@@ -1275,6 +1306,7 @@ mod tests {
         pending: &w.pending,
         waits: &w.waits,
         containers: &w.containers,
+            outlives_app: false,
     }
     }
 

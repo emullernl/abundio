@@ -1,0 +1,1 @@
+{"snapshot_sequence":44,"snapshot":{"session":{"tokenUsage":{"cachedInputTokens":18432,"inputTokens":25828,"outputTokens":246,"totalTokens":26074}}},"session_api":{"agent_config":{"completion":{"model":"mistral-model"}}}}
