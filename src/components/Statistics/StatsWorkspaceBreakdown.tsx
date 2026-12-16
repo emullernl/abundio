@@ -3,6 +3,7 @@ import { DIMMED_OPACITY } from "./StatsAgentBreakdown";
 import {
 	formatCompactCount,
 	formatDuration,
+	formatTokenSum,
 	type KeyAggregate,
 } from "./statsCompute";
 import { isDimmed, workspaceLabel, workspaceRows } from "./statsFilter";
@@ -103,7 +104,8 @@ export function StatsWorkspaceBreakdown({
 									}}
 								>
 									{formatDuration(w.workingMs)} ·{" "}
-									{formatCompactCount(w.turnCount)}t
+									{formatCompactCount(w.turnCount)}t ·{" "}
+									{formatTokenSum(w.tokens, w.tokenTurnCount)}
 								</span>
 							</span>
 							<span

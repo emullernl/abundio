@@ -1312,6 +1312,37 @@ export interface AgentTurnRecord {
 	gitAddedEnd: number | null;
 	gitDeletedEnd: number | null;
 	createdAt: number;
+	/** What each model used, largest first; null when the Turn's tokens were
+	 *  not measured (ADR-0093). The Host fills it in a moment after the Turn
+	 *  is recorded; left out when recording one. */
+	tokens?: ModelTokens[] | null;
+}
+
+/** What one model used in a Turn. "Tokens in" is `input + cacheWrite`. */
+export interface ModelTokens {
+	model: string;
+	input: number;
+	cacheWrite: number;
+	cacheRead: number;
+	output: number;
+}
+
+/** What one model used over many Turns. */
+export interface ModelUsage {
+	model: string;
+	turnCount: number;
+	tokensIn: number;
+	tokensOut: number;
+	tokensCached: number;
+}
+
+/** Which of a pane's Turn starts a recorded Turn took in, in the Host's time,
+ *  so the Host can read its tokens. Both must be the Host's own event
+ *  times, given back as they came: it finds a Turn start by its exact time,
+ *  so one by this computer's clock makes the Turn "not measured". */
+export interface TurnTokenSpan {
+	since: number;
+	lastStart: number;
 }
 
 export interface AgentTurnBucket {
@@ -1330,6 +1361,12 @@ export interface AgentTurnBucket {
 	totalFilesChanged: number;
 	totalPermissionRequests: number;
 	totalErrors: number;
+	/** Turns whose tokens were measured; the sums below are of these. "In"
+	 *  includes what was written to the cache, not what was read from it. */
+	tokenTurnCount: number;
+	totalTokensIn: number;
+	totalTokensOut: number;
+	totalTokensCached: number;
 }
 
 export interface AgentTurnTotals {
@@ -1345,6 +1382,12 @@ export interface AgentTurnTotals {
 	totalPermissionRequests: number;
 	totalErrors: number;
 	longestTurnMs: number;
+	/** Turns whose tokens were measured; the sums below are of these. "In"
+	 *  includes what was written to the cache, not what was read from it. */
+	tokenTurnCount: number;
+	totalTokensIn: number;
+	totalTokensOut: number;
+	totalTokensCached: number;
 }
 
 export type TelemetryBucket = "day" | "month" | "year";
@@ -1396,9 +1439,15 @@ function filterArgs(filter: TelemetryFilter): {
 }
 
 export const telemetry = {
-	/** Persist a finalized Turn (idempotent by id). */
-	recordTurn: (turn: AgentTurnRecord) =>
-		invoke<void>("telemetry_record_turn", { turn }),
+	/** Fires in every Window when a Host saved a Turn's tokens, seconds after
+	 *  the Turn ended. Payload-free: the receiver reads again. */
+	onTokensSaved: (callback: () => void) =>
+		listen<unknown>("turn-tokens-saved", () => callback()),
+
+	/** Persist a finalized Turn (idempotent by id). With `tokens`, its Host
+	 *  then reads and saves the tokens it used. */
+	recordTurn: (turn: AgentTurnRecord, tokens?: TurnTokenSpan) =>
+		invoke<void>("telemetry_record_turn", tokens ? { turn, tokens } : { turn }),
 
 	/** Bucketed rollups for one Profile in the `[fromMs, toMs)` window.
 	 *  `hostId`: a Joined profile's, read from its Host. */
@@ -1429,6 +1478,21 @@ export const telemetry = {
 		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnTotals>(hostId, "telemetry_totals", {
+			profileId,
+			fromMs,
+			toMs,
+			...filterArgs(filter),
+		}),
+
+	/** Tokens per model, largest first. */
+	models: (
+		profileId: string,
+		fromMs: number,
+		toMs: number,
+		hostId: string | null = null,
+		filter: TelemetryFilter = {},
+	) =>
+		onHost<ModelUsage[]>(hostId, "telemetry_models", {
 			profileId,
 			fromMs,
 			toMs,

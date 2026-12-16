@@ -2,12 +2,21 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const saved = vi.hoisted(() => ({ fire: () => {}, listening: false }));
+
 vi.mock("../../../lib/ipc", async (importOriginal) => {
 	const demo = await import("../../../lib/demo/telemetry");
 	type Filter = Parameters<typeof demo.telemetryTotals>[3];
 	return {
 		...(await importOriginal<typeof import("../../../lib/ipc")>()),
 		telemetry: {
+			onTokensSaved: async (callback: () => void) => {
+				saved.fire = callback;
+				saved.listening = true;
+				return () => {
+					saved.listening = false;
+				};
+			},
 			buckets: async (
 				p: string,
 				from: number,
@@ -24,6 +33,13 @@ vi.mock("../../../lib/ipc", async (importOriginal) => {
 				_host: string | null,
 				f: Filter,
 			) => demo.telemetryTotals(p, from, to, f),
+			models: async (
+				p: string,
+				from: number,
+				to: number,
+				_host: string | null,
+				f: Filter,
+			) => demo.telemetryModels(p, from, to, f),
 			listTurns: async (
 				p: string,
 				from: number,
@@ -165,6 +181,39 @@ describe("Statistics filter in the overlay", () => {
 			document.querySelector('[aria-label="Sort by Wall"]') as HTMLElement,
 		);
 		expect(sorted()).toBe("Wall");
+	});
+
+	it("reads once more when Turns' tokens were saved, until it closes", async () => {
+		const before = filter().data;
+		await settle(() => {
+			saved.fire();
+			saved.fire();
+		});
+		expect(filter().data).toBe(before);
+		await act(async () => {
+			await vi.waitFor(() => expect(filter().data).not.toBe(before));
+		});
+		await settle(() =>
+			useWindowUiStore.getState().setStatisticsOverlayOpen(false),
+		);
+		expect(saved.listening).toBe(false);
+	});
+
+	it("lists models for the filtered Turns, as no filter of its own", async () => {
+		const section = () =>
+			[...container.querySelectorAll("section")].find((s) =>
+				s.textContent?.startsWith("By model"),
+			);
+		expect(section()?.textContent).toContain("claude-opus-5-5");
+		expect(section()?.textContent).toContain("gpt-6-luna");
+		expect(section()?.querySelector("button")).toBeNull();
+		await click(find(ROW, "Copilot"));
+		expect(section()?.textContent).not.toContain("claude-opus-5-5");
+		await settle(() => filter().setAgentIds(["gemini"]));
+		expect(section()?.textContent).toContain("No measured tokens");
+		// Never a 0 for what was not measured.
+		expect(container.textContent).toContain("turns not measured");
+		expect(find(ROW, "Gemini CLI").textContent).toContain("not measured");
 	});
 
 	it("shows a Workspace's full name in its breakdown tooltip", () => {

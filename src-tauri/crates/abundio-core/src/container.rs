@@ -945,7 +945,7 @@ impl Containers {
         *self.inner.hook_port.lock().unwrap() = Some(port);
     }
 
-    fn db(&self) -> &WorkspaceStore {
+    pub(crate) fn db(&self) -> &WorkspaceStore {
         &self.inner.db
     }
 
@@ -1721,6 +1721,17 @@ impl Containers {
                 Err(AbundioError::ContainerUnavailable(why))
             }
         }
+    }
+
+    /// Ask the `abundio-server` inside a Container workspace for a Turn's
+    /// tokens (`turn_tokens.rs`), as the panes' user. `None` for an ordinary
+    /// Workspace. Runs `docker exec`: never on a command's thread.
+    pub fn turn_tokens(&self, workspace_id: &str, ask: &str) -> Result<Option<String>, String> {
+        let Some(target) = self.exec_target(workspace_id).map_err(|e| e.to_string())? else { return Ok(None) };
+        let docker = self.docker_for(workspace_id)?;
+        let args = s(&["exec", "-i", "-u", &target.user, &target.container, SERVER_BIN, "turn-tokens"]);
+        let out = docker.run(&args, &[], Some(ask.as_bytes()));
+        if out.ok { Ok(Some(out.stdout)) } else { Err(first_line(&out.stderr)) }
     }
 
     // ── Prepare ──
@@ -4736,6 +4747,23 @@ mod tests {
         let (c, ws) = manager(Arc::new(FakeDocker::default()));
         assert!(c.exec_target(&ws).unwrap().is_none());
         assert_eq!(c.info(&ws).phase, Phase::Off);
+    }
+
+    #[test]
+    fn a_turns_tokens_are_read_inside_the_container_and_never_on_the_host_instead() {
+        let d = Arc::new(FakeDocker::default());
+        let ask = ["exec", "-i", "-u", "abundio", "abundio-w", SERVER_BIN, "turn-tokens"];
+        d.answer(&ask, true, r#"{"models":[]}"#);
+        let (c, ws) = manager(d.clone());
+        assert_eq!(c.turn_tokens(&ws, "{}"), Ok(None), "an ordinary Workspace");
+        c.set_enabled(&ws, true).unwrap();
+        assert!(c.turn_tokens(&ws, "{}").is_err(), "not started");
+        assert!(!d.called(&ask));
+        ready(&c, &ws);
+        assert_eq!(c.turn_tokens(&ws, "{}"), Ok(Some(r#"{"models":[]}"#.into())));
+        d.answers.lock().unwrap().clear();
+        d.answer(&ask, false, "No such container: abundio-w\nmore");
+        assert_eq!(c.turn_tokens(&ws, "{}"), Err("No such container: abundio-w".into()));
     }
 
     #[test]

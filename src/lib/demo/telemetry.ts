@@ -6,10 +6,13 @@
 // `agent_turn_*` queries do. This keeps the Statistics overlay lively in
 // `pnpm demo` / `demo:web` without any real agent activity.
 
+import { turnTokens } from "../../components/Statistics/statsCompute";
 import type {
 	AgentTurnBucket,
 	AgentTurnRecord,
 	AgentTurnTotals,
+	ModelTokens,
+	ModelUsage,
 	TelemetryDimensions,
 	TelemetryFilter,
 	TelemetryWorkspace,
@@ -32,6 +35,35 @@ function mulberry32(seed: number): () => number {
 
 // Claude-heavy weighting so "top agent" reads realistically.
 const AGENT_POOL = ["claude", "claude", "claude", "gemini", "copilot"];
+
+/** Per Agent: the model it mostly runs, and one its Subagents run. Gemini CLI's
+ *  Turns are not measured, as in the real app. */
+const MODELS: Record<string, [string, string]> = {
+	claude: ["claude-opus-5-5", "claude-haiku-5-5"],
+	copilot: ["gpt-6-luna", "claude-haiku-5-5"],
+};
+
+function demoTokens(
+	agent: string,
+	workingMs: number,
+	rnd: () => number,
+): ModelTokens[] | null {
+	const models = MODELS[agent];
+	const [size, side, missed] = [rnd(), rnd(), rnd()];
+	if (!models || missed < 0.05) return null;
+	const use = (model: string, scale: number): ModelTokens => {
+		const output = Math.round((workingMs / 1000) * (25 + size * 30) * scale);
+		return {
+			model,
+			input: Math.round(output * 0.4),
+			cacheWrite: Math.round(output * (2 + size * 3)),
+			cacheRead: Math.round(output * (30 + size * 40)),
+			output,
+		};
+	};
+	const main = use(models[0], 1);
+	return side < 0.3 ? [main, use(models[1], side)] : [main];
+}
 
 let cache: AgentTurnRecord[] | null = null;
 
@@ -111,6 +143,10 @@ function allTurns(): AgentTurnRecord[] {
 			}
 		}
 	}
+	const tokenRnd = mulberry32(0x70cee5);
+	for (const t of turns) {
+		t.tokens = demoTokens(t.agentId, t.workingMs ?? 0, tokenRnd);
+	}
 	cache = turns;
 	return turns;
 }
@@ -172,6 +208,10 @@ function emptyBucket(bucket: string): AgentTurnBucket {
 		totalFilesChanged: 0,
 		totalPermissionRequests: 0,
 		totalErrors: 0,
+		tokenTurnCount: 0,
+		totalTokensIn: 0,
+		totalTokensOut: 0,
+		totalTokensCached: 0,
 	};
 }
 
@@ -213,6 +253,13 @@ export function telemetryBuckets(
 		b.totalFilesChanged += t.filesChanged ?? 0;
 		b.totalPermissionRequests += t.permissionRequestsCount;
 		b.totalErrors += t.errorCount;
+		const tokens = turnTokens(t);
+		if (tokens) {
+			b.tokenTurnCount += 1;
+			b.totalTokensIn += tokens.in;
+			b.totalTokensOut += tokens.out;
+			b.totalTokensCached += tokens.cached;
+		}
 	}
 	return [...map.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
 }
@@ -238,6 +285,10 @@ export function telemetryTotals(
 		totalPermissionRequests: 0,
 		totalErrors: 0,
 		longestTurnMs: 0,
+		tokenTurnCount: 0,
+		totalTokensIn: 0,
+		totalTokensOut: 0,
+		totalTokensCached: 0,
 	};
 	for (const t of rows) {
 		totals.turnCount += 1;
@@ -251,10 +302,46 @@ export function telemetryTotals(
 		totals.totalFilesChanged += t.filesChanged ?? 0;
 		totals.totalPermissionRequests += t.permissionRequestsCount;
 		totals.totalErrors += t.errorCount;
+		const tokens = turnTokens(t);
+		if (tokens) {
+			totals.tokenTurnCount += 1;
+			totals.totalTokensIn += tokens.in;
+			totals.totalTokensOut += tokens.out;
+			totals.totalTokensCached += tokens.cached;
+		}
 		totals.longestTurnMs = Math.max(totals.longestTurnMs, t.durationMs ?? 0);
 	}
 	totals.sessionCount = sessions.size;
 	return totals;
+}
+
+/** As Rust's `agent_turn_models`. */
+export function telemetryModels(
+	profileId: string,
+	fromMs: number,
+	toMs: number,
+	filter: TelemetryFilter = {},
+): ModelUsage[] {
+	const map = new Map<string, ModelUsage>();
+	for (const t of filtered(profileId, fromMs, toMs, filter)) {
+		for (const m of t.tokens ?? []) {
+			const sum = map.get(m.model) ?? {
+				model: m.model,
+				turnCount: 0,
+				tokensIn: 0,
+				tokensOut: 0,
+				tokensCached: 0,
+			};
+			sum.turnCount += 1;
+			sum.tokensIn += m.input + m.cacheWrite;
+			sum.tokensOut += m.output;
+			sum.tokensCached += m.cacheRead;
+			map.set(m.model, sum);
+		}
+	}
+	return [...map.values()].sort(
+		(a, b) => b.tokensIn + b.tokensOut - (a.tokensIn + a.tokensOut),
+	);
 }
 
 export function telemetryListTurns(

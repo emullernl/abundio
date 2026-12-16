@@ -1,0 +1,15 @@
+{"type":"user","timestamp":"2026-01-05T10:00:37.480Z"}
+{"type":"user","timestamp":"2026-01-05T10:00:37.489Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:39.041Z","message":{"id":"msg_8","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":4241,"cache_read_input_tokens":0,"output_tokens":388}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:39.558Z","message":{"id":"msg_8","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":4241,"cache_read_input_tokens":0,"output_tokens":388}}}
+{"type":"user","timestamp":"2026-01-05T10:00:40.307Z"}
+{"type":"user","timestamp":"2026-01-05T10:00:40.412Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:42.192Z","message":{"id":"msg_9","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13161,"cache_read_input_tokens":4241,"output_tokens":439}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:42.385Z","message":{"id":"msg_9","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13161,"cache_read_input_tokens":4241,"output_tokens":439}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:43.031Z","message":{"id":"msg_9","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":13161,"cache_read_input_tokens":4241,"output_tokens":439}}}
+{"type":"user","timestamp":"2026-01-05T10:00:43.721Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:46.703Z","message":{"id":"msg_10","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":18389,"cache_read_input_tokens":17402,"output_tokens":1268}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:50.095Z","message":{"id":"msg_10","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":18389,"cache_read_input_tokens":17402,"output_tokens":1268}}}
+{"type":"user","timestamp":"2026-01-05T10:00:50.111Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:53.696Z","message":{"id":"msg_11","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":4,"cache_creation_input_tokens":1318,"cache_read_input_tokens":35791,"output_tokens":908}}}
+{"type":"user","timestamp":"2026-01-05T10:00:53.819Z"}

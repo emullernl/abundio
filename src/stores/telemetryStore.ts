@@ -3,6 +3,7 @@ import {
 	type AgentTurnBucket,
 	type AgentTurnRecord,
 	type AgentTurnTotals,
+	type ModelUsage,
 	type TelemetryBucket,
 	type TelemetryDimensions,
 	type TelemetryWorkspace,
@@ -22,6 +23,8 @@ export interface TelemetryData {
 	/** Date×workspace rows — summed per workspace for the workspace breakdown.
 	 *  Follows only the Agent filter, so every Workspace stays listed. */
 	byWorkspace: AgentTurnBucket[];
+	/** Tokens per model, largest first. Follows both filters: it is not one. */
+	byModel: ModelUsage[];
 	/** Overall totals for the summary cards. */
 	totals: AgentTurnTotals;
 	/** Raw Turns — feed the hour×weekday heatmap (startedAt) and the recent-Turns
@@ -69,6 +72,9 @@ interface TelemetryState {
 		 *  the filter even while a Joined profile is shown. */
 		scope?: string,
 	) => Promise<void>;
+	/** Run the last load again, for what was saved since. Nothing before the
+	 *  first one, or when the overlay closed. */
+	reload: () => void;
 	setAgentIds: (ids: string[]) => void;
 	setWorkspaceIds: (ids: string[]) => void;
 	clearFilters: () => void;
@@ -88,6 +94,9 @@ let runningRequest: string | null = null;
  *  ignore the filter, so a filter change reuses them. */
 let lastDimensions: { key: string; value: TelemetryDimensions } | null = null;
 
+/** The last load's arguments, for `reload`. */
+let lastLoad: Parameters<TelemetryState["load"]> | null = null;
+
 const NO_FILTER = {
 	agentIds: [] as string[],
 	workspaceIds: [] as string[],
@@ -106,6 +115,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 	filterScope: null,
 
 	load: async (profileId, fromMs, toMs, bucket, hostId = null, scope) => {
+		lastLoad = [profileId, fromMs, toMs, bucket, hostId, scope];
 		const nextScope = scope ?? `${hostId ?? ""}|${profileId}`;
 		if (get().filterScope !== nextScope) {
 			set({ ...NO_FILTER, filterScope: nextScope });
@@ -124,37 +134,48 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 		const token = ++loadToken;
 		set({ profileId, fromMs, toMs, bucket, loading: true, error: null });
 		try {
-			const [timeSeries, byAgent, byWorkspace, totals, turns, dimensions] =
-				await Promise.all([
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					// Each breakdown ignores its own filter.
-					telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId, {
-						workspaceIds,
-					}),
-					telemetry.buckets(
-						profileId,
-						fromMs,
-						toMs,
-						bucket,
-						"workspace",
-						hostId,
-						{ agentIds },
-					),
-					telemetry.totals(profileId, fromMs, toMs, hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					telemetry.listTurns(profileId, fromMs, toMs, hostId, {
-						agentIds,
-						workspaceIds,
-					}),
-					lastDimensions?.key === dimensionsKey
-						? lastDimensions.value
-						: telemetry.dimensions(profileId, fromMs, toMs, hostId),
-				]);
+			const [
+				timeSeries,
+				byAgent,
+				byWorkspace,
+				byModel,
+				totals,
+				turns,
+				dimensions,
+			] = await Promise.all([
+				telemetry.buckets(profileId, fromMs, toMs, bucket, "none", hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				// Each breakdown ignores its own filter.
+				telemetry.buckets(profileId, fromMs, toMs, bucket, "agent", hostId, {
+					workspaceIds,
+				}),
+				telemetry.buckets(
+					profileId,
+					fromMs,
+					toMs,
+					bucket,
+					"workspace",
+					hostId,
+					{ agentIds },
+				),
+				telemetry.models(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				telemetry.totals(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				telemetry.listTurns(profileId, fromMs, toMs, hostId, {
+					agentIds,
+					workspaceIds,
+				}),
+				lastDimensions?.key === dimensionsKey
+					? lastDimensions.value
+					: telemetry.dimensions(profileId, fromMs, toMs, hostId),
+			]);
 			if (token !== loadToken) return; // superseded
 			runningRequest = null;
 			lastDimensions = { key: dimensionsKey, value: dimensions };
@@ -163,7 +184,15 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 				knownWorkspaces[w.id ?? UNKNOWN_WORKSPACE_KEY] = w;
 			}
 			set({
-				data: { timeSeries, byAgent, byWorkspace, totals, turns, dimensions },
+				data: {
+					timeSeries,
+					byAgent,
+					byWorkspace,
+					byModel,
+					totals,
+					turns,
+					dimensions,
+				},
 				knownWorkspaces,
 				loading: false,
 			});
@@ -174,6 +203,14 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 		}
 	},
 
+	reload: () => {
+		if (!lastLoad) return;
+		// Not the request that runs: it may have read before the save.
+		runningRequest = null;
+		lastDimensions = null;
+		void get().load(...lastLoad);
+	},
+
 	setAgentIds: (agentIds) => set({ agentIds }),
 	setWorkspaceIds: (workspaceIds) => set({ workspaceIds }),
 	clearFilters: () => set({ agentIds: [], workspaceIds: [] }),
@@ -182,6 +219,7 @@ export const useTelemetryStore = create<TelemetryState>((set, get) => ({
 		// Drop a load still running, or it would put its data back.
 		loadToken++;
 		runningRequest = null;
+		lastLoad = null;
 		// Reopening reads the menus again: there may be new Turns.
 		lastDimensions = null;
 		set({

@@ -168,7 +168,31 @@ pub struct AgentTurnRecord {
     /// on the way in (frontend omits it).
     #[serde(default)]
     pub created_at: i64,
+    /// What each model used, largest first; `None` when the Turn's tokens
+    /// were not measured (ADR-0093). Set by the Host, ignored on the way in.
+    #[serde(default, skip_deserializing)]
+    pub tokens: Option<Vec<crate::turn_tokens::ModelTokens>>,
 }
+
+/// What one model used over many Turns (Statistics' **By model** list).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub model: String,
+    pub turn_count: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cached: i64,
+}
+
+/// Token sums for the rollups. `tokens_in` includes what was written to the
+/// cache; what was read from it is apart. Looked up per Turn, so only the
+/// Turns in the range are read: a join with sums of the whole table took 20
+/// times as long for a week out of many.
+const TOKEN_SUMS: &str = "COALESCE(SUM(tokens_measured), 0),
+                    COALESCE(SUM((SELECT SUM(input + cache_write) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0),
+                    COALESCE(SUM((SELECT SUM(output) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0),
+                    COALESCE(SUM((SELECT SUM(cache_read) FROM agent_turn_tokens WHERE turn_id = agent_turn.id)), 0)";
 
 /// A bucketed aggregate row (one per date bucket, optionally per agent or
 /// per workspace). All sums are NULL-safe (overlap Turns with NULL line counts
@@ -192,6 +216,11 @@ pub struct AgentTurnBucket {
     pub total_files_changed: i64,
     pub total_permission_requests: i64,
     pub total_errors: i64,
+    /// Turns whose tokens were measured; the sums below are of these.
+    pub token_turn_count: i64,
+    pub total_tokens_in: i64,
+    pub total_tokens_out: i64,
+    pub total_tokens_cached: i64,
 }
 
 /// Overall totals across the whole range (no bucketing).
@@ -210,6 +239,11 @@ pub struct AgentTurnTotals {
     pub total_permission_requests: i64,
     pub total_errors: i64,
     pub longest_turn_ms: i64,
+    /// Turns whose tokens were measured; the sums below are of these.
+    pub token_turn_count: i64,
+    pub total_tokens_in: i64,
+    pub total_tokens_out: i64,
+    pub total_tokens_cached: i64,
 }
 
 /// Calendar bucket granularity for telemetry rollups.
@@ -1278,19 +1312,32 @@ impl WorkspaceStore {
 
     // ── Agent telemetry ──
 
-    /// Persists a Turn (insert, or replace by id — finalize is idempotent).
+    /// Persists a Turn (insert, or update by id — finalize is idempotent; a
+    /// replace would delete its tokens with it).
     /// `created_at` is omitted so the DB default (Unix seconds) fires.
     pub fn record_agent_turn(&self, t: &AgentTurnRecord) -> Result<(), AbundioError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO agent_turn
+            "INSERT INTO agent_turn
                (id, session_id, profile_id, workspace_id, workspace_path, workspace_name,
                 agent_id, pty_id, started_at, ended_at, duration_ms, working_ms, waiting_ms,
                 end_reason, permission_requests_count, error_count,
                 lines_added, lines_deleted, files_changed,
                 git_added_start, git_deleted_start, git_added_end, git_deleted_end)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                     ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+             ON CONFLICT(id) DO UPDATE SET
+                session_id = excluded.session_id, profile_id = excluded.profile_id,
+                workspace_id = excluded.workspace_id, workspace_path = excluded.workspace_path,
+                workspace_name = excluded.workspace_name, agent_id = excluded.agent_id,
+                pty_id = excluded.pty_id, started_at = excluded.started_at, ended_at = excluded.ended_at,
+                duration_ms = excluded.duration_ms, working_ms = excluded.working_ms,
+                waiting_ms = excluded.waiting_ms, end_reason = excluded.end_reason,
+                permission_requests_count = excluded.permission_requests_count,
+                error_count = excluded.error_count, lines_added = excluded.lines_added,
+                lines_deleted = excluded.lines_deleted, files_changed = excluded.files_changed,
+                git_added_start = excluded.git_added_start, git_deleted_start = excluded.git_deleted_start,
+                git_added_end = excluded.git_added_end, git_deleted_end = excluded.git_deleted_end",
             rusqlite::params![
                 t.id,
                 t.session_id,
@@ -1318,6 +1365,59 @@ impl WorkspaceStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Save a Turn's tokens, all of them: from here on it counts as measured.
+    /// Nothing happens when the Turn is gone (its Profile was deleted).
+    pub fn set_turn_tokens(&self, turn_id: &str, models: &[crate::turn_tokens::ModelTokens]) -> Result<(), AbundioError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE agent_turn SET tokens_measured = 1 WHERE id = ?1", [turn_id])? == 0 {
+            return Ok(());
+        }
+        tx.execute("DELETE FROM agent_turn_tokens WHERE turn_id = ?1", [turn_id])?;
+        for m in models {
+            tx.execute(
+                "INSERT INTO agent_turn_tokens (turn_id, model, input, cache_write, cache_read, output)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![turn_id, m.model, m.input, m.cache_write, m.cache_read, m.output],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Tokens per model over the `[from_ms, to_ms)` window, largest first.
+    pub fn agent_turn_models(
+        &self,
+        profile_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+        filter: &TurnFilter,
+    ) -> Result<Vec<ModelUsage>, AbundioError> {
+        let mut params = range_params(profile_id, from_ms, to_ms);
+        let filter_sql = filter.where_sql(&mut params);
+        let sql = format!(
+            "SELECT model, COUNT(*), SUM(input + cache_write), SUM(output), SUM(cache_read)
+             FROM agent_turn JOIN agent_turn_tokens ON turn_id = id
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
+             GROUP BY model
+             ORDER BY SUM(input + cache_write + output) DESC, model"
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok(ModelUsage {
+                    model: row.get(0)?,
+                    turn_count: row.get(1)?,
+                    tokens_in: row.get(2)?,
+                    tokens_out: row.get(3)?,
+                    tokens_cached: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Bucketed rollups for the Statistics overlay, scoped to one Profile and a
@@ -1360,7 +1460,8 @@ impl WorkspaceStore {
                     COALESCE(SUM(lines_deleted), 0) AS total_lines_deleted,
                     COALESCE(SUM(files_changed), 0) AS total_files_changed,
                     COALESCE(SUM(permission_requests_count), 0) AS total_permission_requests,
-                    COALESCE(SUM(error_count), 0) AS total_errors
+                    COALESCE(SUM(error_count), 0) AS total_errors,
+                    {TOKEN_SUMS}
              FROM agent_turn
              WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
              GROUP BY bucket{dim_group}
@@ -1385,6 +1486,10 @@ impl WorkspaceStore {
                     total_files_changed: row.get(11)?,
                     total_permission_requests: row.get(12)?,
                     total_errors: row.get(13)?,
+                    token_turn_count: row.get(14)?,
+                    total_tokens_in: row.get(15)?,
+                    total_tokens_out: row.get(16)?,
+                    total_tokens_cached: row.get(17)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1408,7 +1513,8 @@ impl WorkspaceStore {
                     COALESCE(SUM(duration_ms), 0), COALESCE(SUM(working_ms), 0), COALESCE(SUM(waiting_ms), 0),
                     COALESCE(SUM(lines_added), 0), COALESCE(SUM(lines_deleted), 0), COALESCE(SUM(files_changed), 0),
                     COALESCE(SUM(permission_requests_count), 0),
-                    COALESCE(SUM(error_count), 0), COALESCE(MAX(duration_ms), 0)
+                    COALESCE(SUM(error_count), 0), COALESCE(MAX(duration_ms), 0),
+                    {TOKEN_SUMS}
              FROM agent_turn
              WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}"
         );
@@ -1430,6 +1536,10 @@ impl WorkspaceStore {
                     total_permission_requests: row.get(9)?,
                     total_errors: row.get(10)?,
                     longest_turn_ms: row.get(11)?,
+                    token_turn_count: row.get(12)?,
+                    total_tokens_in: row.get(13)?,
+                    total_tokens_out: row.get(14)?,
+                    total_tokens_cached: row.get(15)?,
                 })
             },
         )?;
@@ -1451,16 +1561,43 @@ impl WorkspaceStore {
                     agent_id, pty_id, started_at, ended_at, duration_ms, working_ms, waiting_ms,
                     end_reason, permission_requests_count, error_count,
                     lines_added, lines_deleted, files_changed,
-                    git_added_start, git_deleted_start, git_added_end, git_deleted_end, created_at
+                    git_added_start, git_deleted_start, git_added_end, git_deleted_end, created_at,
+                    tokens_measured
              FROM agent_turn
              WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
              ORDER BY started_at DESC"
         );
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), Self::row_to_agent_turn)?
+        let mut rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_agent_turn)?
             .collect::<Result<Vec<_>, _>>()?;
+        let sql = format!(
+            "SELECT turn_id, model, input, cache_write, cache_read, output
+             FROM agent_turn JOIN agent_turn_tokens ON turn_id = id
+             WHERE profile_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at IS NOT NULL{filter_sql}
+             ORDER BY input + cache_write + output DESC, model"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let used = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                let used = crate::turn_tokens::ModelTokens {
+                    model: row.get(1)?,
+                    input: row.get(2)?,
+                    cache_write: row.get(3)?,
+                    cache_read: row.get(4)?,
+                    output: row.get(5)?,
+                };
+                Ok((row.get::<_, String>(0)?, used))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_turn: std::collections::HashMap<String, Vec<_>> = Default::default();
+        for (turn, used) in used {
+            by_turn.entry(turn).or_default().push(used);
+        }
+        for t in rows.iter_mut().filter(|t| t.tokens.is_some()) {
+            t.tokens = by_turn.remove(&t.id);
+        }
         Ok(rows)
     }
 
@@ -1523,6 +1660,7 @@ impl WorkspaceStore {
             git_added_end: row.get(21)?,
             git_deleted_end: row.get(22)?,
             created_at: row.get(23)?,
+            tokens: row.get::<_, bool>(24)?.then(Vec::new),
         })
     }
 
@@ -2388,6 +2526,7 @@ mod tests {
             git_added_end: Some(10),
             git_deleted_end: Some(2),
             created_at: 0,
+            tokens: None,
         }
     }
 
@@ -2418,6 +2557,111 @@ mod tests {
             .query_row("SELECT duration_ms FROM agent_turn WHERE id='t1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(dur, 6000);
+    }
+
+    fn used(model: &str, n: [i64; 4]) -> crate::turn_tokens::ModelTokens {
+        let [input, cache_write, cache_read, output] = n;
+        crate::turn_tokens::ModelTokens { model: model.into(), input, cache_write, cache_read, output }
+    }
+
+    /// Two measured Turns and one not, of two Agents in two Workspaces.
+    fn turns_with_tokens() -> WorkspaceStore {
+        let store = test_store();
+        store.record_agent_turn(&turn_in("a", "claude", Some("w1"), MAR_10_MS, 1000)).unwrap();
+        store.record_agent_turn(&turn_in("b", "copilot", Some("w2"), MAR_10_MS + 1000, 1000)).unwrap();
+        store.record_agent_turn(&turn_in("c", "claude", Some("w1"), APR_10_MS, 1000)).unwrap();
+        store.set_turn_tokens("a", &[used("opus", [10, 20, 500, 3]), used("haiku", [100, 0, 0, 7])]).unwrap();
+        store.set_turn_tokens("b", &[used("opus", [1000, 0, 5, 1])]).unwrap();
+        store
+    }
+
+    #[test]
+    fn tokens_are_summed_over_measured_turns_only() {
+        let store = turns_with_tokens();
+        let all = store.agent_turn_totals(DEFAULT_PID, 0, i64::MAX, &TurnFilter::default()).unwrap();
+        assert_eq!((all.turn_count, all.token_turn_count), (3, 2));
+        assert_eq!((all.total_tokens_in, all.total_tokens_out, all.total_tokens_cached), (1130, 11, 505));
+        assert_eq!(all.total_duration_ms, 3000, "a Turn with two models is one Turn");
+        let w1 = store.agent_turn_totals(DEFAULT_PID, 0, i64::MAX, &filter(&[], &["w1"])).unwrap();
+        assert_eq!((w1.turn_count, w1.token_turn_count, w1.total_tokens_in), (2, 1, 130));
+        let nothing = store.agent_turn_totals(DEFAULT_PID, APR_10_MS, i64::MAX, &TurnFilter::default()).unwrap();
+        assert_eq!((nothing.turn_count, nothing.token_turn_count, nothing.total_tokens_in), (1, 0, 0));
+    }
+
+    #[test]
+    fn token_buckets_follow_the_grouping() {
+        let store = turns_with_tokens();
+        let buckets = |by| {
+            let all = store.agent_turn_buckets(DEFAULT_PID, 0, i64::MAX, Bucket::Month, by, &TurnFilter::default()).unwrap();
+            all.into_iter()
+                .map(|b| (b.bucket, b.agent_id, b.turn_count, b.token_turn_count, b.total_tokens_in + b.total_tokens_out))
+                .collect::<Vec<_>>()
+        };
+        let (march, april) = ("2025-03".to_string(), "2025-04".to_string());
+        assert_eq!(buckets(GroupBy::None), [(march.clone(), None, 2, 2, 1141), (april.clone(), None, 1, 0, 0)]);
+        let mut by_agent = buckets(GroupBy::Agent);
+        by_agent.sort();
+        assert_eq!(
+            by_agent,
+            [
+                (march.clone(), Some("claude".into()), 1, 1, 140),
+                (march, Some("copilot".into()), 1, 1, 1001),
+                (april, Some("claude".into()), 1, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_models_rollup_follows_the_filter_and_is_largest_first() {
+        let store = turns_with_tokens();
+        let models = |f: &TurnFilter, from| {
+            let all = store.agent_turn_models(DEFAULT_PID, from, i64::MAX, f).unwrap();
+            all.into_iter()
+                .map(|m| (m.model, m.turn_count, m.tokens_in, m.tokens_out, m.tokens_cached))
+                .collect::<Vec<_>>()
+        };
+        // The same name from two Agents is one row.
+        assert_eq!(
+            models(&TurnFilter::default(), 0),
+            [("opus".to_string(), 2, 1030, 4, 505), ("haiku".to_string(), 1, 100, 7, 0)]
+        );
+        let claude = [("haiku".to_string(), 1, 100, 7, 0), ("opus".to_string(), 1, 30, 3, 500)];
+        assert_eq!(models(&filter(&["claude"], &[]), 0), claude);
+        assert_eq!(models(&filter(&[], &["w1"]), 0), claude);
+        assert_eq!(models(&TurnFilter::default(), APR_10_MS), []);
+    }
+
+    #[test]
+    fn a_listed_turn_has_its_models_or_is_unmeasured() {
+        let store = turns_with_tokens();
+        let of = |store: &WorkspaceStore| {
+            let all = store.list_agent_turns(DEFAULT_PID, 0, i64::MAX, &TurnFilter::default()).unwrap();
+            all.into_iter().map(|t| (t.id, t.tokens)).collect::<std::collections::HashMap<_, _>>()
+        };
+        let all = of(&store);
+        assert_eq!(all["c"], None);
+        assert_eq!(all["a"], Some(vec![used("haiku", [100, 0, 0, 7]), used("opus", [10, 20, 500, 3])]));
+        // Finalized again: the Turn keeps its tokens.
+        store.record_agent_turn(&turn_in("a", "claude", Some("w1"), MAR_10_MS, 2000)).unwrap();
+        assert_eq!(of(&store)["a"], all["a"]);
+        store.set_turn_tokens("a", &[used("opus", [1, 0, 0, 1])]).unwrap();
+        assert_eq!(of(&store)["a"], Some(vec![used("opus", [1, 0, 0, 1])]));
+    }
+
+    #[test]
+    fn tokens_go_with_their_turn() {
+        let store = turns_with_tokens();
+        let rows = || -> i64 {
+            store.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM agent_turn_tokens", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(rows(), 3);
+        store.conn.lock().unwrap().execute("DELETE FROM agent_turn WHERE id = 'a'", []).unwrap();
+        assert_eq!(rows(), 1);
+        store.conn.lock().unwrap().execute("DELETE FROM profiles WHERE id = ?1", [DEFAULT_PID]).unwrap();
+        assert_eq!(rows(), 0);
+        // Its tokens were read a moment later.
+        store.set_turn_tokens("a", &[used("opus", [1, 0, 0, 1])]).unwrap();
+        assert_eq!(rows(), 0);
     }
 
     #[test]

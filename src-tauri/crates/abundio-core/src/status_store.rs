@@ -67,6 +67,8 @@ pub struct StatusStore {
     /// The session file Copilot keeps in each PTY, as its last Subagent start
     /// named it (`copilot_log.rs`).
     subagent_logs: DashMap<String, std::path::PathBuf>,
+    /// Each pane's sessions and Turn starts, to read a Turn's tokens by.
+    turns: std::sync::Arc<crate::turn_tokens::PaneTurns>,
     /// Held while the screen checks a pane's state and applies its change,
     /// and while a hook is applied (`hook_apply::apply`), so a hook that
     /// lands between the two (a `Stop`) is never overwritten by the screen.
@@ -290,6 +292,11 @@ impl StatusStore {
         self.touched.remove(pty_id);
         self.owners.remove(pty_id);
         self.subagent_logs.remove(pty_id);
+        self.turns.closed(pty_id, crate::hook_apply::now_ms());
+    }
+
+    pub fn turns(&self) -> &std::sync::Arc<crate::turn_tokens::PaneTurns> {
+        &self.turns
     }
 
     pub fn view(&self, pty_id: &str) -> Option<StoreView> {
@@ -479,6 +486,11 @@ impl StatusStore {
             Some(b) => entry_key(b) != entry_key(&after),
         };
         let starts_turn = crate::status_machine::event_starts_turn(&event);
+        match &event {
+            StatusEvent::Hook { now, .. } if starts_turn => self.turns.started(pty_id, *now, true),
+            StatusEvent::Title { now, .. } if starts_turn => self.turns.started(pty_id, *now, false),
+            _ => {}
+        }
         let change = (changed || starts_turn).then(|| Change {
             prev: Snapshot::from(&prev_view),
             next: Snapshot::from(&after),

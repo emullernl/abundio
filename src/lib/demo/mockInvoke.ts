@@ -523,6 +523,13 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				Number(args.toMs ?? 0),
 				demoFilter(args),
 			);
+		case "telemetry_models":
+			return telemetry.telemetryModels(
+				String(args.profileId ?? ""),
+				Number(args.fromMs ?? 0),
+				Number(args.toMs ?? 0),
+				demoFilter(args),
+			);
 		case "telemetry_list_turns":
 			return telemetry.telemetryListTurns(
 				String(args.profileId ?? ""),

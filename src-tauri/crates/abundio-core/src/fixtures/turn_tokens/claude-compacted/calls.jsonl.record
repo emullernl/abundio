@@ -1,0 +1,2 @@
+{"type":"attachment","timestamp":"2026-01-05T10:00:30.000Z","agentId":"model-calls","attachment":{"type":"model_call","source":"compact","sent":{"model":"claude-opus-5-5"}}}
+{"type":"attachment","timestamp":"2026-01-05T10:00:50.000Z","agentId":"model-calls","attachment":{"type":"model_call","source":"compact","came":{"isAborted":false,"usage":{"input_tokens":20137,"cache_creation_input_tokens":1076,"cache_read_input_tokens":311438,"output_tokens":8204}}}}

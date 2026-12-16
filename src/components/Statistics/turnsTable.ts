@@ -2,17 +2,19 @@
 // and its pages.
 
 import type { AgentTurnRecord } from "../../lib/ipc";
-import { agentLabel } from "./statsCompute";
+import { agentLabel, turnModels, turnTokens } from "./statsCompute";
 
 export const TURNS_PAGE_SIZE = 25;
 
 export type TurnsColumn =
 	| "started"
 	| "agent"
+	| "model"
 	| "workspace"
 	| "wall"
 	| "working"
-	| "lines";
+	| "lines"
+	| "tokens";
 
 export interface TurnsSort {
 	column: TurnsColumn;
@@ -25,11 +27,13 @@ export const DEFAULT_TURNS_SORT: TurnsSort = {
 	descending: true,
 };
 
+const TEXT_COLUMNS: TurnsColumn[] = ["agent", "model", "workspace"];
+
 /** The sort after a click on `column`'s header: the sorted column reverses;
  *  another starts at A for text, and at the newest or highest otherwise. */
 export function nextSort(sort: TurnsSort, column: TurnsColumn): TurnsSort {
 	if (sort.column === column) return { column, descending: !sort.descending };
-	return { column, descending: column !== "agent" && column !== "workspace" };
+	return { column, descending: !TEXT_COLUMNS.includes(column) };
 }
 
 /** What a column sorts by; null for a Turn with nothing measured there. */
@@ -42,6 +46,8 @@ function sortValue(
 			return t.startedAt;
 		case "agent":
 			return agentLabel(t.agentId);
+		case "model":
+			return turnModels(t)[0] ?? null;
 		case "workspace":
 			return t.workspaceName || null;
 		case "wall":
@@ -52,6 +58,10 @@ function sortValue(
 			return t.linesAdded === null || t.linesDeleted === null
 				? null
 				: t.linesAdded + t.linesDeleted;
+		case "tokens": {
+			const tokens = turnTokens(t);
+			return tokens && tokens.in + tokens.out;
+		}
 	}
 }
 

@@ -13,7 +13,15 @@ import { saveDialog } from "../../lib/desktop";
 import { type AgentTurnRecord, fs } from "../../lib/ipc";
 import { SectionTitle } from "./StatsActivityChart";
 import { GROUP_CLASS, GROUP_STYLE, StepButton } from "./StatsRangeControls";
-import { agentLabel, formatDuration, turnsToCsv } from "./statsCompute";
+import {
+	agentLabel,
+	formatCompactCount,
+	formatCount,
+	formatDuration,
+	turnModels,
+	turnsToCsv,
+	turnTokens,
+} from "./statsCompute";
 import {
 	DEFAULT_TURNS_SORT,
 	nextSort,
@@ -23,15 +31,20 @@ import {
 	type TurnsColumn,
 } from "./turnsTable";
 
-const GRID = "1.2fr 1.1fr 1.5fr 0.7fr 0.7fr 1.1fr";
+// Each row is a grid of its own, so no column may depend on its text: the
+// columns would not line up in a narrow window.
+const GRID =
+	"minmax(62px, 1.1fr) minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(40px, 0.7fr) minmax(58px, 0.7fr) minmax(72px, 0.9fr) minmax(136px, 1.2fr)";
 
 const COLUMNS: { id: TurnsColumn; label: string; right?: boolean }[] = [
 	{ id: "started", label: "Started" },
 	{ id: "agent", label: "Agent" },
+	{ id: "model", label: "Model" },
 	{ id: "workspace", label: "Workspace" },
 	{ id: "wall", label: "Wall" },
 	{ id: "working", label: "Working" },
 	{ id: "lines", label: "Lines", right: true },
+	{ id: "tokens", label: "Tokens", right: true },
 ];
 
 function slugify(s: string): string {
@@ -71,6 +84,70 @@ async function exportTurnsCsv(turns: AgentTurnRecord[], filename: string) {
 	});
 	if (!path) return; // user cancelled the dialog
 	await fs.writeFile(path, csv);
+}
+
+/** A Turn's tokens in and out; the exact numbers and the models on hover. */
+function TurnTokens({ turn }: { turn: AgentTurnRecord }) {
+	const tokens = turnTokens(turn);
+	const style = {
+		textAlign: "right",
+		fontFamily: "var(--font-mono)",
+		fontSize: 11,
+		whiteSpace: "nowrap",
+	} as const;
+	if (!tokens) {
+		return (
+			<span style={{ ...style, color: "var(--fg-secondary)", opacity: 0.7 }}>
+				not measured
+			</span>
+		);
+	}
+	const title = [
+		`${formatCount(tokens.in)} in, ${formatCount(tokens.out)} out, ${formatCount(tokens.cached)} cached`,
+		...turnModels(turn),
+	].join("\n");
+	return (
+		<span title={title} style={{ ...style, color: "var(--fg-primary)" }}>
+			{formatCompactCount(tokens.in)}
+			<span style={{ color: "var(--fg-secondary)" }}> in </span>
+			{formatCompactCount(tokens.out)}
+			<span style={{ color: "var(--fg-secondary)" }}> out</span>
+		</span>
+	);
+}
+
+/** The model that used most of a Turn's tokens and how many more there were;
+ *  all of them on hover. */
+function TurnModel({ turn }: { turn: AgentTurnRecord }) {
+	const models = turnModels(turn);
+	if (models.length === 0) {
+		return (
+			<span
+				title="Not measured"
+				style={{ color: "var(--fg-secondary)", opacity: 0.7 }}
+			>
+				—
+			</span>
+		);
+	}
+	return (
+		<span
+			title={models.join("\n")}
+			style={{
+				display: "flex",
+				gap: 5,
+				minWidth: 0,
+				color: "var(--fg-secondary)",
+			}}
+		>
+			<span className="truncate">{models[0]}</span>
+			{models.length > 1 && (
+				<span style={{ flexShrink: 0, opacity: 0.7 }}>
+					+{models.length - 1}
+				</span>
+			)}
+		</span>
+	);
 }
 
 /** Every Turn in the range that matches the filter, sorted by any column and
@@ -245,6 +322,7 @@ export function StatsTurnsTable({
 							<span style={{ color: "var(--fg-primary)" }}>
 								{agentLabel(t.agentId)}
 							</span>
+							<TurnModel turn={t} />
 							<span
 								title={t.workspacePath}
 								style={{
@@ -296,6 +374,7 @@ export function StatsTurnsTable({
 									</>
 								)}
 							</span>
+							<TurnTokens turn={t} />
 						</div>
 					))
 				)}

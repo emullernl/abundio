@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const calls = vi.hoisted(() => ({
 	buckets: [] as unknown[][],
 	totals: [] as unknown[][],
+	models: [] as unknown[][],
 	listTurns: [] as unknown[][],
 	dimensions: [] as unknown[][],
 }));
@@ -16,6 +17,10 @@ vi.mock("../../lib/ipc", () => ({
 		totals: vi.fn(async (...args: unknown[]) => {
 			calls.totals.push(args);
 			return { turnCount: 0 };
+		}),
+		models: vi.fn(async (...args: unknown[]) => {
+			calls.models.push(args);
+			return [];
 		}),
 		listTurns: vi.fn(async (...args: unknown[]) => {
 			calls.listTurns.push(args);
@@ -65,8 +70,26 @@ describe("telemetryStore filter", () => {
 		expect(bucketsFilter("workspace")).toEqual({ agentIds: ["claude"] });
 		expect(calls.totals[0][4]).toEqual(both);
 		expect(calls.listTurns[0][4]).toEqual(both);
+		expect(calls.models[0][4]).toEqual(both);
 		// The menus are never filtered.
 		expect(store().data?.dimensions.agents).toEqual(["claude"]);
+	});
+
+	it("reads everything again on reload, with the same range and filter", async () => {
+		store().reload();
+		expect(calls.totals).toHaveLength(0);
+		await store().load("p1", 0, 10, "day", "box", "scope-a");
+		store().setAgentIds(["claude"]);
+		for (const list of Object.values(calls)) list.length = 0;
+		store().reload();
+		await vi.waitFor(() => expect(store().loading).toBe(false));
+		expect(calls.totals).toEqual([
+			["p1", 0, 10, "box", { agentIds: ["claude"], workspaceIds: [] }],
+		]);
+		expect(calls.dimensions).toHaveLength(1);
+		store().clear();
+		store().reload();
+		expect(calls.totals).toHaveLength(1);
 	});
 
 	it("keeps the filter when only the range changes", async () => {

@@ -759,7 +759,36 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(())?
         }
         "telemetry_record_turn" => {
-            json(host.workspaces.record_agent_turn(&a!(c, raw, { turn: crate::workspace_store::AgentTurnRecord }).turn)?)?
+            let a = a!(c, raw, {
+                turn: crate::workspace_store::AgentTurnRecord,
+                tokens: Option<crate::turn_tokens::FinishedTurn>,
+            });
+            host.workspaces.record_agent_turn(&a.turn)?;
+            // The Window or the app closed on a Turn still at work. Its Agent
+            // is stopped in the middle of a reply, or works on with nobody to
+            // see the end (a remote Host): what it used so far is a part.
+            let cut_off = a.turn.end_reason.as_deref() == Some("app_quit");
+            if let Some(finished) = a.tokens.filter(|_| !cut_off) {
+                let containers = host.containers.clone();
+                let events = host.events.clone();
+                let id = a.turn.id;
+                crate::turn_tokens::finish(
+                    host.status.turns().clone(),
+                    crate::turn_tokens::Place { containers: containers.clone(), workspace_id: a.turn.workspace_id },
+                    (a.turn.pty_id, a.turn.agent_id),
+                    finished,
+                    move |models| match containers.db().set_turn_tokens(&id, models) {
+                        Ok(()) => events.broadcast(crate::turn_tokens::SAVED_EVENT, ()),
+                        Err(e) => log::warn!("[tokens] cannot save a Turn's tokens: {e}"),
+                    },
+                );
+            }
+            json(())?
+        }
+        "telemetry_models" => {
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.agent_turn_models(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_list_turns" => {
             let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });

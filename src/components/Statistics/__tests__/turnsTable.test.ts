@@ -48,6 +48,43 @@ describe("sortTurns", () => {
 		expect(turns[0].id).toBe("old");
 	});
 
+	it("sorts tokens by in and out, with unmeasured Turns last both ways", () => {
+		const used = (input: number, cacheRead: number) => [
+			{ model: "m", input, cacheWrite: 0, cacheRead, output: 1 },
+		];
+		const turns = [
+			turn("unmeasured", { tokens: null, startedAt: 9 }),
+			turn("cached", { tokens: used(1, 1_000_000) }),
+			turn("large", { tokens: used(500, 0) }),
+		];
+		const by = (descending: boolean) =>
+			ids(turns, { column: "tokens", descending });
+		expect(by(true)).toEqual(["large", "cached", "unmeasured"]);
+		expect(by(false)).toEqual(["cached", "large", "unmeasured"]);
+	});
+
+	it("sorts by each Turn's largest model, unmeasured last both ways", () => {
+		const used = (model: string, input: number) => ({
+			model,
+			input,
+			cacheWrite: 0,
+			cacheRead: 0,
+			output: 1,
+		});
+		const turns = [
+			turn("none", { tokens: null }),
+			turn("opus", { tokens: [used("haiku", 1), used("opus", 9)] }),
+			turn("gpt", { tokens: [used("gpt", 1)] }),
+		];
+		const first = nextSort(DEFAULT_TURNS_SORT, "model");
+		expect(ids(turns, first)).toEqual(["gpt", "opus", "none"]);
+		expect(ids(turns, nextSort(first, "model"))).toEqual([
+			"opus",
+			"gpt",
+			"none",
+		]);
+	});
+
 	it("sorts Agents by the name shown, equal ones newest first", () => {
 		const turns = [
 			turn("gemini", { agentId: "gemini", startedAt: 9 }),

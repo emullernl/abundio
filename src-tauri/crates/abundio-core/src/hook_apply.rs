@@ -156,6 +156,13 @@ pub fn apply(
             status.set_subagent_log(pty_id, path);
         }
     }
+    // After the steps: a Turn they started is the one this hook belongs to.
+    // A hook that did nothing may still name a session at work here; one that
+    // was dropped is another Agent's, inside the pane's own.
+    let foreign = route.dropped.as_deref().is_some_and(|why| matches!(why, "nested_session" | "other_agent"));
+    if !foreign {
+        status.turns().heard(pty_id, agent, event, &payload, now);
+    }
     // Last: entering agent mode above starts the pane's session facts afresh.
     if adopted && agent == "vibe" && event == "session_start" {
         status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));

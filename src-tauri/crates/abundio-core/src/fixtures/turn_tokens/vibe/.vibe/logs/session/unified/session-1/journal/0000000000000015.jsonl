@@ -1,0 +1,6 @@
+{"type":"core_input","sequence":16,"payload":{"input":{"command":{"type":"user_message"}}}}
+{"type":"core_input","sequence":20,"payload":{"input":{"command":{"type":"completion_succeeded","result":{"usage":{"cache_write_tokens":0,"cached_input_tokens":6912,"input_tokens":8557,"output_tokens":163,"reasoning_tokens":18,"total_tokens":8720}}}}}}
+{"type":"core_input","sequence":28,"payload":{"input":{"command":{"type":"tool_succeeded"}}}}
+{"type":"core_input","sequence":32,"payload":{"input":{"command":{"type":"hook_completed"}}}}
+{"type":"core_input","sequence":36,"payload":{"input":{"command":{"type":"completion_succeeded","result":{"usage":{"cache_write_tokens":0,"cached_input_tokens":4608,"input_tokens":8772,"output_tokens":33,"reasoning_tokens":0,"total_tokens":8805}}}}}}
+{"type":"core_input","sequence":42,"payload":{"input":{"command":{"type":"hook_completed"}}}}
