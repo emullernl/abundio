@@ -11,6 +11,7 @@ import { StatsActivityChart } from "./StatsActivityChart";
 import { StatsAgentBreakdown } from "./StatsAgentBreakdown";
 import { StatsFilterMenu } from "./StatsFilterMenu";
 import { StatsHeatmap } from "./StatsHeatmap";
+import { StatsModelBreakdown } from "./StatsModelBreakdown";
 import { CONTROL_HEIGHT, StatsRangeControls } from "./StatsRangeControls";
 import { StatsSummaryCards } from "./StatsSummaryCards";
 import { StatsTurnsTable } from "./StatsTurnsTable";
@@ -392,6 +393,7 @@ export function StatisticsOverlay({ topOffset }: { topOffset: number }) {
 										setWorkspaceIds(toggleFilterKey(workspaceIds, key))
 									}
 								/>
+								<StatsModelBreakdown models={data.byModel} />
 							</div>
 							<StatsHeatmap
 								turns={data.turns}
@@ -465,8 +467,9 @@ function Disclaimer() {
 				These figures are estimates, not exact measurements. Abundio observes
 				agents from the outside, so timings are approximate and some activity —
 				like lines changed in folders that aren’t git repositories — can’t be
-				counted. Treat the numbers as a rough guide to trends, not precise
-				totals.
+				counted. Tokens come from the agents’ own session files; a turn that
+				can’t be read completely is left out as “not measured”. Treat the
+				numbers as a rough guide to trends, not precise totals.
 			</span>
 		</div>
 	);

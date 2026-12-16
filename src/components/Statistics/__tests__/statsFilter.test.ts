@@ -22,6 +22,8 @@ const agg = (key: string, workingMs = 0): KeyAggregate => ({
 	durationMs: workingMs,
 	linesAdded: 0,
 	linesDeleted: 0,
+	tokens: 0,
+	tokenTurnCount: 0,
 });
 
 describe("toggleKey", () => {

@@ -4,6 +4,7 @@ import {
 	agentLabel,
 	formatCompactCount,
 	formatDuration,
+	formatTokenSum,
 	type KeyAggregate,
 } from "./statsCompute";
 import { isDimmed } from "./statsFilter";
@@ -119,7 +120,8 @@ export function StatsAgentBreakdown({
 										}}
 									>
 										{formatDuration(a.workingMs)} ·{" "}
-										{formatCompactCount(a.turnCount)}t
+										{formatCompactCount(a.turnCount)}t ·{" "}
+										{formatTokenSum(a.tokens, a.tokenTurnCount)}
 									</span>
 								</button>
 							))}

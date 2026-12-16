@@ -42,6 +42,10 @@ function emptyBucket(key: string): AgentTurnBucket {
 		totalFilesChanged: 0,
 		totalPermissionRequests: 0,
 		totalErrors: 0,
+		tokenTurnCount: 0,
+		totalTokensIn: 0,
+		totalTokensOut: 0,
+		totalTokensCached: 0,
 	};
 }
 
@@ -119,6 +123,31 @@ export function formatCompactCount(n: number): string {
 	return Math.abs(n) < 10_000 ? n.toLocaleString() : compactCountFmt.format(n);
 }
 
+// ── Tokens ──
+
+export interface TokenCounts {
+	in: number;
+	out: number;
+	cached: number;
+}
+
+/** A Turn's tokens over all its models; null when they were not measured. */
+export function turnTokens(t: AgentTurnRecord): TokenCounts | null {
+	if (!t.tokens) return null;
+	const sum = { in: 0, out: 0, cached: 0 };
+	for (const m of t.tokens) {
+		sum.in += m.input + m.cacheWrite;
+		sum.out += m.output;
+		sum.cached += m.cacheRead;
+	}
+	return sum;
+}
+
+/** Tokens in and out together, or "not measured" when no Turn was: never 0. */
+export function formatTokenSum(sum: number, measuredTurns: number): string {
+	return measuredTurns > 0 ? `${formatCompactCount(sum)} tok` : "not measured";
+}
+
 /** Signed line count, e.g. "+1,204" / "−318". */
 export function formatSignedLines(n: number, sign: "+" | "-"): string {
 	return `${sign}${n.toLocaleString()}`;
@@ -165,11 +194,18 @@ const CSV_COLUMNS: {
 	{ header: "lines_added", value: (t) => t.linesAdded },
 	{ header: "lines_deleted", value: (t) => t.linesDeleted },
 	{ header: "files_changed", value: (t) => t.filesChanged },
+	{ header: "tokens_in", value: (t) => turnTokens(t)?.in ?? null },
+	{ header: "tokens_out", value: (t) => turnTokens(t)?.out ?? null },
+	{ header: "tokens_cached", value: (t) => turnTokens(t)?.cached ?? null },
+	{
+		header: "models",
+		value: (t) => t.tokens?.map((m) => m.model).join("; ") ?? null,
+	},
 ];
 
 /** Serialize raw Turn rows to RFC-4180 CSV (header + one row per Turn).
  *  Timestamps become ISO-8601; durations/counts stay raw (ms, integers) for
- *  analysis; the "unmeasured" case (null line/file counts) becomes empty
+ *  analysis; the "unmeasured" case (null line, file or token counts) becomes empty
  *  cells rather than a placeholder string. */
 export function turnsToCsv(turns: AgentTurnRecord[]): string {
 	const lines = [CSV_COLUMNS.map((c) => c.header).join(",")];
@@ -240,6 +276,9 @@ export interface KeyAggregate {
 	durationMs: number;
 	linesAdded: number;
 	linesDeleted: number;
+	/** In and out, without cached; of `tokenTurnCount` Turns. */
+	tokens: number;
+	tokenTurnCount: number;
 }
 
 /** Collapse date×dimension buckets into per-dimension totals, sorted by working
@@ -264,6 +303,8 @@ export function aggregateBy(
 				durationMs: 0,
 				linesAdded: 0,
 				linesDeleted: 0,
+				tokens: 0,
+				tokenTurnCount: 0,
 			};
 			map.set(key, agg);
 		}
@@ -272,6 +313,8 @@ export function aggregateBy(
 		agg.durationMs += b.totalDurationMs;
 		agg.linesAdded += b.totalLinesAdded;
 		agg.linesDeleted += b.totalLinesDeleted;
+		agg.tokens += b.totalTokensIn + b.totalTokensOut;
+		agg.tokenTurnCount += b.tokenTurnCount;
 	}
 	return [...map.values()].sort((a, b) => b.workingMs - a.workingMs);
 }

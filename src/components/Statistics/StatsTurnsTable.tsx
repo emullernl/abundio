@@ -13,7 +13,14 @@ import { saveDialog } from "../../lib/desktop";
 import { type AgentTurnRecord, fs } from "../../lib/ipc";
 import { SectionTitle } from "./StatsActivityChart";
 import { GROUP_CLASS, GROUP_STYLE, StepButton } from "./StatsRangeControls";
-import { agentLabel, formatDuration, turnsToCsv } from "./statsCompute";
+import {
+	agentLabel,
+	formatCompactCount,
+	formatCount,
+	formatDuration,
+	turnsToCsv,
+	turnTokens,
+} from "./statsCompute";
 import {
 	DEFAULT_TURNS_SORT,
 	nextSort,
@@ -23,7 +30,7 @@ import {
 	type TurnsColumn,
 } from "./turnsTable";
 
-const GRID = "1.2fr 1.1fr 1.5fr 0.7fr 0.7fr 1.1fr";
+const GRID = "1.2fr 1.1fr 1.5fr 0.7fr 0.7fr 1fr 1.2fr";
 
 const COLUMNS: { id: TurnsColumn; label: string; right?: boolean }[] = [
 	{ id: "started", label: "Started" },
@@ -32,6 +39,7 @@ const COLUMNS: { id: TurnsColumn; label: string; right?: boolean }[] = [
 	{ id: "wall", label: "Wall" },
 	{ id: "working", label: "Working" },
 	{ id: "lines", label: "Lines", right: true },
+	{ id: "tokens", label: "Tokens", right: true },
 ];
 
 function slugify(s: string): string {
@@ -71,6 +79,36 @@ async function exportTurnsCsv(turns: AgentTurnRecord[], filename: string) {
 	});
 	if (!path) return; // user cancelled the dialog
 	await fs.writeFile(path, csv);
+}
+
+/** A Turn's tokens in and out; the exact numbers and the models on hover. */
+function TurnTokens({ turn }: { turn: AgentTurnRecord }) {
+	const tokens = turnTokens(turn);
+	const style = {
+		textAlign: "right",
+		fontFamily: "var(--font-mono)",
+		fontSize: 11,
+		whiteSpace: "nowrap",
+	} as const;
+	if (!tokens) {
+		return (
+			<span style={{ ...style, color: "var(--fg-secondary)", opacity: 0.7 }}>
+				not measured
+			</span>
+		);
+	}
+	const title = [
+		`${formatCount(tokens.in)} in, ${formatCount(tokens.out)} out, ${formatCount(tokens.cached)} cached`,
+		...(turn.tokens ?? []).map((m) => m.model),
+	].join("\n");
+	return (
+		<span title={title} style={{ ...style, color: "var(--fg-primary)" }}>
+			{formatCompactCount(tokens.in)}
+			<span style={{ color: "var(--fg-secondary)" }}> in </span>
+			{formatCompactCount(tokens.out)}
+			<span style={{ color: "var(--fg-secondary)" }}> out</span>
+		</span>
+	);
 }
 
 /** Every Turn in the range that matches the filter, sorted by any column and
@@ -296,6 +334,7 @@ export function StatsTurnsTable({
 									</>
 								)}
 							</span>
+							<TurnTokens turn={t} />
 						</div>
 					))
 				)}

@@ -2,7 +2,7 @@
 // and its pages.
 
 import type { AgentTurnRecord } from "../../lib/ipc";
-import { agentLabel } from "./statsCompute";
+import { agentLabel, turnTokens } from "./statsCompute";
 
 export const TURNS_PAGE_SIZE = 25;
 
@@ -12,7 +12,8 @@ export type TurnsColumn =
 	| "workspace"
 	| "wall"
 	| "working"
-	| "lines";
+	| "lines"
+	| "tokens";
 
 export interface TurnsSort {
 	column: TurnsColumn;
@@ -52,6 +53,10 @@ function sortValue(
 			return t.linesAdded === null || t.linesDeleted === null
 				? null
 				: t.linesAdded + t.linesDeleted;
+		case "tokens": {
+			const tokens = turnTokens(t);
+			return tokens && tokens.in + tokens.out;
+		}
 	}
 }
 

@@ -87,14 +87,15 @@ export function StatsSummaryCards({
 	const permPerTurn = turns ? totals.totalPermissionRequests / turns : 0;
 	const errorPct = turns ? (totals.totalErrors / turns) * 100 : 0;
 	const unmeasured = turns - totals.attributedTurnCount;
+	const tokensUnmeasured = turns - totals.tokenTurnCount;
 
 	return (
 		<div
 			style={{
 				display: "grid",
-				// Wide tracks so the eight cards land on a 4×2 grid at the overlay's
+				// Wide tracks so the nine cards land three to a row at the overlay's
 				// content width, reflowing to fewer columns on a narrow window.
-				gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
+				gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
 				gap: 12,
 			}}
 		>
@@ -125,6 +126,24 @@ export function StatsSummaryCards({
 				}
 				title="Lines added/removed during agent turns, measured per turn as a working-tree diff (snapshot at turn start vs end). Turns where two agents ran in one workspace at once are unmeasured."
 				delay={40}
+			/>
+			<StatCard
+				label="Tokens in / out"
+				value={
+					totals.tokenTurnCount > 0
+						? `${formatCompactCount(totals.totalTokensIn)} / ${formatCompactCount(totals.totalTokensOut)}`
+						: "—"
+				}
+				sub={[
+					totals.tokenTurnCount > 0 &&
+						`${formatCompactCount(totals.totalTokensCached)} cached`,
+					tokensUnmeasured > 0 &&
+						`${formatCompactCount(tokensUnmeasured)} of ${formatCompactCount(turns)} turns not measured`,
+				]
+					.filter(Boolean)
+					.join(" · ")}
+				title="New tokens the models read (in) and wrote (out) during turns, Subagents included, from the agents' own session files. Cached tokens were read again from the provider's cache and are not part of in."
+				delay={60}
 			/>
 			<StatCard
 				label="Files touched"
