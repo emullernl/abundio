@@ -23,7 +23,7 @@ Close it with its **×** button or **Esc**. Your terminals keep running behind i
 - **By agent** and **By workspace**: how the work and the tokens split between your Agents and your Workspaces.
 - **By model**: the tokens each model used and its share, largest first.
 - **When you run agents**: on which weekdays and at what hours your Agents worked.
-- **Turns**: every Turn in the period, 25 to a page, newest first. Click a column header to sort by it, and click it again to reverse the order. Turns whose lines or tokens could not be measured come last when you sort by **Lines** or **Tokens**. Point at a Turn's tokens to see the exact numbers and the models. **Export CSV** saves all of them, not only the page you see, in the same order.
+- **Turns**: every Turn in the period, 25 to a page, newest first. Click a column header to sort by it, and click it again to reverse the order. Turns whose lines or tokens could not be measured come last when you sort by **Lines**, **Tokens** or **Model**. **Model** shows the model that used the most tokens in a Turn, and how many other models it used (such as **+1**); point at it to see them all. Turns that were not measured show a dash. Point at a Turn's tokens to see the exact numbers. **Export CSV** saves all of them, not only the page you see, in the same order.
 
 Pick **Week**, **Month**, **Year** or **All** at the top right, and step back and forward through periods with the arrows.
 

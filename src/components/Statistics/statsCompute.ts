@@ -143,6 +143,16 @@ export function turnTokens(t: AgentTurnRecord): TokenCounts | null {
 	return sum;
 }
 
+/** The models a Turn used, the one with the most tokens in and out first;
+ *  empty when its tokens were not measured. */
+export function turnModels(t: AgentTurnRecord): string[] {
+	const size = (m: NonNullable<AgentTurnRecord["tokens"]>[number]) =>
+		m.input + m.cacheWrite + m.output;
+	return [...(t.tokens ?? [])]
+		.sort((a, b) => size(b) - size(a))
+		.map((m) => m.model);
+}
+
 /** Tokens in and out together, or "not measured" when no Turn was: never 0. */
 export function formatTokenSum(sum: number, measuredTurns: number): string {
 	return measuredTurns > 0 ? `${formatCompactCount(sum)} tok` : "not measured";

@@ -18,6 +18,7 @@ import {
 	formatCompactCount,
 	formatCount,
 	formatDuration,
+	turnModels,
 	turnsToCsv,
 	turnTokens,
 } from "./statsCompute";
@@ -30,11 +31,15 @@ import {
 	type TurnsColumn,
 } from "./turnsTable";
 
-const GRID = "1.2fr 1.1fr 1.5fr 0.7fr 0.7fr 1fr 1.2fr";
+// Each row is a grid of its own, so no column may depend on its text: the
+// columns would not line up in a narrow window.
+const GRID =
+	"minmax(62px, 1.1fr) minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.3fr) minmax(40px, 0.7fr) minmax(58px, 0.7fr) minmax(72px, 0.9fr) minmax(136px, 1.2fr)";
 
 const COLUMNS: { id: TurnsColumn; label: string; right?: boolean }[] = [
 	{ id: "started", label: "Started" },
 	{ id: "agent", label: "Agent" },
+	{ id: "model", label: "Model" },
 	{ id: "workspace", label: "Workspace" },
 	{ id: "wall", label: "Wall" },
 	{ id: "working", label: "Working" },
@@ -99,7 +104,7 @@ function TurnTokens({ turn }: { turn: AgentTurnRecord }) {
 	}
 	const title = [
 		`${formatCount(tokens.in)} in, ${formatCount(tokens.out)} out, ${formatCount(tokens.cached)} cached`,
-		...(turn.tokens ?? []).map((m) => m.model),
+		...turnModels(turn),
 	].join("\n");
 	return (
 		<span title={title} style={{ ...style, color: "var(--fg-primary)" }}>
@@ -107,6 +112,40 @@ function TurnTokens({ turn }: { turn: AgentTurnRecord }) {
 			<span style={{ color: "var(--fg-secondary)" }}> in </span>
 			{formatCompactCount(tokens.out)}
 			<span style={{ color: "var(--fg-secondary)" }}> out</span>
+		</span>
+	);
+}
+
+/** The model that used most of a Turn's tokens and how many more there were;
+ *  all of them on hover. */
+function TurnModel({ turn }: { turn: AgentTurnRecord }) {
+	const models = turnModels(turn);
+	if (models.length === 0) {
+		return (
+			<span
+				title="Not measured"
+				style={{ color: "var(--fg-secondary)", opacity: 0.7 }}
+			>
+				—
+			</span>
+		);
+	}
+	return (
+		<span
+			title={models.join("\n")}
+			style={{
+				display: "flex",
+				gap: 5,
+				minWidth: 0,
+				color: "var(--fg-secondary)",
+			}}
+		>
+			<span className="truncate">{models[0]}</span>
+			{models.length > 1 && (
+				<span style={{ flexShrink: 0, opacity: 0.7 }}>
+					+{models.length - 1}
+				</span>
+			)}
 		</span>
 	);
 }
@@ -283,6 +322,7 @@ export function StatsTurnsTable({
 							<span style={{ color: "var(--fg-primary)" }}>
 								{agentLabel(t.agentId)}
 							</span>
+							<TurnModel turn={t} />
 							<span
 								title={t.workspacePath}
 								style={{
