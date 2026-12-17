@@ -4,7 +4,7 @@
 
 ## Features
 
-- **First-class AI agents**: Auto-detects installed coding agents — Claude Code, Copilot CLI, Gemini, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe — or define your own custom agents, all with live activity status beside your shell.
+- **First-class AI agents**: Auto-detects installed coding agents — Claude Code, Copilot CLI, Gemini, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity, Lumo Code — or define your own custom agents, all with live activity status beside your shell.
 - **Overview bar**: Pinned across the top of every window: live counts of agents mid-turn, terminals running a command and PRs waiting on your review, rolled up from every workspace.
 - **Agents list**: Every running agent, in every open workspace, listed in the left sidebar with its live status and what it's doing. Click one to jump to its pane, step through them with ⌃⌘→ / ⌃⌘←, or right-click to rename, restart or open it in the Fleet Console.
 - **Fleet Console**: Every agent in every open workspace, in one live grid. Tiles are the real terminals — answer a waiting agent, fire a prompt, spotlight one, or start a new agent in any workspace without leaving it. ⌘⇧A toggles it.
@@ -47,6 +47,7 @@
 - [Environment variables](https://emullernl.github.io/abundio/docs/features/environment-variables/): Keep a Workspace's API keys and other settings in encrypted Environment Bundles, put one in every terminal, and hand the others to a single command.
 - [Remote hosts](https://emullernl.github.io/abundio/docs/features/remote-hosts/): Run your Workspaces and Agents on another machine over SSH, keep them running while your laptop is closed, and see them in Abundio like local ones.
 - [Containers](https://emullernl.github.io/abundio/docs/features/containers/): Run a Workspace's terminals and Agents inside a Docker container that sees only the Workspace folder, with a firewall you control and ports forwarded to your computer.
+- [Statistics](https://emullernl.github.io/abundio/docs/features/statistics/): See how much your Agents worked, when, on what, and how many tokens they used, and narrow the figures to some Agents or some Workspaces.
 - [Keyboard shortcuts](https://emullernl.github.io/abundio/docs/reference/keyboard-shortcuts/): Every default keyboard shortcut in Abundio, on macOS and on Windows and Linux.
 - [Supported agents](https://emullernl.github.io/abundio/docs/reference/supported-agents/): The AI coding agents Abundio knows, and what it does for each.
 - [Settings](https://emullernl.github.io/abundio/docs/reference/settings/): Every section of the Settings window and what each option changes, plus the settings of a single Workspace.
@@ -56,10 +57,10 @@
 - [Abundio website](https://emullernl.github.io/abundio/)
 - [GitHub repository](https://github.com/emullernl/abundio)
 - [Download (GitHub Releases)](https://github.com/emullernl/abundio/releases)
-- [Download for Windows: Installer (.msi, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio_4.4.0_x64_en-US.msi)
-- [Download for Windows: Setup (.exe, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio_4.4.0_x64-setup.exe)
-- [Download for macOS: Apple Silicon and Intel (.dmg, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio_4.4.0_universal.dmg)
-- [Download for Linux: Any distribution (.AppImage, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio_4.4.0_amd64.AppImage)
-- [Download for Linux: Debian, Ubuntu (.deb, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio_4.4.0_amd64.deb)
-- [Download for Linux: Fedora, openSUSE (.rpm, v4.4.0)](https://github.com/emullernl/abundio/releases/download/v4.4.0/Abundio-4.4.0-1.x86_64.rpm)
+- [Download for Windows: Installer (.msi, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio_4.5.0_x64_en-US.msi)
+- [Download for Windows: Setup (.exe, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio_4.5.0_x64-setup.exe)
+- [Download for macOS: Apple Silicon and Intel (.dmg, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio_4.5.0_universal.dmg)
+- [Download for Linux: Any distribution (.AppImage, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio_4.5.0_amd64.AppImage)
+- [Download for Linux: Debian, Ubuntu (.deb, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio_4.5.0_amd64.deb)
+- [Download for Linux: Fedora, openSUSE (.rpm, v4.5.0)](https://github.com/emullernl/abundio/releases/download/v4.5.0/Abundio-4.5.0-1.x86_64.rpm)
 - [Privacy](https://emullernl.github.io/abundio/privacy/)
