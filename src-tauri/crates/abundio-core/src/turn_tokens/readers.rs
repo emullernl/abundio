@@ -63,7 +63,11 @@ pub fn claude(session: &SessionRef, window: Window) -> Result<Found, Unknown> {
     // One message is written as several lines, each with its usage so far.
     let mut messages = HashMap::new();
     for file in files {
-        for line in lines_in(&file, window, &["\"assistant\""], timestamp)? {
+        // Not `"assistant"`: Claude Code's copies of its requests
+        // (`api-request-blob`) hold `"role":"assistant"` and have no time.
+        for line in lines_in(&file, window, &["\"type\":\"assistant\""], timestamp)? {
+            // The needle also matches a record that holds a reply nested
+            // inside it (such as `progress`): only a top-level one counts.
             let Some(usage) = line.pointer("/message/usage").filter(|_| line["type"] == "assistant") else { continue };
             let model = text(&line, "/message/model").ok_or("no model")?;
             let id = text(&line, "/message/id").ok_or("no message id")?;

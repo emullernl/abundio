@@ -121,6 +121,17 @@ fn claude_counts_a_compaction_with_the_model_it_was_asked_of() {
 }
 
 #[test]
+fn claude_skips_its_copies_of_requests() {
+    let dir = home("claude");
+    let (s, main) = claude_session(&dir);
+    // Claude Code 2.1.335 and later: a copy of what it sent, with no time.
+    let blob = json!({"type": "api-request-blob", "sessionId": "session-1", "hash": "6fc4",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "Copying it in."}]}});
+    append(&main, &format!("{blob}\n"));
+    assert_eq!(read(&dir, &s, at("10:00:00"), None), used(CLAUDE));
+}
+
+#[test]
 fn claude_is_unknown_without_a_subagents_file() {
     let dir = home("claude");
     let (mut s, main) = claude_session(&dir);
