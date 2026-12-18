@@ -1,7 +1,8 @@
 ---
 name: abundio-release
-description: Run a whole Abundio release from beginning to end - version bump and tag, push, release notes, waiting for the CI builds (rerunning jobs GitHub had no runner for), publishing the GitHub release and, for a normal release, the website. Use only when the user explicitly asks to make or ship a release, such as "/abundio-release", "/abundio-release 4.6.0 beta" or "release 4.6.0". For the notes alone, use abundio-release-notes.
+description: Run a whole Abundio release from beginning to end - version bump and tag, push, release notes, waiting for the CI builds (rerunning jobs GitHub had no runner for), publishing the GitHub release and, for a normal release, the website. Started only by the user typing it, such as "/abundio-release" or "/abundio-release 4.6.0 beta". For the notes alone, use abundio-release-notes.
 argument-hint: "[version] [beta | no-beta]"
+disable-model-invocation: true
 ---
 
 # Release Abundio
@@ -68,7 +69,7 @@ Both must be on the remote. If the push is refused, stop: never force it, and ne
 gh run list --workflow build.yml --branch "v<version>" --limit 1 --json databaseId --jq '.[0].databaseId'
 ```
 
-It can take a few seconds to appear. Then run this in the background (`run_in_background: true`), and go on with step 5 meanwhile:
+It can take a few seconds to appear: until then this prints nothing, so repeat it until it prints a number. Then run this in the background (`run_in_background: true`), and go on with step 5 meanwhile:
 
 ```bash
 bash .claude/skills/abundio-release/watch-run.sh <run-id>
@@ -79,7 +80,8 @@ It waits for the whole run, about 25 minutes, and reruns the jobs GitHub had no 
 - `0`: everything was built.
 - `1`: a job really failed, or someone cancelled it. Show the user the error (`gh run view <run-id> --log-failed | tail -50`) and stop. If the log clearly shows a passing network problem, such as a download that timed out, rerun once with `gh run rerun <run-id> --failed` and start the script again.
 - `2`: still no runner after 8 reruns. Tell the user, and ask whether to keep trying.
-- `3`: GitHub could not be reached. Start it again.
+- `3`: GitHub could not be reached, or did not show the rerun. Look at the run with `gh run view <run-id>`, then start the script again.
+- `4`: that was not a run id. Look it up again.
 
 ## 5. Write the release notes
 
@@ -102,7 +104,9 @@ gh release download "v<version>" -p latest.json -O - | jq '.version, (.platforms
 - `isPrerelease` is `true` for a beta and `false` for a normal release. A beta without it would go to everyone.
 - The body is the notes you wrote.
 - The assets hold one each of `.dmg`, `.msi`, `.exe`, `.AppImage`, `.deb`, `.rpm` and `.app.tar.gz`, then three `abundio-server-*`, `SHA256SUMS` and `latest.json`.
-- `latest.json` has this version, and `darwin-aarch64`, `darwin-x86_64`, `linux-x86_64` and `windows-x86_64`.
+- `latest.json` has this version, and at least `darwin-aarch64`, `darwin-x86_64`, `linux-x86_64` and `windows-x86_64`.
+
+These lists are the minimum. A `.sig` file beside an installer and extra `latest.json` keys such as `linux-x86_64-deb` are normal.
 
 If anything is off, leave the draft, tell the user and stop. Otherwise:
 
@@ -142,7 +146,7 @@ git push
 
 If `git pull --ff-only` refuses because `main` moved on, use `git pull --rebase`; only `www/` is in the commit.
 
-The push starts the deployment. Wait for the one of this commit, in the background, with the same script:
+The push starts the deployment. Look up the run of this commit, again until it prints a number, and wait for it in the background with the same script and exit codes:
 
 ```bash
 gh run list --workflow deploy-to-github-pages.yml --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId --jq '.[0].databaseId'
