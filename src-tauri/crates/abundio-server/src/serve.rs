@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use abundio_core::event_sink::{ClientId, EventSink};
@@ -66,9 +66,35 @@ pub struct Connections {
     /// What opens a Port forward's stream into a container (the server's
     /// container code sets it; none: every `StreamOpen` is refused).
     port_streams: std::sync::OnceLock<Arc<dyn PortStreamTarget>>,
+    /// See [`Connections::go_quiet`].
+    quiet: Arc<AtomicBool>,
 }
 
 impl Connections {
+    /// Send no event or output to any Client any more: the server is
+    /// stopping. Programs in its PTYs may end before their shells do (systemd
+    /// sends its SIGTERM to every process of the service), and a Window told
+    /// so takes it for the user quitting the Agent, and forgets to start it
+    /// again after the server is back.
+    pub fn go_quiet(&self) {
+        self.quiet.store(true, Ordering::SeqCst);
+    }
+
+    /// [`Connections::go_quiet`] from inside the handler of `signals`, so it
+    /// does not wait for a thread to wake up while those programs end. Best
+    /// effort: one signalled well before the server could still be told of.
+    #[cfg(unix)]
+    pub fn go_quiet_on(&self, signals: &[i32]) -> std::io::Result<()> {
+        for signal in signals {
+            signal_hook::flag::register(*signal, self.quiet.clone())?;
+        }
+        Ok(())
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.quiet.load(Ordering::SeqCst)
+    }
+
     fn send_control(&self, conn: u64, frame: Frame) {
         if let Some(c) = self.conns.lock().unwrap().get(&conn) {
             let _ = c.control.send(frame);
@@ -122,6 +148,9 @@ impl Connections {
 
     /// Every connection behind on a pane with room again gets its screen.
     fn catch_up(&self) {
+        if self.is_quiet() {
+            return;
+        }
         let Some(screens) = self.screens.get() else { return };
         let due: Vec<(u64, String)> = self
             .conns
@@ -175,6 +204,9 @@ impl Connections {
 
 impl EventSink for Connections {
     fn broadcast_value(&self, event: &str, payload: Value) {
+        if self.is_quiet() {
+            return;
+        }
         for c in self.conns.lock().unwrap().values() {
             let _ = c.control.send(Frame::Message(Message::Event {
                 client: None,
@@ -185,6 +217,9 @@ impl EventSink for Connections {
     }
 
     fn to_client_value(&self, client: &ClientId, event: &str, payload: Value) {
+        if self.is_quiet() {
+            return;
+        }
         if let Some(conn) = self.conn_of(client.as_str()) {
             self.send_control(
                 conn,
@@ -203,6 +238,9 @@ impl EventSink for Connections {
     /// pane: its output is dropped for it until [`Connections::catch_up`]
     /// sends it the pane's screen. Called with the pane's screen locked.
     fn pty_output(&self, pty_id: &str, data: &[u8]) {
+        if self.is_quiet() {
+            return;
+        }
         for (id, c) in self.conns.lock().unwrap().iter() {
             let mut behind = c.behind.lock().unwrap();
             if behind.contains(pty_id) {
@@ -527,6 +565,27 @@ mod tests {
         client.client_closed("w1");
         wait_until(|| gone_list.lock().unwrap().len() == 1);
         drop(client);
+    }
+
+    #[test]
+    fn a_stopping_server_tells_its_clients_nothing_more() {
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        let ping = || client.request("w1", "server_ping", Value::Null, Some(Duration::from_secs(5))).unwrap();
+        ping();
+        connections.broadcast_value("before", Value::Null);
+        connections.pty_output("p", b"before");
+        wait_until(|| heard.events.lock().unwrap().len() == 1 && heard.ptys.lock().unwrap().len() == 1);
+
+        connections.go_quiet();
+        connections.to_client_value(&ClientId::from("w1"), "status-updates", Value::Null);
+        connections.broadcast_value("tabs-changed", Value::Null);
+        connections.pty_output("p", b"after");
+        // Requests are still answered, after anything queued before them.
+        ping();
+        // Output has a queue of its own, which the answer does not wait for.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(heard.events.lock().unwrap().len(), 1);
+        assert_eq!(heard.ptys.lock().unwrap().len(), 1);
     }
 
     /// Opens a TCP connection to `port` on this computer, for every

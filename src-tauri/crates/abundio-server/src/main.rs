@@ -441,21 +441,22 @@ fn open_db() -> Result<rusqlite::Connection, String> {
     })
 }
 
-/// Block until SIGINT or SIGTERM. The signals are blocked first, in every
-/// thread started after, so they wait here instead of killing the process.
 #[cfg(unix)]
-fn block_stop_signals() -> nix::sys::signal::SigSet {
-    use nix::sys::signal::{SigSet, Signal};
-    let mut set = SigSet::empty();
-    set.add(Signal::SIGINT);
-    set.add(Signal::SIGTERM);
-    let _ = set.thread_block();
-    set
+const STOP_SIGNALS: [i32; 2] = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+
+/// Catch SIGINT and SIGTERM from here on, kept until `run` waits for one, so
+/// they stop the server neatly instead of killing it. Never block them
+/// instead: every program the server starts inherits a blocked signal, so
+/// Ctrl+C and `kill` would do nothing in its terminals. A caught signal is
+/// back at its default in a program started.
+#[cfg(unix)]
+fn catch_stop_signals() -> Result<signal_hook::iterator::Signals, String> {
+    signal_hook::iterator::Signals::new(STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))
 }
 
 fn run(data_dir: PathBuf) -> Result<(), String> {
     #[cfg(unix)]
-    let stop = block_stop_signals();
+    let mut stop = catch_stop_signals()?;
 
     app_paths::set_shared_root(data_dir.clone());
     env_crypto::use_key_file(key_file(&data_dir));
@@ -469,6 +470,8 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     let status = Arc::new(status_store::StatusStore::new());
     let agents = Arc::new(abundio_core::shell_integration::AgentCommands::default());
     let connections = Arc::new(serve::Connections::default());
+    #[cfg(unix)]
+    connections.go_quiet_on(&STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))?;
     {
         // Skip-ahead (phase 9): a Client that fell behind gets the screen.
         let (shot, draw) = (Arc::downgrade(&ptys), Arc::downgrade(&ptys));
@@ -585,7 +588,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             gone_host.ptys.sizes.forget_client(c.as_str());
             gone_host.clients.profiles.lock().unwrap().remove(c.as_str());
         });
-        serve::listen(&socket_path(&data_dir), connections, host.clone().handler(), gone)?;
+        serve::listen(&socket_path(&data_dir), connections.clone(), host.clone().handler(), gone)?;
         log::info!("listening on {}", socket_path(&data_dir).display());
     }
     log::info!(
@@ -595,8 +598,10 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        let signal = stop.wait().map_err(|e| format!("waiting for a stop signal: {e}"))?;
-        log::info!("{signal:?}: stopping");
+        let signal = stop.forever().next().ok_or("waiting for a stop signal: none can come any more")?;
+        log::info!("{}: stopping", signal_hook::low_level::signal_name(signal).unwrap_or("a stop signal"));
+        // The signal's handler did so, unless it came before there were any.
+        connections.go_quiet();
     }
     #[cfg(not(unix))]
     loop {
