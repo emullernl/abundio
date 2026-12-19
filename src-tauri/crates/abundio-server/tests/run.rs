@@ -124,6 +124,101 @@ fn starts_alone_on_its_data_folder_and_stops_on_sigterm() {
 }
 
 #[test]
+fn stops_neatly_on_sigint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(server.id() as i32), nix::sys::signal::Signal::SIGINT).unwrap();
+    wait_for(&mut log, "SIGINT: stopping");
+    wait_for(&mut log, "stopped");
+    assert!(server.wait().unwrap().success());
+}
+
+/// A server with one terminal in it, running bash. bash on purpose: it hands
+/// a blocked signal on to the programs it runs, while zsh unblocks it and
+/// would hide the bug the two tests below are for.
+struct BashOnAServer {
+    client: std::sync::Arc<abundio_core::host_client::HostClient>,
+    pty: String,
+    _connection: abundio_core::host_client::HostProcess,
+    _server: Server,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl BashOnAServer {
+    fn start() -> Self {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut server = server(dir.path());
+        let mut log = log_lines(server.stderr.take().unwrap());
+        wait_for(&mut log, "waiting for a Client");
+        let (client, connection) =
+            abundio_core::host_client::HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet))
+                .unwrap();
+        let mut bash = BashOnAServer {
+            client,
+            pty: String::new(),
+            _connection: connection,
+            _server: server,
+            _dirs: [dir, folder],
+        };
+        let folder = bash._dirs[1].path();
+        let profile = "00000000-0000-0000-0000-000000000001";
+        let ws = bash.call(
+            "workspace_create",
+            serde_json::json!({ "name": "R", "rootFolder": folder, "profileId": profile }),
+        );
+        let pty = bash.call(
+            "pty_spawn",
+            serde_json::json!({
+                "cwd": folder, "cols": 80, "rows": 24, "workspaceId": ws["id"],
+                "command": "bash --norc -i",
+            }),
+        );
+        bash.pty = pty.as_str().unwrap().to_string();
+        bash
+    }
+
+    fn call(&self, command: &str, args: serde_json::Value) -> serde_json::Value {
+        self.client.request("w", command, args, Some(Duration::from_secs(10))).unwrap()
+    }
+
+    fn type_in(&self, data: &str) {
+        self.call("pty_write", serde_json::json!({ "ptyId": self.pty, "data": data }));
+    }
+
+    /// Whether the screen shows `text`. The terminal echoes what is typed, so
+    /// look for something only a command's output has.
+    fn shows(&self, text: &str) -> bool {
+        self.call("pty_read_screen", serde_json::json!({ "ptyId": self.pty, "visible": true }))
+            .to_string()
+            .contains(text)
+    }
+}
+
+// In both, the sleep far outlasts the time allowed.
+
+#[test]
+fn ctrl_c_stops_a_program_in_its_terminal() {
+    let bash = BashOnAServer::start();
+    bash.type_in("echo RUNNING$((1+1)); sleep 300\r");
+    until("bash did not start the sleep", 20, || bash.shows("RUNNING2"));
+    // Until the sleep itself runs, not just the echo before it.
+    std::thread::sleep(Duration::from_millis(300));
+    bash.type_in("\x03");
+    bash.type_in("echo PROMPT$((1+1))\r");
+    until("Ctrl+C did not stop the sleep", 10, || bash.shows("PROMPT2"));
+}
+
+#[test]
+fn kill_stops_a_program_in_its_terminal() {
+    let bash = BashOnAServer::start();
+    // 143 is 128 + SIGTERM: the sleep ended by it.
+    bash.type_in("sleep 300 & kill $!; wait $!; echo ENDED$?\r");
+    until("kill did not stop the sleep", 10, || bash.shows("ENDED143"));
+}
+
+#[test]
 fn prints_its_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_abundio-server")).arg("version").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("abundio-server "));
