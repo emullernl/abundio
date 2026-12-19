@@ -133,6 +133,22 @@ pub fn find_record(origin: &WorktreeOrigin, folder: &Path) -> Result<Option<Work
     Ok(records.into_iter().find(|r| r.is(&origin.git_path, folder)))
 }
 
+/// [`find_record`] among the records that can be read, skipping the rest.
+pub fn find_readable_record(origin: &WorktreeOrigin, folder: &Path) -> Option<WorktreeRecord> {
+    std::fs::read_dir(Path::new(&origin.common_dir).join("worktrees"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let git_path = recorded_path(&entry.path()).ok()?;
+            Some(WorktreeRecord {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: entry.path().join(&git_path),
+                git_path,
+            })
+        })
+        .find(|r| r.is(&origin.git_path, folder))
+}
+
 /// Remember (or forget) which repository this Workspace's folder belongs to.
 /// Nothing is forgotten because the folder is missing, nor while git is
 /// partway through deleting it (its `.git` file gone, its record still there).
@@ -170,7 +186,17 @@ pub fn was_removed(folder: &Path, origin: &WorktreeOrigin) -> bool {
     match find_record(origin, folder) {
         Ok(found) => found.is_none(),
         Err(e) => {
-            log::info!("[worktree] keeping {}: its repository cannot be read: {e}", folder.display());
+            // Asked on every focus, so said once per reason.
+            static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let line = format!(
+                "keeping {}: the worktrees of {} cannot all be read ({e}); `git worktree prune` there may fix it",
+                folder.display(),
+                origin.common_dir
+            );
+            if SAID.lock().unwrap().insert(line.clone()) {
+                log::warn!("[worktree] {line}");
+            }
             false
         }
     }

@@ -235,8 +235,8 @@ pub(crate) fn worktree_remove_scope(
     let common = Path::new(&origin.common_dir);
     let record = match sync::find_record(&origin, folder) {
         Ok(r) => r,
-        // Forced, the removal finds the worktree itself.
-        Err(_) if force => None,
+        // Forced: another record is broken, so look past the ones that are.
+        Err(_) if force => sync::find_readable_record(&origin, folder),
         Err(e) => return refuse("state_unknown", format!("cannot read that worktree's repository ({e})")),
     };
     let mut branch = None;

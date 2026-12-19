@@ -276,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
     #[test]
     fn a_removal_is_heard_when_the_worktrees_folder_came_after_the_watch() {
         let w = watched();
@@ -286,6 +287,7 @@ mod tests {
         assert!(w.heard(), "a worktree in it was removed");
     }
 
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
     #[test]
     fn a_removal_is_heard_after_the_worktrees_folder_was_deleted_and_made_again() {
         let w = watched();

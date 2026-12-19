@@ -1553,7 +1553,7 @@ pub fn remove_worktree(primary_cwd: &str, worktree_path: &str) -> Result<(), Abu
             refuse_link()?;
             let folder = Path::new(&target);
             if folder.exists() {
-                std::fs::remove_dir_all(folder).map_err(|e| {
+                crate::delete_folder::delete_folder(Path::new(worktree_path), folder).map_err(|e| {
                     AbundioError::Io(std::io::Error::new(
                         e.kind(),
                         format!("could not delete {}: {e}", folder.display()),

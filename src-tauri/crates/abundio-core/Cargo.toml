@@ -44,7 +44,7 @@ portable-pty = "0.8"
 sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", default-features = false, features = ["signal"] }
+nix = { version = "0.30", default-features = false, features = ["signal", "dir", "fs"] }
 
 [dev-dependencies]
 # The error type of portable-pty's traits, for a fake PTY.

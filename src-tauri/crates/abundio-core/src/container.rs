@@ -615,6 +615,22 @@ pub fn leaves_container_by_link(path: &Path) -> bool {
     false
 }
 
+/// `path` as the first folder on its way that a container can write, and the
+/// names below it. `None` when there is none, or nothing below it: the
+/// mounted folder itself cannot be swapped from inside.
+pub fn below_container_writable(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let mut walked = PathBuf::new();
+    let mut parts = path.components();
+    for part in parts.by_ref() {
+        walked.push(part);
+        if is_container_writable(&walked) {
+            let below: Vec<_> = parts.map(|p| p.as_os_str().to_os_string()).collect();
+            return (!below.is_empty()).then_some((walked, below));
+        }
+    }
+    None
+}
+
 /// Whether a Docker engine runs straight on this Linux Host (no VM between):
 /// then `host.docker.internal` is the bridge, not the Host's loopback, and
 /// Abundio listens there too.

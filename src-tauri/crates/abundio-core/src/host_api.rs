@@ -305,6 +305,11 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             // One folder per Profile, never an Orchestrator folder (GLOSSARY.md).
             crate::workspace_folders::enforce(&folder_check(host, &a.root_folder, &a.profile_id, None)?)?;
             let made = host.workspaces.create(&a.name, &a.root_folder, &a.profile_id)?;
+            // Now, while its folder is there: it may be removed before any
+            // git summary.
+            if let Err(e) = crate::worktree_sync::remember(host, &made.workspace.id) {
+                log::warn!("[worktree] cannot remember the repository of {}: {e}", a.root_folder);
+            }
             workspaces_changed(host, client, &a.profile_id);
             json(made)?
         }
@@ -1602,8 +1607,8 @@ mod tests {
     #[test]
     fn a_worktree_removed_with_git_while_nobody_watched_is_dropped_for_every_window() {
         let w = world();
+        // No summary yet: making the Workspace is enough to remember it.
         let (_dir, primary, wt, ws_id) = worktree_world(&w);
-        summarize(&w, &ws_id);
         assert_eq!(drop_removed(&w), Vec::<String>::new(), "still there");
         git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
         // A summary taken now has nothing to say, and forgets nothing.
@@ -1662,6 +1667,7 @@ mod tests {
         let remove = || git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
 
         // Nothing remembered (a row from before this was recorded).
+        w.workspaces.set_worktree_origin(&ws_id, &wt.to_string_lossy(), None).unwrap();
         remove();
         assert!(drop_removed(&w).is_empty());
 
@@ -1954,6 +1960,18 @@ mod tests {
         std::fs::create_dir_all(modules.join("sub")).unwrap();
         assert_eq!(ask(&w, &home, "wt", false), Err("submodules".into()));
         assert!(ask(&w, &home, "wt", true).is_ok());
+    }
+
+    #[test]
+    fn a_broken_record_hides_neither_the_lock_nor_the_branch_from_force() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let main = std::path::Path::new(&primary);
+        std::fs::create_dir_all(main.join(".git/worktrees/broken")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("state_unknown".into()));
+        assert_eq!(ask(&w, &home, "wt", true).unwrap()["branch"], "feature");
+        git(main, &["worktree", "lock", &wt.to_string_lossy()]);
+        assert_eq!(ask(&w, &home, "wt", true), Err("locked".into()));
     }
 
     #[test]
