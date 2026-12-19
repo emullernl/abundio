@@ -67,7 +67,7 @@ pub struct Connections {
     /// container code sets it; none: every `StreamOpen` is refused).
     port_streams: std::sync::OnceLock<Arc<dyn PortStreamTarget>>,
     /// See [`Connections::go_quiet`].
-    quiet: AtomicBool,
+    quiet: Arc<AtomicBool>,
 }
 
 impl Connections {
@@ -78,6 +78,17 @@ impl Connections {
     /// again after the server is back.
     pub fn go_quiet(&self) {
         self.quiet.store(true, Ordering::SeqCst);
+    }
+
+    /// [`Connections::go_quiet`] from inside the handler of `signals`, so it
+    /// does not wait for a thread to wake up while those programs end. Best
+    /// effort: one signalled well before the server could still be told of.
+    #[cfg(unix)]
+    pub fn go_quiet_on(&self, signals: &[i32]) -> std::io::Result<()> {
+        for signal in signals {
+            signal_hook::flag::register(*signal, self.quiet.clone())?;
+        }
+        Ok(())
     }
 
     fn is_quiet(&self) -> bool {
@@ -571,6 +582,7 @@ mod tests {
         connections.pty_output("p", b"after");
         // Requests are still answered, after anything queued before them.
         ping();
+        // Output has a queue of its own, which the answer does not wait for.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(heard.events.lock().unwrap().len(), 1);
         assert_eq!(heard.ptys.lock().unwrap().len(), 1);

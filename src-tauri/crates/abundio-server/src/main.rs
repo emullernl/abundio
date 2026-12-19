@@ -441,6 +441,9 @@ fn open_db() -> Result<rusqlite::Connection, String> {
     })
 }
 
+#[cfg(unix)]
+const STOP_SIGNALS: [i32; 2] = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+
 /// Catch SIGINT and SIGTERM from here on, kept until `run` waits for one, so
 /// they stop the server neatly instead of killing it. Never block them
 /// instead: every program the server starts inherits a blocked signal, so
@@ -448,8 +451,7 @@ fn open_db() -> Result<rusqlite::Connection, String> {
 /// back at its default in a program started.
 #[cfg(unix)]
 fn catch_stop_signals() -> Result<signal_hook::iterator::Signals, String> {
-    use signal_hook::consts::{SIGINT, SIGTERM};
-    signal_hook::iterator::Signals::new([SIGINT, SIGTERM]).map_err(|e| format!("catching the stop signals: {e}"))
+    signal_hook::iterator::Signals::new(STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))
 }
 
 fn run(data_dir: PathBuf) -> Result<(), String> {
@@ -468,6 +470,8 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     let status = Arc::new(status_store::StatusStore::new());
     let agents = Arc::new(abundio_core::shell_integration::AgentCommands::default());
     let connections = Arc::new(serve::Connections::default());
+    #[cfg(unix)]
+    connections.go_quiet_on(&STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))?;
     {
         // Skip-ahead (phase 9): a Client that fell behind gets the screen.
         let (shot, draw) = (Arc::downgrade(&ptys), Arc::downgrade(&ptys));
@@ -596,7 +600,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     {
         let signal = stop.forever().next().ok_or("waiting for a stop signal: none can come any more")?;
         log::info!("{}: stopping", signal_hook::low_level::signal_name(signal).unwrap_or("a stop signal"));
-        // Before the PTYs' programs end too.
+        // The signal's handler did so, unless it came before there were any.
         connections.go_quiet();
     }
     #[cfg(not(unix))]

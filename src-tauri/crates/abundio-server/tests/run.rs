@@ -201,10 +201,9 @@ impl BashOnAServer {
 #[test]
 fn ctrl_c_stops_a_program_in_its_terminal() {
     let bash = BashOnAServer::start();
-    bash.type_in("echo RUNNING$((1+1)); sleep 300\r");
+    // The program says so itself, so it runs in the foreground by then.
+    bash.type_in("sh -c 'echo RUNNING$((1+1)); exec sleep 300'\r");
     until("bash did not start the sleep", 20, || bash.shows("RUNNING2"));
-    // Until the sleep itself runs, not just the echo before it.
-    std::thread::sleep(Duration::from_millis(300));
     bash.type_in("\x03");
     bash.type_in("echo PROMPT$((1+1))\r");
     until("Ctrl+C did not stop the sleep", 10, || bash.shows("PROMPT2"));
