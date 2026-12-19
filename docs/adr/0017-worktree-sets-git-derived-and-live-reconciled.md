@@ -28,3 +28,15 @@ Two flows mutate git directly. **Add worktree** (Primary-only, also offered on a
 > grouping also derives GitHub identity for the Profile-scoped PR filter. It is one more thing read
 > from an already-open repository, and it stays derived-not-stored for the same reasons the grouping
 > facts are. See ADR-0028.
+
+> **Update (2026-12-19).** Auto-remove no longer depends on the live event alone, which could be
+> missed (the app closed, a Host disconnected, a `worktrees/` folder created after its watch
+> started). The Host now makes the check itself, and Windows ask for it on load, on reconnect, on
+> focus and on the live event. To know which repository a Workspace belonged to once its folder is
+> gone, the Host stores the last confirmed common git dir of each Linked worktree, and the
+> worktree's path exactly as git recorded it. This is used only for auto-remove: grouping stays
+> derived, for the reasons above. The gate is also stricter: the folder must be gone, the
+> repository's worktree list must have been read completely, and git must not list the worktree.
+> Any doubt keeps the Workspace. The path is compared as recorded text first, because a missing
+> folder's symlinks no longer resolve, and a resolved-path mismatch would delete a worktree git
+> still lists.

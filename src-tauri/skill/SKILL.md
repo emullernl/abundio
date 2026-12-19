@@ -203,6 +203,32 @@ unsaved edits, and over live work unless `--force`.
   and that container's home folder (`containersRemoved`); the project's own
   files stay.
 
+### Remove a worktree
+
+`abundio worktree remove <name> [--force]` deletes the git worktree of
+another Workspace: its folder and the Workspace go, its branch stays. Use it
+instead of `git worktree remove` once a helper's work in a worktree is done
+and committed. It answers when the deletion has ended, which can take
+minutes, with the Workspace's name, its folder and the kept `branch` (`null`
+when it was on none). Interrupting it ends the wait, not the deletion.
+
+- Remove only worktrees you made, or ones the user named. Use `--force` only
+  when the user asks: what it overrides can lose work for good.
+- Refused unless `--force`: uncommitted changes (`uncommitted`), commits no
+  branch or tag holds (`commits_lost`), a git state that cannot be read or a
+  rebase or merge halfway (`state_unknown`), and live work (`busy`). Commits
+  on a branch are no problem.
+- Always refused: your own worktree, unsaved edits (`unsaved`), a locked
+  worktree (`locked`), and a folder that is not a linked worktree, such as a
+  repository's main folder (`not_a_worktree`).
+- Files git ignores, such as `.env`, go with the folder without a warning.
+- Refused unless `--force`, too: another worktree inside the folder
+  (`contains_worktree`) and submodules (`submodules`). Always refused: a
+  folder another Workspace uses (`folder_taken`).
+- If it fails (`remove_failed`), the Workspace is still there, and part of
+  the folder may be gone; the message says how to finish it. After a lost
+  connection, check `abundio workspace list` before trying again.
+
 ## Show the user a file
 
 `abundio file open <path>` puts a file of your Workspace on the user's
