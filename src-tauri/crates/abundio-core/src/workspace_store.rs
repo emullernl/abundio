@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
 use crate::error::AbundioError;
+use crate::worktree_sync::WorktreeOrigin;
 use crate::pdf_position::PdfPosition;
 
 /// The name of a new Workspace's first Tab. Same literal as `FIRST_TAB_NAME`
@@ -553,7 +554,13 @@ impl WorkspaceStore {
             params.push(Box::new(name.clone()));
         }
         if let Some(ref root_folder) = updates.root_folder {
-            sets.push(format!("root_folder = ?{}", params.len() + 1));
+            let n = params.len() + 1;
+            sets.push(format!("root_folder = ?{n}"));
+            // Another folder: what was remembered of its repository is not
+            // this one's (`worktree_sync.rs`).
+            for column in ["worktree_common_dir", "worktree_git_path"] {
+                sets.push(format!("{column} = CASE WHEN root_folder = ?{n} THEN {column} END"));
+            }
             params.push(Box::new(root_folder.clone()));
         }
         if let Some(ref agent_presets_json) = updates.agent_presets_json {
@@ -635,6 +642,12 @@ impl WorkspaceStore {
         let workspace = Self::get_workspace_with_conn(&conn, &workspace_id)?;
         let tabs = Self::list_tabs_with_conn(&conn, &workspace_id)?;
         Ok(WorkspaceWithTabs { workspace, tabs })
+    }
+
+    /// A second Profile, for the tests of modules above this one.
+    #[cfg(test)]
+    pub(crate) fn add_test_profile(&self, id: &str) {
+        self.conn.lock().unwrap().execute("INSERT INTO profiles (id, name) VALUES (?1, ?1)", [id]).unwrap();
     }
 
     /// Every Workspace's folder, with what the folder rules need
@@ -1049,6 +1062,61 @@ impl WorkspaceStore {
             "SELECT id, root_folder FROM workspaces WHERE profile_id = ?1 ORDER BY position ASC",
         )?;
         let mapped = stmt.query_map([profile_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(mapped.collect::<Result<_, _>>()?)
+    }
+
+    // ── Worktree origins (ADR-0017, `worktree_sync.rs`) ──
+
+    /// The repository this Workspace's folder was last seen to be a Linked
+    /// worktree of.
+    pub fn worktree_origin(&self, workspace_id: &str) -> Result<Option<WorktreeOrigin>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT worktree_common_dir, worktree_git_path FROM workspaces
+                 WHERE id = ?1 AND worktree_common_dir IS NOT NULL AND worktree_git_path IS NOT NULL",
+                [workspace_id],
+                |r| Ok(WorktreeOrigin { common_dir: r.get(0)?, git_path: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    /// Remember (`None`: forget) it, if the Workspace still has `folder`.
+    pub fn set_worktree_origin(
+        &self,
+        workspace_id: &str,
+        folder: &str,
+        origin: Option<&WorktreeOrigin>,
+    ) -> Result<(), AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE workspaces SET worktree_common_dir = ?3, worktree_git_path = ?4
+             WHERE id = ?1 AND root_folder = ?2",
+            rusqlite::params![
+                workspace_id,
+                folder,
+                origin.map(|o| &o.common_dir),
+                origin.map(|o| &o.git_path)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(id, root_folder, origin)` of the Profile's Workspaces that have one.
+    /// Reads the database only, like `folder_rows`.
+    pub fn worktree_origins(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<(String, String, WorktreeOrigin)>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, root_folder, worktree_common_dir, worktree_git_path FROM workspaces
+             WHERE profile_id = ?1 AND kind <> 'orchestrator'
+               AND worktree_common_dir IS NOT NULL AND worktree_git_path IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([profile_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, WorktreeOrigin { common_dir: r.get(2)?, git_path: r.get(3)? }))
+        })?;
         Ok(mapped.collect::<Result<_, _>>()?)
     }
 

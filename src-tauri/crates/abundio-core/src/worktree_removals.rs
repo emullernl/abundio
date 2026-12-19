@@ -42,11 +42,16 @@ pub struct RemovalEnd {
 /// The desktop app's quit (Wait) listens here.
 pub type EndListener = Arc<dyn Fn(&RemovalEnd, usize) + Send + Sync>;
 
+/// Told a Workspace id just before its record is deleted. The desktop app
+/// closes its File windows here: their rows go with the record.
+pub type TeardownListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The set of removals in flight, keyed by Workspace id.
 #[derive(Default)]
 pub struct WorktreeRemovals {
     in_flight: Mutex<BTreeMap<String, Removal>>,
     on_end: Mutex<Option<EndListener>>,
+    on_teardown: Mutex<Option<TeardownListener>>,
 }
 
 impl WorktreeRemovals {
@@ -98,6 +103,10 @@ impl WorktreeRemovals {
 
     pub fn set_end_listener(&self, listener: EndListener) {
         *self.on_end.lock().unwrap() = Some(listener);
+    }
+
+    pub fn set_teardown_listener(&self, listener: TeardownListener) {
+        *self.on_teardown.lock().unwrap() = Some(listener);
     }
 }
 
@@ -164,7 +173,7 @@ pub fn run(
     // Try again refused, Quit waiting forever).
     let guard = EndOnDrop { host, workspace_id, profile_id: &profile_id, armed: true };
 
-    let result = match crate::git_libgit2::remove_worktree(primary_cwd, worktree_path) {
+    let result = match delete_worktree(host, workspace_id, primary_cwd, worktree_path) {
         // Try again after a removal that deleted the folder and git's record
         // but failed later: nothing is left to delete, only to finish.
         Err(AbundioError::NotFound(_)) if !std::path::Path::new(worktree_path).exists() => Ok(()),
@@ -178,6 +187,32 @@ pub fn run(
     guard.disarm();
     end_removal(host, workspace_id, &profile_id, result.as_ref().err().map(|e| e.to_string()));
     result
+}
+
+/// The folder, then git's record. With the folder already gone, the record is
+/// found by what the Host remembers of it: its path may no longer resolve.
+fn delete_worktree(
+    host: &Host,
+    workspace_id: &str,
+    primary_cwd: &str,
+    worktree_path: &str,
+) -> Result<(), AbundioError> {
+    use crate::worktree_sync as sync;
+    let folder = std::path::Path::new(worktree_path);
+    if sync::is_gone(folder) {
+        if let Some(origin) = host.workspaces.worktree_origin(workspace_id)? {
+            match sync::find_record(&origin, folder) {
+                Ok(Some(record)) => {
+                    return crate::git_libgit2::prune_worktree_record(&origin.common_dir, &record.name);
+                }
+                // Git forgot it already. Looking on by name would find
+                // another missing worktree's record.
+                Ok(None) => return Ok(()),
+                Err(_) => {}
+            }
+        }
+    }
+    crate::git_libgit2::remove_worktree(primary_cwd, worktree_path)
 }
 
 fn end_removal(host: &Host, workspace_id: &str, profile_id: &str, error: Option<String>) {
@@ -212,7 +247,11 @@ impl Drop for EndOnDrop<'_, '_> {
 /// kill its PTYs. The record goes before the kill so no Window shows its
 /// panes as exited; a PTY's status is forgotten first so its end raises no
 /// Error status (and no notification).
-fn finish(host: &Host, workspace_id: &str, profile_id: &str) -> Result<(), AbundioError> {
+pub(crate) fn finish(host: &Host, workspace_id: &str, profile_id: &str) -> Result<(), AbundioError> {
+    let listener = host.removals.on_teardown.lock().unwrap().clone();
+    if let Some(listener) = listener {
+        listener(workspace_id);
+    }
     let tabs = host.workspaces.list_tabs(workspace_id).unwrap_or_default();
     let rows = host.containers.rows_of([&workspace_id.to_string()]);
     host.workspaces.delete(workspace_id)?;

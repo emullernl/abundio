@@ -571,7 +571,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "git_status_fingerprint" => json(gc::git_status_fingerprint(a!(c, raw, { cwd: String }).cwd)?)?,
         "git_list_branches" => json(gc::git_list_branches(a!(c, raw, { cwd: String }).cwd)?)?,
         "git_workspaces_summary" => {
-            json(gc::git_workspaces_summary(a!(c, raw, { requests: Vec<gc::WorkspaceGitRequest> }).requests))?
+            let requests = a!(c, raw, { requests: Vec<gc::WorkspaceGitRequest> }).requests;
+            let ids: Vec<String> = requests.iter().map(|r| r.workspace_id.clone()).collect();
+            let summaries = gc::git_workspaces_summary(requests);
+            // While the folders are there to say it (`worktree_sync.rs`).
+            for id in ids {
+                if let Err(e) = crate::worktree_sync::remember(host, &id) {
+                    log::warn!("[worktree] cannot remember {id}'s repository: {e}");
+                }
+            }
+            json(summaries)?
         }
         "git_scheduler_start" => {
             let a = a!(c, raw, { workspace_id: String, root_path: String, base_branch: Option<String> });
@@ -623,6 +632,9 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
         "worktree_removals_list" => {
             json(host.removals.of_profile(&a!(c, raw, { profile_id: String }).profile_id))?
+        }
+        "worktrees_drop_removed" => {
+            json(crate::worktree_sync::drop_removed(host, &a!(c, raw, { profile_id: String }).profile_id)?)?
         }
         "worktree_dirty" => json(wt::worktree_dirty(a!(c, raw, { cwd: String }).cwd)?)?,
         "worktree_watch_set" => {
@@ -1565,6 +1577,413 @@ mod tests {
         call(&w, "w1", "worktree_remove", args).unwrap();
         let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 0);
+    }
+
+    // ── Worktrees removed outside Abundio (`worktree_sync.rs`) ──
+
+    /// What a Window's git summary does, which is when the Host remembers.
+    fn summarize(w: &World, ws_id: &str) {
+        let folder = w.workspaces.root_folder(ws_id).unwrap().unwrap();
+        let requests = serde_json::json!([{ "workspaceId": ws_id, "cwd": folder, "baseBranch": null }]);
+        call(w, "w1", "git_workspaces_summary", serde_json::json!({ "requests": requests })).unwrap();
+    }
+
+    fn drop_removed(w: &World) -> Vec<String> {
+        serde_json::from_value(
+            call(w, "w1", "worktrees_drop_removed", serde_json::json!({ "profileId": PID })).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn has(w: &World, ws_id: &str) -> bool {
+        w.workspaces.root_folder(ws_id).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_worktree_removed_with_git_while_nobody_watched_is_dropped_for_every_window() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        summarize(&w, &ws_id);
+        assert_eq!(drop_removed(&w), Vec::<String>::new(), "still there");
+        git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        // A summary taken now has nothing to say, and forgets nothing.
+        summarize(&w, &ws_id);
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let c = closed.clone();
+        w.removals.set_teardown_listener(Arc::new(move |id| c.lock().unwrap().push(id.to_string())));
+        w.sink.0.lock().unwrap().clear();
+        assert_eq!(drop_removed(&w), vec![ws_id.clone()]);
+        assert!(!has(&w, &ws_id));
+        assert_eq!(*closed.lock().unwrap(), vec![ws_id.clone()], "its File windows close");
+        let mut heard = w.sink.0.lock().unwrap().clone();
+        heard.sort();
+        assert_eq!(heard, [("w1", "workspaces-changed"), ("w2", "workspaces-changed")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(drop_removed(&w), Vec::<String>::new(), "a second Window asks in vain");
+        assert_eq!(w.removals.count(), 0);
+    }
+
+    #[test]
+    fn a_folder_that_is_only_missing_keeps_its_workspace() {
+        let w = world();
+        let (_dir, _primary, wt, ws_id) = worktree_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(drop_removed(&w).is_empty());
+        assert!(has(&w, &ws_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_behind_a_symlink_that_no_longer_resolves_keeps_its_workspace() {
+        let w = world();
+        let (dir, primary, _wt, _) = worktree_world(&w);
+        // A drive, reached through a link; both go when it is unplugged.
+        let drive = dir.path().join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&drive, &link).unwrap();
+        let wt = link.join("wt2");
+        git(std::path::Path::new(&primary), &["worktree", "add", "-b", "two", &wt.to_string_lossy()]);
+        let ws = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "wt2", "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+        let ws_id = ws["id"].as_str().unwrap();
+        summarize(&w, ws_id);
+        assert!(w.workspaces.worktree_origin(ws_id).unwrap().is_some());
+        std::fs::remove_dir_all(&drive).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(drop_removed(&w).is_empty());
+        assert!(has(&w, ws_id));
+    }
+
+    #[test]
+    fn any_doubt_keeps_the_workspace() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        let git_dir = std::path::Path::new(&primary).join(".git");
+        let remove = || git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+
+        // Nothing remembered (a row from before this was recorded).
+        remove();
+        assert!(drop_removed(&w).is_empty());
+
+        git(std::path::Path::new(&primary), &["worktree", "add", &wt.to_string_lossy(), "feature"]);
+        summarize(&w, &ws_id);
+        remove();
+        // Another worktree's record cannot be read.
+        let broken = git_dir.join("worktrees/broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        assert!(drop_removed(&w).is_empty(), "unreadable record");
+        std::fs::remove_dir_all(&broken).unwrap();
+        // The repository itself is missing, or its folder is an empty one.
+        let away = dir.path().join("away");
+        std::fs::rename(&git_dir, &away).unwrap();
+        assert!(drop_removed(&w).is_empty(), "no repository");
+        std::fs::create_dir(&git_dir).unwrap();
+        assert!(drop_removed(&w).is_empty(), "an empty folder is no repository");
+        std::fs::remove_dir(&git_dir).unwrap();
+        std::fs::rename(&away, &git_dir).unwrap();
+        // The folder is there, though git does not list it.
+        std::fs::create_dir(&wt).unwrap();
+        assert!(drop_removed(&w).is_empty(), "folder still there");
+        std::fs::remove_dir(&wt).unwrap();
+        // Being removed already.
+        let claim = crate::worktree_removals::Removal {
+            workspace_id: ws_id.clone(),
+            profile_id: PID.into(),
+            primary_cwd: primary.clone(),
+            worktree_path: wt.to_string_lossy().into(),
+        };
+        w.removals.begin(claim).unwrap();
+        assert!(drop_removed(&w).is_empty(), "a removal in progress");
+        assert!(w.removals.is_removing(&ws_id), "left to finish");
+        w.removals.end(&crate::worktree_removals::RemovalEnd { workspace_id: ws_id.clone(), error: None });
+        assert!(has(&w, &ws_id));
+        // With every doubt gone, it goes.
+        assert_eq!(drop_removed(&w), vec![ws_id]);
+    }
+
+    #[test]
+    fn what_is_remembered_follows_the_folder() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        let origin = || w.workspaces.worktree_origin(&ws_id).unwrap();
+        let update = |folder: &std::path::Path| {
+            w.workspaces
+                .update(&ws_id, serde_json::from_value(serde_json::json!({ "rootFolder": folder.to_string_lossy() })).unwrap())
+                .unwrap()
+        };
+        summarize(&w, &ws_id);
+        let first = origin().expect("a Linked worktree");
+        assert_eq!(first.common_dir, crate::git_libgit2::canonicalize_lossy(&std::path::Path::new(&primary).join(".git")));
+        // The same folder again changes nothing; another one forgets it.
+        update(&wt);
+        assert_eq!(origin(), Some(first.clone()));
+        update(std::path::Path::new(&primary));
+        assert_eq!(origin(), None);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None, "the main folder is no Linked worktree");
+        update(&wt);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), Some(first.clone()));
+        // Git partway through deleting it: `.git` gone, still listed.
+        let dot_git = std::fs::read(wt.join(".git")).unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), Some(first));
+        // Another repository in its place.
+        git(&wt, &["init"]);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None);
+        // A folder inside a worktree is not the worktree.
+        std::fs::remove_dir_all(wt.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), dot_git).unwrap();
+        update(&wt.join("node_modules"));
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None);
+        drop(dir);
+    }
+
+    // ── `abundio worktree remove` ──
+
+    fn agent_caller(workspace_id: &str) -> crate::control_protocol::Caller {
+        crate::control_protocol::Caller {
+            pty_id: "pty".into(),
+            pane_id: "pane".into(),
+            workspace_id: workspace_id.into(),
+            window_label: "w1".into(),
+            label: None,
+        }
+    }
+
+    /// The refusal's code, or the checked request.
+    fn ask(w: &World, caller: &str, name: &str, force: bool) -> Result<Value, String> {
+        match crate::control_host::worktree_remove_scope(&host_of(w), &agent_caller(caller), name, force) {
+            Ok((request, scope)) => {
+                assert_eq!((scope.open, scope.window_label.as_str()), (false, "w1"), "never opened for the call");
+                Ok(serde_json::to_value(request).unwrap())
+            }
+            Err(answer) => {
+                let body: Value = serde_json::from_str(&answer.body).unwrap();
+                Err(body["error"]["code"].as_str().unwrap().to_string())
+            }
+        }
+    }
+
+    /// `worktree_world` and the Workspace of its main folder, the caller's.
+    fn remove_world(w: &World) -> (tempfile::TempDir, String, std::path::PathBuf, String, String) {
+        let (dir, primary, wt, ws_id) = worktree_world(w);
+        std::fs::write(std::path::Path::new(&primary).join(".git/info/exclude"), "node_modules\n").unwrap();
+        let home = call(w, "w1", "workspace_create", serde_json::json!({ "name": "home", "rootFolder": primary, "profileId": PID })).unwrap();
+        (dir, primary, wt, ws_id, home["id"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn an_agent_removes_a_worktree_and_its_branch_stays() {
+        let w = world();
+        let (_dir, primary, wt, ws_id, home) = remove_world(&w);
+        let r = ask(&w, &home, "WT", false).unwrap();
+        assert_eq!(r["op"], "worktree.remove");
+        assert_eq!(r["workspaceId"], ws_id.as_str());
+        assert_eq!(r["branch"], "feature");
+        assert_eq!(r["primaryCwd"], primary.as_str(), "as the main folder's Workspace spells it");
+        // What the Window then asks for.
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": r["workspaceId"] });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists() && !has(&w, &ws_id));
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1);
+        git(std::path::Path::new(&primary), &["rev-parse", "--verify", "refs/heads/feature"]);
+    }
+
+    #[test]
+    fn what_force_never_overrides() {
+        let w = world();
+        let (dir, primary, wt, ws_id, home) = remove_world(&w);
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        call(&w, "w1", "workspace_create", serde_json::json!({ "name": "plain", "rootFolder": plain.to_string_lossy(), "profileId": PID })).unwrap();
+        for force in [false, true] {
+            let code = |caller: &str, name: &str| ask(&w, caller, name, force).unwrap_err();
+            assert_eq!(code(&ws_id, "wt"), "own_workspace");
+            assert_eq!(code(&ws_id, "home"), "not_a_worktree", "a main folder");
+            assert_eq!(code(&home, "plain"), "not_a_worktree", "no git at all");
+            assert_eq!(code(&home, "nope"), "not_found");
+            git(std::path::Path::new(&primary), &["worktree", "lock", &wt.to_string_lossy()]);
+            assert_eq!(code(&home, "wt"), "locked");
+            git(std::path::Path::new(&primary), &["worktree", "unlock", &wt.to_string_lossy()]);
+            let claim = crate::worktree_removals::Removal {
+                workspace_id: ws_id.clone(),
+                profile_id: PID.into(),
+                primary_cwd: primary.clone(),
+                worktree_path: wt.to_string_lossy().into(),
+            };
+            w.removals.begin(claim).unwrap();
+            assert_eq!(code(&home, "wt"), "workspace_removing");
+            w.removals.end(&crate::worktree_removals::RemovalEnd { workspace_id: ws_id.clone(), error: None });
+        }
+    }
+
+    #[test]
+    fn what_could_be_lost_is_refused_unless_forced() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let code = || {
+            assert!(ask(&w, &home, "wt", true).is_ok(), "--force overrides it");
+            ask(&w, &home, "wt", false).err()
+        };
+        let commit = |text: &str| {
+            std::fs::write(wt.join("a.txt"), text).unwrap();
+            git(&wt, &["commit", "-am", text]);
+        };
+        // An untracked file, then a commit on the branch, which stays.
+        std::fs::write(wt.join("new.txt"), "1").unwrap();
+        assert_eq!(code().as_deref(), Some("uncommitted"));
+        std::fs::remove_file(wt.join("new.txt")).unwrap();
+        commit("on the branch");
+        assert_eq!(code(), None);
+        // On no branch: fine where a branch or a tag holds the commit.
+        git(&wt, &["checkout", "--detach"]);
+        assert_eq!(code(), None);
+        assert_eq!(ask(&w, &home, "wt", false).unwrap()["branch"], Value::Null);
+        commit("on nothing");
+        assert_eq!(code().as_deref(), Some("commits_lost"));
+        git(&wt, &["tag", "-a", "kept", "-m", "kept"]);
+        assert_eq!(code(), None);
+        git(&wt, &["tag", "-d", "kept"]);
+        git(&wt, &["update-ref", "refs/remotes/origin/team/x", "HEAD"]);
+        assert_eq!(code(), None);
+        git(&wt, &["checkout", "feature"]);
+        // Halfway through a merge.
+        let git_dir = std::path::Path::new(&primary).join(".git/worktrees/wt");
+        std::fs::copy(std::path::Path::new(&primary).join(".git/refs/heads/main"), git_dir.join("MERGE_HEAD")).unwrap();
+        assert_eq!(code().as_deref(), Some("state_unknown"));
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+        // A state that cannot be read is not "clean".
+        std::fs::write(git_dir.join("index"), "not an index").unwrap();
+        assert_eq!(code().as_deref(), Some("state_unknown"));
+    }
+
+    #[test]
+    fn a_worktree_whose_folder_is_gone_is_finished_with_gits_record() {
+        let w = world();
+        let (_dir, primary, wt, ws_id, home) = remove_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_dir_all(&wt).unwrap();
+        let r = ask(&w, &home, "wt", false).unwrap();
+        assert_eq!(r["branch"], "feature");
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!has(&w, &ws_id));
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1);
+    }
+
+    /// A container can write the worktrees folder and git's records, so it
+    /// can make both name a folder outside it (ADR-0072).
+    #[cfg(unix)]
+    #[test]
+    fn a_container_cannot_have_a_folder_outside_it_deleted() {
+        let w = world();
+        let (dir, primary, _wt, _ws_id, home) = remove_world(&w);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let mount = dir.path().join("app.worktrees");
+        std::fs::create_dir_all(mount.join("sub")).unwrap();
+        crate::container::mark_container_writable(&mount);
+        for (name, at) in [("x", "x"), ("nested", "sub/nested")] {
+            let wt = mount.join(at);
+            git(std::path::Path::new(&primary), &["worktree", "add", "-b", name, &wt.to_string_lossy()]);
+            let ws = call(&w, "w1", "workspace_create", serde_json::json!({ "name": name, "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+            let ws_id = ws["id"].as_str().unwrap().to_string();
+            summarize(&w, &ws_id);
+            assert!(ask(&w, &home, name, false).is_ok(), "an ordinary one can go");
+
+            let (swapped, target) = if name == "x" {
+                (wt.clone(), outside.clone())
+            } else {
+                std::fs::create_dir(outside.join("nested")).unwrap();
+                (mount.join("sub"), outside.join("nested"))
+            };
+            std::fs::rename(&swapped, dir.path().join(format!("moved-{name}"))).unwrap();
+            std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+            let record = std::path::Path::new(&primary).join(".git/worktrees").join(name).join("gitdir");
+            std::fs::write(record, format!("{}/.git\n", target.display())).unwrap();
+
+            assert_eq!(ask(&w, &home, name, true), Err("not_a_worktree".into()));
+            let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+            assert!(call(&w, "w1", "worktree_remove", args).is_err());
+            assert!(target.exists() && outside.join("keep.txt").exists());
+            assert!(has(&w, &ws_id));
+        }
+    }
+
+    #[test]
+    fn a_folder_others_use_is_never_deleted() {
+        let w = world();
+        let (_dir, _primary, wt, _ws_id, home) = remove_world(&w);
+        let add = |profile: &str, folder: &std::path::Path| {
+            w.workspaces.create("guest", &folder.to_string_lossy(), profile).unwrap().workspace.id
+        };
+        let refused = |caller: &str, code: &str| {
+            for force in [false, true] {
+                assert_eq!(ask(&w, caller, "wt", force), Err(code.into()));
+            }
+        };
+        // Another Profile's Workspace on the very same folder.
+        w.workspaces.add_test_profile("other");
+        let guest = add("other", &wt);
+        refused(&home, "folder_taken");
+        w.workspaces.delete(&guest).unwrap();
+        // One of this Profile on a folder inside it: not for others, nor itself.
+        let sub = add(PID, &wt.join("node_modules"));
+        refused(&home, "folder_taken");
+        refused(&sub, "own_workspace");
+        w.workspaces.delete(&sub).unwrap();
+        assert!(ask(&w, &home, "wt", false).is_ok());
+    }
+
+    #[test]
+    fn what_git_status_does_not_show_is_refused_unless_forced() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let inner = wt.join("node_modules/inner");
+        git(std::path::Path::new(&primary), &["worktree", "add", "-b", "inner", &inner.to_string_lossy()]);
+        assert_eq!(ask(&w, &home, "wt", false), Err("contains_worktree".into()));
+        assert!(ask(&w, &home, "wt", true).is_ok());
+        git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &inner.to_string_lossy()]);
+        assert!(ask(&w, &home, "wt", false).is_ok());
+        let modules = std::path::Path::new(&primary).join(".git/worktrees/wt/modules");
+        std::fs::create_dir_all(modules.join("sub")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("submodules".into()));
+        assert!(ask(&w, &home, "wt", true).is_ok());
+    }
+
+    #[test]
+    fn finishing_a_gone_worktree_leaves_another_missing_ones_record() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        summarize(&w, &ws_id);
+        let main = std::path::Path::new(&primary);
+        git(main, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        // Git names this one "wt" too, and its drive is unplugged.
+        let drive = dir.path().join("drive");
+        git(main, &["worktree", "add", "-b", "away", &drive.join("wt").to_string_lossy()]);
+        std::fs::remove_dir_all(&drive).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!has(&w, &ws_id));
+        assert!(main.join(".git/worktrees/wt").exists(), "the other one's record stays");
+    }
+
+    #[test]
+    fn a_half_deleted_worktree_can_be_removed_with_force() {
+        let w = world();
+        let (_dir, _primary, wt, ws_id, home) = remove_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("state_unknown".into()));
+        let r = ask(&w, &home, "wt", true).unwrap();
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists() && !has(&w, &ws_id));
     }
 
     #[test]

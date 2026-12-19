@@ -404,6 +404,25 @@ pub enum Request {
         agent: Option<AgentSpec>,
         focus: bool,
     },
+    /// Remove the **Linked worktree** of another Workspace of the Profile:
+    /// its folder, git's record and the Workspace; the branch stays. Rust
+    /// finds it, fills everything but `name` and `force`, and makes the git
+    /// checks; the Window checks busy work and unsaved edits.
+    #[serde(rename = "worktree.remove", rename_all = "camelCase")]
+    WorktreeRemove {
+        name: String,
+        force: bool,
+        #[serde(default)]
+        workspace_id: String,
+        /// The repository's main folder (its git folder when it has none).
+        #[serde(default)]
+        primary_cwd: String,
+        #[serde(default)]
+        folder: String,
+        /// The branch that is kept; `None` when on no branch.
+        #[serde(default)]
+        branch: Option<String>,
+    },
     #[serde(rename = "notes.read")]
     NotesRead,
     #[serde(rename = "notes.append", rename_all = "camelCase")]
@@ -463,6 +482,15 @@ pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 /// unresponsive. `agent start` waits for the Agent to come up (30 s), so this
 /// is a little longer.
 pub const PLAIN_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long Rust waits for the Window's answer to a call that does not wait
+/// on a pane. Deleting a worktree's folder can take minutes.
+pub fn reply_limit(request: &Request) -> Duration {
+    match request {
+        Request::WorktreeRemove { .. } => Duration::from_millis(DEFAULT_WAIT_TIMEOUT_MS),
+        _ => PLAIN_REPLY_TIMEOUT,
+    }
+}
 
 /// Whether `s` is a valid **Agent handle**: `[a-z][a-z0-9_-]{0,31}`, and never
 /// shaped like a Pane number (`p` then digits only), so the two cannot clash.
@@ -734,6 +762,23 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         (Some("notify"), _) => parse_notify(&argv[1..]).map(Parsed::Request),
         (Some("progress"), _) => parse_progress(&argv[1..]).map(Parsed::Request),
         (Some("worktree"), Some("new")) => parse_worktree_new(rest).map(Parsed::Request),
+        (Some("worktree"), Some("remove")) => {
+            let usage = "abundio worktree remove <name> [--force]";
+            let a = split_args(rest, &[], &["--force"])?;
+            expect_positionals(&a, 1, 1, usage)?;
+            let name = a.positional[0].trim();
+            if name.is_empty() {
+                return Err(format!("usage: {usage}"));
+            }
+            Ok(Parsed::Request(Request::WorktreeRemove {
+                name: name.to_string(),
+                force: a.flags.contains_key("--force"),
+                workspace_id: String::new(),
+                primary_cwd: String::new(),
+                folder: String::new(),
+                branch: None,
+            }))
+        }
         (Some("worktree"), Some(c)) => Err(format!(
             "unknown command `worktree {c}`; run `abundio help worktree`"
         )),
@@ -1403,6 +1448,16 @@ Workspaces:
                                           a git worktree of your repository as a new
                                           Workspace, opened in the background, with an
                                           Agent of yours in it (Agents only)
+  abundio worktree remove <name> [--force]
+                                          delete another Workspace's git worktree: its
+                                          folder and the Workspace go, the branch stays.
+                                          Refused over uncommitted changes, commits no
+                                          branch holds and live work, unless --force;
+                                          always refused over unsaved edits. Waits for
+                                          the end, at most 30 minutes; Ctrl+C ends the
+                                          wait, not the deletion. Only remove worktrees
+                                          you made or the user named, and use --force
+                                          only when the user asks
 ";
     const YOU: &str = "\
 You and the user (Agents only, about your own pane):
@@ -1665,6 +1720,11 @@ pub fn refuse_workspace_flag(request: &Request, workspace: Option<&str>) -> Opti
             400,
             "usage",
             "name the Workspace to remove as the argument: abundio workspace remove <name>",
+        )),
+        (Request::WorktreeRemove { .. }, Some(_)) => Some(error_answer(
+            400,
+            "usage",
+            "name the worktree's Workspace as the argument: abundio worktree remove <name>",
         )),
         (Request::WorkspaceAdd { .. }, Some(_)) => Some(error_answer(
             400,
@@ -2473,7 +2533,7 @@ mod tests {
         assert!(usage_err(&["worktree", "new", "a..b"]).contains("not a valid git branch"));
         assert!(usage_err(&["worktree", "new", "x", "--prompt", "go"]).contains("need --agent"));
         assert!(usage_err(&["worktree", "new", "x", "--agent", "c", "--handle", "p2"]).contains("not a valid Agent handle"));
-        assert!(usage_err(&["worktree", "remove", "x"]).contains("unknown command"));
+        assert!(usage_err(&["worktree", "prune", "x"]).contains("unknown command"));
         assert!(is_mutating(&req(&["worktree", "new", "x"])));
     }
 
@@ -2531,7 +2591,7 @@ mod tests {
     #[test]
     fn help_lists_the_new_groups() {
         let Ok(Parsed::Help(all)) = parse_args(&[]) else { panic!() };
-        for s in ["abundio notify", "abundio progress", "worktree new", "notes append", "pane watch"] {
+        for s in ["abundio notify", "abundio progress", "worktree new", "worktree remove", "notes append", "pane watch"] {
             assert!(all.contains(s), "{s}");
         }
         assert!(matches!(parse_args(&argv(&["help", "notify"])), Ok(Parsed::Help(t)) if t.contains("abundio progress")));
@@ -2759,6 +2819,22 @@ mod tests {
         assert!(body.contains("folder_taken") && body.contains("API"), "{body}");
         // Names are matched as `--workspace` matches them: ignoring case.
         assert!(code(add_refusal(dir.path(), "api", &ok, &rows)).contains("name_taken"));
+    }
+
+    #[test]
+    fn worktree_remove() {
+        let r = req(&["worktree", "remove", "feat x", "--force"]);
+        assert!(matches!(&r, Request::WorktreeRemove { name, force: true, .. } if name == "feat x"));
+        assert!(matches!(req(&["worktree", "remove", "x"]), Request::WorktreeRemove { force: false, .. }));
+        assert!(usage_err(&["worktree", "remove"]).contains("worktree remove <name>"));
+        assert!(usage_err(&["worktree", "remove", " "]).contains("worktree remove <name>"));
+        assert_eq!(op_name(&r), "worktree.remove");
+        assert!(is_mutating(&r), "never run twice after a dropped connection");
+        assert_eq!(refuse_workspace_flag(&r, Some("api")).unwrap().status, 400);
+        assert!(refuse_workspace_flag(&r, None).is_none());
+        // A long deletion is no timeout (a plain call's limit is 45 s).
+        assert_eq!(reply_limit(&r), Duration::from_secs(30 * 60));
+        assert_eq!(reply_limit(&req(&["workspace", "remove", "x"])), PLAIN_REPLY_TIMEOUT);
     }
 
     #[test]
