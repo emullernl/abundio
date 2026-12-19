@@ -15,6 +15,7 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { type TaskSeed, useWorkspaceStore } from "../../stores/workspaceStore";
+import { isRemovingWorkspace } from "../../stores/worktreeRemovalStore";
 import { checkHandle } from "../agentHandle";
 import { closePaneNow, releaseOwner } from "../closePane";
 import {
@@ -334,6 +335,9 @@ export async function runRequest(
 	if (request.op === "workspace.remove") {
 		return removeWorkspacesFor(caller, request);
 	}
+	if (request.op === "worktree.remove") {
+		return removeWorktreeFor(caller, request);
+	}
 	if (request.op === "workspace.add") {
 		return addWorkspaceFor(caller, request);
 	}
@@ -563,6 +567,7 @@ async function workspaceBlockers(
 
 type WorkspaceAdd = Extract<ControlRequest, { op: "workspace.add" }>;
 type WorkspaceRemove = Extract<ControlRequest, { op: "workspace.remove" }>;
+type WorktreeRemove = Extract<ControlRequest, { op: "worktree.remove" }>;
 
 /** `workspace add`: New Workspace, opened in the background so the user
  *  stays where they are (ADR-0079). Rust checked the folder and the name;
@@ -745,6 +750,71 @@ async function removeWorkspacesFor(
 						.map((w) => w.name),
 				}
 			: {}),
+	};
+}
+
+/** `worktree remove`: the Left sidebar's Remove worktree, without its
+ *  confirmation. Rust refused what git says would be lost; busy work and
+ *  unsaved edits are refused here. Answers when the deletion has ended, and
+ *  only the caller hears of a failure. */
+async function removeWorktreeFor(
+	caller: ControlCaller,
+	request: WorktreeRemove,
+): Promise<unknown> {
+	const { workspaceId } = request;
+	// Rust refuses this first; kept so the Window never removes the caller.
+	if (workspaceId === caller.workspaceId && !caller.label) {
+		throw new ControlError(
+			"own_workspace",
+			"you cannot remove your own worktree; that would stop you too",
+		);
+	}
+	const ws = useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.id === workspaceId);
+	if (!ws) {
+		throw new ControlError(
+			"not_found",
+			"that Workspace is not loaded in this Window",
+		);
+	}
+	const refusal = closeWorkspaceRefusal(
+		ws.name,
+		await workspaceBlockers([ws]),
+		request.force,
+		"removing",
+	);
+	if (refusal) throw refusal;
+	if (isRemovingWorkspace(workspaceId)) {
+		throw new ControlError(
+			"workspace_removing",
+			`the worktree ${JSON.stringify(ws.name)} is already being removed`,
+		);
+	}
+	const result = await useWorkspaceStore
+		.getState()
+		.removeWorktreeWorkspace(workspaceId, request.primaryCwd, request.folder);
+	if (!result) {
+		throw new ControlError(
+			"connection_lost",
+			"the connection to the Host was lost; the removal may still be running there, so check `abundio workspace list` before trying again",
+		);
+	}
+	if (!result.ok) {
+		const error = result.error ?? "the worktree could not be removed";
+		// On Windows a terminal standing in the folder keeps it from going.
+		const hint = error.includes("could not delete")
+			? '. If a terminal there is using the folder, run `abundio workspace close` on it first, then try again. Part of the folder may already be deleted: a second try refused as "state_unknown" or "uncommitted" needs --force, which is safe here if nobody worked in it since'
+			: "";
+		throw new ControlError(
+			"remove_failed",
+			`${error}${hint}. The Workspace stays in the list`,
+		);
+	}
+	return {
+		workspace: ws.name,
+		folder: request.folder,
+		branch: request.branch,
 	};
 }
 

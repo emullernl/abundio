@@ -119,6 +119,12 @@ describe("joinedStore (phase 10)", () => {
 		expect(JSON.parse(live.tabs[0].layoutJson).ptyId).toBe("live-pty");
 		expect(joinedHostOfWorkspace("app")).toBe("box");
 		expect(joinedApi.seen).toHaveBeenCalled();
+		// Worktrees removed there meanwhile, on every (re)connect.
+		expect(joinedApi.callOn).toHaveBeenCalledWith(
+			"box",
+			"worktrees_drop_removed",
+			{ profileId: "remote-p" },
+		);
 		// Its Profile's Opened workspace reopens here (ADR-0052); the Active
 		// one stays the local Profile's.
 		await vi.waitFor(() =>

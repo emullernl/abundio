@@ -2,12 +2,20 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { useJoinedStore } from "../../stores/joinedStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { useWorktreeSync } from "../useWorktreeSync";
 
-const { focusListeners } = vi.hoisted(() => ({
+const { focusListeners, changed, dropRemoved, callOn } = vi.hoisted(() => ({
 	focusListeners: [] as ((focused: boolean) => void)[],
+	changed: [] as ((
+		dir: string,
+		fromHost: string | null,
+		known: boolean,
+	) => void)[],
+	dropRemoved: vi.fn(),
+	callOn: vi.fn(),
 }));
 
 vi.mock("../../lib/windowFocus", () => ({
@@ -24,9 +32,16 @@ vi.mock("../../lib/windowFocus", () => ({
 vi.mock("../../lib/ipc", () => ({
 	worktrees: {
 		watchSet: vi.fn().mockResolvedValue(undefined),
-		onChanged: vi.fn().mockResolvedValue(() => {}),
-		list: vi.fn(),
+		onChanged: vi.fn((cb) => {
+			changed.push(cb);
+			return Promise.resolve(() => {});
+		}),
+		list: vi.fn().mockRejectedValue(new Error("no")),
+		dropRemoved: (...a: unknown[]) => dropRemoved(...a),
 	},
+	joinedApi: { callOn: (...a: unknown[]) => callOn(...a) },
+	hostsApi: {},
+	listenToThisWindow: vi.fn().mockResolvedValue(() => {}),
 	git: {},
 	workspaces: {},
 	pty: {},
@@ -65,6 +80,23 @@ describe("useWorktreeSync focus refresh", () => {
 
 	beforeEach(async () => {
 		focusListeners.length = 0;
+		changed.length = 0;
+		dropRemoved.mockReset().mockResolvedValue(undefined);
+		callOn.mockReset().mockResolvedValue([]);
+		const entry = (hostId: string) => ({
+			hostId,
+			hostName: hostId,
+			remoteProfileId: `${hostId}-p`,
+			remoteProfileName: hostId,
+			lastSeenMs: null,
+		});
+		useJoinedStore.setState({
+			entries: [entry("box"), entry("away")],
+			links: {
+				box: { state: "online" },
+				away: { state: "offline", reason: "", signIn: false },
+			},
+		});
 		sync = vi
 			.fn<(workspaces: { id: string }[]) => Promise<void>>()
 			.mockResolvedValue(undefined);
@@ -187,8 +219,50 @@ describe("useWorktreeSync focus refresh", () => {
 		vi.useRealTimers();
 	});
 
+	it("asks each reachable Host about removed worktrees on focus, at most every 10 s", async () => {
+		vi.useFakeTimers({ toFake: ["Date"], now: 1_000_000 });
+		// Every workspace live: no summary is due, the check still is.
+		const live = {
+			dirty: false,
+			breakdown: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 },
+		};
+		useWorkspaceGitStore.setState({ uncommittedById: { a: live, b: live } });
+		const focus = () =>
+			act(async () => {
+				for (const l of focusListeners) l(true);
+			});
+		await focus();
+		expect(sync).not.toHaveBeenCalled();
+		expect(dropRemoved).toHaveBeenCalledTimes(1);
+		expect(callOn.mock.calls).toEqual([
+			["box", "worktrees_drop_removed", { profileId: "box-p" }],
+		]);
+		vi.setSystemTime(1_002_000);
+		await focus();
+		expect(dropRemoved).toHaveBeenCalledTimes(1);
+		vi.setSystemTime(1_011_000);
+		await focus();
+		expect(dropRemoved).toHaveBeenCalledTimes(2);
+		vi.useRealTimers();
+	});
+
+	it("asks only the Host whose worktrees changed, and survives a failed check", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		dropRemoved.mockRejectedValue(new Error("offline"));
+		await act(async () => changed[0]("/r/.git", null, true));
+		expect(dropRemoved).toHaveBeenCalledTimes(1);
+		expect(callOn).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalled();
+		await act(async () => changed[0]("/r/.git", "box", false));
+		expect(dropRemoved).toHaveBeenCalledTimes(1);
+		expect(callOn).toHaveBeenCalledWith("box", "worktrees_drop_removed", {
+			profileId: "box-p",
+		});
+		warn.mockRestore();
+	});
+
 	it("unsubscribes on unmount", () => {
-		expect(focusListeners).toHaveLength(1);
+		expect(focusListeners).toHaveLength(2);
 		act(() => root.unmount());
 		expect(focusListeners).toHaveLength(0);
 		root = createRoot(container);

@@ -17,6 +17,7 @@ const joinProfile = vi.fn(async (..._a: unknown[]) => {
 const createWorkspace = vi.fn();
 const deleteWorkspace = vi.fn(async (_id: string) => {});
 const listWorktrees = vi.fn(async (_folder: string): Promise<unknown[]> => []);
+const removeWorktree = vi.fn(async (..._a: unknown[]) => {});
 vi.mock("../../ipc", () => ({
 	agentControl: {
 		paneNumbers: async (_ws: string, ids: string[]) =>
@@ -34,7 +35,11 @@ vi.mock("../../ipc", () => ({
 		create: (...a: unknown[]) => createWorkspace(...a),
 		delete: (id: string) => deleteWorkspace(id),
 	},
-	worktrees: { list: (f: string) => listWorktrees(f) },
+	worktrees: {
+		list: (f: string) => listWorktrees(f),
+		remove: (...a: unknown[]) => removeWorktree(...a),
+		removals: async () => [],
+	},
 	profileContainersApi: {
 		get: vi.fn(async (profileId: string) => ({
 			profileId,
@@ -75,7 +80,12 @@ import { useExplorerStore } from "../../../stores/explorerStore";
 import type { PtyActivityEntry } from "../../../stores/ptyActivityStore";
 import { usePtyActivityStore } from "../../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../../stores/workspaceStore";
+import {
+	isRemovingWorkspace,
+	useWorktreeRemovalStore,
+} from "../../../stores/worktreeRemovalStore";
 import type { PaneNode, WorkspaceWithTabs } from "../../types";
+import { EMPTY_REMOVALS, startPending } from "../../worktreeRemoval";
 import { addError, runRequest } from "../handleControlRequest";
 
 const caller = { ptyId: "pty-a", paneId: "a", workspaceId: "home" };
@@ -133,6 +143,9 @@ beforeEach(() => {
 	dirtyFileWindows.mockReset();
 	dirtyFileWindows.mockResolvedValue([]);
 	deleteWorkspace.mockClear();
+	removeWorktree.mockReset();
+	removeWorktree.mockResolvedValue(undefined);
+	useWorktreeRemovalStore.setState({ view: EMPTY_REMOVALS, failure: null });
 	listWorktrees.mockReset();
 	listWorktrees.mockResolvedValue([]);
 	createWorkspace.mockReset();
@@ -405,5 +418,104 @@ describe("workspace remove", () => {
 	it("says which removed Workspaces took their container along", async () => {
 		const r = await runRequest(caller, remove(["idle"], false, ["idle"]));
 		expect(r).toEqual({ removed: ["idle"], containersRemoved: ["idle"] });
+	});
+});
+
+describe("worktree remove", () => {
+	const remove = (workspaceId = "wt", force = false) =>
+		({
+			op: "worktree.remove",
+			name: workspaceId,
+			force,
+			workspaceId,
+			primaryCwd: "/src/main",
+			folder: `/src/${workspaceId}`,
+			branch: "feature",
+		}) as const;
+
+	it("deletes the worktree and names the branch that stays", async () => {
+		await expect(runRequest(caller, remove())).resolves.toEqual({
+			workspace: "wt",
+			folder: "/src/wt",
+			branch: "feature",
+		});
+		expect(removeWorktree).toHaveBeenCalledWith(
+			"/src/main",
+			"/src/wt",
+			"wt",
+			null,
+		);
+		expect(ids()).toEqual(["home", "main", "idle"]);
+		expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("home");
+	});
+
+	it("shows it as removing, and answers only when it has ended", async () => {
+		let end = () => {};
+		removeWorktree.mockReturnValue(
+			new Promise<void>((r) => {
+				end = r;
+			}),
+		);
+		const answered = vi.fn();
+		const call = runRequest(caller, remove()).then(answered);
+		await vi.waitFor(() => expect(isRemovingWorkspace("wt")).toBe(true));
+		expect(answered).not.toHaveBeenCalled();
+		end();
+		await call;
+		expect(answered).toHaveBeenCalled();
+	});
+
+	it("refuses busy work unless forced", async () => {
+		setActivity("pty-sh", {
+			detectionMode: "shell",
+			shellCommandRunning: true,
+		});
+		await expect(runRequest(caller, remove())).rejects.toMatchObject({
+			code: "busy",
+		});
+		expect(removeWorktree).not.toHaveBeenCalled();
+		await runRequest(caller, remove("wt", true));
+		expect(removeWorktree).toHaveBeenCalled();
+	});
+
+	it("refuses unsaved edits, its own and one already being removed, forced or not", async () => {
+		const refused = async (id: string, code: string) => {
+			for (const force of [false, true]) {
+				await expect(
+					runRequest(caller, remove(id, force)),
+				).rejects.toMatchObject({ code });
+			}
+		};
+		await refused("home", "own_workspace");
+		dirtyFileWindows.mockResolvedValue([
+			{ filePath: "/src/wt/notes.md", label: "md-1" },
+		]);
+		await refused("wt", "unsaved");
+		dirtyFileWindows.mockResolvedValue([]);
+		useWorktreeRemovalStore.setState({
+			view: startPending(EMPTY_REMOVALS, "wt"),
+		});
+		await refused("wt", "workspace_removing");
+		expect(removeWorktree).not.toHaveBeenCalled();
+	});
+
+	it("tells only the caller of a failure, and leaves the Workspace", async () => {
+		removeWorktree.mockRejectedValue("could not delete /src/wt: in use");
+		await expect(runRequest(caller, remove())).rejects.toMatchObject({
+			code: "remove_failed",
+			message: expect.stringContaining("workspace close"),
+		});
+		expect(ids()).toContain("wt");
+		expect(isRemovingWorkspace("wt")).toBe(false);
+		expect(useWorktreeRemovalStore.getState().failure).toBeNull();
+	});
+
+	it("does not call a lost connection a failure", async () => {
+		removeWorktree.mockRejectedValue("the connection to the Host was lost");
+		await expect(runRequest(caller, remove())).rejects.toMatchObject({
+			code: "connection_lost",
+			message: expect.stringContaining("workspace list"),
+		});
+		expect(ids()).toContain("wt");
 	});
 });

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const list = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -9,13 +9,11 @@ vi.mock("../../lib/ipc", () => ({
 }));
 
 import type { WorkspaceWithTabs } from "../../lib/types";
-import { EMPTY_REMOVALS, startPending } from "../../lib/worktreeRemoval";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { useWorktreeRemovalStore } from "../../stores/worktreeRemovalStore";
 import { reconcileRepo } from "../useWorktreeSync";
 
-function ws(id: string): WorkspaceWithTabs {
+function ws(id: string, hostId?: string): WorkspaceWithTabs {
 	return {
 		id,
 		name: id,
@@ -30,38 +28,73 @@ function ws(id: string): WorkspaceWithTabs {
 		updatedAt: 0,
 		worktreeSetupCommands: "",
 		tabs: [],
+		...(hostId ? { joined: { hostId } } : {}),
 	};
 }
 
-describe("worktree sync and a Removing worktree (ADR-0068)", () => {
-	it("leaves a Removing worktree git no longer lists to the Host", async () => {
-		const deleteWorkspace = vi.fn().mockResolvedValue(undefined);
-		const addDiscoveredWorktree = vi.fn().mockResolvedValue(null);
+const entry = (path: string, exists = true) => ({
+	path,
+	branch: "b",
+	isPrimary: path === "/repo",
+	exists,
+});
+
+describe("reconcileRepo (ADR-0017)", () => {
+	const deleteWorkspace = vi.fn().mockResolvedValue(undefined);
+	const add = vi.fn();
+
+	const show = (workspaces: WorkspaceWithTabs[]) => {
 		useWorkspaceStore.setState({
-			workspaces: [ws("repo"), ws("removing"), ws("gone")],
+			workspaces,
 			deleteWorkspace,
-			addDiscoveredWorktree,
-		});
-		const facts = (main: boolean) => ({
-			worktreeGroupKey: "/repo/.git",
-			isMainWorktree: main,
+			addDiscoveredWorktree: add,
 		});
 		useWorkspaceGitStore.setState({
-			worktreeFacts: {
-				repo: facts(true),
-				removing: facts(false),
-				gone: facts(false),
-			} as never,
+			worktreeFacts: Object.fromEntries(
+				workspaces.map((w) => [
+					w.id,
+					{ worktreeGroupKey: "/repo/.git", isMainWorktree: w.id === "repo" },
+				]),
+			) as never,
 		});
-		useWorktreeRemovalStore.setState({
-			view: startPending(EMPTY_REMOVALS, "removing"),
-		});
-		// Git lists only the main worktree now.
-		list.mockResolvedValue([
-			{ path: "/repo", branch: "main", isPrimary: true, exists: true },
-		]);
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		add.mockReset();
+		add.mockResolvedValue(null);
+	});
+
+	it("never removes a Workspace: that is the Host's to decide", async () => {
+		show([ws("repo"), ws("gone")]);
+		list.mockResolvedValue([entry("/repo")]);
 		await reconcileRepo("/repo/.git");
-		expect(deleteWorkspace).toHaveBeenCalledWith("gone");
-		expect(deleteWorkspace).not.toHaveBeenCalledWith("removing");
+		expect(deleteWorkspace).not.toHaveBeenCalled();
+	});
+
+	it("goes on after one add fails, and skips a missing folder", async () => {
+		show([ws("repo")]);
+		list.mockResolvedValue([
+			entry("/repo"),
+			entry("/bad"),
+			entry("/missing", false),
+			entry("/good"),
+		]);
+		add.mockImplementation(async (_n: string, path: string) => {
+			if (path === "/bad") throw new Error("no");
+			return null;
+		});
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		await reconcileRepo("/repo/.git");
+		expect(add.mock.calls.map((c) => c[1])).toEqual(["/repo", "/bad", "/good"]);
+		expect(warn).toHaveBeenCalled();
+		warn.mockRestore();
+	});
+
+	it("adds nothing here for a Joined profile's repository", async () => {
+		show([ws("repo", "box")]);
+		list.mockResolvedValue([entry("/repo"), entry("/new")]);
+		await reconcileRepo("/repo/.git");
+		expect(add).not.toHaveBeenCalled();
 	});
 });

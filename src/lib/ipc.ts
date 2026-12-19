@@ -1571,6 +1571,11 @@ export const worktrees = {
 	removals: (profileId: string) =>
 		invoke<WorktreeRemoval[]>("worktree_removals_list", { profileId }),
 
+	/** Drop this Profile's Workspaces whose worktree git no longer lists and
+	 *  whose folder is gone (`lib/removedWorktrees.ts`). */
+	dropRemoved: (profileId: string) =>
+		invoke<void>("worktrees_drop_removed", { profileId }),
+
 	/** True if the worktree at `cwd` has uncommitted/untracked changes. */
 	dirty: (cwd: string, hostId: string | null = null) =>
 		onHost<boolean>(hostId, "worktree_dirty", { cwd }),
@@ -1580,14 +1585,26 @@ export const worktrees = {
 	watchSet: (commonDirs: string[]) =>
 		invoke<void>("worktree_watch_set", { commonDirs }),
 
-	/** Fires when a watched repo's worktree set changes on disk. */
-	onChanged: (callback: (commonDir: string) => void): Promise<UnlistenFn> =>
+	/** Fires when a watched repo's worktree set changes on disk. `fromHost`
+	 *  is the Host it is on (`null`: this computer). `known`: that backend
+	 *  owns the folder as far as this Window knows (ADR-0065); a path no
+	 *  Workspace holds counts as the Window's own backend's. */
+	onChanged: (
+		callback: (
+			commonDir: string,
+			fromHost: string | null,
+			known: boolean,
+		) => void,
+	): Promise<UnlistenFn> =>
 		listen<{ commonDir: string; fromHost?: string }>(
 			"worktrees-changed",
 			(event) => {
-				// A Host speaks only for its own repositories (ADR-0065).
 				const p = event.payload;
-				if (sentByOwnerOfPath(p.fromHost, p.commonDir)) callback(p.commonDir);
+				callback(
+					p.commonDir,
+					p.fromHost ?? null,
+					sentByOwnerOfPath(p.fromHost, p.commonDir),
+				);
 			},
 		),
 };
