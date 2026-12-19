@@ -120,6 +120,10 @@ Right-click a Linked worktree and choose **Remove worktree…**.
 - The removal runs in the background. The row shows "Removing…" and you cannot open the Workspace meanwhile. Its terminals and Agents keep running until the folder is gone.
 - If the removal fails, the Workspace comes back and Abundio tells you why, with **Try again**.
 
+Agents can remove a worktree too, with `abundio worktree remove <name>`, when [Let agents control panes](../reference/settings.md#agents) is on. You see the same "Removing…" on its row. If you are in that Workspace, you are taken to the repository's main one, as when you remove it yourself. Abundio refuses when that could lose work: uncommitted changes, commits that no branch or tag holds, submodules, another worktree inside the folder, or an Agent or command still busy there. An Agent can override those with `--force`, and is told to do so only when you ask. It can never remove a worktree with unsaved edits in Abundio, its own worktree, a folder another Workspace uses, or a repository's main folder.
+
+A worktree removed outside Abundio, for example with `git worktree remove`, leaves the sidebar by itself, with its notes, layout and environment variables. This also works for one removed while Abundio was closed or a Host was disconnected. If a folder is only missing, for example because a drive is unplugged, its Workspace stays.
+
 A Linked worktree has no **Remove Workspace…** item, because that would leave the folder on disk only for it to be found again.
 
 ## Sidebar hints

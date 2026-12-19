@@ -51,6 +51,7 @@ import {
 import { workspaceForPath } from "../lib/pathOwner";
 import { setPendingAgent, setPendingTask } from "../lib/pendingAgentRegistry";
 import { perfMark } from "../lib/perfMarks";
+import { dropRemovedWorktrees } from "../lib/removedWorktrees";
 import { relaunchCommandForPane, terminalNodes } from "../lib/sessionResume";
 import { PROFILE_CONTAINER } from "../lib/sharedContainer";
 import { FIRST_TAB_NAME, nextTabName } from "../lib/tabName";
@@ -884,6 +885,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			.then(() => worktreesApi.removals(profileId))
 			.then((list) => takeHostRemovals(list ?? []))
 			.catch(() => {});
+
+		// Worktrees removed while nothing was watching.
+		void dropRemovedWorktrees();
 	},
 
 	createWorkspace: async (name, rootFolder, agent, joined, opts) => {

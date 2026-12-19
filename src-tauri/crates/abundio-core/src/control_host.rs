@@ -154,6 +154,159 @@ fn remove_scope(
     ))
 }
 
+/// `worktree remove`, checked: another Workspace of the Profile that is a
+/// **Linked worktree**, nothing of it lost that git can tell. Found by what
+/// the Host remembers when its folder is already gone or half deleted.
+pub(crate) fn worktree_remove_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    name: &str,
+    force: bool,
+) -> Result<(Request, Scope), Answer> {
+    use crate::worktree_sync as sync;
+    let (_, rows) = profile_rows(host, caller)?;
+    let target = pick_workspace(&rows, name)
+        .cloned()
+        .map_err(|(code, msg)| error_answer(409, code, &msg))?;
+    let refuse = |code: &str, message: String| Err(error_answer(409, code, &message));
+    if target.id == caller.workspace_id && !caller.is_outside() {
+        return refuse(
+            "own_workspace",
+            "you cannot remove your own worktree; that would stop you too".into(),
+        );
+    }
+    if let Some(answer) = container_refusal(host, caller, &target.id) {
+        return Err(answer);
+    }
+    if host.removals.is_removing(&target.id) {
+        return refuse("workspace_removing", format!("the worktree {:?} is already being removed", target.name));
+    }
+
+    let folder = Path::new(&target.folder);
+    // The deletion refuses it too; nothing is read through such a link.
+    if crate::container::leaves_container_by_link(folder) {
+        return refuse(
+            "not_a_worktree",
+            "that Workspace's folder goes through a link inside a folder a container can write, so it is not deleted; --force does not override this. Ask the user".into(),
+        );
+    }
+    // The folder goes for everyone, so nobody else may be using it: another
+    // Profile may share it, and a Workspace may sit on a folder inside it.
+    let everyone = host
+        .workspaces
+        .all_folders()
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?;
+    let others: Vec<_> = everyone
+        .iter()
+        .filter(|r| r.id != target.id && crate::workspace_folders::is_within(Path::new(&r.root_folder), folder))
+        .collect();
+    if !caller.is_outside() && others.iter().any(|r| r.id == caller.workspace_id) {
+        return refuse(
+            "own_workspace",
+            "your own Workspace's folder is inside that worktree; removing it would stop you too".into(),
+        );
+    }
+    if !others.is_empty() {
+        let mine: Vec<_> = rows.iter().filter(|r| others.iter().any(|o| o.id == r.id)).collect();
+        let who = match mine.first() {
+            Some(r) => format!("the Workspace {:?} uses a folder in that worktree; `abundio workspace remove` it first", r.name),
+            None => "a Workspace of another Profile uses that worktree's folder. Ask the user".into(),
+        };
+        return refuse("folder_taken", format!("{who}. --force does not override this"));
+    }
+    let gone = sync::is_gone(folder);
+    let remembered = host.workspaces.worktree_origin(&target.id).unwrap_or_default();
+    let origin = match (sync::origin_of(folder), remembered) {
+        (Some(now), _) => Some(now),
+        // No longer readable as a worktree: gone, or left half deleted by a
+        // removal that failed, which git still lists.
+        (None, Some(known)) if gone || matches!(sync::find_record(&known, folder), Ok(Some(_))) => Some(known),
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        return refuse(
+            "not_a_worktree",
+            format!(
+                "the Workspace {:?} is not a linked git worktree; `abundio workspace remove` takes it off the list without deleting its folder",
+                target.name
+            ),
+        );
+    };
+    let common = Path::new(&origin.common_dir);
+    let record = match sync::find_record(&origin, folder) {
+        Ok(r) => r,
+        // Forced: another record is broken, so look past the ones that are.
+        Err(_) if force => sync::find_readable_record(&origin, folder),
+        Err(e) => return refuse("state_unknown", format!("cannot read that worktree's repository ({e})")),
+    };
+    let mut branch = None;
+    if let Some(record) = &record {
+        if sync::is_locked(common, &record.name) {
+            return refuse(
+                "locked",
+                "that worktree is locked with `git worktree lock`; --force does not override this. Ask the user".into(),
+            );
+        }
+        branch = sync::kept_branch(common, &record.name);
+        if !force {
+            match sync::nested_worktrees(common, &record.name, folder) {
+                Ok(inside) if inside.is_empty() => {}
+                Ok(inside) => {
+                    return refuse(
+                        "contains_worktree",
+                        format!(
+                            "another worktree is inside that folder and would be deleted too: {}. Remove it first, or add --force only if the user asked",
+                            inside.join(", ")
+                        ),
+                    )
+                }
+                Err(e) => return refuse("state_unknown", format!("cannot read that worktree's repository ({e})")),
+            }
+            if sync::has_submodules(common, &record.name) {
+                return refuse(
+                    "submodules",
+                    "that worktree has submodules, and commits made in them go with it unless they were pushed. Add --force only if the user asked".into(),
+                );
+            }
+        }
+    }
+    if !force && !gone {
+        if let Some((code, why)) = sync::loss_refusal(folder) {
+            return refuse(code, format!("{why}. Add --force only if the user asked"));
+        }
+    }
+
+    // The main folder as its own Workspace spells it, so the Window can take
+    // the user there.
+    let main = git2::Repository::open(common)
+        .ok()
+        .and_then(|r| r.workdir().map(Path::to_path_buf))
+        .filter(|p| p.is_dir());
+    let primary_cwd = match main {
+        Some(main) => {
+            let key = crate::workspace_folders::folder_key(&main);
+            rows.iter()
+                .find(|r| crate::workspace_folders::folder_key(Path::new(&r.folder)) == key)
+                .map(|r| r.folder.clone())
+                .unwrap_or_else(|| crate::git_libgit2::canonicalize_lossy(&main))
+        }
+        None => origin.common_dir.clone(),
+    };
+    let live = host.ptys.control_tokens().window_for_workspace(&target.id);
+    let scope = close_scope_for(caller, &target, live)?;
+    Ok((
+        Request::WorktreeRemove {
+            name: target.name,
+            force,
+            workspace_id: target.id,
+            primary_cwd,
+            folder: target.folder,
+            branch,
+        },
+        scope,
+    ))
+}
+
 fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
     if !cfg!(windows) {
         return path;
@@ -523,7 +676,7 @@ pub fn handle(
     };
 
     let Some((target, timeout_ms)) = wait else {
-        return match ask_window(host, caller, scope, &value, Some(PLAIN_REPLY_TIMEOUT)) {
+        return match ask_window(host, caller, scope, &value, Some(reply_limit(&request))) {
             Ok(reply) => answer_from_reply(reply),
             Err(answer) => answer,
         };
@@ -835,6 +988,7 @@ fn run_call(
             add_scope(host, &caller, cwd.as_deref(), &folder, name)
         }
         Request::WorkspaceRemove { name, force, .. } => remove_scope(host, &caller, &name, force),
+        Request::WorktreeRemove { name, force, .. } => worktree_remove_scope(host, &caller, &name, force),
         other => {
             let scope = match &other {
                 Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),

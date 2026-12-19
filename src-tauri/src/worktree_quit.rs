@@ -62,8 +62,13 @@ pub fn on_end(waiting: bool, end: &RemovalEnd, left: usize) -> Option<bool> {
     (left == 0).then_some(true)
 }
 
-/// Listen for removals' ends, for Wait. Once, at startup.
+/// Listen for removals' ends, for Wait, and close a removed worktree's File
+/// windows. Once, at startup.
 pub fn install(app: &AppHandle<Wry>) {
+    let handle = app.clone();
+    app.state::<WorktreeRemovals>().set_teardown_listener(Arc::new(move |workspace_id| {
+        crate::file_windows::close_for_workspace(&handle, workspace_id);
+    }));
     app.manage(QuitAfterRemovals::default());
     let handle = app.clone();
     app.state::<WorktreeRemovals>().set_end_listener(Arc::new(move |end, left| {

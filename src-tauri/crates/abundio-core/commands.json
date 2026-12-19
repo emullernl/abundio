@@ -156,6 +156,7 @@
 		"worktree_add": { "args": { "primaryCwd": true, "branch": true, "path": true }, "route": { "by": "path", "arg": "primaryCwd" }, "blocks": true, "demo": "inert" },
 		"worktree_remove": { "args": { "primaryCwd": true, "worktreePath": true, "workspaceId?": true }, "route": { "by": "path", "arg": "primaryCwd" }, "blocks": true, "demo": "inert" },
 		"worktree_removals_list": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
+		"worktrees_drop_removed": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "inert" },
 		"worktree_dirty": { "args": { "cwd": true }, "route": { "by": "path", "arg": "cwd" }, "blocks": true, "demo": "answer" },
 		"worktree_watch_set": { "args": { "commonDirs": true }, "route": { "split": "commonDirs", "by": "path" }, "blocks": true, "demo": "inert" },
 		"env_bundle_clear_injected": { "args": { "workspaceId": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "inert" },

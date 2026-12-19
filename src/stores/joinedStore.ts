@@ -6,6 +6,7 @@ import {
 	listenToThisWindow,
 } from "../lib/ipc";
 import { parseTabLayout } from "../lib/paneTree";
+import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
 import type { WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
 import { useHostAgentsStore } from "./hostAgentsStore";
@@ -216,6 +217,8 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			);
 			await refresh(entry);
 			setLink(entry.hostId, { state: "online" });
+			// Worktrees removed there while this Window was away.
+			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
 			await restoreOpened(entry);
 			// Its Workspaces open here missed the time it was away.
 			await recoverOpened(entry.hostId);

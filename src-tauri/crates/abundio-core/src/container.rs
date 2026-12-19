@@ -580,7 +580,7 @@ fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-fn mark_container_writable(path: &Path) {
+pub(crate) fn mark_container_writable(path: &Path) {
     let p = real_path(path);
     let mut set = container_writable().lock().unwrap();
     if !set.contains(&p) {
@@ -593,6 +593,42 @@ fn mark_container_writable(path: &Path) {
 pub fn is_container_writable(path: &Path) -> bool {
     let p = real_path(path);
     container_writable().lock().unwrap().iter().any(|root| p.starts_with(root))
+}
+
+/// Whether `path` goes through a link inside a folder a container can write.
+/// Such a link may have been put there to lead out of the container, so the
+/// Host must not delete what it points at. A link on the way to the mounted
+/// folder is the user's own: nothing inside the container can change it.
+pub fn leaves_container_by_link(path: &Path) -> bool {
+    let mut walked = PathBuf::new();
+    let mut inside = false;
+    for part in path.components() {
+        walked.push(part);
+        if inside
+            && (part == std::path::Component::ParentDir
+                || std::fs::symlink_metadata(&walked).is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            return true;
+        }
+        inside = inside || is_container_writable(&walked);
+    }
+    false
+}
+
+/// `path` as the first folder on its way that a container can write, and the
+/// names below it. `None` when there is none, or nothing below it: the
+/// mounted folder itself cannot be swapped from inside.
+pub fn below_container_writable(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let mut walked = PathBuf::new();
+    let mut parts = path.components();
+    for part in parts.by_ref() {
+        walked.push(part);
+        if is_container_writable(&walked) {
+            let below: Vec<_> = parts.map(|p| p.as_os_str().to_os_string()).collect();
+            return (!below.is_empty()).then_some((walked, below));
+        }
+    }
+    None
 }
 
 /// Whether a Docker engine runs straight on this Linux Host (no VM between):

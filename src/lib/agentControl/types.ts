@@ -43,6 +43,17 @@ export type ControlRequest =
 			agent: AgentSpec | null;
 			focus: boolean;
 	  }
+	/** Delete a Workspace's Linked worktree. Rust found it and made the git
+	 *  checks; `branch` is the one that stays. */
+	| {
+			op: "worktree.remove";
+			name: string;
+			force: boolean;
+			workspaceId: string;
+			primaryCwd: string;
+			folder: string;
+			branch: string | null;
+	  }
 	/** Another Workspace of the Profile; Rust routed it here as `target`. */
 	| { op: "workspace.close"; name: string; force: boolean }
 	/** Add a Workspace in the background (ADR-0079). Rust has made `folder`
@@ -108,6 +119,9 @@ export interface ControlCaller {
 
 /** The error codes an Agent sees (`docs/plans/agent-control.md`). */
 export type ControlErrorCode =
+	| "workspace_removing"
+	| "connection_lost"
+	| "remove_failed"
 	| "not_found"
 	| "out_of_reach"
 	| "not_an_agent"
