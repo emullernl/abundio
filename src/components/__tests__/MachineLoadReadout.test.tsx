@@ -46,7 +46,7 @@ function render(): HTMLDivElement {
 }
 
 function readout(el: HTMLElement): HTMLElement {
-	const found = el.querySelector<HTMLElement>("fieldset[aria-label]");
+	const found = el.querySelector<HTMLElement>('[role="group"][aria-label]');
 	if (!found) throw new Error("no machine load readout");
 	return found;
 }

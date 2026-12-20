@@ -141,10 +141,14 @@ export function MachineLoadReadout() {
 	const samples = useMachineLoadStore((s) => s.samples);
 
 	const [now, setNow] = useState(() => Date.now());
+	// Only a Host can go stale; a local Window needs no clock.
+	const hasHost = remote !== null || joinedEntries.length > 0;
 	useEffect(() => {
+		if (!hasHost) return;
+		setNow(Date.now());
 		const timer = window.setInterval(() => setNow(Date.now()), STALE_TICK_MS);
 		return () => window.clearInterval(timer);
-	}, []);
+	}, [hasHost]);
 
 	const view = useMemo(
 		() =>
@@ -171,7 +175,7 @@ export function MachineLoadReadout() {
 
 	const readoutId = useId();
 	const popoverId = `${readoutId}-popover`;
-	const triggerRef = useRef<HTMLFieldSetElement>(null);
+	const triggerRef = useRef<HTMLDivElement>(null);
 	const [openBy, setOpenBy] = useState<"hover" | "focus" | null>(null);
 	const open = openBy !== null;
 	const hoverTimer = useRef<number | null>(null);
@@ -268,14 +272,15 @@ export function MachineLoadReadout() {
 
 	return (
 		<>
-			<fieldset
+			{/* biome-ignore lint/a11y/useSemanticElements: the readout is a status group, not a form group */}
+			<div
 				ref={triggerRef}
+				role="group"
 				// biome-ignore lint/a11y/noNoninteractiveTabindex: keyboard focus opens the popover; a click does nothing
 				tabIndex={0}
 				aria-label={describeMachineLoad(bar)}
 				aria-describedby={open ? popoverId : undefined}
 				className="flex items-center gap-1.5 rounded outline-none focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--accent)]"
-				style={{ border: "none", minWidth: 0 }}
 				onMouseEnter={readoutEnter}
 				onMouseLeave={readoutLeave}
 				onFocus={onFocus}
@@ -302,7 +307,7 @@ export function MachineLoadReadout() {
 					color="var(--fg-secondary)"
 					minWidth={32}
 				/>
-			</fieldset>
+			</div>
 			{open &&
 				createPortal(
 					<div
