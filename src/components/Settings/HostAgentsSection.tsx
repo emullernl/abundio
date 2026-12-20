@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { seedWatchedFromInstalled } from "../../lib/agentSeeding";
 import type { AgentHookStatus } from "../../lib/ipc";
 import type { CodingAgent } from "../../lib/types";
 import { agentsFromHostSettings } from "../../stores/hostAgentsStore";
 import { useSettingsHostStore } from "../../stores/settingsHostStore";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
-import { AddAgentForm, AgentRow } from "./AgentsSection";
+import {
+	AddAgentForm,
+	AgentRow,
+	type MatchOutcome,
+	MatchToInstalledButton,
+} from "./AgentsSection";
 import { CopyAgentsDialog } from "./CopyAgentsDialog";
 import { SectionLabel, ToggleRow } from "./primitives";
 
@@ -58,27 +64,64 @@ export function HostAgentsSection() {
 	}
 
 	/** Write, then write the Agents' hooks and skill there to match. */
+	const write = async (next: Parameters<typeof update>[0]) => {
+		await update(next);
+		const s = useSettingsHostStore.getState().settings;
+		if (!s) return;
+		const on = Object.entries(s.agentSwitches)
+			.filter(([, v]) => v)
+			.map(([id]) => id);
+		await call("agent_hooks_provision", {
+			enabled: s.agentHooksEnabled,
+			enabledAgents: on,
+		}).catch(() => {});
+		await call("agent_skill_provision", {
+			enabled: s.agentSkillEnabled,
+			enabledAgents: on,
+		}).catch(() => {});
+	};
+
 	const change = async (next: Parameters<typeof update>[0]) => {
 		setError(null);
 		try {
-			await update(next);
-			const s = useSettingsHostStore.getState().settings;
-			if (!s) return;
-			const on = Object.entries(s.agentSwitches)
-				.filter(([, v]) => v)
-				.map(([id]) => id);
-			await call("agent_hooks_provision", {
-				enabled: s.agentHooksEnabled,
-				enabledAgents: on,
-			}).catch(() => {});
-			await call("agent_skill_provision", {
-				enabled: s.agentSkillEnabled,
-				enabledAgents: on,
-			}).catch(() => {});
+			await write(next);
 			refresh();
 		} catch (e) {
 			setError(String(e));
 		}
+	};
+
+	/** **Match to installed** for this Host: the rule a fresh install applies
+	 *  (`lib/agentSeeding.ts`), on a scan made now. */
+	const match = async (): Promise<MatchOutcome> => {
+		const { hostId } = useSettingsHostStore.getState();
+		const installed = new Set(
+			await call<string[]>("list_installed_agent_commands", {
+				commands: agents.map((a) => a.command),
+			}),
+		);
+		const resolved = await call<boolean>("agents_path_is_resolved");
+		if (installed.size === 0 || !resolved) return "empty-scan";
+		const now = useSettingsHostStore.getState();
+		// Another Host was picked meanwhile: this scan says nothing about it.
+		if (now.hostId !== hostId || !now.settings) return "failed";
+		const before = agentsFromHostSettings(now.settings);
+		const after = seedWatchedFromInstalled(before, installed);
+		if (after === before && !now.settings.declinedAgents?.length)
+			return "already-matching";
+		await write((s) => ({
+			...s,
+			agentSwitches: {
+				...s.agentSwitches,
+				...Object.fromEntries(
+					after.filter((a) => a.builtin).map((a) => [a.id, a.enabled]),
+				),
+			},
+			// The switches describe the machine again, so every *Never* may be
+			// asked again.
+			declinedAgents: [],
+		}));
+		return after === before ? "already-matching" : "changed";
 	};
 
 	const setSwitch = (agent: CodingAgent) =>
@@ -136,14 +179,17 @@ export function HostAgentsSection() {
 				/>
 				<div className="flex items-baseline justify-between gap-3">
 					<SectionLabel>Coding Agents</SectionLabel>
-					<button
-						type="button"
-						className={`${secondaryButtonClass} rounded-md`}
-						style={{ fontSize: 12, height: 26, padding: "0 10px" }}
-						onClick={() => setCopying(true)}
-					>
-						Copy from…
-					</button>
+					<div className="flex items-center gap-2">
+						<button
+							type="button"
+							className={`${secondaryButtonClass} rounded-md`}
+							style={{ fontSize: 12, height: 26, padding: "0 10px" }}
+							onClick={() => setCopying(true)}
+						>
+							Copy from…
+						</button>
+						<MatchToInstalledButton match={match} onDone={refresh} />
+					</div>
 				</div>
 				<p
 					style={{

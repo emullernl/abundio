@@ -470,6 +470,95 @@ fn routes_windows_to(target: abundio_core::host_router::HostTarget, dir: &std::p
     assert!(list.to_string().contains(ws["id"].as_str().unwrap()), "{list}");
 }
 
+/// What each Window of a `HostRouter` was told, with the payloads.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<(String, String, serde_json::Value)>>);
+
+impl abundio_core::host_router::WindowSink for Told {
+    fn emit_to(&self, window: &str, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((window.to_string(), event.to_string(), payload));
+    }
+    fn pty_frame(&self, _window: &str, _frame: &[u8]) {}
+}
+
+impl Told {
+    fn of(&self, window: &str, event: &str) -> Vec<serde_json::Value> {
+        let told = self.0.lock().unwrap();
+        told.iter().filter(|(w, e, _)| w == window && e == event).map(|(_, _, p)| p.clone()).collect()
+    }
+}
+
+/// The **Watch offer** on a Host: typing a built-in Agent that is off there
+/// reaches the Window through the app's router, its answer reaches every
+/// Window on the Host, and *Not now* holds further offers back.
+#[test]
+fn typing_an_agent_that_is_off_on_a_host_offers_to_watch_it() {
+    use abundio_core::host_router::{ConnectMode, HostRouter, HostTarget};
+    let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let windows = std::sync::Arc::new(Told::default());
+    let router = HostRouter::new(windows.clone());
+    let target = HostTarget::Direct {
+        server: env!("CARGO_BIN_EXE_abundio-server").into(),
+        data_dir: Some(dir.path().to_string_lossy().into_owned()),
+    };
+    router.connect("box", &target, &ConnectMode::Batch).unwrap();
+    // A remote Window, and one on this computer with a Joined profile.
+    router.bind("remote", Some("box"));
+    router.join("joined", "box");
+    let call = |command: &str, args: serde_json::Value| router.call_on("box", "joined", command, args).unwrap();
+
+    let mut settings = call("host_settings_get", serde_json::json!({}));
+    settings["agentSwitches"]["codex"] = false.into();
+    call("host_settings_set", serde_json::json!({ "settings": settings }));
+
+    // A stand-in, typed by its path, so no real Agent on this machine starts.
+    let codex = folder.path().join("codex");
+    std::fs::write(&codex, "#!/bin/sh\necho RAN$((1+1))-$1\n").unwrap();
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let profile = "00000000-0000-0000-0000-000000000001";
+    let ws = call("workspace_create", serde_json::json!({ "name": "R", "rootFolder": folder.path(), "profileId": profile }));
+    let pty = format!("offer-{}", std::process::id());
+    call("status_apply", serde_json::json!({ "ops": [{ "op": "init", "ptyId": pty, "mode": "shell" }] }));
+    call(
+        "pty_spawn",
+        serde_json::json!({
+            "cwd": folder.path(), "cols": 80, "rows": 24, "ptyId": pty,
+            "shell": "/bin/bash", "workspaceId": ws["id"],
+        }),
+    );
+    let type_in = |data: &str| call("pty_write", serde_json::json!({ "ptyId": pty, "data": data }));
+    let shows = |text: &str| {
+        call("pty_read_screen", serde_json::json!({ "ptyId": pty, "visible": true })).to_string().contains(text)
+    };
+
+    type_in("./codex first\r");
+    until("no Watch offer reached the Window", 30, || !windows.of("joined", "watch-offer").is_empty());
+    assert_eq!(
+        windows.of("joined", "watch-offer"),
+        [serde_json::json!({ "ptyId": pty, "agentId": "codex", "kind": "watch", "fromHost": "box" })]
+    );
+    until("the stand-in never ran", 30, || shows("RAN2-first"));
+
+    call("watch_offer_close", serde_json::json!({ "agentId": "codex", "paneId": "a", "snooze": true, "watched": false }));
+    for window in ["joined", "remote"] {
+        until("the answer did not reach a Window", 10, || !windows.of(window, "watch-offer-closed").is_empty());
+        assert_eq!(
+            windows.of(window, "watch-offer-closed"),
+            [serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a", "fromHost": "box" })]
+        );
+    }
+
+    // After Not now: typed again, it runs and nothing is offered.
+    type_in("./codex second\r");
+    until("the stand-in did not run again", 30, || shows("RAN2-second"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(windows.of("joined", "watch-offer").len(), 1);
+}
+
 /// What one desktop app heard from the server.
 #[derive(Default)]
 struct Heard {

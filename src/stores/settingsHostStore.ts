@@ -78,7 +78,13 @@ export const useSettingsHostStore = create<SettingsHostState>((set, get) => ({
 		if (!current) return;
 		const next = change(current);
 		set({ settings: next });
-		await get().call<void>("host_settings_set", { settings: next });
+		try {
+			await get().call<void>("host_settings_set", { settings: next });
+		} catch (e) {
+			// Not written: show what the Host still has.
+			if (get().settings === next) set({ settings: current });
+			throw e;
+		}
 	},
 	call: <T>(...call: HostCall) => {
 		const hostId = get().hostId;

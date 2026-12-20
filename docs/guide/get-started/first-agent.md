@@ -51,10 +51,12 @@ If you type a built-in agent that Abundio does not watch yet, for example one yo
 
 - **Enable and restart (new session)**: watch it, and restart it in this pane now so its status shows at once. The restarted agent starts a new conversation.
 - **Enable (next start)**: watch it from now on. Its status shows from the agent's next start.
-- **Not now**: ask again after Abundio restarts.
+- **Not now**: ask again after Abundio restarts. In a pane on a Host: after the server there restarts.
 - **Never**: stop asking about this agent.
 
 (With status hooks turned off, the same bar asks whether to **Add** the agent instead.)
+
+The bar also appears in panes on a [remote Host](../features/remote-hosts.md#host-settings). Your answer then counts for that Host only.
 
 ## Notifications
 

@@ -1,3 +1,5 @@
+import { BUILTIN_AGENTS } from "./agents";
+
 /**
  * **Watch offer** (docs/plans/watch-offer.md), the pure part: which panes
  * show a banner, how an answer changes them, and what each banner says.
@@ -12,6 +14,19 @@ export type WatchOfferKind = "watch" | "restart";
 export interface PaneWatchOffer {
 	agentId: string;
 	kind: WatchOfferKind;
+}
+
+/** Whether an offer is one Abundio makes: a built-in Agent and a known kind.
+ *  It may come from a Host this computer trusts less (ADR-0065), so anything
+ *  else is ignored. */
+export function isKnownOffer(offer: {
+	agentId: unknown;
+	kind: unknown;
+}): offer is PaneWatchOffer {
+	return (
+		(offer.kind === "watch" || offer.kind === "restart") &&
+		BUILTIN_AGENTS.some((a) => a.id === offer.agentId)
+	);
 }
 
 /** Pane id → its offer. */
@@ -54,21 +69,30 @@ export function removeOffer(offers: WatchOffers, paneId: string): WatchOffers {
  *  every other pane of that Host running it with a restart offer, since none
  *  of them has read its hooks; any other answer closes them. Panes of other
  *  Hosts (`onHost` false) keep theirs: the Agent's switch there is its own.
- *  Restart offers are each pane's own and stay. */
+ *  Restart offers are each pane's own and stay. `answeredIn` is the pane the
+ *  answer was given in: its banner goes whatever its kind, since a Host's
+ *  pane can show in several Windows. */
 export function closeOffersFor(
 	offers: WatchOffers,
 	agentId: string,
 	watched: boolean,
 	onHost: (paneId: string) => boolean = () => true,
+	answeredIn?: string,
 ): WatchOffers {
 	let changed = false;
 	const next: Record<string, PaneWatchOffer> = {};
 	for (const [paneId, o] of Object.entries(offers)) {
-		if (o.agentId !== agentId || o.kind !== "watch" || !onHost(paneId)) {
+		const answered = paneId === answeredIn;
+		if (
+			o.agentId !== agentId ||
+			(o.kind !== "watch" && !answered) ||
+			!onHost(paneId)
+		) {
 			next[paneId] = o;
 			continue;
 		}
 		changed = true;
+		if (answered) continue;
 		if (watched) next[paneId] = { agentId, kind: "restart" };
 	}
 	return changed ? next : offers;

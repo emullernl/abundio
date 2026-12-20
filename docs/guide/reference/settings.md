@@ -67,7 +67,7 @@ The list of agents Abundio knows. For each one:
 
 Above the list:
 
-- **Match to installed** switches each built-in agent on if it is installed and off if it is not. Your own agents are left alone.
+- **Match to installed** switches each built-in agent on if it is installed and off if it is not, on this computer or on the Host you picked. Your own agents are left alone. Agents you answered **Never** for in a terminal may be offered again. If Abundio cannot read your shell's `PATH`, it changes nothing and says so.
 - **Copy from…** copies agents you added yourself from another Host, or from this computer to a Host.
 
 At the bottom, **Add Custom Agent** adds any other command-line agent: a **Name**, the **Command** that starts it, and optional **Task arguments**: how to pass it a starting prompt, with `{prompt}` standing for the prompt (for example `-i {prompt}`). An agent with task arguments is Task-capable. Custom agents get detection and activity-based status, but no status hooks. The full list of built-in agents is in [Supported agents](supported-agents.md).

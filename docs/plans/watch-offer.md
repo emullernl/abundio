@@ -8,7 +8,7 @@ An Agent installed after **Agent seeding** ran stays un-Watched, so Abundio igno
 - **Yes** turns the Agent's Watched toggle on: hooks (when the Status Hooks setting is on), the skill, menus, detection.
 - **Restart**: the banner offers *Enable and restart (new session)* next to *Enable (next start)*. With no hooks yet there is no Agent session id, so a restart cannot resume.
 - **Not now** (and closing the banner): no offer for that Agent until Abundio next starts, in any Window. Kept in memory by the Host.
-- **Never**: per Agent, in the **Host settings** (`declinedAgents`). Settings' Watched toggle still works; *Match toggles to installed agents* clears the list.
+- **Never**: per Agent, in the **Host settings** (`declinedAgents`). Settings' Watched toggle still works; *Match to installed* clears the list.
 - **Status Hooks off**: the offer still shows, worded without status tracking.
 - **Every pane** running the Agent shows the banner; one answer closes them all.
 - **Watched but not provisioned, typed**: Rust writes its hooks then and there (`ensure_agent_hooks`). If it wrote anything, the pane offers only *Restart to start tracking (new session)*.
@@ -21,7 +21,7 @@ Rust sees every typed command where the PTY runs (`shell_integration::listen`), 
 2. On `command_start`, `AgentCommands::offer_for(text)` answers:
    - an un-Watched built-in, not declined or snoozed → `watch-offer` `{ ptyId, agentId, kind: "watch" }` to the PTY's Windows;
    - a Watched built-in, hooks on → `ensure_agent_hooks` on its own thread; if it provisioned → `watch-offer` `{ kind: "restart" }`.
-3. `watch_offer_close { agentId, snooze }` (host command): snoozes the Agent when asked, and broadcasts `watch-offer-closed { agentId }` so every Window drops its banners.
+3. `watch_offer_close { agentId, paneId, snooze, watched }` (host command): snoozes the Agent when asked, and broadcasts `watch-offer-closed { agentId, paneId, watched }` so every Window drops its banners.
 
 The Window:
 
@@ -29,6 +29,16 @@ The Window:
 5. `watchOfferStore`: pane-keyed offers from `watch-offer`, cleared by `watch-offer-closed`, by the Agent becoming Watched, and by the pane closing.
 6. `WatchOfferBanner` between the pane's title bar and terminal.
 7. Enable: the Host's Watched toggle (`toggleAgent` here, `host_settings_set` + provisioning on a Host), then `watch_offer_close`. Restart: `restartPaneWithAgent` (fresh start of the Agent's command, in the pane's live folder).
+
+## On a Host
+
+The offer follows the typed command on the Host where the pane's PTY runs, so a Host needs nothing of its own (ABUNDIO-45):
+
+- `watch-offer` and `watch-offer-closed` are on the list of events a Host may send (`HOST_EVENTS` in `host_router.rs`, ADR-0065) and arrive with `fromHost`.
+- A Host may be less trusted, so the Window shows only an offer for a built-in Agent with a known kind (`isKnownOffer`).
+- An answer is written to the pane's Host and closes only that Host's banners. *Not now* lasts until its server restarts.
+- A Host's pane can show in several Windows, so `watch-offer-closed` names the pane that was answered: its banner goes in all of them, also a restart offer's. Panes of that Host running the Agent elsewhere get the restart offer, as here.
+- **Match to installed** (Settings ▸ Agents) is there for each Host, by the same rule (`seedWatchedFromInstalled`). It changes nothing when the scan is empty or ran on the stand-in `$PATH`.
 
 ## Commits
 

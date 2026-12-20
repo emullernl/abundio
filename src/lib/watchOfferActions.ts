@@ -6,7 +6,7 @@ import {
 import { useSettingsStore } from "../stores/settingsStore";
 import { useWatchOfferStore } from "../stores/watchOfferStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { agentCommandFor } from "./agents";
+import { agentCommandFor, BUILTIN_AGENTS } from "./agents";
 import type { HostSettings } from "./hostSettings";
 import { joinedApi, watchOfferApi } from "./ipc";
 import { restartPaneWithAgent } from "./paneRestart";
@@ -99,27 +99,35 @@ async function decline(paneId: string, agentId: string): Promise<void> {
 }
 
 async function restart(paneId: string, agentId: string): Promise<void> {
-	const command = agentCommandFor(agentsForHost(hostOfPane(paneId)), agentId);
+	// Only built-ins are offered, so a Host whose list was not read yet still
+	// has a command to start.
+	const command =
+		agentCommandFor(agentsForHost(hostOfPane(paneId)), agentId) ??
+		agentCommandFor(BUILTIN_AGENTS, agentId);
 	if (command) await restartPaneWithAgent(paneId, agentId, command);
 }
 
-/** Carry out one banner button. The pane's banner goes at once; the others
+/** Carry out one banner button, or the cross on a restart offer
+ *  (`"dismiss"`). The pane's banner goes at once; the others
  *  follow Rust's `watch-offer-closed`. An answer that did not go through
  *  puts the banner back, so the user sees it is still unanswered. */
 export async function answerWatchOffer(
 	paneId: string,
-	action: WatchOfferAction,
+	action: WatchOfferAction | "dismiss",
 ): Promise<void> {
 	const offers = useWatchOfferStore.getState();
 	const offer = offers.offers[paneId];
 	if (!offer) return;
 	const { agentId } = offer;
 	offers.remove(paneId);
+	// What is still open when the rest of an answer fails.
+	let open = offer;
 	try {
 		switch (action) {
 			case "enable":
 			case "enable-restart":
 				await watch(paneId, agentId);
+				open = { agentId, kind: "restart" };
 				// The answer is kept; a lost close only leaves other banners up.
 				await watchOfferApi
 					.close(paneId, agentId, { watched: true })
@@ -134,11 +142,17 @@ export async function answerWatchOffer(
 				await watchOfferApi.close(paneId, agentId, {}).catch(() => {});
 				return;
 			case "restart":
-				await restart(paneId, agentId);
+			case "dismiss":
+				// The Agent is Watched already; this closes the pane's banner in
+				// the other Windows showing it.
+				await watchOfferApi
+					.close(paneId, agentId, { watched: true })
+					.catch(() => {});
+				if (action === "restart") await restart(paneId, agentId);
 				return;
 		}
 	} catch (e) {
 		console.warn("[watch offer] the answer did not go through", e);
-		useWatchOfferStore.getState().add(paneId, offer);
+		useWatchOfferStore.getState().add(paneId, open);
 	}
 }

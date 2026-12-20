@@ -4,6 +4,7 @@ import { watchOfferApi } from "../lib/ipc";
 import {
 	addOffer,
 	closeOffersFor,
+	isKnownOffer,
 	type PaneWatchOffer,
 	paneOfPty,
 	removeOffer,
@@ -25,6 +26,7 @@ interface WatchOfferState {
 		agentId: string,
 		watched: boolean,
 		onHost?: (paneId: string) => boolean,
+		answeredIn?: string,
 	) => void;
 }
 
@@ -33,9 +35,9 @@ export const useWatchOfferStore = create<WatchOfferState>((set) => ({
 	add: (paneId, offer) =>
 		set((s) => ({ offers: addOffer(s.offers, paneId, offer) })),
 	remove: (paneId) => set((s) => ({ offers: removeOffer(s.offers, paneId) })),
-	closeFor: (agentId, watched, onHost) =>
+	closeFor: (agentId, watched, onHost, answeredIn) =>
 		set((s) => ({
-			offers: closeOffersFor(s.offers, agentId, watched, onHost),
+			offers: closeOffersFor(s.offers, agentId, watched, onHost, answeredIn),
 		})),
 }));
 
@@ -44,6 +46,7 @@ export const useWatchOfferStore = create<WatchOfferState>((set) => ({
 export function startWatchOffers(): () => void {
 	const stops: Promise<() => void>[] = [
 		watchOfferApi.onOffer((e) => {
+			if (!isKnownOffer(e)) return;
 			const paneId = paneOfPty(
 				usePtyActivityStore.getState().panePtyMap,
 				e.ptyId,
@@ -53,11 +56,14 @@ export function startWatchOffers(): () => void {
 				.getState()
 				.add(paneId, { agentId: e.agentId, kind: e.kind });
 		}),
-		watchOfferApi.onClosed((agentId, watched, fromHost) =>
+		watchOfferApi.onClosed((e) =>
 			useWatchOfferStore
 				.getState()
-				.closeFor(agentId, watched, (paneId) =>
-					sentByOwnerOf(fromHost, "pane", paneId),
+				.closeFor(
+					e.agentId,
+					!!e.watched,
+					(paneId) => sentByOwnerOf(e.fromHost, "pane", paneId),
+					e.paneId,
 				),
 		),
 	];

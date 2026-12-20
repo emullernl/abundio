@@ -304,6 +304,8 @@ const HOST_EVENTS: &[&str] = &[
     "status-updates",
     "tabs-changed",
     crate::turn_tokens::SAVED_EVENT,
+    crate::shell_integration::WATCH_OFFER_EVENT,
+    crate::shell_integration::WATCH_OFFER_CLOSED_EVENT,
     "workspaces-changed",
     "worktree-removals-changed",
     "worktrees-changed",
@@ -895,7 +897,7 @@ mod tests {
     /// A Host may send only a server's own events (ADR-0065).
     #[test]
     fn a_host_may_send_only_a_servers_events() {
-        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
+        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
             assert!(host_event_allowed(ok), "{ok}");
         }
         for bad in ["settings-store-changed", "ssh-prompt", "update-available", "whats-new", "save-all-before-quit",
@@ -908,6 +910,15 @@ mod tests {
         let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
         listener.event(None, "settings-store-changed", serde_json::json!({ "agents": [] }));
         assert!(sink.0.lock().unwrap().is_empty());
+
+        // A Watch offer and its answer arrive saying whose they are, so an
+        // answer on one Host leaves the others' banners alone.
+        listener.event(Some("local"), "watch-offer", serde_json::json!({ "ptyId": "p", "agentId": "codex", "kind": "watch" }));
+        listener.event(None, "watch-offer-closed", serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a" }));
+        let sent = sink.0.lock().unwrap().clone();
+        let names: Vec<&str> = sent.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(names, ["watch-offer", "watch-offer-closed"]);
+        assert!(sent.iter().all(|(window, _, payload)| window == "local" && payload["fromHost"] == "box"));
     }
 
     #[test]

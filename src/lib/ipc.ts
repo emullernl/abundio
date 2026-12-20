@@ -298,6 +298,13 @@ export interface WatchOfferEvent {
 	kind: "watch" | "restart";
 }
 
+export interface WatchOfferClosedEvent {
+	agentId: string;
+	watched?: boolean;
+	paneId?: string;
+	fromHost?: string;
+}
+
 export const watchOfferApi = {
 	/** Raised for one of this Window's PTYs. */
 	onOffer: (cb: (e: WatchOfferEvent) => void) =>
@@ -312,20 +319,15 @@ export const watchOfferApi = {
 					cb(e.payload);
 			},
 		),
-	/** Answered somewhere (any Window, any Client of the Host). */
-	/** `fromHost` says whose answer it was: only that Host's panes follow
+	/** Answered somewhere (any Window, any Client of the Host), in `paneId`.
+	 *  `fromHost` says whose answer it was: only that Host's panes follow
 	 *  it (`sentByOwnerOf`). */
-	onClosed: (
-		cb: (agentId: string, watched: boolean, fromHost: unknown) => void,
-	) =>
-		listen<{ agentId: string; watched?: boolean; fromHost?: string }>(
-			"watch-offer-closed",
-			(e) => cb(e.payload.agentId, !!e.payload.watched, e.payload.fromHost),
-		),
+	onClosed: (cb: (e: WatchOfferClosedEvent) => void) =>
+		listen<WatchOfferClosedEvent>("watch-offer-closed", (e) => cb(e.payload)),
 	/** Close every banner for `agentId`; `snooze` (*Not now*) also stops
 	 *  offering it until the Host starts again, and `watched` (Enable) turns
-	 *  the other panes' banners into a restart offer. Sent to the pane's
-	 *  Host. */
+	 *  the other panes' banners into a restart offer. `paneId`'s own closes
+	 *  in every Window showing it. Sent to the pane's Host. */
 	close: (
 		paneId: string,
 		agentId: string,
