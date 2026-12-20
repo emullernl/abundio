@@ -6,7 +6,7 @@ use crossbeam_channel::{bounded, unbounded, Sender};
 use dashmap::DashMap;
 
 use crate::owner_map::OwnerMap;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::sync::Arc;
 
@@ -30,6 +30,17 @@ fn drain_wait(batch_age: Duration) -> Option<Duration> {
         return None;
     }
     Some(Duration::from_millis(DEBOUNCE_MS).min(max - batch_age))
+}
+
+/// Whether the event only says that something was opened, read or closed
+/// without writing. inotify (Linux) reports those too, and a git refresh opens
+/// files under the folders we watch, so a watcher that reacts to them triggers
+/// itself forever. Every watcher callback drops them before its channel.
+/// "Closed after writing" is kept: a write through a memory map is reported
+/// only that way.
+pub(crate) fn is_access_only(event: &Event) -> bool {
+    matches!(event.kind, EventKind::Access(kind)
+        if kind != AccessKind::Close(AccessMode::Write))
 }
 
 /// Directories whose changes we never forward to the frontend.
@@ -159,7 +170,9 @@ impl FileWatcher {
         // Build the watcher, forwarding raw notify events into the channel
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
-                let _ = event_tx.send(event);
+                if !is_access_only(&event) {
+                    let _ = event_tx.send(event);
+                }
             }
         })
         .map_err(|e| AbundioError::Watcher(e.to_string()))?;
@@ -240,6 +253,9 @@ impl FileWatcher {
         let filter_target = target.clone();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
+                if is_access_only(&event) {
+                    return;
+                }
                 if let Some(event) = only_file(event, &filter_target, canonical.as_deref()) {
                     let _ = event_tx.send(event);
                 }
@@ -299,16 +315,20 @@ fn debounce_loop(
         crossbeam_channel::select! {
             recv(stop_rx) -> _ => break,
             recv(event_rx) -> msg => {
-                if let Ok(event) = msg {
-                    collect_parents(
-                        &event,
-                        &mut pending,
-                        &mut changed_files,
-                        &mut removed_files,
-                        &mut git_changed,
-                        whole_tree,
-                    );
+                // Sender gone (watcher dropped): exit instead of spinning on
+                // the closed channel.
+                let Ok(event) = msg else { return };
+                if event.need_rescan() {
+                    lost_events(root_path, &mut pending, &mut git_changed);
                 }
+                collect_parents(
+                    &event,
+                    &mut pending,
+                    &mut changed_files,
+                    &mut removed_files,
+                    &mut git_changed,
+                    whole_tree,
+                );
             }
         }
 
@@ -322,16 +342,18 @@ fn debounce_loop(
             crossbeam_channel::select! {
                 recv(stop_rx) -> _ => return,
                 recv(event_rx) -> msg => {
-                    if let Ok(event) = msg {
-                        collect_parents(
-                            &event,
-                            &mut pending,
-                            &mut changed_files,
-                            &mut removed_files,
-                            &mut git_changed,
-                            whole_tree,
-                        );
+                    let Ok(event) = msg else { return };
+                    if event.need_rescan() {
+                        lost_events(root_path, &mut pending, &mut git_changed);
                     }
+                    collect_parents(
+                        &event,
+                        &mut pending,
+                        &mut changed_files,
+                        &mut removed_files,
+                        &mut git_changed,
+                        whole_tree,
+                    );
                 }
                 default(timeout) => break,
             }
@@ -437,6 +459,14 @@ fn only_file(event: Event, target: &Path, canonical: Option<&Path>) -> Option<Ev
         paths: vec![target.to_path_buf()],
         attrs: event.attrs,
     })
+}
+
+/// The system dropped events (a burst overflowed its queue) and cannot say
+/// which: list the root again and refresh the git state, or the last state
+/// shown could be one from the middle of the burst.
+fn lost_events(root_path: &str, pending: &mut HashSet<String>, git_changed: &mut bool) {
+    pending.insert(root_path.to_string());
+    *git_changed = true;
 }
 
 fn collect_parents(
@@ -901,5 +931,194 @@ mod tests {
         // is_git_internal matches the `.git` directory itself, not just its children.
         // This is intentional — changes to `.git` are a valid git-change signal.
         assert!(is_git_internal(Path::new("/projects/myapp/.git")));
+    }
+
+    #[test]
+    fn access_only_events_are_told_from_changes() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, RemoveKind};
+        let only_access = |kind| is_access_only(&ev(kind, &["/p/a.txt"]));
+        for kind in [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Open(AccessMode::Write),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Any),
+        ] {
+            assert!(only_access(EventKind::Access(kind)), "{kind:?}");
+        }
+        for kind in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Any,
+            EventKind::Other,
+        ] {
+            assert!(!only_access(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_loop_ends_when_its_events_stop_coming() {
+        let data = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        // Closed while waiting for a first event, and while a batch is open.
+        for queued in [None, Some(ev(data, &["/p/a.txt"]))] {
+            let (event_tx, event_rx) = unbounded::<Event>();
+            let (_stop_tx, stop_rx) = bounded::<()>(1);
+            let (done_tx, done_rx) = bounded::<()>(1);
+            if let Some(event) = queued {
+                event_tx.send(event).unwrap();
+            }
+            drop(event_tx);
+            std::thread::spawn(move || {
+                let sink: Events = Arc::new(crate::event_sink::RecordingSink::default());
+                debounce_loop("/p", &sink, None, &event_rx, &stop_rx);
+                let _ = done_tx.send(());
+            });
+            assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        }
+    }
+
+    #[test]
+    fn lost_events_refresh_the_root_and_the_git_state() {
+        let (event_tx, event_rx) = unbounded::<Event>();
+        let (stop_tx, stop_rx) = bounded::<()>(1);
+        // As inotify reports a full queue: no path.
+        let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(!is_access_only(&overflow));
+        event_tx.send(overflow).unwrap();
+        let sink = Arc::new(Recorder::default());
+        let events: Events = sink.clone();
+        let worker = std::thread::spawn(move || {
+            debounce_loop("/p", &events, Some(&ChangeHub::default()), &event_rx, &stop_rx);
+        });
+        assert!(heard(&sink, "git-change"));
+        stop_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let sent = sink.sent.lock().unwrap();
+        assert_eq!(sent[0].1, "fs-change");
+        assert_eq!(sent[0].2["paths"], serde_json::json!(["/p"]));
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=T"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A repository with one commit, and its real path.
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git(&root, &["init"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "hello\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "init"]);
+        (dir, root)
+    }
+
+    /// Longer than the longest batch, so whatever was going on is sent by then.
+    const QUIET: Duration = Duration::from_millis(MAX_BATCH_MS + 1000);
+
+    type Recorder = crate::event_sink::RecordingSink;
+
+    /// Wait until no event comes for `QUIET`, then forget those sent so far.
+    fn settle(sink: &Recorder) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let before = sink.events().len();
+            std::thread::sleep(QUIET);
+            if sink.events().len() == before {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "events never stopped");
+        }
+        sink.sent.lock().unwrap().clear();
+    }
+
+    /// Whether an event called `name` comes.
+    fn heard(sink: &Recorder, name: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if sink.events().iter().any(|e| e == name) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn reading_a_watched_repository_is_not_a_change() {
+        let (_dir, root) = repo();
+        let sink = Arc::new(Recorder::default());
+        let watcher = FileWatcher::new(Arc::new(ChangeHub::default()));
+        watcher.start_watching(sink.clone(), "w", root.to_str().unwrap()).unwrap();
+        settle(&sink);
+
+        std::fs::read(root.join("src/a.txt")).unwrap();
+        std::fs::read(root.join(".git/HEAD")).unwrap();
+        for dir in [".", "src", ".git", ".git/refs/heads"] {
+            assert!(std::fs::read_dir(root.join(dir)).unwrap().count() > 0);
+        }
+        std::thread::sleep(QUIET);
+        assert_eq!(sink.events(), Vec::<String>::new());
+
+        std::fs::write(root.join("src/a.txt"), "changed\n").unwrap();
+        assert!(heard(&sink, "fs-change"), "a file was written");
+        settle(&sink);
+        git(&root, &["commit", "-am", "second"]);
+        assert!(heard(&sink, "git-change"), "a commit was made");
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn reading_a_watched_single_file_is_not_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::canonicalize(dir.path()).unwrap().join("notes.txt");
+        std::fs::write(&file, "one").unwrap();
+        let sink = Arc::new(Recorder::default());
+        let watcher = FileWatcher::new(Arc::new(ChangeHub::default()));
+        watcher.start_watching_file(sink.clone(), "w", file.to_str().unwrap()).unwrap();
+        settle(&sink);
+
+        std::fs::read(&file).unwrap();
+        std::thread::sleep(QUIET);
+        assert_eq!(sink.events(), Vec::<String>::new());
+
+        std::fs::write(&file, "two").unwrap();
+        assert!(heard(&sink, "fs-change"), "the file was written");
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn a_git_refresh_does_not_trigger_the_next_one() {
+        let (_dir, root) = repo();
+        let root_path = root.to_str().unwrap();
+        let sink = Arc::new(Recorder::default());
+        let hub = Arc::new(ChangeHub::default());
+        let watcher = FileWatcher::new(hub.clone());
+        let scheduler = crate::git_scheduler::GitScheduler::new(hub);
+        watcher.start_watching(sink.clone(), "w", root_path).unwrap();
+        scheduler.start(sink.clone(), "w", "ws".into(), root_path.into(), None);
+        assert!(heard(&sink, "git-state-ws"), "the first refresh");
+        settle(&sink);
+
+        std::thread::sleep(QUIET);
+        assert_eq!(sink.events(), Vec::<String>::new());
+
+        // Still refreshes on a real change, and then goes quiet again.
+        std::fs::write(root.join("src/a.txt"), "changed\n").unwrap();
+        assert!(heard(&sink, "git-state-ws"), "a file was written");
+        settle(&sink);
     }
 }

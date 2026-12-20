@@ -16,6 +16,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::event_sink::{Events, EventsExt};
 
 use crate::error::AbundioError;
+use crate::file_watcher::is_access_only;
 
 const DEBOUNCE_MS: u64 = 400;
 
@@ -103,7 +104,11 @@ impl WorktreeWatcher {
         let mut watcher =
             notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
-                    let _ = event_tx.send(event);
+                    // Listing the worktrees, the answer to our own event,
+                    // opens the folders watched here.
+                    if !is_access_only(&event) {
+                        let _ = event_tx.send(event);
+                    }
                 }
             })
             .map_err(|e| AbundioError::Watcher(e.to_string()))?;
@@ -306,5 +311,23 @@ mod tests {
         assert!(w.heard());
         std::fs::remove_dir(w.worktrees.join("four")).unwrap();
         assert!(w.heard());
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn reading_the_worktrees_is_not_a_change() {
+        let w = watched();
+        let one = w.worktrees.join("one");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::write(one.join("HEAD"), "ref: refs/heads/one\n").unwrap();
+        assert!(w.heard(), "the folder was made");
+
+        assert_eq!(std::fs::read_dir(&w.worktrees).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&one).unwrap().count(), 1);
+        std::fs::read(one.join("HEAD")).unwrap();
+        assert!(w.rx.recv_timeout(Duration::from_secs(2)).is_err(), "only read");
+
+        std::fs::create_dir(w.worktrees.join("two")).unwrap();
+        assert!(w.heard(), "a worktree was added");
     }
 }
