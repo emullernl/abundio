@@ -88,8 +88,14 @@ describe("the command table", () => {
 		const unused = entries
 			.filter((e) => !text.includes(`"${e.name}"`))
 			.map((e) => e.name);
-		// Rust sends these two to a Host itself (`control_forward.rs`).
-		expect(unused).toEqual(["control_call", "control_cancel"]);
+		// Rust sends these to a Host itself: Agent control (`control_forward.rs`)
+		// and the PR poller (ADR-0095).
+		expect(unused).toEqual([
+			"control_call",
+			"control_cancel",
+			"pr_host_fetch",
+			"pr_host_mark_read",
+		]);
 	});
 
 	it("has a demo case for every command that answers, and for no other", () => {

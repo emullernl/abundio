@@ -1286,6 +1286,20 @@ pub fn run() {
             // poller must be managed before `start` (it reads its own state).
             // See ADR-0019.
             app.manage(pr_poller::PrPoller::new());
+            {
+                // A Host reconnecting asks again for PRs of the repositories a
+                // Window shows there (ADR-0095), unless polling is Off.
+                let router = app
+                    .state::<std::sync::Arc<host_router::HostRouter>>()
+                    .inner()
+                    .clone();
+                let handle = app.handle().clone();
+                router.on_connected(std::sync::Arc::new(move |host: &str| {
+                    if let Some(poller) = handle.try_state::<pr_poller::PrPoller>() {
+                        poller.on_host_connected(host);
+                    }
+                }));
+            }
             pr_poller::start(app.handle().clone());
 
             // Start the resource-usage sampler. Pushes `app-metrics` events
@@ -1517,6 +1531,9 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => {
                 let app_handle = window.app_handle().clone();
                 let label = window.label().to_string();
+                // React cleanup never runs on a destroyed webview: the PR
+                // poller forgets this Window's repositories here.
+                pr_poller::forget_window(&app_handle, &label);
 
                 // A File window is Workspace-bound: no Profile, not in
                 // windows.json, not counted by the quit rule. Its row stays
@@ -1829,6 +1846,7 @@ pub fn run() {
             pr_poller::pr_poller_refresh,
             pr_poller::pr_poller_snapshot,
             pr_poller::pr_mark_read,
+            pr_poller::pr_set_repositories,
             commands::list_system_fonts,
             dev_environments::list_dev_environments,
             dev_environments::launch_dev_environment,

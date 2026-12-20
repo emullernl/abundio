@@ -8,7 +8,7 @@
 //! response parser. All-vs-Repo filtering happens client-side. See ADR-0019.
 
 use crate::error::AbundioError;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::RwLock;
 
@@ -16,7 +16,18 @@ use serde::{Deserialize, Serialize};
 
 // ── Output type (frontend-bound) ──
 
-#[derive(Debug, Clone, Serialize, Default)]
+/// Where a PR came from: none (this computer's GitHub account), or the
+/// **Host** whose account was asked because this computer's account cannot
+/// see the PR's repository (ADR-0095).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrSource {
+	pub host_id: String,
+	pub host_name: String,
+	pub account: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequest {
 	pub number: i32,
@@ -38,22 +49,44 @@ pub struct PullRequest {
 	/// for the user, else `None`. Both the unread flag and the handle
 	/// `pr_mark_read` needs. Filled by `apply_unread` after the GraphQL fetch.
 	pub unread_thread_id: Option<String>,
+	/// `None` for this computer's account; the Host and account for a
+	/// **Host-account PR**. The desktop stamps its own, never trusting one a
+	/// Host sends.
+	#[serde(default)]
+	pub source: Option<PrSource>,
+}
+
+impl PullRequest {
+	/// The merge key: lower-case repository and number (two accounts' casing
+	/// need not agree).
+	pub fn key(&self) -> (String, i32) {
+		(self.repository.to_lowercase(), self.number)
+	}
 }
 
 // ── gh runner ──
 
-/// Run `gh` with `args` from `cwd` (or the home dir when `cwd` is empty —
-/// account-wide queries are repo-independent). `PATH` is forced to the login
-/// shell's PATH so `gh` resolves the same way it would in a terminal.
-pub fn run_gh(cwd: &str, args: &[&str]) -> Result<String, AbundioError> {
+fn gh_command(args: &[&str]) -> Command {
 	let mut cmd = Command::new("gh");
 	crate::shell_env::no_window(&mut cmd);
 	cmd.args(args).env("PATH", crate::shell_env::shell_path());
+	cmd
+}
+
+fn gh_cwd(cmd: &mut Command, cwd: &str) {
 	if cwd.is_empty() {
 		cmd.current_dir(dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")));
 	} else {
 		cmd.current_dir(cwd);
 	}
+}
+
+/// Run `gh` with `args` from `cwd` (or the home dir when `cwd` is empty —
+/// account-wide queries are repo-independent). `PATH` is forced to the login
+/// shell's PATH so `gh` resolves the same way it would in a terminal.
+pub fn run_gh(cwd: &str, args: &[&str]) -> Result<String, AbundioError> {
+	let mut cmd = gh_command(args);
+	gh_cwd(&mut cmd, cwd);
 	let output = cmd
 		.output()
 		.map_err(|e| AbundioError::Git(format!("Failed to run gh: {}", e)))?;
@@ -75,6 +108,21 @@ pub fn run_gh(cwd: &str, args: &[&str]) -> Result<String, AbundioError> {
 	}
 
 	Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Run `gh` and return its stdout even when it exits non-zero, which `gh api
+/// graphql` does when a partly-failed query still carries its JSON on stdout
+/// (the visibility check). Only a spawn failure is an error.
+fn run_gh_output(cwd: &str, args: &[&str]) -> Result<(bool, String), AbundioError> {
+	let mut cmd = gh_command(args);
+	gh_cwd(&mut cmd, cwd);
+	let output = cmd
+		.output()
+		.map_err(|e| AbundioError::Git(format!("Failed to run gh: {}", e)))?;
+	Ok((
+		output.status.success(),
+		String::from_utf8_lossy(&output.stdout).to_string(),
+	))
 }
 
 /// Detect the family of `gh` failures caused by the machine being offline or
@@ -311,6 +359,7 @@ fn node_to_pr(node: GqlPrNode) -> PullRequest {
 		labels: node.labels.nodes.into_iter().map(|l| l.name).collect(),
 		repository: node.repository.name_with_owner,
 		unread_thread_id: None,
+		source: None,
 	}
 }
 
@@ -494,6 +543,267 @@ pub fn mark_thread_read(thread_id: &str) -> Result<(), AbundioError> {
 		&["api", "-X", "PATCH", &format!("notifications/threads/{}", thread_id)],
 	)?;
 	Ok(())
+}
+
+// ── Can this account see the repository? ──
+//
+// Asked once per repository for the repositories the Windows show, many per
+// request. GitHub answers `null` for a hidden one plus a `NOT_FOUND` entry in
+// `errors` whose `path[0]` is the alias; the visible ones stay in `data`.
+// `gh` exits 1 when there is an error entry, though the JSON is on stdout.
+
+/// How many repositories one visibility query asks about.
+pub const VISIBILITY_BATCH: usize = 50;
+
+/// What GitHub's answer says about one repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoVisibility {
+	Visible,
+	/// A definite "not found / no access": `NOT_FOUND` or `FORBIDDEN`.
+	NotVisible,
+	/// Offline, rate limited, garbled: unknown. Never triggers a Host's
+	/// account or a "cannot see" message.
+	Unknown,
+}
+
+/// Whether `owner/name` is a repository name safe to put in a GraphQL
+/// variable: letters, digits, `.`, `_`, `-` on each side of one `/`.
+pub fn valid_repo_name(repo: &str) -> bool {
+	let ok = |s: &str| {
+		!s.is_empty()
+			&& s.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+	};
+	let mut parts = repo.split('/');
+	matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if ok(owner) && ok(name))
+}
+
+/// The visibility query and its `gh` arguments for one batch. Repository names
+/// are passed as GraphQL variables, never pasted into the query text.
+fn visibility_args(repos: &[String]) -> Vec<String> {
+	let mut fields = Vec::new();
+	let mut defs = Vec::new();
+	let mut vars = Vec::new();
+	for (i, repo) in repos.iter().enumerate() {
+		let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
+		fields.push(format!("r{i}: repository(owner: $o{i}, name: $n{i}) {{ nameWithOwner }}"));
+		defs.push(format!("$o{i}: String!, $n{i}: String!"));
+		vars.push(format!("o{i}={owner}"));
+		vars.push(format!("n{i}={name}"));
+	}
+	let query = format!("query ({}) {{ {} }}", defs.join(", "), fields.join(" "));
+	let mut args = vec!["api".to_string(), "graphql".to_string(), "-f".to_string(), format!("query={query}")];
+	for v in vars {
+		args.push("-f".to_string());
+		args.push(v);
+	}
+	args
+}
+
+/// Parse one visibility answer for the repositories aliased `r0`, `r1`, …
+/// (`repos` in the same order). Anything that is not a definite answer is
+/// `Unknown`.
+fn parse_visibility(json: &str, repos: &[String]) -> HashMap<String, RepoVisibility> {
+	let mut out: HashMap<String, RepoVisibility> =
+		repos.iter().map(|r| (r.to_lowercase(), RepoVisibility::Unknown)).collect();
+	let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+		return out;
+	};
+	let data = root.get("data").and_then(|d| d.as_object());
+	let mut not_visible: HashSet<String> = HashSet::new();
+	if let Some(errors) = root.get("errors").and_then(|e| e.as_array()) {
+		for e in errors {
+			let type_ = e.get("type").and_then(|t| t.as_str()).unwrap_or("");
+			if type_ != "NOT_FOUND" && type_ != "FORBIDDEN" {
+				continue;
+			}
+			if let Some(alias) = e.get("path").and_then(|p| p.as_array()).and_then(|p| p.first()).and_then(|a| a.as_str()) {
+				not_visible.insert(alias.to_string());
+			}
+		}
+	}
+	for (i, repo) in repos.iter().enumerate() {
+		let alias = format!("r{i}");
+		let key = repo.to_lowercase();
+		let visible = data.and_then(|d| d.get(&alias)).map(|v| !v.is_null()).unwrap_or(false);
+		if visible {
+			out.insert(key, RepoVisibility::Visible);
+		} else if not_visible.contains(&alias) {
+			out.insert(key, RepoVisibility::NotVisible);
+		}
+	}
+	out
+}
+
+/// Ask this computer's account which `repos` it can see, in batches of
+/// `VISIBILITY_BATCH`. A failed or garbled batch answers `Unknown` for its
+/// repositories; invalid names are skipped.
+pub fn check_repositories_visibility(repos: &[String]) -> HashMap<String, RepoVisibility> {
+	let valid: Vec<String> = repos.iter().filter(|r| valid_repo_name(r)).cloned().collect();
+	let mut out = HashMap::new();
+	for chunk in valid.chunks(VISIBILITY_BATCH) {
+		let args = visibility_args(chunk);
+		let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+		let answer = match run_gh_output("", &arg_refs) {
+			Ok((_ok, stdout)) => parse_visibility(&stdout, chunk),
+			Err(e) => {
+				debug_gh_failure(&e);
+				chunk.iter().map(|r| (r.to_lowercase(), RepoVisibility::Unknown)).collect()
+			}
+		};
+		out.extend(answer);
+	}
+	out
+}
+
+fn debug_gh_failure(e: &AbundioError) {
+	eprintln!("gh visibility check failed: {e}");
+}
+
+// ── A Host's GitHub account (ADR-0095) ──
+
+/// The Host's answer to `pr_host_fetch`: its `gh` state, the account signed in
+/// there, both PR lists filtered to the repositories asked for, and which of
+/// those repositories that account can see.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPrAnswer {
+	pub gh_available: bool,
+	pub gh_authenticated: bool,
+	pub account: Option<String>,
+	pub review_requested: Vec<PullRequest>,
+	pub mine: Vec<PullRequest>,
+	pub error: Option<String>,
+	pub unread_error: Option<String>,
+	pub visible_repositories: Vec<String>,
+	/// Asked repositories whose visibility was unknown (offline, rate limited,
+	/// or garbled): never treated as "cannot see".
+	pub unknown_repositories: Vec<String>,
+	pub mac: bool,
+}
+
+/// On a Host's server: cache only a good answer (`gh` available and signed
+/// in), so signing in there is noticed at the next poll.
+static HOST_GH_AUTH_CACHE: RwLock<Option<(bool, bool)>> = RwLock::new(None);
+/// The login `gh` is signed in as on this Host; cleared with the auth cache.
+static HOST_GH_LOGIN_CACHE: RwLock<Option<String>> = RwLock::new(None);
+
+pub fn host_gh_available_and_authenticated(recheck: bool) -> (bool, bool) {
+	if recheck {
+		*HOST_GH_AUTH_CACHE.write().unwrap() = None;
+		*HOST_GH_LOGIN_CACHE.write().unwrap() = None;
+	}
+	if let Some(cached) = *HOST_GH_AUTH_CACHE.read().unwrap() {
+		if cached.0 && cached.1 {
+			return cached;
+		}
+	}
+	let result = check_gh_auth();
+	if result.0 && result.1 {
+		*HOST_GH_AUTH_CACHE.write().unwrap() = Some(result);
+	}
+	result
+}
+
+/// The login of the account `gh` is signed in as on this machine, cached
+/// until the Host's sign-in is checked again (`recheck_auth`).
+fn host_gh_login() -> Option<String> {
+	if let Some(login) = HOST_GH_LOGIN_CACHE.read().unwrap().clone() {
+		return Some(login);
+	}
+	let login = run_gh("", &["api", "user", "--jq", ".login"])
+		.ok()
+		.map(|s| s.trim().to_string())
+		.filter(|s| !s.is_empty());
+	if let Some(l) = &login {
+		*HOST_GH_LOGIN_CACHE.write().unwrap() = Some(l.clone());
+	}
+	login
+}
+
+/// Keep only PRs whose repository is one of `asked` (lower-case compared).
+pub fn filter_prs_to_repos(prs: &mut Vec<PullRequest>, asked: &HashSet<String>) {
+	prs.retain(|p| asked.contains(&p.repository.to_lowercase()));
+}
+
+/// The Host's part: the PRs and visibility of the account signed in on the
+/// Host, for `repositories` only. Runs off the async runtime.
+pub fn host_pr_fetch(repositories: Vec<String>, recheck_auth: bool) -> HostPrAnswer {
+	let mac = cfg!(target_os = "macos");
+	let mut seen = HashSet::new();
+	let valid: Vec<String> = repositories
+		.iter()
+		.filter(|r| valid_repo_name(r))
+		.filter(|r| seen.insert(r.to_lowercase()))
+		.cloned()
+		.collect();
+	let asked: HashSet<String> = valid.iter().map(|r| r.to_lowercase()).collect();
+	let (available, authenticated) = host_gh_available_and_authenticated(recheck_auth);
+	if !available || !authenticated {
+		return HostPrAnswer {
+			gh_available: available,
+			gh_authenticated: authenticated,
+			mac,
+			..Default::default()
+		};
+	}
+	let account = host_gh_login();
+	let (review_requested, mine, error, unread_error) = match fetch_prs() {
+		Ok((mut review, mut mine)) => {
+			filter_prs_to_repos(&mut review, &asked);
+			filter_prs_to_repos(&mut mine, &asked);
+			let unread = match unread_since(review.iter().chain(&mine)) {
+				Some(since) => fetch_unread_pr_threads(&since),
+				None => Ok(Default::default()),
+			};
+			let unread_error = match unread {
+				Ok(threads) => {
+					apply_unread(&mut review, &threads);
+					apply_unread(&mut mine, &threads);
+					None
+				}
+				Err(e) => Some(friendly_error(e)),
+			};
+			(review, mine, None, unread_error)
+		}
+		Err(e) => (Vec::new(), Vec::new(), Some(friendly_error(e)), None),
+	};
+	let (visible_repositories, unknown_repositories) = if error.is_none() {
+		let answer = check_repositories_visibility(&valid);
+		let mut visible = Vec::new();
+		let mut unknown = Vec::new();
+		for repo in &valid {
+			match answer.get(&repo.to_lowercase()).unwrap_or(&RepoVisibility::Unknown) {
+				RepoVisibility::Visible => visible.push(repo.to_lowercase()),
+				RepoVisibility::NotVisible => {}
+				RepoVisibility::Unknown => unknown.push(repo.to_lowercase()),
+			}
+		}
+		(visible, unknown)
+	} else {
+		(Vec::new(), valid.iter().map(|r| r.to_lowercase()).collect())
+	};
+	HostPrAnswer {
+		gh_available: true,
+		gh_authenticated: true,
+		account,
+		review_requested,
+		mine,
+		error,
+		unread_error,
+		visible_repositories,
+		unknown_repositories,
+		mac,
+	}
+}
+
+/// A PR-fetch failure as the panel shows it: `AbundioError::Git` prepends a
+/// technical prefix that `gh_commands`' friendly messages do not need.
+pub fn friendly_error(e: AbundioError) -> String {
+	match e {
+		AbundioError::Git(msg) => msg,
+		other => other.to_string(),
+	}
 }
 
 // ── Issues (New task) ──
@@ -930,5 +1240,94 @@ mod tests {
 	#[test]
 	fn parse_issues_rejects_garbage() {
 		assert!(parse_issues("nope", "[]").is_err());
+	}
+
+	// ── Visibility (ADR-0095) ──
+
+	#[test]
+	fn valid_repo_name_takes_only_owner_slash_name() {
+		for good in ["acme/app", "A.B/c_d-e", "a/b", "0/x"] {
+			assert!(valid_repo_name(good), "{good}");
+		}
+		for bad in ["", "acme", "acme/app/extra", "/app", "acme/", "acme/app name", "acme/a?b", "acme/a;b"] {
+			assert!(!valid_repo_name(bad), "{bad}");
+		}
+	}
+
+	#[test]
+	fn visibility_query_passes_names_as_variables_never_in_the_query() {
+		let args = visibility_args(&["acme/app".to_string(), "org/lib".to_string()]);
+		let query = args.iter().find(|a| a.starts_with("query=")).unwrap();
+		assert!(!query.contains("acme/app"), "name must not be in the query text: {query}");
+		assert!(!query.contains("org/lib"));
+		assert!(query.contains("$o0: String!"));
+		assert!(query.contains("r1: repository(owner: $o1, name: $n1)"));
+		assert!(args.contains(&"o0=acme".to_string()));
+		assert!(args.contains(&"n0=app".to_string()));
+		assert!(args.contains(&"o1=org".to_string()));
+		assert!(args.contains(&"n1=lib".to_string()));
+	}
+
+	#[test]
+	fn parse_visibility_reads_visible_not_visible_and_unknown() {
+		// Recorded shape: gh exits 1 while the JSON is on stdout; the hidden one
+		// is null in `data` and NOT_FOUND in `errors` with its alias in `path`.
+		let json = r#"{
+			"data": {"r0": {"nameWithOwner": "acme/app"}, "r1": null, "r2": null},
+			"errors": [
+				{"type": "NOT_FOUND", "path": ["r1"], "message": "Could not resolve to a Repository with the name 'acme/hidden'."},
+				{"type": "FORBIDDEN", "path": ["r2"], "message": "Resource not accessible"}
+			]
+		}"#;
+		let repos: Vec<String> = ["acme/app", "acme/hidden", "acme/sso", "acme/other"]
+			.iter()
+			.map(|s| s.to_string())
+			.collect();
+		let out = parse_visibility(json, &repos);
+		assert_eq!(out["acme/app"], RepoVisibility::Visible);
+		assert_eq!(out["acme/hidden"], RepoVisibility::NotVisible);
+		assert_eq!(out["acme/sso"], RepoVisibility::NotVisible);
+		assert_eq!(out["acme/other"], RepoVisibility::Unknown);
+	}
+
+	#[test]
+	fn parse_visibility_keeps_unknown_for_other_errors_and_bad_json() {
+		let repos = vec!["acme/app".to_string()];
+		// Rate limited / offline / wrong schema: never "not visible".
+		for bad in [
+			"",
+			"<html>portal</html>",
+			r#"{"errors":[{"type":"RATE_LIMITED","path":["r0"],"message":"API rate limit exceeded"}]}"#,
+			r#"{"data":{"r0":null},"errors":[{"message":"Something else"}]}"#,
+		] {
+			assert_eq!(
+				parse_visibility(bad, &repos)["acme/app"],
+				RepoVisibility::Unknown,
+				"{bad}"
+			);
+		}
+	}
+
+	#[test]
+	fn parse_visibility_whole_query_failed_is_unknown() {
+		// A GraphQL error with no path (whole-query failure) is not "cannot see".
+		let repos = vec!["acme/app".to_string()];
+		let json = r#"{"errors":[{"type":"NOT_FOUND","message":"Could not resolve"}]}"#;
+		assert_eq!(
+			parse_visibility(json, &repos)["acme/app"],
+			RepoVisibility::Unknown
+		);
+	}
+
+	#[test]
+	fn filter_prs_to_repos_matches_in_lower_case() {
+		let mut prs = vec![
+			PullRequest { number: 1, repository: "Acme/App".into(), ..Default::default() },
+			PullRequest { number: 2, repository: "acme/other".into(), ..Default::default() },
+		];
+		let asked: HashSet<String> = ["acme/app".to_string()].into_iter().collect();
+		filter_prs_to_repos(&mut prs, &asked);
+		assert_eq!(prs.len(), 1);
+		assert_eq!(prs[0].number, 1);
 	}
 }

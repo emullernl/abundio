@@ -22,6 +22,7 @@ vi.mock("../../lib/ipc", () => ({
 		onPrState: vi.fn().mockResolvedValue(() => {}),
 		onUnreadCleared: vi.fn().mockResolvedValue(() => {}),
 		onPrChanges: vi.fn().mockResolvedValue(() => {}),
+		setRepositories: vi.fn().mockResolvedValue(undefined),
 	},
 	workspaces: { update: vi.fn().mockResolvedValue(undefined) },
 	worktrees: {},

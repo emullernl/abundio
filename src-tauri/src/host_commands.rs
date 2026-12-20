@@ -114,6 +114,7 @@ pub(crate) fn remote_error(e: crate::host_router::CallError) -> AbundioError {
         CallError::ConnectionLost => AbundioError::Channel(
             "the connection to the Host was lost; the action may have happened, so check before retrying".into(),
         ),
+        CallError::TimedOut => AbundioError::Channel("the Host did not answer in time".into()),
     }
 }
 

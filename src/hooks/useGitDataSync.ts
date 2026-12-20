@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { git, pr } from "../lib/ipc";
-import { trackedWorkspaces } from "../lib/prHostScope";
+import { windowRepositories } from "../lib/prHostScope";
 import {
 	hasGitDataCachedFor,
 	useGitChangesStore,
@@ -145,8 +145,8 @@ export function useGitDataSync() {
 			})
 			.catch(() => {});
 
-		pr.onUnreadCleared((threadId) =>
-			usePrStore.getState().clearUnread(threadId),
+		pr.onUnreadCleared(({ threadId, hostId }) =>
+			usePrStore.getState().clearUnread(threadId, hostId),
 		)
 			.then((un) => {
 				if (cancelled) un();
@@ -174,21 +174,43 @@ export function useGitDataSync() {
 	// or the resolved slugs change, so adding a Workspace widens the set without
 	// waiting for a poll.
 	const repoSlugsById = useWorkspaceGitStore((s) => s.repoSlugsById);
+	const repoSlugsUnknown = useWorkspaceGitStore((s) => s.repoSlugsUnknown);
 	const workspacesInitialized = useWorkspaceStore(
 		(s) => s.workspacesInitialized,
 	);
-	// Only this computer's Workspaces: PRs are polled with its own `gh`
-	// account, which a Host's repositories may not be (prHostScope.ts).
-	const remoteWindow = useProfileStore((s) => s.remote !== null);
+	// A Remote Window's own Workspaces are on its Host (ADR-0095).
+	const remoteHostId = useProfileStore((s) => s.remote?.hostId ?? null);
+	const sentReposRef = useRef<string | null>(null);
 	useEffect(() => {
-		const tracked = trackedWorkspaces(workspaces, remoteWindow);
 		usePrStore
 			.getState()
 			.setProfileRepoSlugs(
-				profileRepoSlugs(tracked, repoSlugsById),
-				repoSlugsResolvedFor(tracked, repoSlugsById, workspacesInitialized),
+				profileRepoSlugs(workspaces, repoSlugsById),
+				repoSlugsResolvedFor(
+					workspaces,
+					repoSlugsById,
+					workspacesInitialized,
+					repoSlugsUnknown,
+				),
 			);
-	}, [workspaces, repoSlugsById, workspacesInitialized, remoteWindow]);
+		// Tell the poller what this Window shows, with each repository's Host and
+		// whether it is a main remote; changing only the set triggers work only
+		// for repositories not seen before.
+		const repos = windowRepositories(workspaces, repoSlugsById, remoteHostId);
+		const signature = JSON.stringify(repos);
+		if (signature !== sentReposRef.current) {
+			sentReposRef.current = signature;
+			pr.setRepositories(repos).catch(() => {
+				sentReposRef.current = null;
+			});
+		}
+	}, [
+		workspaces,
+		repoSlugsById,
+		repoSlugsUnknown,
+		workspacesInitialized,
+		remoteHostId,
+	]);
 
 	const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
 	const activeCwd = activeWorkspace?.rootFolder ?? null;

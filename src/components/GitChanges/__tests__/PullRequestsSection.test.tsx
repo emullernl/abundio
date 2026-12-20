@@ -57,6 +57,8 @@ function seed(overrides: Partial<ReturnType<typeof usePrStore.getState>> = {}) {
 		mine: MINE,
 		loading: false,
 		error: null,
+		notVisible: new Set<string>(),
+		hosts: [],
 		refreshing: false,
 		activeRepoSlug: "acme/web",
 		profileRepoSlugs: new Set(["acme/web"]),
@@ -205,7 +207,7 @@ describe("PullRequestsSection", () => {
 			) as HTMLButtonElement;
 			act(() => openBtn.click());
 			expect(open).toHaveBeenCalledWith("https://github.com/acme/web/pull/1");
-			expect(prIpc.markRead).toHaveBeenCalledWith("901");
+			expect(prIpc.markRead).toHaveBeenCalledWith("901", null);
 			expect(container.querySelector('[aria-label="Unread"]')).toBeNull();
 			expect(text()).not.toContain("unread");
 		});
@@ -276,6 +278,205 @@ describe("PullRequestsSection", () => {
 			expect(labels).toContain("Review Requested (Profile)");
 			expect(labels).toContain("Review Requested (All)");
 			expect(labels).not.toContain("Review Requested (Repo)");
+		});
+	});
+
+	describe("PRs on a Host (ADR-0095)", () => {
+		const SOURCE = {
+			hostId: "box",
+			hostName: "build-box",
+			account: "buildbot",
+		};
+		const hostPr = (
+			number: number,
+			repository: string,
+			extra: Partial<PullRequest> = {},
+		) => ({
+			...makePr(number, repository),
+			source: SOURCE,
+			...extra,
+		});
+		const hostState = (extra: Record<string, unknown> = {}) => ({
+			hostId: "box",
+			hostName: "build-box",
+			connected: true,
+			ghAvailable: true,
+			ghAuthenticated: true,
+			account: "buildbot",
+			mac: false,
+			error: null,
+			visibleRepositories: ["acme/lib"],
+			...extra,
+		});
+		const withHostWorkspace = (hostId: string | null = "box") => {
+			useWorkspaceStore.setState({
+				workspaces: [
+					{ id: "ws-1", rootFolder: "/web", baseBranch: null, tabs: [] },
+					{
+						id: "ws-h",
+						rootFolder: "/srv/lib",
+						baseBranch: null,
+						tabs: [],
+						...(hostId ? { joined: { hostId } } : {}),
+					},
+					// biome-ignore lint/suspicious/noExplicitAny: partial workspace fixture
+				] as any,
+			});
+			useWorkspaceGitStore.setState({
+				repoSlugsById: { "ws-1": ["acme/web"], "ws-h": ["acme/lib"] },
+				repoSlugsUnknown: new Set<string>(),
+			});
+		};
+
+		it("labels a Host-account PR with the Host, account on hover", () => {
+			withHostWorkspace();
+			seed({
+				reviewRequested: [hostPr(7, "acme/lib")],
+				mine: [],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [hostState() as never],
+			});
+			render();
+			expect(text()).toContain("PR 7");
+			const label = container.querySelector(
+				'[data-testid="pr-host-label"]',
+			) as HTMLElement;
+			expect(label?.textContent).toBe("build-box");
+			expect(label?.getAttribute("title")).toBe(
+				"Found with buildbot on build-box",
+			);
+		});
+
+		it("opens a Host-account unread PR through that Host's account", () => {
+			withHostWorkspace();
+			seed({
+				reviewRequested: [hostPr(7, "acme/lib", { unreadThreadId: "77" })],
+				mine: [],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [hostState() as never],
+			});
+			render();
+			const openBtn = container.querySelector(
+				'button[title="Open in browser"]',
+			) as HTMLButtonElement;
+			act(() => openBtn.click());
+			expect(prIpc.markRead).toHaveBeenCalledWith("77", "box");
+		});
+
+		it("shows the Profile not-visible line, with names on hover", () => {
+			withHostWorkspace();
+			seed({
+				reviewRequested: [],
+				mine: [],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/web", "acme/lib"]),
+				hosts: [hostState({ visibleRepositories: [] }) as never],
+			});
+			render();
+			expect(text()).toContain("2 repositories not visible");
+			const line = Array.from(container.querySelectorAll("span")).find((s) =>
+				s.textContent?.includes("not visible"),
+			);
+			expect(line?.getAttribute("title")).toBe("acme/web, acme/lib");
+			// Also under an empty list.
+			expect(text()).toContain("No pull requests");
+		});
+
+		it("says this computer's account cannot see a local repository in Repo view", () => {
+			seed({
+				reviewView: "review-repo",
+				myPrsView: "mine-repo",
+				reviewRequested: [],
+				mine: [],
+				notVisible: new Set(["acme/web"]),
+			});
+			render();
+			expect(text()).toContain("Your GitHub account cannot see acme/web.");
+		});
+
+		it("says neither account can see it in Repo view on a Host", () => {
+			withHostWorkspace();
+			useWorkspaceStore.setState({ activeWorkspaceId: "ws-h" });
+			usePrStore.getState().setActiveRepoSlug("acme/lib");
+			seed({
+				reviewView: "review-repo",
+				myPrsView: "mine-repo",
+				reviewRequested: [],
+				mine: [],
+				activeRepoSlug: "acme/lib",
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [hostState({ visibleRepositories: [] }) as never],
+			});
+			render();
+			expect(text()).toContain(
+				"Neither your GitHub account nor the one on build-box can see acme/lib.",
+			);
+		});
+
+		it("keeps an offline Host's last PRs with the offline note", () => {
+			withHostWorkspace();
+			seed({
+				reviewRequested: [hostPr(7, "acme/lib")],
+				mine: [],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [hostState({ connected: false }) as never],
+			});
+			render();
+			expect(text()).toContain("PR 7");
+			expect(text()).toContain(
+				"build-box is not connected. Its pull requests may be out of date.",
+			);
+		});
+
+		it("lists a Host's PRs when this computer's gh is not signed in", () => {
+			withHostWorkspace();
+			seed({
+				ghStatus: { available: true, authenticated: false },
+				reviewRequested: [hostPr(7, "acme/lib")],
+				mine: [hostPr(8, "acme/lib")],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [hostState() as never],
+			});
+			render();
+			expect(text()).toContain("PR 7");
+			expect(text()).toContain("PR 8");
+			expect(text()).not.toContain("gh not authenticated");
+		});
+
+		it("shows the Host's unread-markers note", () => {
+			withHostWorkspace();
+			seed({
+				reviewRequested: [hostPr(7, "acme/lib")],
+				mine: [hostPr(8, "acme/lib")],
+				profileRepoSlugs: new Set(["acme/web", "acme/lib"]),
+				notVisible: new Set(["acme/lib"]),
+				hosts: [
+					hostState({
+						unreadError: "Your GitHub token can't read notifications.",
+					}) as never,
+				],
+			});
+			render();
+			expect(text()).toContain("Unread markers unavailable");
+			const note = Array.from(container.querySelectorAll("div")).find((d) =>
+				d.getAttribute("title")?.includes("can't read notifications"),
+			);
+			expect(note).toBeDefined();
+		});
+
+		it("keeps the gh message when nothing is shown at all", () => {
+			seed({
+				ghStatus: { available: true, authenticated: false },
+				reviewRequested: [],
+				mine: [],
+			});
+			render();
+			expect(text()).toContain("gh not authenticated");
 		});
 	});
 });

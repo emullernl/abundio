@@ -17,6 +17,7 @@ import { isDemoMode } from "./demo";
 import { mockInvoke } from "./demo/mockInvoke";
 import { mockListen } from "./demo/mockListen";
 import {
+	joinSettledAnswers,
 	mergeAnswers,
 	type RoutedCall,
 	routeCall,
@@ -61,6 +62,7 @@ import type {
 	PromptActionRow,
 	PromptActionUpdate,
 	PrStatePayload,
+	PrUnreadCleared,
 	PtyActivityType,
 	PtyStatusType,
 	PullOutcome,
@@ -70,6 +72,7 @@ import type {
 	TabUpdate,
 	UpstreamState,
 	UsedDockerfile,
+	WindowRepository,
 	WorkspaceUpdate,
 	WorkspaceWithTabs,
 	WorktreeEntry,
@@ -98,6 +101,16 @@ function invoke<T>(...[cmd, args]: Call): Promise<T> {
 					: { command: cmd, args: c.args },
 			);
 		if (calls.length === 1) return run(calls[0]);
+		// A Workspace summary split across backends: each backend answers by
+		// itself, so one offline Host never fails the others. The Workspaces of
+		// a backend that failed are simply absent from the joined list, and
+		// `workspaceGitStore` keeps what it knew for them. Other split commands
+		// keep rejecting on any failure.
+		if (cmd === "git_workspaces_summary") {
+			return Promise.allSettled(calls.map(run)).then(
+				(results) => joinSettledAnswers(results) as T,
+			);
+		}
 		return Promise.all(calls.map(run)).then((a) => mergeAnswers(a) as T);
 	}
 	return realInvoke<T>(cmd, args);
@@ -1658,8 +1671,15 @@ export const pr = {
 	refresh: () => invoke<void>("pr_poller_refresh"),
 
 	/** Mark a PR's notification thread read on GitHub. Rust clears the marker
-	 *  in every Window's cache first, then sends the PATCH. */
-	markRead: (threadId: string) => invoke<void>("pr_mark_read", { threadId }),
+	 *  in every Window's cache first, then sends the PATCH — to the Host's
+	 *  account when `hostId` names one (a **Host-account PR**). */
+	markRead: (threadId: string, hostId: string | null) =>
+		invoke<void>("pr_mark_read", { threadId, hostId }),
+
+	/** Tell the poller which repositories this Window shows, their Host and
+	 *  whether each is its Workspace's main remote. Sent when the set changes. */
+	setRepositories: (repositories: WindowRepository[]) =>
+		invoke<void>("pr_set_repositories", { repositories }),
 
 	/** Push the persisted polling config: enabled + focused interval (minutes). */
 	setConfig: (enabled: boolean, minutes: number) =>
@@ -1674,9 +1694,11 @@ export const pr = {
 	/** A thread was marked read (from any Window): clear its marker locally.
 	 *  Deliberately not a `pr-state` — that one ends a Refresh spin. */
 	onUnreadCleared: (
-		callback: (threadId: string) => void,
+		callback: (cleared: PrUnreadCleared) => void,
 	): Promise<UnlistenFn> =>
-		listen<string>("pr-unread-cleared", (event) => callback(event.payload)),
+		listen<PrUnreadCleared>("pr-unread-cleared", (event) =>
+			callback(event.payload),
+		),
 
 	/** Notification descriptors — emitted to ONE Window so N Windows don't
 	 *  each fire duplicate OS notifications. */

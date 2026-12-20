@@ -14,7 +14,7 @@ Abundio talks to GitHub through the GitHub command-line tool, `gh`. It has no Gi
 1. Install `gh` from [cli.github.com](https://cli.github.com).
 2. Sign in once in a terminal: `gh auth login`.
 
-If `gh` is missing the section says **gh CLI not found**; if you are not signed in it says **gh not authenticated**.
+If `gh` is missing the section says **gh CLI not found**; if you are not signed in it says **gh not authenticated**. Those messages appear only when there is no list to show: a [remote Host](remote-hosts.md) can still bring in its own PRs when `gh` is missing on this computer.
 
 ## Where to find it
 
@@ -33,11 +33,22 @@ Each row shows:
 
 - the PR number and title,
 - the author and the repository,
+- a cloud label with a **Host**'s name for a PR found with that Host's GitHub account (hover it to see the account name),
 - **Draft** for a draft PR,
 - the review state: approved (a check mark) or changes requested,
 - a coloured dot for CI: passed, failed or still running.
 
 Click the open icon on a row to open the PR in your browser.
+
+### PRs on a remote Host
+
+Repositories of Workspaces on a [remote Host](remote-hosts.md) — in a Remote profile's Window or in a **Joined profile** — are tracked together with this computer's, in **Profile**, **Repo** and the Overview bar counts.
+
+- This computer's GitHub account is always used first.
+- Only for a repository on a Host that this computer's account cannot see does Abundio ask the account signed in on that Host, by itself — no setting, and the Host needs no `gh` when the accounts are the same.
+- A PR found that way is a **Host-account PR**. It is marked with the Host's name and otherwise behaves like any other PR: it counts, notifies, can be unread, and opening it marks it read in the Host's account. In **All**, only the Host-account PRs of repositories your Window's Workspaces use are shown.
+- When no account can see a repository, **Repo** says so (and how to fix it: sign in to `gh` on this computer or on the Host); **Profile** notes how many of its main repositories are not visible, with their names on hover.
+- While a Host is not connected, its last known PRs stay, with a note that they may be out of date. They are refreshed when it reconnects.
 
 ### Choose which PRs to show
 
@@ -45,9 +56,9 @@ Each list has a dropdown with three scopes:
 
 | Scope | Shows PRs in |
 | --- | --- |
-| **Profile** (the default) | every GitHub repository the Active profile's Workspaces point at. |
+| **Profile** (the default) | every GitHub repository the Active profile's Workspaces point at, on this computer and on Hosts. |
 | **Repo** | the Active workspace's repository only. |
-| **All** | every repository on your GitHub account. |
+| **All** | every repository on this computer's GitHub account, plus the Host-account PRs of this Window's repositories. |
 
 Each list remembers its own choice. The counts in the Overview bar always use **Profile**.
 
@@ -75,5 +86,6 @@ Change this in **Settings ▸ GitHub ▸ Pull Requests**: turn **Automatically c
 ## Limits
 
 - Only open PRs are listed.
-- PRs are tracked with the `gh` on this computer. A Workspace on a [remote Host](remote-hosts.md) is not tracked: its section says so.
+- A Host's account is asked only for PRs in its repositories that this computer's account cannot see. PRs Agents open with the Host's account in a repository your own account can see do not appear under **My Open PRs**.
+- Opening a Host-account PR uses this computer's browser; if it is signed in to another account, GitHub may say the page does not exist.
 - The section only reads. Reviewing, commenting and merging happen on GitHub, or in a terminal with `gh`.

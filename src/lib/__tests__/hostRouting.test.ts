@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	joinSettledAnswers,
 	mergeAnswers,
 	resetRouting,
 	routeCall,
@@ -114,6 +115,18 @@ describe("hostRouting", () => {
 			{ host: null, args: { paneIds: [] } },
 			{ host: "box", args: { paneIds: ["p-theirs"] } },
 		]);
+	});
+
+	it("joins a Workspace summary per backend, dropping a backend that failed", () => {
+		// One offline Host must not reject the other backends' answers.
+		expect(
+			joinSettledAnswers([
+				{ status: "fulfilled", value: [{ workspaceId: "local" }] },
+				{ status: "rejected", reason: new Error("not connected to box") },
+				{ status: "fulfilled", value: [{ workspaceId: "joined" }] },
+			]),
+		).toEqual([{ workspaceId: "local" }, { workspaceId: "joined" }]);
+		expect(joinSettledAnswers([])).toEqual([]);
 	});
 
 	it("cancels a search where it started", () => {
