@@ -1335,7 +1335,7 @@ fi
 # not. Sourcing it twice breaks re-source-guarded prompt tools: the second
 # pass re-runs ~/.bashrc's own default PS1 line while a guarded tool it loads
 # (e.g. nerdps1's `ps1_loaded`) early-returns, leaving the system default
-# prompt. So we intercept the profile's ~/.bashrc source and dedupe it.
+# prompt. So we notice when the profile loads ~/.bashrc and don't repeat it.
 [ -f /etc/profile ] && source /etc/profile
 # Dedup below is intentionally ~/.bashrc-only. On Debian/Ubuntu /etc/profile
 # itself sources /etc/bash.bashrc (when PS1 is set), so the next line may run
@@ -1343,28 +1343,37 @@ fi
 # no guarded tool ships in /etc/bash.bashrc. (--rcfile suppresses bash's own
 # automatic /etc/bash.bashrc + ~/.bashrc loading, hence sourcing it here.)
 [ -f /etc/bash.bashrc ] && source /etc/bash.bashrc
-# Wrap source/. only while sourcing the login profile files: this records
-# whether they already loaded ~/.bashrc and forwards every other source
-# untouched (so e.g. .bashrc -> nerdps1 still loads normally).
-__abundio_bashrc_loaded=
-source() {
-  case "$1" in
-    "$HOME/.bashrc"|~/.bashrc|.bashrc|./.bashrc) __abundio_bashrc_loaded=1 ;;
-  esac
-  builtin source "$@"
-}
-.() { source "$@"; }
+# Watch whether the profile loads ~/.bashrc, with a temporary DEBUG trap.
+# `set -T` makes it run inside sourced files and functions too. Never wrap
+# `source` in a function for this: a file sourced there without arguments sees
+# the function's own, and its plain `declare` variables become local and are
+# lost. `-ef` compares files, not names, so symlinks and relative paths count.
+# The trap goes away before the first command of ~/.bashrc runs. If ~/.bashrc
+# was seen, don't clear the trap again: ~/.bashrc may have set its own. A
+# profile that sets its own DEBUG trap first replaces the watcher, and
+# ~/.bashrc then loads twice, which is better than not at all. So does one
+# that runs no command (empty, or only function definitions): harmless.
+# The watcher also goes away once this file is the running one again: the
+# profile is done, or Ctrl+C ended it and bash skipped the rest of this file.
+# The trap starts with `:` because Starship chains onto the first word of a
+# trap it finds; `"$_"` keeps that variable as the profile left it.
+__abundio_bashrc_loaded= __abundio_rc=${BASH_SOURCE[0]} __abundio_src=${BASH_SOURCE[0]}
+set -T
+trap ': "$_"; [[ "${BASH_SOURCE[0]}" == "$__abundio_src" ]] || { __abundio_src=${BASH_SOURCE[0]}; if [[ "$__abundio_src" -ef ~/.bashrc ]]; then __abundio_bashrc_loaded=1; trap - DEBUG; set +T; elif [[ "$__abundio_src" == "$__abundio_rc" ]]; then trap - DEBUG; set +T; fi; }' DEBUG
 if [ -f ~/.bash_profile ]; then
-  source ~/.bash_profile
+  builtin source ~/.bash_profile
 elif [ -f ~/.bash_login ]; then
-  source ~/.bash_login
+  builtin source ~/.bash_login
 elif [ -f ~/.profile ]; then
-  source ~/.profile
+  builtin source ~/.profile
 fi
-unset -f source .
 # Only source ~/.bashrc ourselves if the profile files did not already do it.
-[ -z "$__abundio_bashrc_loaded" ] && [ -f ~/.bashrc ] && builtin source ~/.bashrc
-unset __abundio_bashrc_loaded
+if [ -z "$__abundio_bashrc_loaded" ]; then
+  trap - DEBUG
+  set +T
+  [ -f ~/.bashrc ] && builtin source ~/.bashrc
+fi
+unset __abundio_bashrc_loaded __abundio_rc __abundio_src
 __ABUNDIO_ENV_BLOCK__
 # A container's prompt: Starship, in Omarchy's style, unless the user set up
 # Starship themselves. Sourced before the hooks, so our DEBUG trap and
@@ -3305,6 +3314,253 @@ mod wrapper_script_tests {
         write_shell_integration_files_into(dir.path());
         fs::read_to_string(dir.path().join(".bashrc"))
             .expect("bashrc should have been written")
+    }
+}
+
+/// Runs real bash with the generated startup file and a home folder of its
+/// own: what its startup files do must be what normal bash makes of them.
+#[cfg(all(test, unix))]
+mod bash_startup_tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// Counts its loads in a file, so a second load shows.
+    const COUNTING_BASHRC: &str = "echo load >> ~/loads\n";
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let home = Home(tempfile::tempdir().expect("temp dir"));
+            for (name, body) in files {
+                fs::write(home.0.path().join(name), body).expect("write a home file");
+            }
+            home
+        }
+
+        /// Types `commands` into an interactive bash; its stdout and stderr.
+        /// The machine's own system files load too, so look for your own
+        /// marker lines in it.
+        fn run_with_env(&self, commands: &str, env: &[(&str, &str)]) -> (String, String) {
+            let integration = tempfile::tempdir().expect("temp dir");
+            write_shell_integration_files_into(integration.path());
+            let mut child = Command::new("/bin/bash")
+                .arg("--rcfile")
+                .arg(integration.path().join(".bashrc"))
+                .arg("-i")
+                .current_dir(self.0.path())
+                .env("HOME", self.0.path())
+                .env_remove("ABUNDIO_ENV_KEYS")
+                .env_remove("ABUNDIO_CONTAINER")
+                .env_remove("PROMPT_COMMAND")
+                .envs(env.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start bash");
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(commands.as_bytes()).expect("type the commands");
+            stdin.write_all(b"\nexit\n").expect("type exit");
+            drop(stdin);
+            let out = child.wait_with_output().expect("run bash");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        fn run(&self, commands: &str) -> String {
+            self.run_with_env(commands, &[]).0
+        }
+
+        fn bashrc_loads(&self) -> usize {
+            self.run(":");
+            fs::read_to_string(self.0.path().join("loads"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+    }
+
+    #[test]
+    fn a_file_loaded_from_the_profile_sees_no_arguments() {
+        let home = Home::new(&[
+            (".bash_profile", ": one last\necho \"LAST[$_]\"\necho \"PROFILE[$#:$*]\"\nsource ~/lib.sh\n. ~/lib.sh\nsource ~/lib.sh one two\n"),
+            ("lib.sh", "echo \"LIB[$#:$*]\"\n"),
+        ]);
+        let out = home.run(":");
+        assert!(out.contains("LAST[last]"), "{out}");
+        assert!(out.contains("PROFILE[0:]"), "{out}");
+        assert_eq!(out.matches("LIB[0:]").count(), 2, "{out}");
+        assert!(out.contains("LIB[2:one two]"), "{out}");
+    }
+
+    #[test]
+    fn plain_declare_variables_are_kept() {
+        for profile in ["declare FROM_PROFILE=p\nsource ~/.bashrc\n", "declare FROM_PROFILE=p\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", "declare FROM_BASHRC=b\ndeclare -a LIST=(x y)\n"),
+            ]);
+            let out = home.run("echo \"VARS[$FROM_PROFILE:$FROM_BASHRC:${LIST[1]}]\"");
+            assert!(out.contains("VARS[p:b:y]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_however_the_profile_loads_it() {
+        for profile in [
+            "source ~/.bashrc\n",
+            ". \"$HOME/.bashrc\"\n",
+            "cd ~ && . ./.bashrc\n",
+            "mkdir -p ~/sub && cd ~/sub && source ../.bashrc\n",
+            "load_it() { source ~/.bashrc; }\nload_it\n",
+            "source ~/other.sh\n",
+            "set -e\nsource ~/.bashrc\nset +e\n",
+        ] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", COUNTING_BASHRC),
+                ("other.sh", "source ~/.bashrc\n"),
+            ]);
+            assert_eq!(home.bashrc_loads(), 1, "{profile}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_through_a_symlink() {
+        for profile in ["source ~/.bashrc\n", "source ~/dotfiles-bashrc\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                ("dotfiles-bashrc", COUNTING_BASHRC),
+            ]);
+            std::os::unix::fs::symlink(
+                home.0.path().join("dotfiles-bashrc"),
+                home.0.path().join(".bashrc"),
+            )
+            .expect("symlink");
+            assert_eq!(home.bashrc_loads(), 1, "{profile}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_when_the_profile_is_a_link_to_it() {
+        let home = Home::new(&[(".bashrc", COUNTING_BASHRC)]);
+        std::os::unix::fs::symlink(".bashrc", home.0.path().join(".bash_profile"))
+            .expect("symlink");
+        assert_eq!(home.bashrc_loads(), 1);
+    }
+
+    #[test]
+    fn bashrc_loads_once_when_the_profile_does_not_load_it() {
+        let bashrc = (".bashrc", COUNTING_BASHRC);
+        assert_eq!(Home::new(&[bashrc]).bashrc_loads(), 1, "no profile");
+        for name in [".bash_profile", ".bash_login", ".profile"] {
+            let home = Home::new(&[(name, "FOO=1\n"), bashrc]);
+            assert_eq!(home.bashrc_loads(), 1, "{name}");
+        }
+    }
+
+    /// Its trap replaces the watcher, so a second load is accepted.
+    #[test]
+    fn a_profile_with_its_own_debug_trap_still_gets_bashrc() {
+        for profile in ["trap : DEBUG\n", "trap : DEBUG\nsource ~/.bashrc\n"] {
+            let home = Home::new(&[(".bash_profile", profile), (".bashrc", COUNTING_BASHRC)]);
+            assert!(home.bashrc_loads() >= 1, "{profile}");
+        }
+    }
+
+    /// `~/.bashrc` itself already runs in a clean shell, and a trap it sets is
+    /// not cleared behind its back.
+    #[test]
+    fn bashrc_sees_no_watcher_and_keeps_its_own_trap() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (
+                    ".bashrc",
+                    "echo \"RC[$(trap -p DEBUG):${-//[^T]/}]\"\ntrap 'SEEN_TRAP=1' DEBUG\n",
+                ),
+            ]);
+            let out = home.run("echo \"SEEN[$SEEN_TRAP]\"");
+            assert!(out.contains("RC[:]"), "{profile}: {out}");
+            assert!(out.contains("SEEN[1]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_watcher_is_left_at_the_prompt() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[(".bash_profile", profile), (".bashrc", COUNTING_BASHRC)]);
+            let out = home.run(
+                "echo \"TRAP[$(trap -p DEBUG)]\"\n\
+                 echo \"TRACE[${-//[^T]/}]\"\n\
+                 echo \"VARS[${__abundio_bashrc_loaded+x}${__abundio_rc+x}${__abundio_src+x}]\"\n\
+                 echo \"TYPES[$(type -t source):$(type -t .)]\"",
+            );
+            assert!(out.contains("TRAP[trap -- '__abundio_preexec' DEBUG]"), "{profile}: {out}");
+            assert!(out.contains("TRACE[]"), "{profile}: {out}");
+            assert!(out.contains("VARS[]"), "{profile}: {out}");
+            assert!(out.contains("TYPES[builtin:builtin]"), "{profile}: {out}");
+        }
+    }
+
+    /// Starship's bash init, loaded from the profile, keeps the first word of
+    /// the trap it finds and runs it before every command.
+    #[test]
+    fn a_prompt_tool_can_chain_onto_the_watcher() {
+        let home = Home::new(&[
+            (
+                ".bash_profile",
+                "dbg_trap=\"$(trap -p DEBUG | cut -d' ' -f3 | tr -d \\')\"\n\
+                 echo \"CHAINED[$dbg_trap]\"\n\
+                 chained() { $dbg_trap; }\n\
+                 trap chained DEBUG\n\
+                 FOO=1\n",
+            ),
+            (".bashrc", COUNTING_BASHRC),
+        ]);
+        let (out, err) = home.run_with_env(":", &[]);
+        assert!(out.contains("CHAINED[:]"), "{out}");
+        assert!(!err.contains("command not found"), "{err}");
+    }
+
+    /// Ctrl+C makes bash give up on the startup file, cleanup included.
+    #[test]
+    fn an_interrupted_profile_leaves_no_watcher_behind() {
+        let home = Home::new(&[(".bash_profile", "kill -INT $$\necho NOT_INTERRUPTED\n")]);
+        let out = home.run("true\necho \"TRAP[$(trap -p DEBUG)]TRACE[${-//[^T]/}]\"");
+        assert!(!out.contains("NOT_INTERRUPTED"), "{out}");
+        assert!(out.contains("TRAP[]TRACE[]"), "{out}");
+    }
+
+    #[test]
+    fn a_workspace_variable_wins_over_bashrc() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", "export TOKEN=from-bashrc\n"),
+            ]);
+            let (out, _) = home.run_with_env(
+                "echo \"TOKEN[$TOKEN]\"",
+                &[("ABUNDIO_ENV_KEYS", "TOKEN"), ("ABUNDIO_ENV__TOKEN", "from-workspace")],
+            );
+            assert!(out.contains("TOKEN[from-workspace]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_status_markers_still_come_with_the_exit_status() {
+        let home = Home::new(&[
+            (".bash_profile", "source ~/.bashrc\n"),
+            (".bashrc", COUNTING_BASHRC),
+        ]);
+        let out = home.run("(exit 7)\ntrue");
+        assert!(out.contains("\x1b]7770;command_start;true\x07"), "{out:?}");
+        assert!(out.contains("\x1b]7770;command_end;7\x07"), "{out:?}");
+        assert!(out.contains("\x1b]7770;command_end;0\x07"), "{out:?}");
     }
 }
 
