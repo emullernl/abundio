@@ -1351,7 +1351,8 @@ fi
 # The trap goes away before the first command of ~/.bashrc runs. If ~/.bashrc
 # was seen, don't clear the trap again: ~/.bashrc may have set its own. A
 # profile that sets its own DEBUG trap first replaces the watcher, and
-# ~/.bashrc then loads twice, which is better than not at all.
+# ~/.bashrc then loads twice, which is better than not at all. So does one
+# that runs no command (empty, or only function definitions): harmless.
 # The watcher also goes away once this file is the running one again: the
 # profile is done, or Ctrl+C ended it and bash skipped the rest of this file.
 # The trap starts with `:` because Starship chains onto the first word of a
@@ -3417,6 +3418,7 @@ mod bash_startup_tests {
             "mkdir -p ~/sub && cd ~/sub && source ../.bashrc\n",
             "load_it() { source ~/.bashrc; }\nload_it\n",
             "source ~/other.sh\n",
+            "set -e\nsource ~/.bashrc\nset +e\n",
         ] {
             let home = Home::new(&[
                 (".bash_profile", profile),
@@ -3441,6 +3443,14 @@ mod bash_startup_tests {
             .expect("symlink");
             assert_eq!(home.bashrc_loads(), 1, "{profile}");
         }
+    }
+
+    #[test]
+    fn bashrc_loads_once_when_the_profile_is_a_link_to_it() {
+        let home = Home::new(&[(".bashrc", COUNTING_BASHRC)]);
+        std::os::unix::fs::symlink(".bashrc", home.0.path().join(".bash_profile"))
+            .expect("symlink");
+        assert_eq!(home.bashrc_loads(), 1);
     }
 
     #[test]
