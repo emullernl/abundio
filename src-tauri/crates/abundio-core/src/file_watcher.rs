@@ -37,7 +37,8 @@ fn drain_wait(batch_age: Duration) -> Option<Duration> {
 /// files under the folders we watch, so a watcher that reacts to them triggers
 /// itself forever. Every watcher callback drops them before its channel.
 /// "Closed after writing" is kept: a write through a memory map is reported
-/// only that way.
+/// only that way. It refreshes the folder and the git state; it does not name
+/// the file as changed (`classify_kind`).
 pub(crate) fn is_access_only(event: &Event) -> bool {
     matches!(event.kind, EventKind::Access(kind)
         if kind != AccessKind::Close(AccessMode::Write))
@@ -318,7 +319,7 @@ fn debounce_loop(
                 // Sender gone (watcher dropped): exit instead of spinning on
                 // the closed channel.
                 let Ok(event) = msg else { return };
-                if event.need_rescan() {
+                if whole_tree && event.need_rescan() {
                     lost_events(root_path, &mut pending, &mut git_changed);
                 }
                 collect_parents(
@@ -343,7 +344,7 @@ fn debounce_loop(
                 recv(stop_rx) -> _ => return,
                 recv(event_rx) -> msg => {
                     let Ok(event) = msg else { return };
-                    if event.need_rescan() {
+                    if whole_tree && event.need_rescan() {
                         lost_events(root_path, &mut pending, &mut git_changed);
                     }
                     collect_parents(
@@ -463,7 +464,9 @@ fn only_file(event: Event, target: &Path, canonical: Option<&Path>) -> Option<Ev
 
 /// The system dropped events (a burst overflowed its queue) and cannot say
 /// which: list the root again and refresh the git state, or the last state
-/// shown could be one from the middle of the burst.
+/// shown could be one from the middle of the burst. Only for a Workspace tree:
+/// a single file's watch and the worktree watch see one or two folders without
+/// their subfolders, far too little to fill the queue.
 fn lost_events(root_path: &str, pending: &mut HashSet<String>, git_changed: &mut bool) {
     pending.insert(root_path.to_string());
     *git_changed = true;
