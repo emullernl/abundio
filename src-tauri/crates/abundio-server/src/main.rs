@@ -472,6 +472,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     let connections = Arc::new(serve::Connections::default());
     #[cfg(unix)]
     connections.go_quiet_on(&STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))?;
+    serve::start_metrics_sampler(connections.clone());
     {
         // Skip-ahead (phase 9): a Client that fell behind gets the screen.
         let (shot, draw) = (Arc::downgrade(&ptys), Arc::downgrade(&ptys));

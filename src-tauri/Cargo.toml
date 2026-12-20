@@ -74,10 +74,11 @@ ignore = "0.4"
 regex = "1"
 tiny_http = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# System metrics (CPU + memory) for the status bar's app-usage readout.
-# `app_metrics.rs` samples the whole Abundio process tree on a background
-# thread and pushes an `app-metrics` event to the frontend. Only the `system`
-# feature is needed (processes + CPU); disk/network/component are excluded.
+# System metrics (CPU + memory) for the status bar's **Machine load** (ADR-0011).
+# The sampler itself is in `abundio_core::app_metrics`; `app_metrics.rs` pushes
+# its `app-metrics` event to the frontend. Same version and features as the
+# core crate and the server. Only the `system` feature is needed; disk,
+# network and components are excluded.
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tauri-plugin-clipboard-manager = "2"
 # Image decode + PNG re-encode for "Smart image drop" (see clipboard_image.rs).

@@ -286,6 +286,7 @@ const HOST_EVENTS: &[&str] = &[
     "agent-control-pane-closed",
     "agent-control-request",
     "agent-hook-applied",
+    "app-metrics",
     "container-changed",
     "profile-container-changed",
     "profile-container-moved",
@@ -897,7 +898,7 @@ mod tests {
     /// A Host may send only a server's own events (ADR-0065).
     #[test]
     fn a_host_may_send_only_a_servers_events() {
-        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
+        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "app-metrics", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
             assert!(host_event_allowed(ok), "{ok}");
         }
         for bad in ["settings-store-changed", "ssh-prompt", "update-available", "whats-new", "save-all-before-quit",
@@ -995,10 +996,19 @@ mod tests {
         listener.event(None, "workspaces-changed", serde_json::json!({ "profileId": "p" }));
         listener.event(None, "profiles-changed", Value::Null);
         listener.event(None, "status-updates", serde_json::json!([{ "ptyId": "y" }]));
+        listener.event(
+            None,
+            "app-metrics",
+            serde_json::json!({ "cpuPercent": 5.0, "memoryUsedBytes": 1, "memoryTotalBytes": 2 }),
+        );
         let got = sink.0.lock().unwrap().clone();
         assert_eq!(got[0].2, serde_json::json!({ "profileId": "p", "fromHost": "box" }));
         assert_eq!(got[1].2, serde_json::json!({ "fromHost": "box" }));
         assert_eq!(got[2].2, serde_json::json!([{ "ptyId": "y", "fromHost": "box" }]));
+        assert_eq!(
+            got[3].2,
+            serde_json::json!({ "cpuPercent": 5.0, "memoryUsedBytes": 1, "memoryTotalBytes": 2, "fromHost": "box" })
+        );
         // What cannot say where it came from never reaches a Window.
         let before = sink.0.lock().unwrap().len();
         listener.event(None, "profiles-changed", serde_json::json!("text"));
