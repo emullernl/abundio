@@ -50,3 +50,22 @@ as system load (tooltip) to set that expectation.
   motivated the Rust-pushed git refresh (see `git_scheduler.rs`) — but the
   sampler now does a single global `sysinfo` refresh instead of walking the
   process tree.
+
+## Amendment (2026-12-20): the machine is the Profile's Host
+
+The readout now shows the load of the machine the Window's Profile lives on:
+this computer for a local Profile, the Host for a Remote one, marked with a
+cloud icon. Before, a remote Window showed this computer's load without saying
+so. A popover lists every machine the Window shows, Joined profiles' Hosts
+included.
+
+- **A Host measures itself.** The measuring code is in the core crate, so the
+  desktop app and the Abundio server measure in the same way. The server
+  pushes the same `app-metrics` event on the same timer, and only while an app
+  is connected.
+- **An old sample has no value.** A connection that is behind skips samples
+  instead of queueing them. The Window shows "—" for a Host it is not
+  connected to, or that has sent nothing for 5 seconds: ssh can take about 45
+  seconds to notice a dead link, and a frozen number would look current.
+- **It stays machine-wide.** Load per Workspace, Agent or container is still
+  not measured, for the reasons above.
