@@ -685,10 +685,13 @@ pub struct HostPrAnswer {
 /// On a Host's server: cache only a good answer (`gh` available and signed
 /// in), so signing in there is noticed at the next poll.
 static HOST_GH_AUTH_CACHE: RwLock<Option<(bool, bool)>> = RwLock::new(None);
+/// The login `gh` is signed in as on this Host; cleared with the auth cache.
+static HOST_GH_LOGIN_CACHE: RwLock<Option<String>> = RwLock::new(None);
 
 pub fn host_gh_available_and_authenticated(recheck: bool) -> (bool, bool) {
 	if recheck {
 		*HOST_GH_AUTH_CACHE.write().unwrap() = None;
+		*HOST_GH_LOGIN_CACHE.write().unwrap() = None;
 	}
 	if let Some(cached) = *HOST_GH_AUTH_CACHE.read().unwrap() {
 		if cached.0 && cached.1 {
@@ -702,12 +705,20 @@ pub fn host_gh_available_and_authenticated(recheck: bool) -> (bool, bool) {
 	result
 }
 
-/// The login of the account `gh` is signed in as on this machine.
-fn gh_login() -> Option<String> {
-	run_gh("", &["api", "user", "--jq", ".login"])
+/// The login of the account `gh` is signed in as on this machine, cached
+/// until the Host's sign-in is checked again (`recheck_auth`).
+fn host_gh_login() -> Option<String> {
+	if let Some(login) = HOST_GH_LOGIN_CACHE.read().unwrap().clone() {
+		return Some(login);
+	}
+	let login = run_gh("", &["api", "user", "--jq", ".login"])
 		.ok()
 		.map(|s| s.trim().to_string())
-		.filter(|s| !s.is_empty())
+		.filter(|s| !s.is_empty());
+	if let Some(l) = &login {
+		*HOST_GH_LOGIN_CACHE.write().unwrap() = Some(l.clone());
+	}
+	login
 }
 
 /// Keep only PRs whose repository is one of `asked` (lower-case compared).
@@ -736,7 +747,7 @@ pub fn host_pr_fetch(repositories: Vec<String>, recheck_auth: bool) -> HostPrAns
 			..Default::default()
 		};
 	}
-	let account = gh_login();
+	let account = host_gh_login();
 	let (review_requested, mine, error, unread_error) = match fetch_prs() {
 		Ok((mut review, mut mine)) => {
 			filter_prs_to_repos(&mut review, &asked);

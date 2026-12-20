@@ -264,8 +264,18 @@ impl PrPoller {
 			.lock()
 			.unwrap()
 			.insert(window.to_string(), repositories);
+		let current_pairs: HashSet<(Option<String>, String)> = {
+			let map = self.shared.window_repos.lock().unwrap();
+			map.values()
+				.flatten()
+				.map(|r| (r.host_id.clone(), r.repository.to_lowercase()))
+				.collect()
+		};
 		let new_any = {
 			let mut seen = self.shared.seen_repo_hosts.lock().unwrap();
+			// A pair no Window reports any more is forgotten, so reopening that
+			// Workspace later asks again for its Host's PRs.
+			seen.retain(|p| current_pairs.contains(p));
 			let mut any = false;
 			for p in &pairs {
 				if seen.insert(p.clone()) {
@@ -433,12 +443,36 @@ fn repo_hidden_locally(
 	}
 }
 
+/// Which repositories this poll asks GitHub about: all of them on a full
+/// check; otherwise ones never checked, plus `Unknown` ones when the network
+/// just worked (so a cold start offline does not hide Host PRs for an hour).
+fn repos_to_check(
+	lower_repos: &[String],
+	visibility: &HashMap<String, RepoVisibility>,
+	full: bool,
+	retry_unknown: bool,
+) -> Vec<String> {
+	if full {
+		return lower_repos.to_vec();
+	}
+	lower_repos
+		.iter()
+		.filter(|r| match visibility.get(*r) {
+			None => true,
+			Some(&RepoVisibility::Unknown) => retry_unknown,
+			Some(_) => false,
+		})
+		.cloned()
+		.collect()
+}
+
 fn update_visibility(
 	shared: &PollerShared,
 	ctx: &PollContext,
 	available: bool,
 	authenticated: bool,
 	force: bool,
+	retry_unknown: bool,
 ) {
 	let now = Instant::now();
 	let last_at = *shared.visibility_checked_at.lock().unwrap();
@@ -457,15 +491,9 @@ fn update_visibility(
 		}
 		return;
 	}
-	let to_check: Vec<String> = if full {
-		lower_repos
-	} else {
+	let to_check: Vec<String> = {
 		let vis = shared.visibility.lock().unwrap();
-		lower_repos
-			.iter()
-			.filter(|r| !vis.contains_key(*r))
-			.cloned()
-			.collect()
+		repos_to_check(&lower_repos, &vis, full, retry_unknown)
 	};
 	if !to_check.is_empty() {
 		let names: Vec<String> = to_check
@@ -476,8 +504,8 @@ fn update_visibility(
 		let mut vis = shared.visibility.lock().unwrap();
 		for (repo, v) in results {
 			match v {
-				// Unknown keeps the last answer; first-time unknown is recorded
-				// so it is not asked again on every poll.
+				// Unknown keeps the last answer; a first-time unknown is recorded
+				// and asked again once the local account's network works.
 				RepoVisibility::Unknown => {
 					vis.entry(repo).or_insert(RepoVisibility::Unknown);
 				}
@@ -855,62 +883,53 @@ fn update_baseline_and_diff(
 	out
 }
 
-/// Diff two payloads into notification descriptors. Kept for the single-source
-/// shape; the poller diffs per source with `update_baseline_and_diff`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn diff_changes(prev: &PrStatePayload, next: &PrStatePayload) -> Vec<PrChange> {
-	let mut out = Vec::new();
-
-	let prev_review: HashSet<(String, i32)> = prev
-		.review_requested
-		.iter()
-		.map(|p| (p.repository.clone(), p.number))
+/// Drop Host baselines that no Window needs any more: a Host no Window
+/// mentions, or a repository that is no longer hidden from this computer (so
+/// an old key cannot suppress a later real notification when it moves back).
+fn prune_host_baselines(
+	shared: &PollerShared,
+	ctx: &PollContext,
+	visibility: &HashMap<String, RepoVisibility>,
+	available: bool,
+	authenticated: bool,
+) {
+	let mut baselines = shared.baselines.lock().unwrap();
+	let host_keys: Vec<String> = baselines
+		.keys()
+		.filter(|k| k.as_str() != "local")
+		.cloned()
 		.collect();
-	for pr in &next.review_requested {
-		if !prev_review.contains(&(pr.repository.clone(), pr.number)) {
-			out.push(PrChange {
-				kind: "review-requested".to_string(),
-				body: format!("Review requested: {} (#{})", pr.title, pr.number),
-			});
+	for key in host_keys {
+		if !ctx.host_ids.contains(&key) {
+			baselines.remove(&key);
+			continue;
 		}
-	}
-
-	let prev_mine: HashMap<(String, i32), &PullRequest> = prev
-		.mine
-		.iter()
-		.map(|p| ((p.repository.clone(), p.number), p))
-		.collect();
-	for pr in &next.mine {
-		let Some(before) = prev_mine.get(&(pr.repository.clone(), pr.number)) else {
-			continue; // brand-new own PR — not notified (matches prior behaviour)
+		let needed: HashSet<String> = ctx
+			.by_host
+			.get(&key)
+			.into_iter()
+			.flatten()
+			.filter(|r| repo_hidden_locally(r, visibility, available, authenticated))
+			.cloned()
+			.collect();
+		let empty = {
+			let b = baselines.get(&key).unwrap();
+			!b.repos.iter().any(|r| needed.contains(r))
+				&& !b
+					.review
+					.iter()
+					.chain(&b.mine)
+					.any(|p| needed.contains(&p.repository.to_lowercase()))
 		};
-		if before.review_decision != pr.review_decision && !pr.review_decision.is_empty() {
-			let label = match pr.review_decision.as_str() {
-				"APPROVED" => "approved".to_string(),
-				"CHANGES_REQUESTED" => "has changes requested".to_string(),
-				other => format!("review: {}", other.to_lowercase()),
-			};
-			out.push(PrChange {
-				kind: "review".to_string(),
-				body: format!("#{} {} — {}", pr.number, pr.title, label),
-			});
+		if empty {
+			baselines.remove(&key);
+			continue;
 		}
-		if before.status_check_rollup != pr.status_check_rollup
-			&& !pr.status_check_rollup.is_empty()
-		{
-			let label = match pr.status_check_rollup.as_str() {
-				"SUCCESS" => "CI passed".to_string(),
-				"FAILURE" => "CI failed".to_string(),
-				other => format!("CI: {}", other.to_lowercase()),
-			};
-			out.push(PrChange {
-				kind: "ci".to_string(),
-				body: format!("#{} {} — {}", pr.number, pr.title, label),
-			});
-		}
+		let b = baselines.get_mut(&key).unwrap();
+		b.review.retain(|p| needed.contains(&p.repository.to_lowercase()));
+		b.mine.retain(|p| needed.contains(&p.repository.to_lowercase()));
+		b.repos.retain(|r| needed.contains(r));
 	}
-
-	out
 }
 
 // ── Merging into the payload ──
@@ -1057,7 +1076,15 @@ fn poll_run(app: &AppHandle, shared: &PollerShared, recheck_visibility: bool) {
 	};
 
 	let (available, authenticated) = gh_commands::gh_available_and_authenticated();
-	update_visibility(shared, &ctx, available, authenticated, recheck_visibility);
+	let local = fetch_local(available, authenticated);
+	update_visibility(
+		shared,
+		&ctx,
+		available,
+		authenticated,
+		recheck_visibility,
+		local.good,
+	);
 
 	// Connection state for every Host the Windows mention.
 	if let Some(router) = &router {
@@ -1080,7 +1107,6 @@ fn poll_run(app: &AppHandle, shared: &PollerShared, recheck_visibility: bool) {
 		}
 	}
 
-	let local = fetch_local(available, authenticated);
 	let local_repos: HashSet<String> = ctx.all_repos.keys().cloned().collect();
 	let changes = update_baseline_and_diff(
 		shared,
@@ -1097,12 +1123,14 @@ fn poll_run(app: &AppHandle, shared: &PollerShared, recheck_visibility: bool) {
 	// Results of this computer are sent at once, without stopping the spinner.
 	publish(app, shared, &ctx, &local, false);
 
+	let visibility = shared.visibility.lock().unwrap().clone();
+	prune_host_baselines(shared, &ctx, &visibility, available, authenticated);
+
 	let Some(router) = router else {
 		publish(app, shared, &ctx, &local, true);
 		return;
 	};
 
-	let visibility = shared.visibility.lock().unwrap().clone();
 	let mut asked: Vec<(String, Vec<String>)> = Vec::new();
 	for host_id in ctx.host_ids.iter() {
 		if !router.is_connected(host_id) {
@@ -1339,21 +1367,7 @@ pub async fn pr_mark_read(
 						HOST_TIMEOUT,
 					)
 					.map(|_| ())
-					.map_err(|e| match e {
-						CallError::Failed(serde_json::Value::String(s)) => {
-							AbundioError::InvalidOperation(s)
-						}
-						CallError::Failed(v) => AbundioError::InvalidOperation(v.to_string()),
-						CallError::NotConnected(h) => {
-							AbundioError::Channel(format!("not connected to {h}"))
-						}
-						CallError::ConnectionLost => {
-							AbundioError::Channel("the connection to the Host was lost".into())
-						}
-						CallError::TimedOut => {
-							AbundioError::Channel("the Host did not answer in time".into())
-						}
-					})
+					.map_err(crate::host_commands::remote_error)
 			})
 			.await
 			.map_err(|e| AbundioError::InvalidOperation(format!("mark-read task failed: {}", e)))?
@@ -1398,11 +1412,30 @@ mod tests {
 		}
 	}
 
+	fn diff_local(
+		poller: &PrPoller,
+		review: Vec<PullRequest>,
+		mine: Vec<PullRequest>,
+	) -> Vec<PrChange> {
+		let (r, m, repos) = source(review, mine, &["org/repo"]);
+		update_baseline_and_diff(
+			&poller.shared,
+			"local",
+			None,
+			&r,
+			&m,
+			&repos,
+			true,
+			&HashSet::new(),
+		)
+	}
+
 	#[test]
 	fn diff_flags_new_review_request() {
-		let prev = payload(vec![], vec![]);
-		let next = payload(vec![pr("org/repo", 7, "", "")], vec![]);
-		let changes = diff_changes(&prev, &next);
+		let poller = PrPoller::new();
+		// The first result only sets the baseline.
+		assert!(diff_local(&poller, vec![], vec![]).is_empty());
+		let changes = diff_local(&poller, vec![pr("org/repo", 7, "", "")], vec![]);
 		assert_eq!(changes.len(), 1);
 		assert_eq!(changes[0].kind, "review-requested");
 		assert!(changes[0].body.contains("#7"));
@@ -1410,16 +1443,16 @@ mod tests {
 
 	#[test]
 	fn diff_ignores_existing_review_request() {
-		let prev = payload(vec![pr("org/repo", 7, "", "")], vec![]);
-		let next = payload(vec![pr("org/repo", 7, "", "")], vec![]);
-		assert!(diff_changes(&prev, &next).is_empty());
+		let poller = PrPoller::new();
+		diff_local(&poller, vec![pr("org/repo", 7, "", "")], vec![]);
+		assert!(diff_local(&poller, vec![pr("org/repo", 7, "", "")], vec![]).is_empty());
 	}
 
 	#[test]
 	fn diff_flags_review_decision_and_ci_transitions() {
-		let prev = payload(vec![], vec![pr("org/repo", 9, "", "PENDING")]);
-		let next = payload(vec![], vec![pr("org/repo", 9, "APPROVED", "SUCCESS")]);
-		let changes = diff_changes(&prev, &next);
+		let poller = PrPoller::new();
+		diff_local(&poller, vec![], vec![pr("org/repo", 9, "", "PENDING")]);
+		let changes = diff_local(&poller, vec![], vec![pr("org/repo", 9, "APPROVED", "SUCCESS")]);
 		assert_eq!(changes.len(), 2);
 		assert!(changes.iter().any(|c| c.kind == "review" && c.body.contains("approved")));
 		assert!(changes.iter().any(|c| c.kind == "ci" && c.body.contains("CI passed")));
@@ -1427,10 +1460,10 @@ mod tests {
 
 	#[test]
 	fn diff_skips_brand_new_own_pr() {
-		let prev = payload(vec![], vec![]);
-		let next = payload(vec![], vec![pr("org/repo", 9, "APPROVED", "SUCCESS")]);
+		let poller = PrPoller::new();
+		diff_local(&poller, vec![], vec![]);
 		// A brand-new own PR is not notified (no prior state to transition from).
-		assert!(diff_changes(&prev, &next).is_empty());
+		assert!(diff_local(&poller, vec![], vec![pr("org/repo", 9, "APPROVED", "SUCCESS")]).is_empty());
 	}
 
 	#[test]
@@ -1553,6 +1586,89 @@ mod tests {
 	}
 
 	#[test]
+	fn visibility_check_retries_unknown_when_online_but_not_every_poll() {
+		let mut vis: HashMap<String, RepoVisibility> = HashMap::new();
+		vis.insert("a/unknown".into(), RepoVisibility::Unknown);
+		vis.insert("a/hidden".into(), RepoVisibility::NotVisible);
+		vis.insert("a/seen".into(), RepoVisibility::Visible);
+		let repos: Vec<String> = ["a/unknown", "a/hidden", "a/seen", "a/missing"]
+			.iter()
+			.map(|s| s.to_string())
+			.collect();
+		// Offline: only a repository never checked is asked.
+		assert_eq!(repos_to_check(&repos, &vis, false, false), vec!["a/missing"]);
+		// Online again: Unknown is asked too; the answered ones are not.
+		assert_eq!(
+			repos_to_check(&repos, &vis, false, true),
+			vec!["a/unknown", "a/missing"]
+		);
+		assert_eq!(repos_to_check(&repos, &vis, true, false), repos);
+		// Unknown never triggers the Host account; the definitive answer does.
+		assert!(!repo_hidden_locally("a/unknown", &vis, true, true));
+		vis.insert("a/unknown".into(), RepoVisibility::NotVisible);
+		assert!(repo_hidden_locally("a/unknown", &vis, true, true));
+	}
+
+	#[test]
+	fn old_host_baselines_are_pruned_when_unneeded() {
+		let poller = PrPoller::new();
+		let ctx = PollContext {
+			all_repos: [("acme/app".to_string(), "acme/app".to_string())]
+				.into_iter()
+				.collect(),
+			by_host: [(
+				"box".to_string(),
+				["acme/app".to_string(), "acme/other".to_string()]
+					.into_iter()
+					.collect(),
+			)]
+			.into_iter()
+			.collect(),
+			host_ids: ["box".to_string()].into_iter().collect(),
+			host_names: [("box".to_string(), "build-box".to_string())].into_iter().collect(),
+		};
+		let mut vis: HashMap<String, RepoVisibility> = HashMap::new();
+		vis.insert("acme/app".into(), RepoVisibility::NotVisible);
+		vis.insert("acme/other".into(), RepoVisibility::Visible);
+		{
+			let mut b = poller.shared.baselines.lock().unwrap();
+			b.insert(
+				"gone".into(),
+				SourceBaseline {
+					review: vec![],
+					mine: vec![],
+					repos: ["acme/x".to_string()].into_iter().collect(),
+				},
+			);
+			b.insert(
+				"box".into(),
+				SourceBaseline {
+					review: vec![],
+					mine: vec![pr("acme/app", 1, "", ""), pr("acme/other", 2, "", "")],
+					repos: ["acme/app", "acme/other"]
+						.iter()
+						.map(|s| s.to_string())
+						.collect(),
+				},
+			);
+		}
+		prune_host_baselines(&poller.shared, &ctx, &vis, true, true);
+		{
+			let b = poller.shared.baselines.lock().unwrap();
+			assert!(!b.contains_key("gone"));
+			let box_b = b.get("box").unwrap();
+			let numbers: Vec<i32> = box_b.mine.iter().map(|p| p.number).collect();
+			assert_eq!(numbers, vec![1], "the now-visible repository's key goes");
+			assert!(box_b.repos.contains("acme/app"));
+			assert!(!box_b.repos.contains("acme/other"));
+		}
+		// Once the last hidden repository becomes visible too, the baseline goes.
+		vis.insert("acme/app".into(), RepoVisibility::Visible);
+		prune_host_baselines(&poller.shared, &ctx, &vis, true, true);
+		assert!(!poller.shared.baselines.lock().unwrap().contains_key("box"));
+	}
+
+	#[test]
 	fn merge_sources_prefers_local_then_first_host_and_dedupes() {
 		let local = vec![pr("acme/app", 1, "", "")];
 		let mut host_a = pr("acme/app", 1, "", "");
@@ -1667,6 +1783,19 @@ mod tests {
 		}]);
 		assert!(!poller.shared.force_fetch.swap(false, Ordering::Relaxed));
 		// The same repository on a new Host is a new pair and needs that Host.
+		poller.set_window_repos(
+			"w",
+			vec![WindowRepository {
+				repository: "acme/app".into(),
+				host_id: Some("box".into()),
+				main: true,
+			}],
+		);
+		assert!(poller.shared.force_fetch.swap(false, Ordering::Relaxed));
+		// Removing it forgets the pair; reopening the Workspace asks again so the
+		// Host's cached PRs are published again.
+		poller.set_window_repos("w", vec![]);
+		assert!(!poller.shared.force_fetch.swap(false, Ordering::Relaxed));
 		poller.set_window_repos(
 			"w",
 			vec![WindowRepository {

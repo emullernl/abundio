@@ -6,6 +6,7 @@ import {
 } from "../lib/removedWorktrees";
 import { addWindowFocusListener } from "../lib/windowFocus";
 import { distinctGroupKeys } from "../lib/worktreeGrouping";
+import { useHostLinkStore } from "../stores/hostLinkStore";
 import { useJoinedStore } from "../stores/joinedStore";
 import { useProfileStore } from "../stores/profileStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
@@ -18,6 +19,27 @@ const FOCUS_REFRESH_MIN_INTERVAL_MS = 10_000;
 
 function basename(path: string): string {
 	return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+/** Ask again for the Workspaces on a Host `matchHost` picks whose summary
+ *  never answered. */
+function retryUnknownSummaries(matchHost: (hostId: string) => boolean): void {
+	const remoteHostId = useProfileStore.getState().remote?.hostId ?? null;
+	const unknown = useWorkspaceGitStore.getState().repoSlugsUnknown;
+	const list = useWorkspaceStore
+		.getState()
+		.workspaces.filter((w) => {
+			const hostId = w.joined?.hostId ?? remoteHostId;
+			return unknown.has(w.id) && hostId !== null && matchHost(hostId);
+		})
+		.map((w) => ({
+			id: w.id,
+			rootFolder: w.rootFolder,
+			baseBranch: w.baseBranch ?? null,
+		}));
+	if (list.length > 0) {
+		void useWorkspaceGitStore.getState().syncWorktreeFacts(list);
+	}
 }
 
 /**
@@ -179,8 +201,12 @@ export function useWorktreeSync(): void {
 		});
 	}, []);
 
-	// A Joined Host whose summary failed while it was offline: ask again when it
-	// connects (ADR-0095). Workspaces with known names keep them meanwhile.
+	// A Host whose summary failed while it was offline: ask again when it
+	// connects (ADR-0095). Joined Hosts report their link here; a Remote Window
+	// reloads on reconnect when it can, and its link covers the case where
+	// unsaved edits hold the reload back. Workspaces with known names keep them
+	// meanwhile. (A local Workspace whose summary thread panicked stays unknown
+	// and is tried again by the focus refresh above.)
 	useEffect(() => {
 		let previous = useJoinedStore.getState().links;
 		return useJoinedStore.subscribe((s) => {
@@ -191,21 +217,23 @@ export function useWorktreeSync(): void {
 				)
 				.map(([hostId]) => hostId);
 			previous = s.links;
-			if (cameOnline.length === 0) return;
-			const unknown = useWorkspaceGitStore.getState().repoSlugsUnknown;
-			const list = useWorkspaceStore
-				.getState()
-				.workspaces.filter(
-					(w) =>
-						unknown.has(w.id) && cameOnline.includes(w.joined?.hostId ?? ""),
-				)
-				.map((w) => ({
-					id: w.id,
-					rootFolder: w.rootFolder,
-					baseBranch: w.baseBranch ?? null,
-				}));
-			if (list.length > 0) {
-				void useWorkspaceGitStore.getState().syncWorktreeFacts(list);
+			if (cameOnline.length > 0) {
+				retryUnknownSummaries((hostId) => cameOnline.includes(hostId));
+			}
+		});
+	}, []);
+	useEffect(() => {
+		let previous = useHostLinkStore.getState().link.state;
+		const online = (state: string) => state === "online" || state === "back";
+		return useHostLinkStore.subscribe((s) => {
+			const now = s.link.state;
+			const backOnline = online(now) && !online(previous);
+			previous = now;
+			if (backOnline) {
+				const remoteHostId = useProfileStore.getState().remote?.hostId;
+				if (remoteHostId) {
+					retryUnknownSummaries((hostId) => hostId === remoteHostId);
+				}
 			}
 		});
 	}, []);
