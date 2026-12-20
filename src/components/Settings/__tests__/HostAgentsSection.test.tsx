@@ -176,11 +176,13 @@ describe("Match to installed on a Host", () => {
 				if (host === "box") return real(host, command as never, args);
 				asked.push(command);
 				return Promise.resolve(
-					command === "agents_path_is_resolved" ? true : [],
+					command === "agents_path_is_resolved" ? false : [],
 				);
 			},
 		});
 		await match();
+		// Not "couldn't read the PATH", which is about the other Host.
+		expect(container.textContent).toContain("Couldn't match");
 		expect(writes).toEqual([]);
 		expect(asked).not.toContain("host_settings_set");
 	});

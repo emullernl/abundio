@@ -100,11 +100,13 @@ export function HostAgentsSection() {
 				commands: agents.map((a) => a.command),
 			}),
 		);
+		// After the scan, not beside it: the scan may read the PATH again, and
+		// this asks about the one it used.
 		const resolved = await call<boolean>("agents_path_is_resolved");
-		if (installed.size === 0 || !resolved) return "empty-scan";
 		const now = useSettingsHostStore.getState();
 		// Another Host was picked meanwhile: this scan says nothing about it.
 		if (now.hostId !== hostId || !now.settings) return "failed";
+		if (installed.size === 0 || !resolved) return "empty-scan";
 		const before = agentsFromHostSettings(now.settings);
 		const after = seedWatchedFromInstalled(before, installed);
 		if (after === before && !now.settings.declinedAgents?.length)

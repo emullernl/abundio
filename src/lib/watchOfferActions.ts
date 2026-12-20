@@ -143,12 +143,13 @@ export async function answerWatchOffer(
 				return;
 			case "restart":
 			case "dismiss":
+				// First, so a restart that fails leaves the other Windows' banner.
+				if (action === "restart") await restart(paneId, agentId);
 				// Closes this pane's banner in the other Windows showing it. It
 				// says nothing about other panes: the Agent may be off again.
 				await watchOfferApi
 					.close(paneId, agentId, { paneOnly: true })
 					.catch(() => {});
-				if (action === "restart") await restart(paneId, agentId);
 				return;
 		}
 	} catch (e) {

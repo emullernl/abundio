@@ -57,16 +57,18 @@ export function startWatchOffers(): () => void {
 				.add(paneId, { agentId: e.agentId, kind: e.kind });
 		}),
 		watchOfferApi.onClosed((e) =>
-			useWatchOfferStore
-				.getState()
-				.closeFor(
-					e.agentId,
-					!!e.watched,
-					(paneId) =>
-						(!e.paneOnly || paneId === e.paneId) &&
-						sentByOwnerOf(e.fromHost, "pane", paneId),
-					e.paneId,
-				),
+			useWatchOfferStore.getState().closeFor(
+				e.agentId,
+				!!e.watched,
+				(paneId) =>
+					// A restart offer's answer: never a newer watch offer there.
+					(!e.paneOnly ||
+						(paneId === e.paneId &&
+							useWatchOfferStore.getState().offers[paneId]?.kind ===
+								"restart")) &&
+					sentByOwnerOf(e.fromHost, "pane", paneId),
+				e.paneId,
+			),
 		),
 	];
 	return () => {

@@ -171,6 +171,17 @@ describe("answerWatchOffer on this computer", () => {
 		});
 	});
 
+	it("a restart that fails closes the banner in no other Window", async () => {
+		useWatchOfferStore.setState({
+			offers: { a: { agentId: "claude", kind: "restart" } },
+		});
+		failRestart = true;
+		await answerWatchOffer("a", "restart");
+		failRestart = false;
+		expect(closes).toEqual([]);
+		expect(useWatchOfferStore.getState().offers.a?.kind).toBe("restart");
+	});
+
 	it("the cross on a restart offer closes it and restarts nothing", async () => {
 		useWatchOfferStore.setState({
 			offers: { a: { agentId: "claude", kind: "restart" } },
@@ -338,6 +349,16 @@ describe("on a Host", () => {
 		});
 		const { a: _answered, ...rest } = before;
 		expect(useWatchOfferStore.getState().offers).toEqual(rest);
+		// A watch offer raised in that pane meanwhile was not answered.
+		useWatchOfferStore.setState({ offers: before });
+		onClosed({
+			agentId: "codex",
+			watched: false,
+			paneId: "a",
+			paneOnly: true,
+			fromHost: "box",
+		});
+		expect(useWatchOfferStore.getState().offers).toEqual(before);
 	});
 
 	it("an answer on this computer leaves the Hosts' banners", () => {
