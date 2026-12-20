@@ -55,3 +55,11 @@ The cost of the upgrade path is accepted: current users keep all nine built-ins 
 ## A new built-in still arrives switched on
 
 When a future release adds a tenth built-in, `mergeAgentsWithBuiltins` gives it `enabled: true` for everyone already seeded, and that stays. Seeding happens once, at install, with no exceptions — an extra row after an update is a smaller cost than a new Agent that silently never appears, and the alternative is the continuous derivation rejected above wearing a different hat.
+
+## Update 2026-12-20: a later install is offered when typed, never noticed by itself
+
+An Agent installed after seeding is offered by the **Watch offer**, when the user types its command in a Pane, on this computer and on a remote **Host** alike. Nothing is switched on without asking.
+
+We considered having each Host notice new installs by itself: scanning at start, on connect, when a Window comes to the front and after commands, remembering which Agents it already knew, and offering new ones in a message outside any Pane. Rejected: it needs a stored list of known installs per Host and repeated runs of the user's login shell, to announce an Agent the user installed on purpose and will type or look for anyway. The cost is accepted: until its command is typed, an Agent installed later is missing from the launch menus, and a Host that had no Agents at its first start keeps them all off until the user answers an offer or presses *Match to installed*.
+
+*Match to installed* is now there for every Host, not only this computer. It treats a scan on the fallback `$PATH` as a failed scan too, not only an empty one: a partial scan would switch off Agents that are installed. First-run seeding keeps the rule above.

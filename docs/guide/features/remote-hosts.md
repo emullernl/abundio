@@ -72,6 +72,11 @@ Some settings belong to the machine, not to you: the Agent list (which Agents ar
 
 To edit them, open Settings and pick the Host in **Host settings for** at the top. Settings then shows only the sections that belong to the Host (Agents, Containers, Profiles and Terminal). Appearance, fonts, the keyboard shortcuts and Prompt actions stay with this computer.
 
+When its server first starts, a Host switches on the built-in Agents installed there. An Agent you install on it later stays off, so it is missing from the launch menus. To switch it on, either:
+
+- type its command in a terminal on that Host, and answer [the bar that appears](../get-started/first-agent.md#an-agent-you-have-not-set-up-yet); or
+- open **Settings ▸ Agents** for that Host and click **Match to installed**, which switches every built-in Agent on or off to match what is installed there.
+
 ## Join a Remote profile into a local Window
 
 You can also show a Remote profile inside a local Profile's Window, next to your local Workspaces. This is a **Joined profile**.

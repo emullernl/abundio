@@ -35,10 +35,8 @@ export function WatchOfferBanner({ paneId }: { paneId: string }) {
 		agent?.name ?? offer.agentId,
 		hooksEnabledForPane(paneId),
 	);
-	const dismiss = () => {
-		if (offer.kind === "watch") void answerWatchOffer(paneId, "later");
-		else useWatchOfferStore.getState().remove(paneId);
-	};
+	const dismiss = () =>
+		void answerWatchOffer(paneId, offer.kind === "watch" ? "later" : "dismiss");
 	return (
 		<div
 			role="status"

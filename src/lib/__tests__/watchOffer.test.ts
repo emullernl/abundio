@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	addOffer,
 	closeOffersFor,
+	isKnownOffer,
 	paneOfPty,
 	removeOffer,
 	watchOfferCopy,
@@ -39,6 +40,16 @@ describe("addOffer", () => {
 			agentId: "gemini",
 			kind: "watch",
 		});
+	});
+});
+
+describe("isKnownOffer", () => {
+	it("takes a built-in Agent with a known kind, and nothing else", () => {
+		expect(isKnownOffer({ agentId: "codex", kind: "watch" })).toBe(true);
+		expect(isKnownOffer({ agentId: "codex", kind: "restart" })).toBe(true);
+		expect(isKnownOffer({ agentId: "rm -rf", kind: "watch" })).toBe(false);
+		expect(isKnownOffer({ agentId: undefined, kind: "watch" })).toBe(false);
+		expect(isKnownOffer({ agentId: "codex", kind: "install" })).toBe(false);
 	});
 });
 
@@ -81,6 +92,22 @@ describe("closeOffersFor", () => {
 			c: offers.c,
 			d: offers.d,
 		});
+	});
+
+	it("closes the answered pane's banner whatever its kind", () => {
+		const all = () => true;
+		expect(closeOffersFor(offers, "codex", true, all, "a")).toEqual({
+			b: { agentId: "codex", kind: "restart" },
+			c: offers.c,
+			d: offers.d,
+		});
+		expect(closeOffersFor(offers, "codex", true, all, "d")).not.toHaveProperty(
+			"d",
+		);
+		// Another Host naming this pane reaches nothing.
+		expect(closeOffersFor(offers, "codex", true, () => false, "a")).toBe(
+			offers,
+		);
 	});
 
 	it("changes nothing for an Agent with no watch offer", () => {
