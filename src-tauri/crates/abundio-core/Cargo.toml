@@ -42,6 +42,9 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 alacritty_terminal = "0.26.0"
 portable-pty = "0.8"
 sha2 = "0.10"
+# Machine load (CPU + memory) for the status bar and a Host's apps; same
+# version and features as the desktop app (`src-tauri/Cargo.toml`).
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["signal", "dir", "fs"] }

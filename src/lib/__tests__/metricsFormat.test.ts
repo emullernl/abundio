@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
 	cpuColor,
-	cpuTooltip,
 	formatBytes,
+	formatMemoryUsage,
 	formatPercent,
 	memoryPercent,
-	memoryTooltip,
 } from "../metricsFormat";
 
 describe("formatPercent", () => {
@@ -66,19 +65,20 @@ describe("cpuColor", () => {
 	});
 });
 
-describe("tooltips", () => {
-	it("formats cpu tooltip with one decimal and system-wide note", () => {
-		expect(cpuTooltip(12.4)).toContain("12.4%");
-		expect(cpuTooltip(12.96)).toContain("13.0%");
-		expect(cpuTooltip(0)).toContain("0.0%");
-		expect(cpuTooltip(12.4)).toContain("system-wide");
+describe("formatMemoryUsage", () => {
+	it("gives the percentage and used / total", () => {
+		expect(formatMemoryUsage(12 * 1024 ** 3, 16 * 1024 ** 3)).toBe(
+			"75% (12.0 GB / 16.0 GB)",
+		);
+		expect(formatMemoryUsage(341 * 1024 ** 2, 1024 ** 3)).toBe(
+			"33% (341 MB / 1.0 GB)",
+		);
 	});
 
-	it("formats memory tooltip with used/total GB and percent", () => {
-		const t = memoryTooltip(12 * 1024 ** 3, 16 * 1024 ** 3);
-		expect(t).toContain("12.0 GB");
-		expect(t).toContain("16.0 GB");
-		expect(t).toContain("75%");
-		expect(t).toContain("system-wide");
+	it("handles zero / invalid input", () => {
+		expect(formatMemoryUsage(0, 0)).toBe("0% (0 MB / 0 MB)");
+		expect(formatMemoryUsage(Number.NaN, 16 * 1024 ** 3)).toBe(
+			"0% (0 MB / 16.0 GB)",
+		);
 	});
 });

@@ -874,3 +874,42 @@ fn an_app_back_from_away_gets_its_panes_screens() {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(server.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
     assert!(server.wait().unwrap().success());
 }
+
+/// ADR-0011 amendment: the Host measures its machine and pushes the load to
+/// a connected app on the local cadence.
+#[test]
+fn a_host_pushes_its_machine_load_to_a_connected_app() {
+    use abundio_core::host_client::HostProcess;
+    #[derive(Default)]
+    struct LoadHeard(std::sync::Mutex<Vec<(Instant, serde_json::Value)>>);
+    impl abundio_core::host_client::HostListener for LoadHeard {
+        fn event(&self, client: Option<&str>, name: &str, payload: serde_json::Value) {
+            if client.is_none() && name == "app-metrics" {
+                self.0.lock().unwrap().push((Instant::now(), payload));
+            }
+        }
+        fn pty(&self, _c: &str, _p: &str, _b: &[u8]) {}
+        fn closed(&self, _why: &str) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let heard = std::sync::Arc::new(LoadHeard::default());
+    let (_app, _p) = HostProcess::spawn(connect_command(dir.path()), heard.clone()).unwrap();
+
+    until("no machine load sample arrived", 10, || heard.0.lock().unwrap().len() >= 1);
+    let first = heard.0.lock().unwrap()[0].clone();
+    let p = &first.1;
+    let cpu = p["cpuPercent"].as_f64().unwrap();
+    assert!((0.0..=100.0).contains(&cpu), "{p}");
+    let used = p["memoryUsedBytes"].as_u64().unwrap();
+    let total = p["memoryTotalBytes"].as_u64().unwrap();
+    assert!(total > 0 && used > 0 && used <= total, "{p}");
+
+    // The next one follows at about the local cadence.
+    until("no second machine load sample arrived", 10, || heard.0.lock().unwrap().len() >= 2);
+    let samples = heard.0.lock().unwrap().clone();
+    let gap = samples[1].0.duration_since(samples[0].0);
+    assert!(gap >= Duration::from_millis(1000) && gap <= Duration::from_secs(5), "{gap:?}");
+}

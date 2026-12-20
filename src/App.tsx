@@ -144,6 +144,7 @@ import { useDevEnvironmentsStore } from "./stores/devEnvironmentsStore";
 import { useExplorerStore } from "./stores/explorerStore";
 import { confirmFileWindowsClean } from "./stores/fileWindowCloseConfirmStore";
 import { useHostLinkStore } from "./stores/hostLinkStore";
+import { startMachineLoad } from "./stores/machineLoadStore";
 import { useNotesStore } from "./stores/notesStore";
 import { useOrchestratorStore } from "./stores/orchestratorStore";
 import {
@@ -1005,6 +1006,8 @@ export function App() {
 	// The Agents a typed command can start, for Rust's shell integration.
 	useEffect(() => startAgentCommandsSync(), []);
 	useEffect(() => startWatchOffers(), []);
+	// This computer's and every joined Host's machine load (ADR-0011 amendment).
+	useEffect(() => startMachineLoad(), []);
 	// This computer's Host settings follow its app settings (ADR-0064).
 	useEffect(() => startHostSettingsMirror(), []);
 

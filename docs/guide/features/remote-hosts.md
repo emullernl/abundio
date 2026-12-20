@@ -55,6 +55,12 @@ Remote Windows open again when you restart Abundio.
 
 To rename, add or delete Profiles on a Host, open **Settings ▸ Profiles** and pick the Host at the top.
 
+## Machine load on a Host
+
+The Status bar at the bottom of a Remote profile's Window shows the CPU and memory load of the Host, marked with a small cloud icon. Hover the numbers, or focus them with Tab (Escape closes the popover then), to see one line for each machine the Window shows: the Host first, then this computer. Each line gives the machine's name, its CPU percentage and its memory as a percentage and as used / total.
+
+While the Host is not connected, has not sent numbers yet, or has sent none for 5 seconds, its numbers show **—**, so you never read an old figure as current. The popover says why when it knows: **Not connected**, **Connecting…** or **Sign in needed**. The numbers come back by themselves after the Host reconnects.
+
 ## What happens when you disconnect
 
 Closing the Window, quitting Abundio or losing the network does **not** stop anything on the Host. Agents keep working and their status keeps updating. When you open the Profile again, Abundio reattaches to the running terminals.
@@ -84,7 +90,7 @@ You can also show a Remote profile inside a local Profile's Window, next to your
 1. At the bottom of the Workspace list, click **+ Join remote profile…**.
 2. Pick the Host and the Profile.
 
-The Joined profile gets its own section in the Workspace list and the Agents list, below a divider, headed with the Host's name and a dot for its connection (green: online, amber: connecting, grey: offline). Its Agents, tiles in the [Fleet Console](fleet-console.md) and search results carry a small **☁ host** chip. While it is offline its rows are greyed out. When you add a Workspace, a **Location** field lets you choose this computer or the Host.
+The Joined profile gets its own section in the Workspace list and the Agents list, below a divider, headed with the Host's name and a dot for its connection (green: online, amber: connecting, grey: offline). Its Agents, tiles in the [Fleet Console](fleet-console.md) and search results carry a small **☁ host** chip. While it is offline its rows are greyed out. When you add a Workspace, a **Location** field lets you choose this computer or the Host. The Status bar's load popover lists this computer's load first, then each joined Host's.
 
 - Your local Agents, the [Orchestrator](orchestrator.md) included, can see and drive the joined Agents. The Host's Agents can never reach this computer.
 - To stop showing it, open the **⋯** menu on its section and choose **Leave <Profile>**. This only hides it here: its Agents keep running on the Host.

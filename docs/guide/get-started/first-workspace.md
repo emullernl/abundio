@@ -46,7 +46,7 @@ A folder that already belongs to a Workspace is marked with that Workspace's nam
 - **Tab bar.** The Tabs of the Workspace you are looking at, with buttons for **New tab** and [New task](../features/new-task.md).
 - **Panes.** The terminals (and files) of the current Tab. See [Panes and tabs](../basics/panes-and-tabs.md).
 - **Right sidebar.** Tools for the current Workspace: [git changes](../features/git-changes-and-worktrees.md), the file explorer, [search](../features/search.md) and [notes](../features/notes.md), with commits and [pull requests](../features/pull-requests.md) underneath.
-- **Status bar** (along the bottom). The current Workspace's name, folder, branch and Tab, your computer's CPU and memory load, and the current Profile.
+- **Status bar** (along the bottom). The current Workspace's name, folder, branch and Tab, the CPU and memory load of the machine the current Profile lives on — this computer, or its Host for a [Remote profile](../features/remote-hosts.md) (marked with a cloud icon) — and the current Profile. Hover the load, or focus it with Tab, to see the load of every machine the Window shows.
 
 ## Add more Workspaces
 

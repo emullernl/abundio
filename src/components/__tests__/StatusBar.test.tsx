@@ -6,7 +6,6 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../hooks/useAppMetrics", () => ({ useAppMetrics: () => null }));
 // The pill loads its summary over IPC; it has its own shrink style and is not
 // what these tests are about.
 vi.mock("../WorkspaceEnv/InjectedBundlePill", () => ({
