@@ -40,6 +40,7 @@ vi.mock("../../lib/ipc", () => ({
 		list: vi.fn(() => Promise.resolve([{ id: "box", name: "Build box" }])),
 	},
 	listenToThisWindow: vi.fn(() => Promise.resolve(() => {})),
+	metrics: { onAppMetrics: vi.fn(() => Promise.resolve(() => {})) },
 	// The Host's Agent list follows its settings changes (hostAgentsStore).
 	listen: vi.fn(() => Promise.resolve(() => {})),
 	fileWindows: { close: vi.fn(() => Promise.resolve()) },
@@ -56,7 +57,9 @@ vi.mock("../../lib/ipc", () => ({
 
 import { joinedHostOfWorkspace, resetRouting } from "../../lib/hostRouting";
 import { joinedApi } from "../../lib/ipc";
+import { LOCAL_MACHINE } from "../../lib/machineLoad";
 import { needsSignIn, useJoinedStore } from "../joinedStore";
+import { useMachineLoadStore } from "../machineLoadStore";
 import { usePtyActivityStore } from "../ptyActivityStore";
 import { useSettingsStore } from "../settingsStore";
 import { useWorkspaceStore } from "../workspaceStore";
@@ -155,11 +158,22 @@ describe("joinedStore (phase 10)", () => {
 				signIn: true,
 			}),
 		);
+		const load = { cpuPercent: 10, memoryUsedBytes: 1, memoryTotalBytes: 2 };
+		useMachineLoadStore.setState({
+			samples: {
+				[LOCAL_MACHINE]: { metrics: load, at: 1 },
+				box: { metrics: load, at: 1 },
+			},
+		});
 		await useJoinedStore.getState().leave("box");
 		expect(joinedApi.remove).toHaveBeenCalledWith(expect.any(String), "box");
 		expect(joinedIds()).toEqual([]);
 		expect(useJoinedStore.getState().entries).toEqual([]);
 		expect(joinedHostOfWorkspace("old")).toBeNull();
+		// Its machine load goes with it; this computer's stays.
+		expect(Object.keys(useMachineLoadStore.getState().samples)).toEqual([
+			LOCAL_MACHINE,
+		]);
 	});
 
 	it("knows which failures need the user", () => {

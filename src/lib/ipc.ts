@@ -1891,13 +1891,18 @@ export const agentHooks = {
 
 export const metrics = {
 	/**
-	 * Subscribe to system-wide CPU + memory load, pushed from Rust
-	 * (`app_metrics.rs`) roughly every 1.5s. One global event for all windows.
+	 * Subscribe to machine CPU + memory load, pushed from Rust
+	 * (`app_metrics.rs`) roughly every 1.5s. Heard on this Window only: a local
+	 * sample is unmarked, a Host's says `fromHost` (so a local Window never
+	 * picks up a Remote Window's Host).
 	 */
 	onAppMetrics: (
-		callback: (metrics: AppMetrics) => void,
+		callback: (metrics: AppMetrics & { fromHost?: string }) => void,
 	): Promise<UnlistenFn> =>
-		listen<AppMetrics>("app-metrics", (event) => callback(event.payload)),
+		listenToThisWindow<AppMetrics & { fromHost?: string }>(
+			"app-metrics",
+			(event) => callback(event.payload),
+		),
 };
 
 /** Metadata for an available app update. Mirrors the Rust `UpdateInfo`. */

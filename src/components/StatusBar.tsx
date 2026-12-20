@@ -1,19 +1,11 @@
-import { Cpu, MemoryStick, User } from "lucide-react";
+import { User } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { useAppMetrics } from "../hooks/useAppMetrics";
 import {
 	type BranchLabel,
 	branchLabel,
 	pickBranchSource,
 } from "../lib/currentBranchLabel";
 import { updates } from "../lib/ipc";
-import {
-	cpuColor,
-	cpuTooltip,
-	formatPercent,
-	memoryPercent,
-	memoryTooltip,
-} from "../lib/metricsFormat";
 import { containsPane, parseTabLayout } from "../lib/paneTree";
 import { shortenPath } from "../lib/shortenPath";
 import { NAME_CAP } from "../lib/statusBarLayout";
@@ -24,6 +16,7 @@ import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { Folder, GitBranch, Grid, Terminal } from "./Icons";
 import { IncomingChip } from "./IncomingChip";
+import { MachineLoadReadout } from "./MachineLoadReadout";
 import { InjectedBundlePill } from "./WorkspaceEnv/InjectedBundlePill";
 
 function Separator() {
@@ -103,44 +96,6 @@ function TextSegment({
 		>
 			{icon}
 			<span className="truncate">{label}</span>
-		</span>
-	);
-}
-
-/**
- * A single live metric: a neutral icon plus a monospace, tabular-figure value
- * whose color crosses grey → amber → red by threshold. `tabular-nums` + a
- * fixed `min-width` keep the bar from shifting as digits change — the key
- * polish detail for a value that updates a few times a second.
- */
-function StatusMetric({
-	icon,
-	value,
-	color,
-	title,
-	minWidth,
-}: {
-	icon: ReactNode;
-	value: string;
-	color: string;
-	title: string;
-	minWidth: number;
-}) {
-	return (
-		<span className="flex items-center gap-1.5" title={title}>
-			{icon}
-			<span
-				style={{
-					color,
-					fontFamily: "var(--font-mono)",
-					fontVariantNumeric: "tabular-nums",
-					minWidth,
-					textAlign: "right",
-					transition: "color var(--transition-fast)",
-				}}
-			>
-				{value}
-			</span>
 		</span>
 	);
 }
@@ -294,50 +249,15 @@ export function StatusBar() {
 	);
 	const branch = branchLabel(pickBranchSource(gitInfo));
 
-	const appMetrics = useAppMetrics();
 	const appVersion = useAppVersion();
 
-	// Right cluster: live system-wide load + active profile. Shared by both the
-	// workspace and no-workspace states, since the metrics are machine-wide
-	// (not per-workspace) — see ADR-0011. CPU is threshold-coloured; memory is
-	// always neutral (macOS rests near 75%, so a threshold would never rest).
+	// Right cluster: the Active profile's Host's machine load + active profile.
+	// Shared by both the workspace and no-workspace states, since the load is
+	// of the machine the Profile lives on, not per-workspace — see ADR-0011.
 	const rightCluster = (
 		// Pinned: it never shrinks, so the left cluster always gives way first.
 		<div className="flex items-center gap-3 flex-shrink-0 whitespace-nowrap">
-			<StatusMetric
-				icon={<Cpu size={12} />}
-				value={appMetrics ? formatPercent(appMetrics.cpuPercent) : "—"}
-				color={
-					appMetrics ? cpuColor(appMetrics.cpuPercent) : "var(--fg-secondary)"
-				}
-				title={
-					appMetrics ? cpuTooltip(appMetrics.cpuPercent) : "System CPU load"
-				}
-				minWidth={32}
-			/>
-			<StatusMetric
-				icon={<MemoryStick size={12} />}
-				value={
-					appMetrics
-						? formatPercent(
-								memoryPercent(
-									appMetrics.memoryUsedBytes,
-									appMetrics.memoryTotalBytes,
-								),
-							)
-						: "—"
-				}
-				color="var(--fg-secondary)"
-				title={
-					appMetrics
-						? memoryTooltip(
-								appMetrics.memoryUsedBytes,
-								appMetrics.memoryTotalBytes,
-							)
-						: "System memory usage"
-				}
-				minWidth={32}
-			/>
+			<MachineLoadReadout />
 			{activeProfile && (
 				<>
 					<Separator />
