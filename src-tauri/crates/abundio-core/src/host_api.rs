@@ -905,6 +905,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { profile_id: String, id: String, position: crate::pdf_position::PdfPosition });
             json(orch::orchestrator_tab_set_pdf_position(host.workspaces, a.profile_id, a.id, a.position)?)?
         }
+        // ── A Host's GitHub account (ADR-0095): asked by the desktop's PR
+        // poller only for repositories this computer's account cannot see.
+        "pr_host_fetch" => {
+            let a = a!(c, raw, { repositories: Vec<String>, recheck_auth: Option<bool> });
+            json(crate::gh_commands::host_pr_fetch(a.repositories, a.recheck_auth.unwrap_or(false)))?
+        }
+        "pr_host_mark_read" => {
+            let a = a!(c, raw, { thread_id: String });
+            json(crate::gh_commands::mark_thread_read(&a.thread_id))?
+        }
         // ── Agent control: the Window's side of a call ──
         "agent_control_reply" => {
             let a = a!(c, raw, { id: String, reply: Value });

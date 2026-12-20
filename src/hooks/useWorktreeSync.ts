@@ -179,6 +179,37 @@ export function useWorktreeSync(): void {
 		});
 	}, []);
 
+	// A Joined Host whose summary failed while it was offline: ask again when it
+	// connects (ADR-0095). Workspaces with known names keep them meanwhile.
+	useEffect(() => {
+		let previous = useJoinedStore.getState().links;
+		return useJoinedStore.subscribe((s) => {
+			const cameOnline = Object.entries(s.links)
+				.filter(
+					([hostId, link]) =>
+						link.state === "online" && previous[hostId]?.state !== "online",
+				)
+				.map(([hostId]) => hostId);
+			previous = s.links;
+			if (cameOnline.length === 0) return;
+			const unknown = useWorkspaceGitStore.getState().repoSlugsUnknown;
+			const list = useWorkspaceStore
+				.getState()
+				.workspaces.filter(
+					(w) =>
+						unknown.has(w.id) && cameOnline.includes(w.joined?.hostId ?? ""),
+				)
+				.map((w) => ({
+					id: w.id,
+					rootFolder: w.rootFolder,
+					baseBranch: w.baseBranch ?? null,
+				}));
+			if (list.length > 0) {
+				void useWorkspaceGitStore.getState().syncWorktreeFacts(list);
+			}
+		});
+	}, []);
+
 	// Live sync on CLI worktree add/remove. Registered once.
 	useEffect(() => {
 		const unlistenP = worktrees.onChanged((commonDir, fromHost, known) => {

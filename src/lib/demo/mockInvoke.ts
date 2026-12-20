@@ -365,13 +365,17 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── GitHub (app-global PR poller, ADR-0019) ──
 		case "pr_poller_snapshot":
 			// One account-wide payload; the panel filters All-vs-Repo client-side
-			// using the repo slug below.
+			// using the repo slug below. Demo mode has no Hosts, so nothing is
+			// hidden and no Host-account PRs exist.
 			return {
 				...fixtures.ghStatus,
 				reviewRequested: fixtures.allReviewPrs,
 				mine: fixtures.allMyPrs,
 				error: null,
 				unreadError: null,
+				notVisible: [],
+				hosts: [],
+				complete: true,
 			};
 		case "gh_list_issues":
 			return [

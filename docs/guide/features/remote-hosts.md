@@ -107,7 +107,7 @@ One Host can hold any number of Remote profiles.
 - **Reveal in Finder** is not offered, since the files are not on this computer.
 - The button that opens the Workspace in your own editor offers only editors that can open a folder over SSH: VS Code, VS Code Insiders, Cursor, Windsurf and Zed.
 - Dropping a file from this computer onto a Host's Workspace does not open it. Dropping it on a terminal still types its path.
-- The [Pull requests](pull-requests.md) section does not track a Host's repositories.
+- The [Pull requests](pull-requests.md) section tracks a Host's repositories together with this computer's. This computer's GitHub account is used first; only for a repository it cannot see does Abundio use the account signed in on the Host, by itself (the Host needs no `gh` with one account). Those PRs are marked with the Host's name.
 
 ## Update or remove a Host
 

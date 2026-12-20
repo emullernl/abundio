@@ -381,8 +381,38 @@ export interface GhStatus {
 	authenticated: boolean;
 }
 
+/** Where a PR came from: absent for this computer's GitHub account, or the
+ *  **Host** whose account was asked (a **Host-account PR**, ADR-0095). */
+export interface PrSource {
+	hostId: string;
+	hostName: string;
+	account: string;
+}
+
+/** A Host the Windows' repositories belong to: its connection and `gh`
+ *  state, and which asked repositories its account can see. */
+export interface HostPrState {
+	hostId: string;
+	hostName: string;
+	connected: boolean;
+	ghAvailable: boolean;
+	ghAuthenticated: boolean;
+	account: string | null;
+	mac: boolean;
+	/** A failed or timed-out check; shown in place of "cannot see"/"offline". */
+	error: string | null;
+	visibleRepositories: string[];
+	/** Asked repositories whose visibility was unknown; never "cannot see". */
+	unknownRepositories?: string[];
+	/** Why this Host's unread markers could not be fetched, if they could not. */
+	unreadError?: string | null;
+	/** False before this Host's first answer (never show "gh missing" then). */
+	answered?: boolean;
+	lastUpdated?: number | null;
+}
+
 /** Payload of the broadcast `pr-state` event from the app-global PR poller.
- *  Carries both account-wide lists; All-vs-Repo filtering is client-side. */
+ *  Carries both merged lists; All-vs-Repo filtering is client-side. */
 export interface PrStatePayload {
 	available: boolean;
 	authenticated: boolean;
@@ -391,6 +421,11 @@ export interface PrStatePayload {
 	error: string | null;
 	/** Why the unread markers couldn't be fetched. The lists are still good. */
 	unreadError: string | null;
+	/** Repositories this computer's account cannot see (lower-case). */
+	notVisible?: string[];
+	hosts?: HostPrState[];
+	/** Whether this emission ends the poll; the spinner stops only on `true`. */
+	complete?: boolean;
 }
 
 /** One notification descriptor from the single-target `pr-changes` event. */
@@ -418,6 +453,23 @@ export interface PullRequest {
 	/** Id of the PR's GitHub notification thread when that thread is unread,
 	 *  else null. GitHub owns the flag — see **Unread PR** in GLOSSARY.md. */
 	unreadThreadId: string | null;
+	/** Present only for a **Host-account PR** (ADR-0095). */
+	source?: PrSource | null;
+}
+
+/** The `pr-unread-cleared` event: a thread id, and the account it belongs to. */
+export interface PrUnreadCleared {
+	threadId: string;
+	hostId: string | null;
+}
+
+/** One repository a Window shows, as the poller hears it (ADR-0095). */
+export interface WindowRepository {
+	repository: string;
+	/** The Host's id, or null for this computer. */
+	hostId: string | null;
+	/** Whether it is its Workspace's main remote (the first slug). */
+	main: boolean;
 }
 
 export interface AvailableShell {

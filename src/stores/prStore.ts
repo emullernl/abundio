@@ -4,7 +4,9 @@ import { sendNotification } from "../lib/desktop";
 import { pr as prIpc } from "../lib/ipc";
 import type {
 	GhStatus,
+	HostPrState,
 	PrChange,
+	PrSource,
 	PrStatePayload,
 	PullRequest,
 } from "../lib/types";
@@ -60,10 +62,15 @@ interface PrState {
 	/** gh availability/auth, from the poller's pushed payload. Null until the
 	 *  first `pr-state` / snapshot arrives. */
 	ghStatus: GhStatus | null;
-	/** Raw account-wide lists (every repo). The panel filters these client-side. */
+	/** Raw merged lists (this computer's account, plus Host-account PRs).
+	 *  The panel filters these client-side. */
 	reviewRequested: PullRequest[];
 	mine: PullRequest[];
 	error: string | null;
+	/** Lower-cased repositories this computer's account cannot see. */
+	notVisible: Set<string>;
+	/** Connection and `gh` state of each Host the Window's repositories use. */
+	hosts: HostPrState[];
 	/** Why the **Unread PR** markers couldn't be fetched, or null. The lists
 	 *  are still shown; the panel adds a quiet note so "no markers" doesn't
 	 *  pass for "everything read". */
@@ -94,12 +101,15 @@ interface PrState {
 
 	applyPrState: (payload: PrStatePayload) => void;
 	/** The user opened this PR: clear its marker now and mark the thread read
-	 *  on GitHub. Rust also rebroadcasts, so other Windows clear too. */
-	markRead: (threadId: string) => void;
+	 *  on GitHub — through `source`'s Host when it is a **Host-account PR**.
+	 *  Rust also rebroadcasts, so other Windows clear too. */
+	markRead: (threadId: string, source?: PrSource | null) => void;
 	/** Clear one thread's marker locally, without telling GitHub. What
 	 *  `markRead` does first, and what other Windows do on `pr-unread-cleared`.
-	 *  Leaves `refreshing` alone: no poll has finished. */
-	clearUnread: (threadId: string) => void;
+	 *  `hostId` names the account it belongs to (null: this computer), since
+	 *  two accounts may share a thread id. Leaves `refreshing` alone: no poll
+	 *  has finished. */
+	clearUnread: (threadId: string, hostId?: string | null) => void;
 	/** Mark a manual Refresh as in-flight (spins the refresh icon). Cleared by
 	 *  the next `applyPrState`. */
 	beginRefresh: () => void;
@@ -127,6 +137,8 @@ export const usePrStore = create<PrState>()(
 			reviewRequested: [],
 			mine: [],
 			error: null,
+			notVisible: new Set<string>(),
+			hosts: [],
 			unreadError: null,
 			loading: true,
 			refreshing: false,
@@ -139,7 +151,19 @@ export const usePrStore = create<PrState>()(
 			applyPrState: (payload) => {
 				const reviewRequested = payload.reviewRequested ?? [];
 				const mine = payload.mine ?? [];
-				set({
+				const notVisible = new Set(
+					(payload.notVisible ?? []).map((r) => r.toLowerCase()),
+				);
+				const hosts = (payload.hosts ?? []).map((h) => ({
+					...h,
+					visibleRepositories: h.visibleRepositories.map((r) =>
+						r.toLowerCase(),
+					),
+					unknownRepositories: (h.unknownRepositories ?? []).map((r) =>
+						r.toLowerCase(),
+					),
+				}));
+				set((s) => ({
 					ghStatus: {
 						available: payload.available,
 						authenticated: payload.authenticated,
@@ -148,26 +172,34 @@ export const usePrStore = create<PrState>()(
 					mine,
 					error: payload.error ?? null,
 					unreadError: payload.unreadError ?? null,
+					notVisible,
+					hosts,
 					loading: false,
-					refreshing: false,
-				});
+					// An emission without `complete` ends the poll (older payloads
+					// and the demo never send the flag); only an explicit `false`
+					// keeps the Refresh spinner going while Hosts answer.
+					refreshing: payload.complete === false ? s.refreshing : false,
+				}));
 			},
 
-			markRead: (threadId) => {
-				usePrStore.getState().clearUnread(threadId);
+			markRead: (threadId, source) => {
+				const hostId = source?.hostId ?? null;
+				usePrStore.getState().clearUnread(threadId, hostId);
 				// A failed PATCH needs no rollback: the next poll restores the marker.
 				// It is left silent on purpose. The likeliest cause, a token that
 				// can't touch notifications, already failed the *read* — that PR has
 				// no `unreadThreadId` to click, and `unreadError` shows the note. A
 				// transient failure costs one dot that comes back on the next poll.
-				prIpc.markRead(threadId).catch(() => {});
+				prIpc.markRead(threadId, hostId).catch(() => {});
 			},
 
-			clearUnread: (threadId) => {
+			clearUnread: (threadId, hostId) => {
+				const sameSource = (p: PullRequest) =>
+					(p.source?.hostId ?? null) === (hostId ?? null);
 				const clear = (prs: PullRequest[]) =>
-					prs.some((p) => p.unreadThreadId === threadId)
+					prs.some((p) => p.unreadThreadId === threadId && sameSource(p))
 						? prs.map((p) =>
-								p.unreadThreadId === threadId
+								p.unreadThreadId === threadId && sameSource(p)
 									? { ...p, unreadThreadId: null }
 									: p,
 							)
@@ -287,7 +319,11 @@ export function visiblePrs(
 			profileRepoSlugs.has(pr.repository.toLowerCase()),
 		);
 	}
-	return prs;
+	// All: everything on this computer's account, plus **Host-account PRs** of
+	// this Window's own repositories — never the rest of the Host's account.
+	return prs.filter(
+		(pr) => !pr.source || profileRepoSlugs.has(pr.repository.toLowerCase()),
+	);
 }
 
 /** How many of `prs` are **Unread PRs**. */

@@ -69,3 +69,8 @@ nothing to point it at, and the stored preference is restored untouched when a w
 
 Supersedes in part: ADR-0005 (chips are no longer account-wide), ADR-0019 (All-vs-Repo is now
 All-vs-Profile-vs-Repo, defaulting to Profile).
+
+> **Update (2026-12-20) — amended by ADR-0095.** Workspaces on a **Host** now contribute to the
+> Profile's repository set, and **All** also holds the **Host-account PRs** of the Window's own
+> repositories, so it is no longer purely a filter over one account's data. A main repository that
+> no available account can see is named as not visible in Profile and Repo views.

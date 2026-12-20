@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::host_client::{HostClient, HostListener, HostProcess, RequestError};
+use crate::host_client::{HostClient, HostListener, HostProcess};
 
 /// Where a Window's events and PTY bytes go: the desktop app's Windows.
 pub trait WindowSink: Send + Sync + 'static {
@@ -188,6 +188,8 @@ pub enum CallError {
     NotConnected(String),
     /// The connection ended before the answer; the command may have run.
     ConnectionLost,
+    /// No answer within the time allowed; the command may still run.
+    TimedOut,
 }
 
 struct Connection {
@@ -231,6 +233,9 @@ pub struct HostRouter {
     /// Port forwards of remote Hosts' containers, on this computer's
     /// localhost: keyed `<host>\n<workspace id>`.
     forwards: crate::port_forward::PortForwards,
+    /// Called after a Host connects, whatever opened it (retry, join,
+    /// sign-in): the PR poller refreshes a reconnected Host's PRs.
+    connected_hooks: Mutex<Vec<Arc<dyn Fn(&str) + Send + Sync>>>,
     me: Weak<HostRouter>,
 }
 
@@ -446,6 +451,14 @@ impl HostListener for Listener {
     }
 }
 
+fn call_error(e: crate::host_client::RequestError) -> CallError {
+    match e {
+        crate::host_client::RequestError::Failed(v) => CallError::Failed(v),
+        crate::host_client::RequestError::ConnectionLost => CallError::ConnectionLost,
+        crate::host_client::RequestError::TimedOut => CallError::TimedOut,
+    }
+}
+
 impl HostRouter {
     pub fn new(sink: Arc<dyn WindowSink>) -> Arc<Self> {
         Arc::new_cyclic(|me| HostRouter {
@@ -454,8 +467,14 @@ impl HostRouter {
             backoff: Mutex::new(BACKOFF.to_vec()),
             sink,
             forwards: Default::default(),
+            connected_hooks: Mutex::default(),
             me: me.clone(),
         })
+    }
+
+    /// Run `hook` after a Host connects.
+    pub fn on_connected(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.connected_hooks.lock().unwrap().push(hook);
     }
 
     /// Shorter waits between retries (tests).
@@ -493,6 +512,10 @@ impl HostRouter {
         log::info!("[host] connected to {host} (server {version})");
         for window in self.windows_on(host) {
             self.sink.emit_to(&window, CONNECTED_EVENT, serde_json::json!({ "host": host }));
+        }
+        let hooks: Vec<_> = self.connected_hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(host);
         }
         Ok(version)
     }
@@ -686,16 +709,30 @@ impl HostRouter {
         let Some(client) = self.client_of(host) else {
             return Err(CallError::NotConnected(host.to_string()));
         };
-        let mut answer = client.request(window, command, args, None::<Duration>).map_err(|e| match e {
-            RequestError::Failed(v) => CallError::Failed(v),
-            RequestError::ConnectionLost | RequestError::TimedOut => CallError::ConnectionLost,
-        });
+        let mut answer = client.request(window, command, args, None::<Duration>).map_err(call_error);
         if command.starts_with("container_") {
             if let Ok(v) = &mut answer {
                 self.forward_container_ports(host, v);
             }
         }
         answer
+    }
+
+    /// Run a host command for `window` on `host`, waiting at most `timeout`
+    /// for its answer. The PR poller uses it with 30 seconds so one slow
+    /// Host cannot hold up the others.
+    pub fn call_on_with_timeout(
+        &self,
+        host: &str,
+        window: &str,
+        command: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
+        let Some(client) = self.client_of(host) else {
+            return Err(CallError::NotConnected(host.to_string()));
+        };
+        client.request(window, command, args, Some(timeout)).map_err(call_error)
     }
 
     /// Run a host command for `window` on its Host. `None` when the Window is
@@ -706,10 +743,7 @@ impl HostRouter {
             return Some(Err(CallError::NotConnected(host)));
         };
         // No time limit: Agent control's waits run through here too.
-        let mut answer = client.request(window, command, args, None::<Duration>).map_err(|e| match e {
-            RequestError::Failed(v) => CallError::Failed(v),
-            RequestError::ConnectionLost | RequestError::TimedOut => CallError::ConnectionLost,
-        });
+        let mut answer = client.request(window, command, args, None::<Duration>).map_err(call_error);
         // A container's state, asked for: its forwards, on this computer.
         if command.starts_with("container_") {
             if let Ok(v) = &mut answer {

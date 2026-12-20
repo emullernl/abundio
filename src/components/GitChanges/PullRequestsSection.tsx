@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { pr, settingsWindow } from "../../lib/ipc";
 import {
-	type PrHostFacts,
-	prHostNote,
-	prViewLabel,
+	prNotices,
+	windowRepositories,
+	workspaceHostId,
 } from "../../lib/prHostScope";
 import {
 	prListsHeight,
@@ -30,7 +30,6 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { useJoinedHostName } from "../HostChip";
 import { ChevronDown, GitPullRequest, RefreshCw } from "../Icons";
 import { SectionDivider } from "../SectionDivider";
 import { PullRequestItem } from "./PullRequestItem";
@@ -51,6 +50,8 @@ export function PullRequestsSection() {
 	const activeRepoSlug = usePrStore((s) => s.activeRepoSlug);
 	const profileRepoSlugs = usePrStore((s) => s.profileRepoSlugs);
 	const repoSlugsResolved = usePrStore((s) => s.repoSlugsResolved);
+	const notVisible = usePrStore((s) => s.notVisible);
+	const hosts = usePrStore((s) => s.hosts);
 	const storeRefreshing = usePrStore((s) => s.refreshing);
 	const reviewView = usePrStore((s) => s.reviewView);
 	const myPrsView = usePrStore((s) => s.myPrsView);
@@ -68,22 +69,23 @@ export function PullRequestsSection() {
 		(s) => s.openedWorkspaceIds.size === 0,
 	);
 	const hasRepo = !!activeRepoSlug;
-	// Workspaces on a Host are not tracked here (prHostScope.ts).
 	const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-	const joinedHostName = useJoinedHostName(activeWorkspaceId);
-	const remoteHostName = useProfileStore((s) => s.remote?.hostName ?? null);
-	const profileHasHostWorkspaces = useWorkspaceStore((s) =>
-		s.workspaces.some((w) => !!w.joined),
+	const workspaces = useWorkspaceStore((s) => s.workspaces);
+	const repoSlugsById = useWorkspaceGitStore((s) => s.repoSlugsById);
+	const repoSlugsUnknown = useWorkspaceGitStore((s) => s.repoSlugsUnknown);
+	// A Remote Window's own Workspaces are on its Host (ADR-0095).
+	const remoteHostId = useProfileStore((s) => s.remote?.hostId ?? null);
+	const windowRepos = useMemo(
+		() => windowRepositories(workspaces, repoSlugsById, remoteHostId),
+		[workspaces, repoSlugsById, remoteHostId],
 	);
-	const profileName = useProfileStore(
-		(s) => s.profiles.find((p) => p.id === s.activeProfileId)?.name ?? null,
-	);
-	const hostFacts: PrHostFacts = {
-		activeHostName: joinedHostName ?? remoteHostName,
-		remoteHostName,
-		profileHasHostWorkspaces,
-		profileName,
-	};
+	const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
+	const activeHostId = activeWorkspace
+		? workspaceHostId(activeWorkspace, remoteHostId)
+		: null;
+	// A Workspace whose summary never answered (its Host is off) must not count
+	// as "no GitHub repositories".
+	const hasUnknownRepos = workspaces.some((w) => repoSlugsUnknown.has(w.id));
 	const effReviewView: ReviewView =
 		noWorkspace && reviewView === "review-repo" ? "review-profile" : reviewView;
 	const effMyPrsView: MyPrsView =
@@ -208,6 +210,13 @@ export function PullRequestsSection() {
 	const heightRef = useRef(0);
 	heightRef.current = listsHeight.height;
 
+	// Why unread markers are missing, this computer's account's or a Host's:
+	// without this, a missing marker would read as "all read".
+	const unreadNotes = [
+		...(unreadError && ghStatus?.authenticated ? [unreadError] : []),
+		...hosts.filter((h) => h.unreadError).map((h) => h.unreadError as string),
+	];
+
 	const handleSplitResize = useCallback((y: number) => {
 		const next = reviewShareFromDrag(y, heightRef.current);
 		if (next !== null) setLocalShare(next);
@@ -235,7 +244,12 @@ export function PullRequestsSection() {
 					ghStatus={ghStatus}
 					hasRepo={hasRepo}
 					hasProfileRepos={profileRepoSlugs.size > 0}
-					hostFacts={hostFacts}
+					hasUnknownRepos={hasUnknownRepos}
+					windowRepos={windowRepos}
+					activeRepoSlug={activeRepoSlug}
+					activeHostId={activeHostId}
+					notVisible={notVisible}
+					hosts={hosts}
 					repoSlugsResolved={repoSlugsResolved}
 					pollEnabled={prPollEnabled}
 					onRefresh={handleRefresh}
@@ -257,7 +271,12 @@ export function PullRequestsSection() {
 					ghStatus={ghStatus}
 					hasRepo={hasRepo}
 					hasProfileRepos={profileRepoSlugs.size > 0}
-					hostFacts={hostFacts}
+					hasUnknownRepos={hasUnknownRepos}
+					windowRepos={windowRepos}
+					activeRepoSlug={activeRepoSlug}
+					activeHostId={activeHostId}
+					notVisible={notVisible}
+					hosts={hosts}
 					repoSlugsResolved={repoSlugsResolved}
 					pollEnabled={prPollEnabled}
 					onRefresh={handleRefresh}
@@ -265,11 +284,10 @@ export function PullRequestsSection() {
 					showPrStatus
 				/>
 			</div>
-			{unreadError && ghStatus?.authenticated && (
-				// Without this, a missing marker would read as "all read".
+			{unreadNotes.length > 0 && (
 				<div
 					className="flex-shrink-0"
-					title={unreadError}
+					title={unreadNotes.join(" · ")}
 					style={{
 						padding: "4px 12px",
 						fontSize: 10,
@@ -323,13 +341,19 @@ interface PrSubPanelProps<V extends PrView> {
 	hasRepo: boolean;
 	/** Whether the Active profile resolved to at least one GitHub repository. */
 	hasProfileRepos: boolean;
+	/** Whether some Workspace's repositories never resolved (its Host is off):
+	 *  the profile view must not claim it has none. */
+	hasUnknownRepos: boolean;
+	windowRepos: ReturnType<typeof windowRepositories>;
+	activeRepoSlug: string | null;
+	activeHostId: string | null;
+	notVisible: Set<string>;
+	hosts: ReturnType<typeof usePrStore.getState>["hosts"];
 	/** Whether the batch workspace summary has landed yet. Before it has, an
 	 *  empty profile set means "not known", not "none". */
 	repoSlugsResolved: boolean;
 	/** Whether automatic PR polling is enabled (Settings → GitHub). */
 	pollEnabled: boolean;
-	/** Where the Workspaces are: a Host's are not tracked. */
-	hostFacts: PrHostFacts;
 	onRefresh: () => void;
 	/** Manual refresh in flight — spins the refresh icon. */
 	refreshing?: boolean;
@@ -347,22 +371,30 @@ function PrSubPanel<V extends PrView>({
 	ghStatus,
 	hasRepo,
 	hasProfileRepos,
+	hasUnknownRepos,
+	windowRepos,
+	activeRepoSlug,
+	activeHostId,
+	notVisible,
+	hosts,
 	repoSlugsResolved,
 	pollEnabled,
-	hostFacts,
 	onRefresh,
 	refreshing,
 	showRefresh,
 	showPrStatus,
 }: PrSubPanelProps<V>) {
-	const hostNote = prHostNote(scope, hostFacts);
-	const viewLabel = (v: V) =>
-		prViewLabel(
-			PR_VIEW_LABELS[v],
-			scopeOf(v),
-			hostFacts.profileName ?? null,
-			hostFacts.profileHasHostWorkspaces,
-		);
+	const notices = prNotices({
+		scope,
+		windowRepos,
+		activeRepoSlug,
+		activeHostId,
+		hosts,
+		notVisible,
+		localGh: ghStatus,
+		prs: section.prs,
+	});
+	const viewLabel = (v: V) => PR_VIEW_LABELS[v];
 	const [dropdownOpen, setDropdownOpen] = useState(false);
 	const unread = unreadCount(section.prs);
 	const dropdownRef = useRef<HTMLDivElement>(null);
@@ -564,7 +596,25 @@ function PrSubPanel<V extends PrView>({
 					</StatusMessage>
 				) : !ghStatus ? (
 					<StatusMessage>Checking GitHub CLI...</StatusMessage>
-				) : !ghStatus.available ? (
+				) : notices.block ? (
+					// Repo view: this computer and the Host's account cannot see it,
+					// or the Host is off or its `gh` is missing. Never shown for an
+					// unknown answer.
+					<StatusMessage>{notices.block}</StatusMessage>
+				) : scope === "repo" && !hasRepo ? (
+					<StatusMessage>No GitHub remote found</StatusMessage>
+				) : scope === "profile" && !repoSlugsResolved ? (
+					// The repository set is still being resolved — saying the profile
+					// has none would be a lie for the first few hundred milliseconds.
+					<StatusMessage>
+						<span className="animate-pulse">Loading repositories...</span>
+					</StatusMessage>
+				) : scope === "profile" && !hasProfileRepos && !hasUnknownRepos ? (
+					<StatusMessage>No GitHub repositories in this profile</StatusMessage>
+				) : !ghStatus.available && section.prs.length === 0 ? (
+					// The gh messages replace only a list with nothing to show: a
+					// Host's account can still provide PRs when this computer's gh is
+					// missing or not signed in.
 					<StatusMessage>
 						<span
 							style={{
@@ -583,7 +633,7 @@ function PrSubPanel<V extends PrView>({
 							cli.github.com
 						</span>
 					</StatusMessage>
-				) : !ghStatus.authenticated ? (
+				) : !ghStatus.authenticated && section.prs.length === 0 ? (
 					<StatusMessage>
 						<span
 							style={{
@@ -602,18 +652,6 @@ function PrSubPanel<V extends PrView>({
 							gh auth login
 						</span>
 					</StatusMessage>
-				) : hostNote.block ? (
-					<StatusMessage>{hostNote.block}</StatusMessage>
-				) : scope === "repo" && !hasRepo ? (
-					<StatusMessage>No GitHub remote found</StatusMessage>
-				) : scope === "profile" && !repoSlugsResolved ? (
-					// The repository set is still being resolved — saying the profile
-					// has none would be a lie for the first few hundred milliseconds.
-					<StatusMessage>
-						<span className="animate-pulse">Loading repositories...</span>
-					</StatusMessage>
-				) : scope === "profile" && !hasProfileRepos ? (
-					<StatusMessage>No GitHub repositories in this profile</StatusMessage>
 				) : section.loading && section.prs.length === 0 ? (
 					<StatusMessage>
 						<span className="animate-pulse">Loading pull requests...</span>
@@ -630,6 +668,31 @@ function PrSubPanel<V extends PrView>({
 								pr={pr}
 								showStatus={showPrStatus}
 							/>
+						))}
+					</div>
+				)}
+				{ghStatus && notices.lines.length > 0 && (
+					<div
+						className="flex flex-col gap-0.5"
+						style={{
+							padding: "4px 12px",
+							borderTop: section.prs.length
+								? "1px solid var(--border)"
+								: undefined,
+						}}
+					>
+						{notices.lines.map((line) => (
+							<span
+								key={line.text}
+								title={line.title}
+								style={{
+									fontSize: 10,
+									color: "var(--fg-secondary)",
+									opacity: 0.8,
+								}}
+							>
+								{line.text}
+							</span>
 						))}
 					</div>
 				)}

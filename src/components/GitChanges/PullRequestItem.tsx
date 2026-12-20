@@ -1,6 +1,7 @@
 import { openExternal } from "../../lib/desktop";
 import type { PullRequest } from "../../lib/types";
 import { usePrStore } from "../../stores/prStore";
+import { HostBadge } from "../HostChip";
 import { ExternalLink } from "../Icons";
 
 interface Props {
@@ -90,7 +91,8 @@ export function PullRequestItem({ pr, showStatus }: Props) {
 
 	const handleOpen = () => {
 		openExternal(pr.url);
-		if (pr.unreadThreadId) usePrStore.getState().markRead(pr.unreadThreadId);
+		if (pr.unreadThreadId)
+			usePrStore.getState().markRead(pr.unreadThreadId, pr.source ?? null);
 	};
 
 	return (
@@ -180,6 +182,13 @@ export function PullRequestItem({ pr, showStatus }: Props) {
 					>
 						{pr.repository}
 					</span>
+				)}
+				{pr.source && (
+					<HostBadge
+						host={pr.source.hostName}
+						title={`Found with ${pr.source.account} on ${pr.source.hostName}`}
+						testId="pr-host-label"
+					/>
 				)}
 				{hasStatus && (
 					<>

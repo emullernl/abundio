@@ -37,11 +37,12 @@
 		"set_clipboard_image_from_path": { "args": { "path": true }, "demo": "inert" },
 		"clipboard_image_peek": { "demo": "answer", "note": "The Paste tray reads this computer's clipboard, whatever the Host." },
 		"clipboard_is_image_paste": { "demo": "answer" },
-		"gh_list_issues": { "args": { "repo": true }, "demo": "answer", "note": "GitHub (gh_*, pr_*) is this computer's, for any Workspace's repository: a Host needs no gh." },
-		"pr_mark_read": { "args": { "threadId": true }, "demo": "inert" },
+		"gh_list_issues": { "args": { "repo": true }, "demo": "answer", "note": "New task's issues (gh_list_issues) are this computer's, for any Workspace's repository: a Host needs no gh. PRs are tracked by the poller too, with a Host's account only for repositories this computer's account cannot see (pr_host_fetch, ADR-0095)." },
+		"pr_mark_read": { "args": { "threadId": true, "hostId?": true }, "demo": "inert", "note": "A Host-account PR's thread belongs to the Host's account: hostId names that Host." },
 		"pr_poller_refresh": { "demo": "inert" },
 		"pr_poller_set_config": { "args": { "enabled": true, "minutes": true }, "demo": "inert" },
 		"pr_poller_snapshot": { "demo": "answer" },
+		"pr_set_repositories": { "args": { "repositories": true }, "demo": "inert", "note": "The repositories each Window shows, with their Host, for the poller's visibility check and a Host's fallback account." },
 		"host_connect": { "args": { "host": true, "target": true }, "demo": "inert", "note": "Used by the development console helper; the app connects with host_connect_saved." },
 		"host_bind": { "args": { "host?": true }, "demo": "inert" },
 		"hosts_list": { "demo": "answer" },
@@ -259,6 +260,8 @@
 		"control_call": { "args": { "argv": true, "label": true, "owner": true, "requestId?": true }, "demo": "inert", "note": "Agent control for an Agent on the calling app's computer (ADR-0065)." },
 		"control_cancel": { "args": { "owner": true, "requestId": true }, "demo": "inert" },
 		"control_owner_gone": { "args": { "owner?": true }, "demo": "inert", "note": "An owner on the calling app's computer closed, or (no owner) the app left the Profile." },
+		"pr_host_fetch": { "args": { "repositories": true, "recheckAuth?": true }, "demo": "inert", "note": "The Host's own GitHub account's PRs for the repositories asked (ADR-0095); the desktop's poller calls it." },
+		"pr_host_mark_read": { "args": { "threadId": true }, "demo": "inert", "note": "Marks a Host-account PR's notification thread read with the Host's account." },
 		"pty_resync": { "args": { "ptyIds": true }, "demo": "inert", "note": "Answered by the server itself, not by host_api.rs: a Window that was away asks for its panes' screens." }
 	}
 }

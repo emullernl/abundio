@@ -228,6 +228,20 @@ export function mergeAnswers(answers: unknown[]): unknown {
 	return answers[0];
 }
 
+/** Join the answers of a split call whose backends each answer by themselves
+ *  (`git_workspaces_summary`, ADR-0095): a rejected backend contributes
+ *  nothing, so an offline Host never fails the others. */
+export function joinSettledAnswers(
+	results: PromiseSettledResult<unknown>[],
+): unknown[] {
+	const out: unknown[] = [];
+	for (const r of results) {
+		if (r.status === "fulfilled" && Array.isArray(r.value))
+			out.push(...r.value);
+	}
+	return out;
+}
+
 /** For tests: forget everything joined, and what was warned about. */
 export function resetRouting(): void {
 	warned.clear();

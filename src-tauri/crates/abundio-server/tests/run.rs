@@ -913,3 +913,212 @@ fn a_host_pushes_its_machine_load_to_a_connected_app() {
     let gap = samples[1].0.duration_since(samples[0].0);
     assert!(gap >= Duration::from_millis(1000) && gap <= Duration::from_secs(5), "{gap:?}");
 }
+
+// ── A Host's GitHub account (ADR-0095): a stand-in `gh` first on the
+//    server's login-shell PATH. Never the real GitHub.
+
+/// A home folder the server uses (as `server(dir)` does) whose login shell has
+/// `$HOME/bin/gh` first on its PATH, with a small stand-in `gh` and the
+/// recorded answers in files. `mode` selects the answer:
+/// `account`, `unauth`, `missing`, `slow` or `failure`.
+fn gh_setup(dir: &std::path::Path, mode: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = dir.join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let export = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
+    for name in [".profile", ".bash_profile", ".bashrc", ".zshenv", ".zshrc", ".zprofile"] {
+        std::fs::write(home.join(name), export).unwrap();
+    }
+    std::fs::write(home.join("mode"), mode).unwrap();
+    std::fs::write(home.join("notifications.json"), "[]").unwrap();
+    // acme/lib is the repository asked for; acme/other must be filtered out.
+    std::fs::write(
+        home.join("prs.json"),
+        r#"{"data":{"reviewRequested":{"nodes":[
+            {"number":5,"title":"Host PR","url":"https://github.com/acme/lib/pull/5","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","author":{"login":"buildbot"},"repository":{"nameWithOwner":"acme/lib"}},
+            {"number":6,"title":"Other PR","url":"https://github.com/acme/other/pull/6","author":{"login":"buildbot"},"repository":{"nameWithOwner":"acme/other"}}
+        ]},"mine":{"nodes":[]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("visibility.json"),
+        r#"{"data":{"r0":{"nameWithOwner":"acme/lib"}}}"#,
+    )
+    .unwrap();
+    let script = r#"#!/bin/sh
+mode=$(cat "$HOME/mode")
+case "$1" in
+  --version)
+    if [ "$mode" = missing ]; then exit 127; fi
+    echo "gh version 2.0.0"; exit 0 ;;
+  auth)
+    if [ "$mode" = unauth ]; then exit 1; fi
+    exit 0 ;;
+esac
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  if [ "$mode" = slow ]; then sleep 2; fi
+  echo buildbot; exit 0
+fi
+case "$*" in
+  *"api -X PATCH"*) printf '%s\n' "$*" >> "$HOME/gh-args.log"; exit 0 ;;
+  *notifications*) cat "$HOME/notifications.json"; exit 0 ;;
+  *"review-requested:@me"*)
+    if [ "$mode" = slow ]; then sleep 2; fi
+    if [ "$mode" = failure ]; then
+      echo "gh: Post https://api.github.com/graphql: dial tcp: lookup api.github.com: no such host" >&2
+      exit 1
+    fi
+    cat "$HOME/prs.json"; exit 0 ;;
+  *"repository(owner:"*)
+    if [ "$mode" = slow ]; then sleep 2; fi
+    cat "$HOME/visibility.json"; exit 0 ;;
+esac
+exit 0
+"#;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn gh_server(dir: &std::path::Path, mode: &str) -> Server {
+    gh_setup(dir, mode);
+    server(dir)
+}
+
+/// A connected app talking to a server with the stand-in `gh`.
+fn gh_app(dir: &std::path::Path, mode: &str) -> (Server, LogLines, std::sync::Arc<abundio_core::host_client::HostClient>, abundio_core::host_client::HostProcess) {
+    use abundio_core::host_client::HostProcess;
+    let mut server = gh_server(dir, mode);
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let (app, process) = HostProcess::spawn(connect_command(dir), std::sync::Arc::new(Quiet)).unwrap();
+    (server, log, app, process)
+}
+
+#[test]
+fn a_host_fetches_prs_with_its_own_account_for_the_repositories_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "account");
+    // One unread thread for the asked repository (read by the stand-in `gh`
+    // on each call, so written after the setup).
+    let home = dir.path().join("home");
+    std::fs::write(
+        home.join("notifications.json"),
+        r#"[{"id":"99","subject":{"type":"PullRequest","url":"https://api.github.com/repos/acme/lib/pulls/5"}}]"#,
+    )
+    .unwrap();
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], true);
+    assert_eq!(answer["account"], "buildbot");
+    // Filtered to the repository asked: the account's other PR is not sent.
+    let review = answer["reviewRequested"].as_array().unwrap();
+    assert_eq!(review.len(), 1, "{answer}");
+    assert_eq!(review[0]["number"], 5);
+    assert_eq!(review[0]["repository"], "acme/lib");
+    assert_eq!(review[0]["unreadThreadId"], "99");
+    assert_eq!(answer["visibleRepositories"], serde_json::json!(["acme/lib"]));
+    assert!(answer["error"].is_null());
+
+    // Marking a thread read uses the Host's account.
+    app.request(
+        "w",
+        "pr_host_mark_read",
+        serde_json::json!({ "threadId": "99" }),
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
+    let args = std::fs::read_to_string(home.join("gh-args.log")).unwrap();
+    assert!(args.contains("api -X PATCH notifications/threads/99"), "{args}");
+}
+
+#[test]
+fn a_host_not_signed_in_says_so_and_returns_no_prs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "unauth");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], false);
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 0);
+    assert_eq!(answer["visibleRepositories"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_host_without_gh_says_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "missing");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], false);
+    assert_eq!(answer["ghAuthenticated"], false);
+}
+
+#[test]
+fn a_failed_host_fetch_carries_a_friendly_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "failure");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], true);
+    assert_eq!(
+        answer["error"],
+        "Can't reach GitHub — check your internet connection."
+    );
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_slow_host_times_out_to_a_caller_with_a_limit_and_answers_again_after() {
+    use abundio_core::host_client::RequestError;
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "slow");
+    // The poller's own limit is 30 s; here a short one shows the client's
+    // timeout fires and the connection survives for the next answer.
+    let timed_out = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap_err();
+    assert_eq!(timed_out, RequestError::TimedOut);
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["account"], "buildbot");
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 1);
+}

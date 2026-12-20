@@ -46,6 +46,7 @@ function resetStore() {
 	useWorkspaceGitStore.setState({
 		byWorkspaceId: {},
 		repoSlugsById: {},
+		repoSlugsUnknown: new Set<string>(),
 		inFlight: new Set(),
 	});
 }
@@ -249,15 +250,25 @@ describe("workspaceGitStore", () => {
 			]);
 		});
 
-		it("records an empty answer for unanswered workspaces when the IPC fails", async () => {
-			// A missing entry reads as "still resolving" in the PR section, so a
-			// failed batch must still answer for the workspaces it asked about —
-			// otherwise the panel hangs on "Loading repositories…" forever.
+		it("marks unanswered workspaces unknown instead of recording none", async () => {
+			// A Workspace whose summary never answered (its Host is off) must not
+			// read as "no GitHub repositories". It is still resolved for the loading
+			// state, and fetched again when its Host connects.
 			vi.mocked(git.workspacesSummary).mockRejectedValue(new Error("boom"));
 			await useWorkspaceGitStore
 				.getState()
 				.syncWorktreeFacts([{ id: "ws-e", rootFolder: "/e" }]);
-			expect(useWorkspaceGitStore.getState().repoSlugsById["ws-e"]).toEqual([]);
+			const s = useWorkspaceGitStore.getState();
+			expect(s.repoSlugsById["ws-e"]).toBeUndefined();
+			expect(s.repoSlugsUnknown.has("ws-e")).toBe(true);
+			expect(
+				repoSlugsResolvedFor(
+					[{ id: "ws-e" }],
+					s.repoSlugsById,
+					true,
+					s.repoSlugsUnknown,
+				),
+			).toBe(true);
 		});
 
 		it("keeps known slugs when a later sync fails", async () => {
@@ -275,15 +286,51 @@ describe("workspaceGitStore", () => {
 				.getState()
 				.syncWorktreeFacts([{ id: "ws-f", rootFolder: "/f" }]);
 
-			expect(useWorkspaceGitStore.getState().repoSlugsById["ws-f"]).toEqual([
-				"org/f",
+			const s = useWorkspaceGitStore.getState();
+			expect(s.repoSlugsById["ws-f"]).toEqual(["org/f"]);
+			expect(s.repoSlugsUnknown.has("ws-f")).toBe(false);
+		});
+
+		it("keeps known names and answers the rest when one backend did not answer", async () => {
+			vi.mocked(git.workspacesSummary).mockResolvedValue([
+				summary("ws-g", "/g", ["org/g"]),
 			]);
+			useWorkspaceGitStore.setState({
+				repoSlugsById: { "ws-f": ["org/f"] },
+			});
+			await useWorkspaceGitStore.getState().syncWorktreeFacts([
+				{ id: "ws-f", rootFolder: "/f" },
+				{ id: "ws-g", rootFolder: "/g" },
+				{ id: "ws-h", rootFolder: "/h" },
+			]);
+			const s = useWorkspaceGitStore.getState();
+			expect(s.repoSlugsById["ws-f"]).toEqual(["org/f"]);
+			expect(s.repoSlugsById["ws-g"]).toEqual(["org/g"]);
+			expect(s.repoSlugsById["ws-h"]).toBeUndefined();
+			expect(s.repoSlugsUnknown.has("ws-h")).toBe(true);
+			expect(
+				repoSlugsResolvedFor(
+					[{ id: "ws-f" }, { id: "ws-g" }, { id: "ws-h" }],
+					s.repoSlugsById,
+					true,
+					s.repoSlugsUnknown,
+				),
+			).toBe(true);
+			// The Host connecting asks again: ws-h gets its answer and leaves unknown.
+			vi.mocked(git.workspacesSummary).mockResolvedValue([
+				summary("ws-h", "/h", ["org/h"]),
+			]);
+			await useWorkspaceGitStore
+				.getState()
+				.syncWorktreeFacts([{ id: "ws-h", rootFolder: "/h" }]);
+			const next = useWorkspaceGitStore.getState();
+			expect(next.repoSlugsById["ws-h"]).toEqual(["org/h"]);
+			expect(next.repoSlugsUnknown.has("ws-h")).toBe(false);
 		});
 
 		it("answers for every requested workspace, not just the summarised ones", async () => {
-			// git_workspaces_summary ends in unwrap_or_default(), so a panic in the
-			// blocking task resolves to a short list instead of rejecting. Keying
-			// the write off the response would leave ws-h permanently unresolved.
+			// A short answer still means the summarised Workspace answered, and an
+			// absent one is unknown (not a confident none).
 			vi.mocked(git.workspacesSummary).mockResolvedValue([
 				summary("ws-g", "/g", ["org/g"]),
 			]);
@@ -294,12 +341,14 @@ describe("workspaceGitStore", () => {
 
 			const s = useWorkspaceGitStore.getState();
 			expect(s.repoSlugsById["ws-g"]).toEqual(["org/g"]);
-			expect(s.repoSlugsById["ws-h"]).toEqual([]);
+			expect(s.repoSlugsById["ws-h"]).toBeUndefined();
+			expect(s.repoSlugsUnknown.has("ws-h")).toBe(true);
 			expect(
 				repoSlugsResolvedFor(
 					[{ id: "ws-g" }, { id: "ws-h" }],
 					s.repoSlugsById,
 					true,
+					s.repoSlugsUnknown,
 				),
 			).toBe(true);
 		});

@@ -78,8 +78,17 @@ const makePayload = (
 	mine: [],
 	error: null,
 	unreadError: null,
+	notVisible: [],
+	hosts: [],
+	complete: true,
 	...overrides,
 });
+
+const HOST_SOURCE = {
+	hostId: "box",
+	hostName: "build-box",
+	account: "buildbot",
+};
 
 beforeEach(() => {
 	vi.clearAllMocks();
@@ -88,6 +97,8 @@ beforeEach(() => {
 		reviewRequested: [],
 		mine: [],
 		error: null,
+		notVisible: new Set<string>(),
+		hosts: [],
 		loading: true,
 		refreshing: false,
 		activeRepoSlug: null,
@@ -197,11 +208,49 @@ describe("prStore", () => {
 			expect(s.error).toBe(null);
 		});
 
-		it("clears an in-flight manual refresh when a payload lands", () => {
+		it("clears an in-flight manual refresh when a complete payload lands", () => {
 			usePrStore.getState().beginRefresh();
 			expect(usePrStore.getState().refreshing).toBe(true);
 			usePrStore.getState().applyPrState(makePayload());
 			expect(usePrStore.getState().refreshing).toBe(false);
+		});
+
+		it("keeps the Refresh spinner while only this computer has answered", () => {
+			usePrStore.getState().beginRefresh();
+			usePrStore
+				.getState()
+				.applyPrState(
+					makePayload({ complete: false, reviewRequested: [makePr()] }),
+				);
+			const s = usePrStore.getState();
+			expect(s.refreshing).toBe(true);
+			expect(s.reviewRequested).toHaveLength(1);
+			usePrStore.getState().applyPrState(makePayload({ complete: true }));
+			expect(usePrStore.getState().refreshing).toBe(false);
+		});
+
+		it("carries not-visible repositories and Host states, lower-cased", () => {
+			usePrStore.getState().applyPrState(
+				makePayload({
+					notVisible: ["Acme/Hidden"],
+					hosts: [
+						{
+							hostId: "box",
+							hostName: "build-box",
+							connected: true,
+							ghAvailable: true,
+							ghAuthenticated: true,
+							account: "buildbot",
+							mac: false,
+							error: null,
+							visibleRepositories: ["Acme/Lib"],
+						},
+					],
+				}),
+			);
+			const s = usePrStore.getState();
+			expect([...s.notVisible]).toEqual(["acme/hidden"]);
+			expect(s.hosts[0].visibleRepositories).toEqual(["acme/lib"]);
 		});
 
 		it("carries an error and the unauthenticated status", () => {
@@ -235,7 +284,21 @@ describe("prStore", () => {
 			expect(s.mine[0].unreadThreadId).toBe("8");
 			// An untouched list keeps its identity (no needless re-render).
 			expect(s.mine[0]).toBe(b);
-			expect(prIpc.markRead).toHaveBeenCalledWith("7");
+			expect(prIpc.markRead).toHaveBeenCalledWith("7", null);
+		});
+
+		it("markRead of a Host-account PR goes to that Host's account", () => {
+			const a = makePr({
+				number: 1,
+				unreadThreadId: "7",
+				source: HOST_SOURCE,
+			});
+			usePrStore.setState({ reviewRequested: [a] });
+			usePrStore.getState().markRead("7", HOST_SOURCE);
+			expect(
+				usePrStore.getState().reviewRequested[0].unreadThreadId,
+			).toBeNull();
+			expect(prIpc.markRead).toHaveBeenCalledWith("7", "box");
 		});
 
 		it("clearUnread clears locally, leaves a Refresh spinning, calls no IPC", () => {
@@ -249,6 +312,23 @@ describe("prStore", () => {
 			// Another Window's mark-read is not a finished poll.
 			expect(s.refreshing).toBe(true);
 			expect(prIpc.markRead).not.toHaveBeenCalled();
+		});
+
+		it("clearUnread is keyed by account: the same thread id on two accounts", () => {
+			const local = makePr({ number: 1, unreadThreadId: "7" });
+			const hostPr = makePr({
+				number: 2,
+				unreadThreadId: "7",
+				source: HOST_SOURCE,
+			});
+			usePrStore.setState({ reviewRequested: [local], mine: [hostPr] });
+			usePrStore.getState().clearUnread("7", "box");
+			let s = usePrStore.getState();
+			expect(s.reviewRequested[0].unreadThreadId).toBe("7");
+			expect(s.mine[0].unreadThreadId).toBeNull();
+			usePrStore.getState().clearUnread("7", null);
+			s = usePrStore.getState();
+			expect(s.reviewRequested[0].unreadThreadId).toBeNull();
 		});
 
 		it("unreadCount counts only PRs with an unread thread", () => {
@@ -272,6 +352,39 @@ describe("prStore", () => {
 			expect(
 				visiblePrs([prA, prB], "all", "org/a", new Set(["org/b"])),
 			).toEqual([prA, prB]);
+		});
+
+		it("All keeps Host-account PRs only of the Window's own repositories", () => {
+			const hostOwn = makePr({
+				number: 3,
+				repository: "org/b",
+				source: HOST_SOURCE,
+			});
+			const hostOther = makePr({
+				number: 4,
+				repository: "org/other",
+				source: HOST_SOURCE,
+			});
+			// org/b is the Window's; org/other is another Window's repository.
+			expect(
+				visiblePrs(
+					[prA, hostOwn, hostOther],
+					"all",
+					"org/a",
+					new Set(["org/a", "org/b"]),
+				),
+			).toEqual([prA, hostOwn]);
+		});
+
+		it("Profile includes a Host-account PR of a Window repository", () => {
+			const hostPr = makePr({
+				number: 3,
+				repository: "org/b",
+				source: HOST_SOURCE,
+			});
+			expect(visiblePrs([hostPr], "profile", null, new Set(["org/b"]))).toEqual(
+				[hostPr],
+			);
 		});
 
 		it("filters to the active repo slug in repo scope", () => {
