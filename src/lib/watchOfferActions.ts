@@ -143,10 +143,10 @@ export async function answerWatchOffer(
 				return;
 			case "restart":
 			case "dismiss":
-				// The Agent is Watched already; this closes the pane's banner in
-				// the other Windows showing it.
+				// Closes this pane's banner in the other Windows showing it. It
+				// says nothing about other panes: the Agent may be off again.
 				await watchOfferApi
-					.close(paneId, agentId, { watched: true })
+					.close(paneId, agentId, { paneOnly: true })
 					.catch(() => {});
 				if (action === "restart") await restart(paneId, agentId);
 				return;

@@ -548,7 +548,7 @@ fn typing_an_agent_that_is_off_on_a_host_offers_to_watch_it() {
         until("the answer did not reach a Window", 10, || !windows.of(window, "watch-offer-closed").is_empty());
         assert_eq!(
             windows.of(window, "watch-offer-closed"),
-            [serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a", "fromHost": "box" })]
+            [serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a", "paneOnly": false, "fromHost": "box" })]
         );
     }
 

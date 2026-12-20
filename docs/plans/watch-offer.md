@@ -21,7 +21,7 @@ Rust sees every typed command where the PTY runs (`shell_integration::listen`), 
 2. On `command_start`, `AgentCommands::offer_for(text)` answers:
    - an un-Watched built-in, not declined or snoozed → `watch-offer` `{ ptyId, agentId, kind: "watch" }` to the PTY's Windows;
    - a Watched built-in, hooks on → `ensure_agent_hooks` on its own thread; if it provisioned → `watch-offer` `{ kind: "restart" }`.
-3. `watch_offer_close { agentId, paneId, snooze, watched }` (host command): snoozes the Agent when asked, and broadcasts `watch-offer-closed { agentId, paneId, watched }` so every Window drops its banners.
+3. `watch_offer_close { agentId, paneId, snooze, watched, paneOnly }` (host command): snoozes the Agent when asked, and broadcasts `watch-offer-closed { agentId, paneId, watched, paneOnly }` so every Window drops its banners.
 
 The Window:
 
@@ -37,7 +37,7 @@ The offer follows the typed command on the Host where the pane's PTY runs, so a 
 - `watch-offer` and `watch-offer-closed` are on the list of events a Host may send (`HOST_EVENTS` in `host_router.rs`, ADR-0065) and arrive with `fromHost`.
 - A Host may be less trusted, so the Window shows only an offer for a built-in Agent with a known kind (`isKnownOffer`).
 - An answer is written to the pane's Host and closes only that Host's banners. *Not now* lasts until its server restarts.
-- A Host's pane can show in several Windows, so `watch-offer-closed` names the pane that was answered: its banner goes in all of them, also a restart offer's. Panes of that Host running the Agent elsewhere get the restart offer, as here.
+- A Host's pane can show in several Windows, so `watch-offer-closed` names the pane that was answered: its banner goes in all of them, also a restart offer's, whose answer says `paneOnly` and touches no other pane. Panes of that Host running the Agent elsewhere get the restart offer, as here.
 - **Match to installed** (Settings ▸ Agents) is there for each Host, by the same rule (`seedWatchedFromInstalled`). It changes nothing when the scan is empty or ran on the stand-in `$PATH`.
 
 ## Commits

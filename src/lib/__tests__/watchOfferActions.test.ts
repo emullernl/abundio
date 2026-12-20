@@ -146,7 +146,7 @@ describe("answerWatchOffer on this computer", () => {
 		await answerWatchOffer("a", "restart");
 		expect(restarts).toEqual([["a", "claude", "claude"]]);
 		// Other Windows showing the pane drop its banner too.
-		expect(closes).toEqual([["a", "claude", { watched: true }]]);
+		expect(closes).toEqual([["a", "claude", { paneOnly: true }]]);
 		expect(Object.keys(useWatchOfferStore.getState().offers)).toEqual(["b"]);
 	});
 
@@ -177,7 +177,7 @@ describe("answerWatchOffer on this computer", () => {
 		});
 		await answerWatchOffer("a", "dismiss");
 		expect(useWatchOfferStore.getState().offers).toEqual({});
-		expect(closes).toEqual([["a", "claude", { watched: true }]]);
+		expect(closes).toEqual([["a", "claude", { paneOnly: true }]]);
 		expect(restarts).toEqual([]);
 	});
 
@@ -323,6 +323,21 @@ describe("on a Host", () => {
 			"m",
 			"o",
 		]);
+	});
+
+	it("a restart offer's answer leaves the other panes' offers open", () => {
+		const before = useWatchOfferStore.getState().offers;
+		const restart = { agentId: "codex", kind: "restart" as const };
+		useWatchOfferStore.setState({ offers: { ...before, a: restart } });
+		onClosed({
+			agentId: "codex",
+			watched: false,
+			paneId: "a",
+			paneOnly: true,
+			fromHost: "box",
+		});
+		const { a: _answered, ...rest } = before;
+		expect(useWatchOfferStore.getState().offers).toEqual(rest);
 	});
 
 	it("an answer on this computer leaves the Hosts' banners", () => {

@@ -232,14 +232,26 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "watch_offer_close" => {
             // `watched`: the answer was Enable, so the other panes running
             // the Agent are offered a restart instead. `pane_id`: the pane
-            // answered, whose banner closes in every Window showing it.
-            let a = a!(c, raw, { agent_id: String, pane_id: String, snooze: bool, watched: Option<bool> });
+            // answered, whose banner closes in every Window showing it. `pane_only`: the
+            // answer was about that pane alone (a restart offer's).
+            let a = a!(c, raw, {
+                agent_id: String,
+                pane_id: String,
+                snooze: bool,
+                watched: Option<bool>,
+                pane_only: Option<bool>,
+            });
             if a.snooze {
                 host.agents.snooze(&a.agent_id);
             }
             host.events.broadcast(
                 crate::shell_integration::WATCH_OFFER_CLOSED_EVENT,
-                serde_json::json!({ "agentId": a.agent_id, "watched": a.watched.unwrap_or(false), "paneId": a.pane_id }),
+                serde_json::json!({
+                    "agentId": a.agent_id,
+                    "watched": a.watched.unwrap_or(false),
+                    "paneId": a.pane_id,
+                    "paneOnly": a.pane_only.unwrap_or(false),
+                }),
             );
             Value::Null
         }

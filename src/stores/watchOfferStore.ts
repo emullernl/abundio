@@ -62,7 +62,9 @@ export function startWatchOffers(): () => void {
 				.closeFor(
 					e.agentId,
 					!!e.watched,
-					(paneId) => sentByOwnerOf(e.fromHost, "pane", paneId),
+					(paneId) =>
+						(!e.paneOnly || paneId === e.paneId) &&
+						sentByOwnerOf(e.fromHost, "pane", paneId),
 					e.paneId,
 				),
 		),

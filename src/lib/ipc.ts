@@ -302,6 +302,8 @@ export interface WatchOfferClosedEvent {
 	agentId: string;
 	watched?: boolean;
 	paneId?: string;
+	/** Only `paneId`'s banner: a restart offer is each pane's own. */
+	paneOnly?: boolean;
 	fromHost?: string;
 }
 
@@ -327,17 +329,18 @@ export const watchOfferApi = {
 	/** Close every banner for `agentId`; `snooze` (*Not now*) also stops
 	 *  offering it until the Host starts again, and `watched` (Enable) turns
 	 *  the other panes' banners into a restart offer. `paneId`'s own closes
-	 *  in every Window showing it. Sent to the pane's Host. */
+	 *  in every Window showing it, and with `paneOnly` no other does. Sent to the pane's Host. */
 	close: (
 		paneId: string,
 		agentId: string,
-		opts: { snooze?: boolean; watched?: boolean },
+		opts: { snooze?: boolean; watched?: boolean; paneOnly?: boolean },
 	) =>
 		invoke<void>("watch_offer_close", {
 			paneId,
 			agentId,
 			snooze: !!opts.snooze,
 			watched: !!opts.watched,
+			paneOnly: !!opts.paneOnly,
 		}),
 };
 
