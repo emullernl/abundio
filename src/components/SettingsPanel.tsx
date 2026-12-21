@@ -1,3 +1,4 @@
+import { Container } from "lucide-react";
 import { useEffect, useState } from "react";
 import { listen } from "../lib/ipc";
 import {
@@ -9,6 +10,7 @@ import {
 } from "../lib/settingsSections";
 import { useSettingsHostStore } from "../stores/settingsHostStore";
 import { AgentsSection } from "./Settings/AgentsSection";
+import { ContainersSection } from "./Settings/ContainersSection";
 import { EditorSection } from "./Settings/EditorSection";
 import { FontsSection } from "./Settings/FontsSection";
 import { GithubSection } from "./Settings/GithubSection";
@@ -52,6 +54,7 @@ const SECTION_ICON: Record<SettingsSection, React.ReactNode> = {
 	terminal: <TerminalIcon />,
 	editor: <EditorIcon />,
 	agents: <AgentIcon />,
+	containers: <Container size={14} strokeWidth={2} aria-hidden />,
 	"prompt-actions": <PromptActionIcon />,
 	tasks: <TaskIcon />,
 	keyboard: <KeyboardIcon />,
@@ -69,6 +72,7 @@ const SECTION_BODY: Record<SettingsSection, React.ReactNode> = {
 	agents: (
 		<PerHostSection local={<AgentsSection />} host={<HostAgentsSection />} />
 	),
+	containers: <ContainersSection />,
 	"prompt-actions": <PromptActionsSection />,
 	tasks: <TasksSection />,
 	keyboard: <KeyboardSection />,

@@ -12,6 +12,14 @@
 //!   events.
 //! - kind 1, PTY output: `u16 length | client id | u16 length | pty id |
 //!   bytes`, raw, never base64.
+//! - kind 2, stream data: `u64 stream id | bytes`, raw. A **Port forward**'s
+//!   bytes (`port_forward.rs`): the desktop opens a stream with
+//!   [`Message::StreamOpen`], the server answers [`Message::StreamOpened`] or
+//!   [`Message::StreamClose`]. Empty bytes mean "no more from me" (a
+//!   half-close). Each side may have at most `port_forward::STREAM_WINDOW`
+//!   bytes of a stream unacknowledged; the receiver gives credit back
+//!   ([`Message::StreamCredit`]) as the bytes leave it, so one slow stream
+//!   never fills the connection.
 //!
 //! The first frame each way is the handshake: the desktop's [`Message::Hello`],
 //! the server's [`Message::Welcome`] or [`Message::Refused`]. Both sides must
@@ -25,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped on any change to the frames or messages.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// The build: the server's must equal the app's.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,6 +43,7 @@ pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 const KIND_MESSAGE: u8 = 0;
 const KIND_PTY: u8 = 1;
+const KIND_STREAM: u8 = 2;
 
 /// One JSON message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +76,22 @@ pub enum Message {
     },
     /// Desktop → server: a Window closed; forget what it held.
     ClientClosed { client: String },
+    /// Desktop → server: open stream `stream` (the desktop's own number) to
+    /// `port` inside `workspace_id`'s container (a Port forward's
+    /// connection).
+    StreamOpen { stream: u64, workspace_id: String, port: u16 },
+    /// Server → desktop: stream `stream` is open; data may flow both ways.
+    StreamOpened { stream: u64 },
+    /// Either way: `bytes` more of stream `stream` may be sent.
+    StreamCredit { stream: u64, bytes: u32 },
+    /// Either way: stream `stream` is over, both directions, at once (a
+    /// reset, or the end after both sides said "no more"). In answer to a
+    /// `StreamOpen`, `reason` says why it could not open.
+    StreamClose {
+        stream: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// One frame, read or to write.
@@ -74,6 +99,8 @@ pub enum Message {
 pub enum Frame {
     Message(Message),
     Pty { client: String, pty_id: String, bytes: Vec<u8> },
+    /// Bytes of a stream; empty: the sender's half-close.
+    Stream { stream: u64, bytes: Vec<u8> },
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -96,6 +123,11 @@ impl Frame {
                     body.extend_from_slice(&len.to_be_bytes());
                     body.extend_from_slice(s.as_bytes());
                 }
+                body.extend_from_slice(bytes);
+            }
+            Frame::Stream { stream, bytes } => {
+                body.push(KIND_STREAM);
+                body.extend_from_slice(&stream.to_be_bytes());
                 body.extend_from_slice(bytes);
             }
         }
@@ -148,6 +180,11 @@ impl Frame {
                 let pty_id = take()?;
                 Ok(Frame::Pty { client, pty_id, bytes: body[at..].to_vec() })
             }
+            KIND_STREAM => {
+                let id = body.get(1..9).ok_or_else(|| invalid("short stream frame"))?;
+                let stream = u64::from_be_bytes(id.try_into().expect("8 bytes"));
+                Ok(Frame::Stream { stream, bytes: body[9..].to_vec() })
+            }
             k => Err(invalid(format!("unknown frame kind {k}"))),
         }
     }
@@ -199,6 +236,23 @@ mod tests {
         roundtrip(Frame::Message(Message::Event { client: None, name: "x".into(), payload: Value::Null }));
         roundtrip(Frame::Pty { client: "w".into(), pty_id: "p".into(), bytes: vec![0, 0x1b, 0xff] });
         roundtrip(Frame::Pty { client: "w".into(), pty_id: "p".into(), bytes: vec![] });
+    }
+
+    #[test]
+    fn stream_frames_and_messages_survive_the_wire() {
+        roundtrip(Frame::Stream { stream: 0x0102_0304_0506_0708, bytes: vec![0, 0x1b, 0xff, 9] });
+        // The half-close.
+        roundtrip(Frame::Stream { stream: 1, bytes: vec![] });
+        roundtrip(Frame::Message(Message::StreamOpen { stream: 3, workspace_id: "ws-1".into(), port: 5173 }));
+        roundtrip(Frame::Message(Message::StreamOpened { stream: 3 }));
+        roundtrip(Frame::Message(Message::StreamCredit { stream: 3, bytes: 16384 }));
+        roundtrip(Frame::Message(Message::StreamClose { stream: 3, reason: None }));
+        roundtrip(Frame::Message(Message::StreamClose { stream: 3, reason: Some("no container".into()) }));
+        // Field names on the wire are camelCase, as every other message's.
+        let json = serde_json::to_value(Message::StreamOpen { stream: 3, workspace_id: "w".into(), port: 80 }).unwrap();
+        assert_eq!(json, serde_json::json!({ "t": "streamOpen", "stream": 3, "workspaceId": "w", "port": 80 }));
+        // A stream frame too short for its id is broken.
+        assert!(Frame::read_from(&mut io::Cursor::new(vec![0, 0, 0, 4, 2, 0, 0, 1])).is_err());
     }
 
     #[test]

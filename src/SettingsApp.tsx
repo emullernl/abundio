@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SshPromptHost } from "./components/SshPromptDialog";
 import { Titlebar } from "./components/Titlebar";
+import { useSystemReduceTransparency } from "./hooks/useSystemReduceTransparency";
 import { appWindow, currentWindowLabel } from "./lib/appWindow";
 import { startHostSettingsMirror } from "./lib/hostSettingsMirror";
 import { emit, listen, profiles as profilesApi, updates } from "./lib/ipc";
@@ -31,6 +32,7 @@ import { useUpdateStore } from "./stores/updateStore";
  * browser `storage` event.
  */
 export function SettingsApp() {
+	useSystemReduceTransparency();
 	// The Host the per-Host sections edit (ADR-0064): the opening Window's.
 	useEffect(() => {
 		startSettingsHostSync();

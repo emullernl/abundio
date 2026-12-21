@@ -5,12 +5,14 @@ import {
 	inHandleOrder,
 } from "../lib/agentPanes";
 import type { FleetTile } from "../lib/fleetConsole";
+import { isRemoving } from "../lib/worktreeRemoval";
 import { useJoinedStore } from "../stores/joinedStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { useWorktreeRemovalStore } from "../stores/worktreeRemovalStore";
 
 type PtyActivities = ReturnType<
 	typeof usePtyActivityStore.getState
@@ -53,7 +55,14 @@ export function useAgentPanes({
 }: {
 	includePending: boolean;
 }): FleetTile[] {
-	const workspaces = useWorkspaceStore((s) => s.workspaces);
+	const all = useWorkspaceStore((s) => s.workspaces);
+	// A Removing worktree's Agents leave the Fleet Console and the Agents list
+	// (ADR-0068).
+	const removals = useWorktreeRemovalStore((s) => s.view);
+	const workspaces = useMemo(
+		() => all.filter((w) => !isRemoving(removals, w.id)),
+		[all, removals],
+	);
 	const worktreeFacts = useWorkspaceGitStore((s) => s.worktreeFacts);
 	const openedWorkspaceIds = usePtyActivityStore((s) => s.openedWorkspaceIds);
 	const panePtyMap = usePtyActivityStore((s) => s.panePtyMap);

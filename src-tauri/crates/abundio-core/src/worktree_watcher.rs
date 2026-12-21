@@ -6,15 +6,17 @@
 //! See ADR-0017.
 
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use dashmap::DashMap;
+use notify::event::{EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::event_sink::{Events, EventsExt};
 
 use crate::error::AbundioError;
+use crate::file_watcher::is_access_only;
 
 const DEBOUNCE_MS: u64 = 400;
 
@@ -24,8 +26,9 @@ struct WorktreesChanged {
     common_dir: String,
 }
 
+/// A running watch. Its thread owns the watcher, so that it can start
+/// watching `worktrees/` whenever that folder is made; stopping it drops both.
 struct WatchEntry {
-    _watcher: RecommendedWatcher,
     stop_tx: Sender<()>,
 }
 
@@ -101,7 +104,11 @@ impl WorktreeWatcher {
         let mut watcher =
             notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
-                    let _ = event_tx.send(event);
+                    // Listing the worktrees, the answer to our own event,
+                    // opens the folders watched here.
+                    if !is_access_only(&event) {
+                        let _ = event_tx.send(event);
+                    }
                 }
             })
             .map_err(|e| AbundioError::Watcher(e.to_string()))?;
@@ -111,28 +118,21 @@ impl WorktreeWatcher {
         // `worktrees/` dir itself when it exists (per-worktree add/remove are
         // its direct children). Avoids a recursive watch over all of `.git`,
         // which on Linux inotify would consume a watch slot per object/ref/log
-        // subdir. When `worktrees/` is first created, the next reconcile-driven
-        // `watchSet` re-registers and picks it up. See ADR-0017.
+        // subdir. Git makes `worktrees/` with the first linked worktree and
+        // deletes it with the last, so `debounce_loop` watches it again
+        // whenever it is made. See ADR-0017.
         watcher
             .watch(path, RecursiveMode::NonRecursive)
             .map_err(|e| AbundioError::Watcher(e.to_string()))?;
-        let worktrees_dir = path.join("worktrees");
-        if worktrees_dir.is_dir() {
-            let _ = watcher.watch(&worktrees_dir, RecursiveMode::NonRecursive);
-        }
+        let mut worktrees_dir = WorktreesDir { path: path.join("worktrees"), watched: false };
+        worktrees_dir.watch(&mut watcher);
 
         let common = common_dir.to_string();
         std::thread::spawn(move || {
-            debounce_loop(&common, &events, &event_rx, &stop_rx);
+            debounce_loop(&common, &events, &event_rx, &stop_rx, &mut watcher, &mut worktrees_dir);
         });
 
-        self.watchers.insert(
-            common_dir.to_string(),
-            WatchEntry {
-                _watcher: watcher,
-                stop_tx,
-            },
-        );
+        self.watchers.insert(common_dir.to_string(), WatchEntry { stop_tx });
         Ok(())
     }
 }
@@ -140,6 +140,37 @@ impl WorktreeWatcher {
 impl Default for WorktreeWatcher {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A repository's `worktrees/` folder and whether it is being watched.
+struct WorktreesDir {
+    path: PathBuf,
+    watched: bool,
+}
+
+impl WorktreesDir {
+    /// Watch the folder, if it exists. One made again after being deleted is
+    /// another folder to inotify and Windows, so the old watch goes first.
+    fn watch(&mut self, watcher: &mut RecommendedWatcher) {
+        if self.watched {
+            let _ = watcher.unwatch(&self.path);
+        }
+        self.watched =
+            self.path.is_dir() && watcher.watch(&self.path, RecursiveMode::NonRecursive).is_ok();
+    }
+
+    /// Whether `event` says the folder itself was made, deleted or renamed.
+    /// FSEvents (macOS) watches the path, not the folder, so there one watch
+    /// outlives them all.
+    fn is_replaced_by(&self, event: &Event) -> bool {
+        if cfg!(target_os = "macos") && self.watched {
+            return false;
+        }
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event.paths.contains(&self.path)
     }
 }
 
@@ -158,10 +189,13 @@ fn debounce_loop(
     events: &Events,
     event_rx: &Receiver<Event>,
     stop_rx: &Receiver<()>,
+    watcher: &mut RecommendedWatcher,
+    worktrees_dir: &mut WorktreesDir,
 ) {
     let timeout = Duration::from_millis(DEBOUNCE_MS);
     loop {
         let mut relevant;
+        let mut replaced;
         crossbeam_channel::select! {
             recv(stop_rx) -> _ => break,
             recv(event_rx) -> msg => {
@@ -169,6 +203,7 @@ fn debounce_loop(
                 // on the disconnected channel.
                 let Ok(ev) = msg else { return };
                 relevant = is_worktree_admin_event(&ev);
+                replaced = worktrees_dir.is_replaced_by(&ev);
             }
         }
 
@@ -179,11 +214,19 @@ fn debounce_loop(
                 recv(event_rx) -> msg => {
                     let Ok(ev) = msg else { return };
                     relevant |= is_worktree_admin_event(&ev);
+                    replaced |= worktrees_dir.is_replaced_by(&ev);
                 }
                 default(timeout) => break,
             }
         }
 
+        // Before the event goes out, so that whatever was made in the folder
+        // before this watch is covered by the check the event leads to. After
+        // the burst, because notify drops a watch by its path when it hears
+        // the old folder was deleted.
+        if replaced || (relevant && !worktrees_dir.watched) {
+            worktrees_dir.watch(watcher);
+        }
         if relevant {
             events.broadcast(
                 "worktrees-changed",
@@ -192,5 +235,99 @@ fn debounce_loop(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    struct Sink(Mutex<mpsc::Sender<()>>);
+    impl crate::event_sink::EventSink for Sink {
+        fn broadcast_value(&self, event: &str, _payload: serde_json::Value) {
+            assert_eq!(event, "worktrees-changed");
+            let _ = self.0.lock().unwrap().send(());
+        }
+        fn to_client_value(&self, _c: &crate::event_sink::ClientId, _e: &str, _p: serde_json::Value) {}
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        worktrees: PathBuf,
+        rx: mpsc::Receiver<()>,
+        _watcher: WorktreeWatcher,
+    }
+
+    /// A watched git folder that has no `worktrees/` yet.
+    fn watched() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let common = std::fs::canonicalize(dir.path()).unwrap().join(".git");
+        std::fs::create_dir(&common).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watcher = WorktreeWatcher::new();
+        let events: Events = std::sync::Arc::new(Sink(Mutex::new(tx)));
+        watcher.set_watched(&events, "w1", vec![common.to_string_lossy().into_owned()]);
+        World { _dir: dir, worktrees: common.join("worktrees"), rx, _watcher: watcher }
+    }
+
+    impl World {
+        /// Whether `worktrees-changed` comes; then waits until it is quiet.
+        fn heard(&self) -> bool {
+            let first = self.rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            while self.rx.recv_timeout(Duration::from_millis(1000)).is_ok() {}
+            first
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn a_removal_is_heard_when_the_worktrees_folder_came_after_the_watch() {
+        let w = watched();
+        std::fs::create_dir_all(w.worktrees.join("one")).unwrap();
+        std::fs::create_dir(w.worktrees.join("two")).unwrap();
+        assert!(w.heard(), "the folder was made");
+        std::fs::remove_dir(w.worktrees.join("one")).unwrap();
+        assert!(w.heard(), "a worktree in it was removed");
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn a_removal_is_heard_after_the_worktrees_folder_was_deleted_and_made_again() {
+        let w = watched();
+        std::fs::create_dir_all(w.worktrees.join("one")).unwrap();
+        assert!(w.heard());
+        std::fs::remove_dir_all(&w.worktrees).unwrap();
+        assert!(w.heard(), "the last worktree was removed");
+        std::fs::create_dir_all(w.worktrees.join("two")).unwrap();
+        std::fs::create_dir(w.worktrees.join("three")).unwrap();
+        assert!(w.heard(), "made again");
+        std::fs::remove_dir(w.worktrees.join("two")).unwrap();
+        assert!(w.heard(), "a worktree in the new folder was removed");
+        // In one go, too: nothing is heard between the two.
+        std::fs::remove_dir_all(&w.worktrees).unwrap();
+        std::fs::create_dir_all(w.worktrees.join("four")).unwrap();
+        assert!(w.heard());
+        std::fs::remove_dir(w.worktrees.join("four")).unwrap();
+        assert!(w.heard());
+    }
+
+    #[cfg_attr(not(target_os = "linux"), ignore = "waits on real file events; the fault was inotify's")]
+    #[test]
+    fn reading_the_worktrees_is_not_a_change() {
+        let w = watched();
+        let one = w.worktrees.join("one");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::write(one.join("HEAD"), "ref: refs/heads/one\n").unwrap();
+        assert!(w.heard(), "the folder was made");
+
+        assert_eq!(std::fs::read_dir(&w.worktrees).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&one).unwrap().count(), 1);
+        std::fs::read(one.join("HEAD")).unwrap();
+        assert!(w.rx.recv_timeout(Duration::from_secs(2)).is_err(), "only read");
+
+        std::fs::create_dir(w.worktrees.join("two")).unwrap();
+        assert!(w.heard(), "a worktree was added");
     }
 }

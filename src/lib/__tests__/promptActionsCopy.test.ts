@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { actionsToCopy } from "../promptActionsCopy";
 import type { PromptActionRow } from "../types";

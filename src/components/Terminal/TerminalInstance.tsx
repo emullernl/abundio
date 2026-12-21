@@ -1,8 +1,7 @@
 import { memo, useCallback, useEffect, useRef } from "react";
-import { fleetConsoleShowing, targetPaneId } from "../../lib/fleetFocus";
+import { fleetConsoleShowing } from "../../lib/fleetFocus";
 import { perfMeasure } from "../../lib/perfMarks";
 import { getTarget, onTargetChange } from "../../lib/portalRegistry";
-import { shouldRefocusAfterProjection } from "../../lib/projectionFocus";
 import { needsPtyResizeOnProject } from "../../lib/projectionResize";
 import {
 	beginResizeFilter,
@@ -11,10 +10,12 @@ import {
 	ensurePtySpawned,
 	ensureWebglLoaded,
 	getTerminal,
+	holdReveal,
 	isPtySpawned,
 	markProgramRedrawNeeded,
 	markSettled,
 	resizePtyToTerminal,
+	whenRevealed,
 } from "../../lib/terminalManager";
 import { getTheme } from "../../lib/themes";
 import { useSettingsStore } from "../../stores/settingsStore";
@@ -51,6 +52,14 @@ export const TerminalInstance = memo(function TerminalInstance({
 	const resizeObserverRef = useRef<ResizeObserver | null>(null);
 	const resizeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 	const rafRef = useRef<number | null>(null);
+	// The hold the current projection keeps on the terminal until it has
+	// painted (`revealHold.ts`); released by the next projection or a retract.
+	const projectionHoldRef = useRef<(() => void) | null>(null);
+
+	const releaseProjectionHold = useCallback(() => {
+		projectionHoldRef.current?.();
+		projectionHoldRef.current = null;
+	}, []);
 
 	const cleanupResizeObserver = useCallback(() => {
 		clearTimeout(resizeTimerRef.current);
@@ -70,11 +79,19 @@ export const TerminalInstance = memo(function TerminalInstance({
 			const termEl = managed.term.element;
 			const projectStart = performance.now();
 
-			// Moving and hiding the element below drop keyboard focus (so did the
-			// retract before it); it is handed back on reveal (`projectionFocus.ts`).
+			// Moving the element below drops keyboard focus (so did the retract
+			// before it); hiding it does not, since that uses opacity. Focus is
+			// handed back on reveal (`projectionFocus.ts`, applied by the
+			// terminal manager whenever a terminal is revealed).
 
-			// Hide terminal during projection to prevent flicker from fit/restore/resize
-			if (termEl) termEl.style.visibility = "hidden";
+			// Hide terminal during projection to prevent flicker from
+			// fit/restore/resize. A renderer change meanwhile (WebGL loaded
+			// below) holds it hidden longer, until the new renderer has drawn,
+			// so the text never jumps into place (ADR-0080).
+			// The new hold first, so releasing the old one is no reveal.
+			const releaseHold = holdReveal(id);
+			releaseProjectionHold();
+			projectionHoldRef.current = releaseHold;
 
 			if (termEl && termEl.parentElement !== target) {
 				target.appendChild(termEl);
@@ -134,20 +151,15 @@ export const TerminalInstance = memo(function TerminalInstance({
 						}
 						// Reveal after the browser has painted the settled content
 						requestAnimationFrame(() => {
-							if (termEl) termEl.style.visibility = "";
-							if (
-								termEl &&
-								shouldRefocusAfterProjection({
-									isTarget: targetPaneId() === id,
-									active: document.activeElement,
-									body: document.body,
-									termEl,
-								})
-							) {
-								managed.term.focus();
+							// Its own hold: a newer projection may have replaced it.
+							if (projectionHoldRef.current === releaseHold) {
+								projectionHoldRef.current = null;
 							}
+							releaseHold();
 							markSettled(id);
-							perfMeasure("abundio:project", projectStart, id);
+							whenRevealed(id, () =>
+								perfMeasure("abundio:project", projectStart, id),
+							);
 						});
 						return;
 					}
@@ -190,12 +202,13 @@ export const TerminalInstance = memo(function TerminalInstance({
 			});
 			resizeObserverRef.current.observe(target);
 		},
-		[cleanupResizeObserver],
+		[cleanupResizeObserver, releaseProjectionHold],
 	);
 
 	const retract = useCallback(
 		(id: string, fallback: HTMLDivElement | null) => {
 			cleanupResizeObserver();
+			releaseProjectionHold();
 			const managed = getTerminal(id);
 			if (!managed || !fallback) return;
 			const termEl = managed.term.element;
@@ -203,7 +216,7 @@ export const TerminalInstance = memo(function TerminalInstance({
 				fallback.appendChild(termEl);
 			}
 		},
-		[cleanupResizeObserver],
+		[cleanupResizeObserver, releaseProjectionHold],
 	);
 
 	useEffect(() => {
@@ -273,6 +286,7 @@ export const TerminalInstance = memo(function TerminalInstance({
 			cancelled = true;
 			unsubscribe?.();
 			cleanupResizeObserver();
+			releaseProjectionHold();
 			// Defer destruction so StrictMode's immediate remount can cancel it.
 			// On real unmount the timeout fires and the terminal is destroyed.
 			destroyTimerRef.current = setTimeout(() => destroyTerminal(paneId), 0);
@@ -285,7 +299,13 @@ export const TerminalInstance = memo(function TerminalInstance({
 		// terminal, briefly toggling visibility:hidden — which drops keyboard
 		// focus from the textarea in WKWebView and shows the unfocused cursor.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [paneId, projectInto, retract, cleanupResizeObserver]);
+	}, [
+		paneId,
+		projectInto,
+		retract,
+		cleanupResizeObserver,
+		releaseProjectionHold,
+	]);
 
 	return (
 		<div

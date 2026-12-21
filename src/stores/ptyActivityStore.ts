@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import type { TitleStatus } from "../lib/agentTitleMap";
 import { sendNotification } from "../lib/desktop";
 import { sameJson } from "../lib/layoutOps";
 import { findPaneLocation, isPaneVisible } from "../lib/notificationRouter";
@@ -10,7 +9,10 @@ import {
 	type StatusEvent,
 	type StatusState,
 	type StatusTransition,
+	type Subagent,
+	type SubagentEvent,
 	statusReducer,
+	type TitleStatus,
 } from "../lib/statusReducer";
 import {
 	hasPendingStatusOps,
@@ -22,6 +24,7 @@ import {
 	type StatusView,
 	sendStatusOp,
 } from "../lib/statusSync";
+import { subagentsRunning } from "../lib/subagentCount";
 import type {
 	PaneNode,
 	PtyActivityState,
@@ -50,14 +53,61 @@ const lastOutputTimestamps = new Map<string, number>();
 // Live Subagents + the "Stop held" flag per PTY (ADR-0022,
 // docs/plans/subagent-aware-status.md). Stored outside Zustand like the maps
 // above: per-Start/Stop churn must not re-render — only the resulting state
-// flips do. The Stage-2 dispatcher absorbs this map with the others.
+// flips and the `subagentCounts` slice (the **Subagent count**) do. Change it
+// through `setSubagentState`, which keeps the two in step.
 const subagentState = new Map<
 	string,
 	{
-		subagents: ReadonlyArray<{ id: string; startedAt: number }>;
+		subagents: ReadonlyArray<Subagent>;
 		stopHeld: boolean;
 	}
 >();
+
+// Whether each PTY's Agent has sent its own list of running Subagents
+// (`StatusState.subagentLists`); no entry means "unseen". Only where the store
+// is its own authority: Rust applies the hooks elsewhere.
+const subagentLists = new Map<string, "sent" | "missing">();
+
+function syncSubagentLists(ptyId: string, after: StatusState): void {
+	if (after.subagentLists === "unseen") subagentLists.delete(ptyId);
+	else subagentLists.set(ptyId, after.subagentLists);
+}
+
+/** How many Subagents a PTY's Agent runs, for the **Subagent count**. */
+export interface SubagentCount {
+	count: number;
+	/** The Agent's own Turn has ended; only its Subagents still run. */
+	held: boolean;
+}
+
+/** Keep a PTY's Subagents, and publish their count when it (or the hold)
+ *  changed. No Subagents and no hold means no entry in either. */
+function setSubagentState(
+	ptyId: string,
+	subagents: ReadonlyArray<Subagent>,
+	stopHeld: boolean,
+): void {
+	if (subagents.length > 0 || stopHeld) {
+		subagentState.set(ptyId, { subagents, stopHeld });
+	} else {
+		subagentState.delete(ptyId);
+	}
+	const { subagentCounts } = usePtyActivityStore.getState();
+	const shown = subagentCounts[ptyId];
+	const count = subagents.length;
+	if (count === 0) {
+		if (!shown) return;
+		const { [ptyId]: _, ...rest } = subagentCounts;
+		usePtyActivityStore.setState({ subagentCounts: rest });
+	} else if (shown?.count !== count || shown.held !== stopHeld) {
+		usePtyActivityStore.setState({
+			subagentCounts: {
+				...subagentCounts,
+				[ptyId]: { count, held: stopHeld },
+			},
+		});
+	}
+}
 
 // What a PTY was doing when a **Mid-turn failure** turned it red (ADR-0026).
 // Out-of-band like the maps above rather than a `PtyActivityEntry` field: it is
@@ -71,6 +121,11 @@ const preErrorStates = new Map<string, "working" | "waiting">();
 // so it must not ripple through project/entriesEqual/snap.
 const titleHeldPtys = new Set<string>();
 
+// When each PTY's running **Cancel check** began (ADR-0069). Only where the
+// store is its own authority (tests, the browser demo): where Rust is, Rust
+// sees the Cancel key in the PTY's input and runs the check itself.
+const cancelChecks = new Map<string, number>();
+
 /** What the pane was doing before a **Mid-turn failure**, or null if the red
  *  icon came from a **Turn failure** (or the PTY isn't in Error at all). Lets
  *  the keystroke handler give a key the meaning it would have had without the
@@ -79,11 +134,14 @@ export function peekPreErrorState(ptyId: string): "working" | "waiting" | null {
 	return preErrorStates.get(ptyId) ?? null;
 }
 
-/** Whether `id` is a live Subagent of this PTY — used by the translator to
- *  route OpenCode child-session events (their `session.idle` payload carries
- *  no `parentID`, so set membership is the discriminator). */
-export function hasActiveSubagent(ptyId: string, id: string): boolean {
-	return subagentState.get(ptyId)?.subagents.some((s) => s.id === id) ?? false;
+/** Output reached an agent-mode pane while the store runs a **Cancel check**
+ *  of its own (no Rust: tests, the browser demo). The reducer decides whether
+ *  it only pushes the quiet window back or shows the Agent carried on
+ *  (ADR-0069). Where Rust is the authority there is never a check here: Rust
+ *  sees the output itself. */
+export function noteCancelCheckOutput(ptyId: string, now: number): void {
+	if (!cancelChecks.has(ptyId)) return;
+	applyStatusEvent(ptyId, { kind: "output", bytes: 0, now });
 }
 
 /** Get the last output timestamp for a PTY (for use outside the store, e.g. DebugActivityMeter). */
@@ -129,10 +187,14 @@ interface PtyActivityState_Store {
 	openedWorkspaceIds: Set<string>;
 	agentPtyIds: Set<string>;
 	detectedAgentIds: Record<string, string>; // ptyId → agentId detected via command_start
+	/** ptyId → its running Subagents; no entry when there are none. */
+	subagentCounts: Record<string, SubagentCount>;
 
 	initPty: (ptyId: string, mode?: PtyDetectionMode) => void;
 	recordOutput: (ptyId: string) => void;
 	setShellCommandRunning: (ptyId: string, running: boolean) => void;
+	/** A failed command or PTY. Only tests call it: the app takes this from Rust, and the recording Rust
+	 *  replays (`statusShadowStore.test.ts`) needs it. */
 	recordError: (ptyId: string) => void;
 	recordExitSuccess: (ptyId: string) => void;
 	markIdle: (ptyId: string) => void;
@@ -151,18 +213,28 @@ interface PtyActivityState_Store {
 			| "attach",
 		startsTurn?: boolean,
 	) => void;
-	/** A **Title status** change in the Agent's terminal title (ADR-0047). */
+	/** A **Title status** change in the Agent's terminal title (ADR-0047).
+	 *  Only tests call it: the app takes this from Rust, and the recording Rust
+	 *  replays (`statusShadowStore.test.ts`) needs it. */
 	applyTitleStatus: (
 		ptyId: string,
 		status: TitleStatus,
 		startsTurn: boolean,
 	) => void;
-	/** The title ended the Turn and no turn-finished hook followed: → Idle. */
+	/** The title ended the Turn and no turn-finished hook followed: → Idle.
+	 *  Called only by tests, as `applyTitleStatus`. */
 	titleTurnEnded: (ptyId: string) => void;
 	clearWaiting: (ptyId: string) => void;
 	clearActive: (ptyId: string) => void;
-	subagentStarted: (ptyId: string, agentId: string) => void;
-	subagentStopped: (ptyId: string, agentId: string) => void;
+	/** A **Cancel key** reached an agent-mode pane: start a Cancel check
+	 *  (ADR-0069). Only where the store is its own authority. */
+	cancelKey: (ptyId: string) => void;
+	/** One event of the Agent's Subagents: a start, a stop, its own list, a
+	 *  sign of life (ADR-0022). */
+	applySubagentEvent: (ptyId: string, event: SubagentEvent) => void;
+	/** **Forget running subagents**: drop them all, and let a held pane
+	 *  reach Ready. */
+	forgetSubagents: (ptyId: string) => void;
 	setAgentPty: (ptyId: string, agentId?: string) => void;
 	/** `setAgentPty` without its status half: Rust applied that (a hook it
 	 *  routed, phase 6d). Records which Agent runs in the PTY. */
@@ -208,8 +280,8 @@ const CANONICAL_STATE: Record<PtyActivityState, StatusState["state"]> = {
 };
 
 /** Hydrate a reducer StatusState from the stored entry + the hot maps. The
- *  heuristic / ESC fields are unused by store-level events (terminalManager
- *  still owns the byte heuristic and ESC classification), so they default. */
+ *  heuristic fields are unused by store-level events (terminalManager still
+ *  owns the byte heuristic), so they default. */
 function hydrate(
 	entry: PtyActivityEntry | undefined,
 	ptyId: string,
@@ -226,8 +298,9 @@ function hydrate(
 		thresholdHitTimes: [],
 		lastInputAt: 0,
 		lastOutputChunkAt: null,
-		lastEscAt: null,
+		cancelCheckSince: cancelChecks.get(ptyId) ?? null,
 		activeSubagents: subagentState.get(ptyId)?.subagents ?? NO_SUBAGENTS,
+		subagentLists: subagentLists.get(ptyId) ?? "unseen",
 		stopHeldForSubagents: subagentState.get(ptyId)?.stopHeld ?? false,
 		preErrorState: preErrorStates.get(ptyId) ?? null,
 		titleHeld: titleHeldPtys.has(ptyId),
@@ -254,16 +327,11 @@ function statusView(ptyId: string): StatusView | null {
 	};
 }
 
-/** Sync the out-of-band Subagent map from a reducer result (delete on the
- *  trivial empty+unheld state — mirrors `shellCommandRunning` hygiene). */
-function syncSubagentState(ptyId: string, after: StatusState): void {
-	if (after.activeSubagents.length > 0 || after.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: after.activeSubagents,
-			stopHeld: after.stopHeldForSubagents,
-		});
+function syncCancelCheck(ptyId: string, after: StatusState): void {
+	if (after.cancelCheckSince !== null) {
+		cancelChecks.set(ptyId, after.cancelCheckSince);
 	} else {
-		subagentState.delete(ptyId);
+		cancelChecks.delete(ptyId);
 	}
 }
 
@@ -373,7 +441,8 @@ function applyStatusEvent(
 	if (after.lastActivityAt !== null) {
 		lastOutputTimestamps.set(ptyId, after.lastActivityAt);
 	}
-	syncSubagentState(ptyId, after);
+	setSubagentState(ptyId, after.activeSubagents, after.stopHeldForSubagents);
+	syncSubagentLists(ptyId, after);
 	if (after.preErrorState !== null) {
 		preErrorStates.set(ptyId, after.preErrorState);
 	} else {
@@ -381,6 +450,7 @@ function applyStatusEvent(
 	}
 	if (after.titleHeld) titleHeldPtys.add(ptyId);
 	else titleHeldPtys.delete(ptyId);
+	syncCancelCheck(ptyId, after);
 
 	const nextEntry = project(after, prevEntry);
 	const changed = !prevEntry || !entriesEqual(prevEntry, nextEntry);
@@ -442,8 +512,10 @@ function initPtyNow(ptyId: string, mode?: PtyDetectionMode): void {
 	}
 	// A fresh entry starts Idle, so the mid-turn-failure memory must not
 	// survive into it (the invariant is: non-null only while Error). This
-	// set() bypasses applyStatusEvent, so clear it by hand.
+	// set() bypasses applyStatusEvent, so clear it by hand. Same for a
+	// Cancel check (only on a busy Agent).
 	preErrorStates.delete(ptyId);
+	cancelChecks.delete(ptyId);
 	usePtyActivityStore.setState((s) => ({
 		activities: {
 			...s.activities,
@@ -480,6 +552,23 @@ function setShellCommandRunningNow(ptyId: string, running: boolean): void {
 
 // ── Store ──
 
+/** PTYs this Window removed (a restart, a close). A status Rust sent before
+ *  it heard the removal (an exit's Error) must not bring the entry back: it
+ *  would count in the Attention count with no pane to show it. Bounded. */
+const removedPtys = new Set<string>();
+const REMOVED_PTYS_KEPT = 500;
+function noteRemoved(ptyId: string): void {
+	removedPtys.add(ptyId);
+	if (removedPtys.size > REMOVED_PTYS_KEPT) {
+		const oldest = removedPtys.values().next().value;
+		if (oldest !== undefined) removedPtys.delete(oldest);
+	}
+}
+/** Whether this Window removed `ptyId` (exported for tests). */
+export function wasPtyRemoved(ptyId: string): boolean {
+	return removedPtys.has(ptyId);
+}
+
 export const usePtyActivityStore = create<PtyActivityState_Store>(
 	(set, get) => ({
 		activities: {},
@@ -490,8 +579,11 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		openedWorkspaceIds: new Set(),
 		agentPtyIds: new Set(),
 		detectedAgentIds: {},
+		subagentCounts: {},
 
 		initPty: (ptyId, mode) => {
+			// Tracked again (a Host's PTY that ran on while it was away).
+			removedPtys.delete(ptyId);
 			initPtyNow(ptyId, mode);
 			sendStatusOp({ op: "init", ptyId, mode: mode ?? null });
 		},
@@ -576,22 +668,26 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			applyStatusEvent(ptyId, { kind: "clearActive" });
 		},
 
-		subagentStarted: (ptyId, agentId) => {
+		cancelKey: (ptyId) => {
+			// Where Rust is the authority it reads the key from the PTY's input
+			// and runs the Cancel check there; the Window predicts nothing.
+			if (isRustStatusAuthority()) return;
 			if (!get().activities[ptyId]) return;
 			applyStatusEvent(ptyId, {
-				kind: "subagentStarted",
-				agentId,
+				kind: "keystroke",
+				key: "cancel",
 				now: Date.now(),
 			});
 		},
 
-		subagentStopped: (ptyId, agentId) => {
+		applySubagentEvent: (ptyId, event) => {
 			if (!get().activities[ptyId]) return;
-			applyStatusEvent(ptyId, {
-				kind: "subagentStopped",
-				agentId,
-				now: Date.now(),
-			});
+			applyStatusEvent(ptyId, { ...event, now: Date.now() } as StatusEvent);
+		},
+
+		forgetSubagents: (ptyId) => {
+			if (!get().subagentCounts[ptyId]) return;
+			applyStatusEvent(ptyId, { kind: "subagentsForgotten" });
 		},
 
 		recordExitSuccess: (ptyId) => {
@@ -726,11 +822,14 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		},
 
 		removePty: (ptyId, opts) => {
+			noteRemoved(ptyId);
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
-			subagentState.delete(ptyId);
+			setSubagentState(ptyId, [], false);
+			subagentLists.delete(ptyId);
 			preErrorStates.delete(ptyId);
 			titleHeldPtys.delete(ptyId);
+			cancelChecks.delete(ptyId);
 			set((s) => {
 				const { [ptyId]: _, ...rest } = s.activities;
 				const { [ptyId]: _rc, ...restRunning } = s.runningCommands;
@@ -799,12 +898,17 @@ function scanForIdle(): void {
 		// the shell-command guard, and agent→Ready / shell→Idle (ADR-0009).
 		const before = hydrate(entry, ptyId);
 		const after = statusReducer(before, { kind: "tick", now });
-		// The stale-Subagent prune can shrink the set WITHOUT a state flip — sync
+		// The silence limit can shrink the set WITHOUT a state flip — sync
 		// the out-of-band map before the equal-state early-continue (ADR-0022).
 		if (after.activeSubagents !== before.activeSubagents) {
-			syncSubagentState(ptyId, after);
+			setSubagentState(
+				ptyId,
+				after.activeSubagents,
+				after.stopHeldForSubagents,
+			);
 		}
 		if (after.state === before.state) continue;
+		syncCancelCheck(ptyId, after);
 		const nextEntry = project(after, entry);
 		updates[ptyId] = nextEntry;
 		changes.push({
@@ -816,7 +920,14 @@ function scanForIdle(): void {
 			// Subagents took the drain path (a turn-finished hook was observed and
 			// merely held, ADR-0022); anything else is pure silence and its boundary
 			// is a **Presumed end** (ADR-0027).
-			cause: { kind: "tick", now, rule: backstopRule(before) },
+			cause: {
+				kind: "tick",
+				now,
+				rule:
+					before.cancelCheckSince !== null && after.state === "idle"
+						? "cancel_check"
+						: backstopRule(before),
+			},
 		});
 	}
 
@@ -839,6 +950,9 @@ const deferredScanCause = new Map<string, StatusEvent>();
 /** The newest update Rust made by itself that arrived while the pane had
  *  changes in flight, per pane. */
 const deferredUpdates = new Map<string, StatusUpdate>();
+/** The last Turn start among the updates held back: a later one in the same
+ *  wait must not hide it (it is a **Turn** boundary, not only a status). */
+const deferredTurnStart = new Map<string, StatusEvent>();
 /** The newest change Rust made by itself that has reached this Window, per
  *  pane, whether it was applied, deferred or overtaken. */
 const heardHostSeq = new Map<string, number>();
@@ -867,14 +981,7 @@ function viewsEqual(a: StatusView | null, b: StatusView | null): boolean {
 function writeView(ptyId: string, v: StatusView): void {
 	if (v.lastActivityAt !== null)
 		lastOutputTimestamps.set(ptyId, v.lastActivityAt);
-	if (v.activeSubagents.length > 0 || v.stopHeldForSubagents) {
-		subagentState.set(ptyId, {
-			subagents: v.activeSubagents,
-			stopHeld: v.stopHeldForSubagents,
-		});
-	} else {
-		subagentState.delete(ptyId);
-	}
+	setSubagentState(ptyId, v.activeSubagents, v.stopHeldForSubagents);
 	if (v.preErrorState !== null) preErrorStates.set(ptyId, v.preErrorState);
 	else preErrorStates.delete(ptyId);
 	if (v.titleHeld) titleHeldPtys.add(ptyId);
@@ -899,6 +1006,8 @@ export function applyRustUpdate(
 	incoming: StatusUpdate,
 	incomingFromScan: boolean,
 ): void {
+	// Sent before Rust heard the removal: nothing is shown for it any more.
+	if (removedPtys.has(incoming.ptyId)) return;
 	let u = incoming;
 	let fromScan = incomingFromScan;
 	if (fromScan && u.change) {
@@ -912,7 +1021,11 @@ export function applyRustUpdate(
 			// is the newer view.
 			const held = deferredUpdates.get(u.ptyId);
 			if (!held || held.seq < u.seq) deferredUpdates.set(u.ptyId, u);
-			if (u.change) deferredScanCause.set(u.ptyId, u.change.cause);
+			if (u.change) {
+				deferredScanCause.set(u.ptyId, u.change.cause);
+				if (eventStartsTurn(u.change.cause))
+					deferredTurnStart.set(u.ptyId, u.change.cause);
+			}
 		} else {
 			appliedSeq.set(u.ptyId, u.seq);
 		}
@@ -934,8 +1047,31 @@ export function applyRustUpdate(
 		u.hostSeq != null &&
 		u.hostSeq > (heardHostSeq.get(u.ptyId) ?? 0);
 	const local = statusView(u.ptyId);
+	// A Turn start from Rust reaches the seam even when nothing else changed,
+	// as one of the Window's own does in `applyStatusEvent`: a prompt sent while the
+	// Agent still works is the next Turn's start all the same.
+	const hostChange = fromScan
+		? u.change?.cause
+		: unheardHost
+			? u.hostCause
+			: undefined;
+	const turnStart =
+		hostChange && eventStartsTurn(hostChange)
+			? hostChange
+			: deferredTurnStart.get(u.ptyId);
+	deferredTurnStart.delete(u.ptyId);
 	if (viewsEqual(local, u.view)) {
 		deferredScanCause.delete(u.ptyId);
+		const entry = usePtyActivityStore.getState().activities[u.ptyId];
+		if (turnStart && entry?.state === "active") {
+			const same = snap(entry);
+			emitStatusChange({
+				ptyId: u.ptyId,
+				prev: same,
+				next: same,
+				cause: turnStart,
+			});
+		}
 		return;
 	}
 	const prevEntry = usePtyActivityStore.getState().activities[u.ptyId];
@@ -985,7 +1121,9 @@ export function applyRustUpdate(
 	if (!prevEntry || !nextEntry) return;
 	const prevSnap = snap(prevEntry);
 	const nextSnap = snap(nextEntry);
+	const started = nextSnap.state === "active" ? turnStart : undefined;
 	if (
+		!started &&
 		prevSnap.state === nextSnap.state &&
 		prevSnap.detectionMode === nextSnap.detectionMode &&
 		prevSnap.hookDriven === nextSnap.hookDriven
@@ -996,7 +1134,7 @@ export function applyRustUpdate(
 		ptyId: u.ptyId,
 		prev: prevSnap,
 		next: nextSnap,
-		cause: cause ?? { kind: "focus" },
+		cause: started ?? cause ?? { kind: "focus" },
 	});
 }
 
@@ -1175,6 +1313,9 @@ export interface StatusCounts {
 export interface KindRollup {
 	status: DotStatus;
 	counts: StatusCounts;
+	/** The Agent rollup's **Subagent count**: every Subagent its Agents run,
+	 *  together. Absent when there are none. */
+	subagents?: number;
 }
 
 export interface Rollups {
@@ -1222,31 +1363,35 @@ function statusOfCounts(kind: RollupKind, counts: StatusCounts): DotStatus {
 	return "green";
 }
 
-function rollupOf(kind: RollupKind, counts: StatusCounts): KindRollup | null {
+function rollupOf(
+	kind: RollupKind,
+	counts: StatusCounts,
+	subagents = 0,
+): KindRollup | null {
 	if (totalOf(counts) === 0) return null;
-	return { status: statusOfCounts(kind, counts), counts };
+	const rollup = { status: statusOfCounts(kind, counts), counts };
+	return subagents > 0 ? { ...rollup, subagents } : rollup;
 }
 
-function tallyEntries(entries: PtyActivityEntry[]): Rollups {
-	const agent = emptyCounts();
-	const terminal = emptyCounts();
-	for (const entry of entries) {
-		const counts = entry.detectionMode === "agent" ? agent : terminal;
-		counts[countKey(entry.state)]++;
-	}
-	return {
-		agent: rollupOf("agent", agent),
-		terminal: rollupOf("terminal", terminal),
-	};
-}
-
-function entriesFor(
+function tallyPtys(
 	ptyIds: string[],
 	activities: Record<string, PtyActivityEntry>,
-): PtyActivityEntry[] {
-	return ptyIds
-		.map((id) => activities[id])
-		.filter((e): e is PtyActivityEntry => Boolean(e));
+	subagentCounts: Record<string, SubagentCount>,
+): Rollups {
+	let subagents = 0;
+	const agent = emptyCounts();
+	const terminal = emptyCounts();
+	for (const id of ptyIds) {
+		const entry = activities[id];
+		if (!entry) continue;
+		const isAgent = entry.detectionMode === "agent";
+		(isAgent ? agent : terminal)[countKey(entry.state)]++;
+		if (isAgent) subagents += subagentCounts[id]?.count ?? 0;
+	}
+	return {
+		agent: rollupOf("agent", agent, subagents),
+		terminal: rollupOf("terminal", terminal),
+	};
 }
 
 /** Sums several sets of rollups into one — the **Hidden rollup** across a
@@ -1254,12 +1399,14 @@ function entriesFor(
 export function mergeRollups(list: Rollups[]): Rollups {
 	const sum = (kind: RollupKind): KindRollup | null => {
 		const counts = emptyCounts();
+		let subagents = 0;
 		for (const r of list) {
 			const part = r[kind];
 			if (!part) continue;
+			subagents += part.subagents ?? 0;
 			for (const [key] of COUNT_ORDER) counts[key] += part.counts[key];
 		}
-		return rollupOf(kind, counts);
+		return rollupOf(kind, counts, subagents);
 	};
 	return { agent: sum("agent"), terminal: sum("terminal") };
 }
@@ -1275,10 +1422,15 @@ export function mostUrgentStatus(rollups: Rollups): DotStatus {
 
 /** Hover text for one rollup icon: its full breakdown, most urgent first,
  *  zero counts left out — e.g. "Agents: 2 Waiting · 1 Working · 3 Idle". */
-export function rollupTooltip(kind: RollupKind, counts: StatusCounts): string {
+export function rollupTooltip(
+	kind: RollupKind,
+	counts: StatusCounts,
+	subagents = 0,
+): string {
 	const parts = COUNT_ORDER.filter(([key]) => counts[key] > 0).map(
 		([key, label]) => `${counts[key]} ${label}`,
 	);
+	if (subagents > 0) parts.push(subagentsRunning(subagents));
 	return `${kind === "agent" ? "Agents" : "Terminals"}: ${parts.join(" · ")}`;
 }
 
@@ -1288,21 +1440,24 @@ export function rollupTooltip(kind: RollupKind, counts: StatusCounts): string {
 // primitive lets Zustand's default equality skip the re-render unless this
 // rollup changed. Fixed shape, so a hand-rolled format is both cheaper than
 // JSON and exact: `<n|o>|<agent>|<terminal>`, each rollup `-` or
-// `status:error,waiting,ready,working,idle`.
+// `status:error,waiting,ready,working,idle,subagents`.
 
 function encodeKind(r: KindRollup | null): string {
 	if (!r) return "-";
 	const c = r.counts;
-	return `${r.status}:${c.error},${c.waiting},${c.ready},${c.working},${c.idle}`;
+	return `${r.status}:${c.error},${c.waiting},${c.ready},${c.working},${c.idle},${r.subagents ?? 0}`;
 }
 
 function decodeKind(key: string): KindRollup | null {
 	if (key === "-") return null;
 	const [status, nums] = key.split(":");
-	const [error, waiting, ready, working, idle] = nums.split(",").map(Number);
+	const [error, waiting, ready, working, idle, subagents] = nums
+		.split(",")
+		.map(Number);
 	return {
 		status: status as DotStatus,
 		counts: { error, waiting, ready, working, idle },
+		...(subagents > 0 ? { subagents } : {}),
 	};
 }
 
@@ -1328,12 +1483,13 @@ export function computeWorkspaceRollups(
 	activities: Record<string, PtyActivityEntry>,
 	openedWorkspaceIds: Set<string>,
 	panePtyMap?: Record<string, string>,
+	subagentCounts: Record<string, SubagentCount> = {},
 ): WorkspaceRollups {
 	const ptyIds: string[] = [];
 	for (const layout of tabLayouts) {
 		ptyIds.push(...collectPtyIds(layout, panePtyMap));
 	}
-	const rollups = tallyEntries(entriesFor(ptyIds, activities));
+	const rollups = tallyPtys(ptyIds, activities, subagentCounts);
 	// A Workspace not opened in this Window reads "Not opened" unless one of its
 	// PTYs has something worth saying anyway. `grey` here means no PTYs at all,
 	// `green` means all of them idle — neither is worth saying.
@@ -1351,11 +1507,14 @@ export function computeTabRollups(
 	tab: Tab,
 	activities: Record<string, PtyActivityEntry>,
 	panePtyMap?: Record<string, string>,
+	subagentCounts: Record<string, SubagentCount> = {},
 ): Rollups {
 	const layout = parseTabLayout(tab.layoutJson);
 	if (!layout) return { agent: null, terminal: null };
-	return tallyEntries(
-		entriesFor(collectPtyIds(layout, panePtyMap), activities),
+	return tallyPtys(
+		collectPtyIds(layout, panePtyMap),
+		activities,
+		subagentCounts,
 	);
 }
 
@@ -1409,6 +1568,28 @@ export const selectWorkingAgentCount = makeAgentCountSelector("active");
 export const selectWaitingAgentCount = makeAgentCountSelector("waiting");
 export const selectReadyAgentCount = makeAgentCountSelector("ready");
 export const selectErrorAgentCount = makeAgentCountSelector("error");
+
+/** How many Subagents the Agents in each state run together, for the number
+ *  on that state's Overview bar tile. An encoded key, as for rollups:
+ *  `error,waiting,ready,working,idle`. */
+export function selectSubagentsByState(
+	s: AgentCountSelectorState & {
+		subagentCounts: Record<string, SubagentCount>;
+	},
+): string {
+	const sums = emptyCounts();
+	for (const [id, { count }] of Object.entries(s.subagentCounts)) {
+		const entry = s.activities[id];
+		if (entry && s.agentPtyIds.has(id)) sums[countKey(entry.state)] += count;
+	}
+	return COUNT_ORDER.map(([key]) => sums[key]).join(",");
+}
+
+/** The inverse of `selectSubagentsByState`'s encoding. */
+export function decodeSubagentsByState(key: string): StatusCounts {
+	const [error, waiting, ready, working, idle] = key.split(",").map(Number);
+	return { error, waiting, ready, working, idle };
+}
 
 // Shell-mode counterparts: a PTY is shell-mode iff it's NOT in agentPtyIds.
 // Iterating the activities map and skipping agents covers shell PTYs whether

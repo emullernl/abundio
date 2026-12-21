@@ -7,12 +7,15 @@ import {
 	useSyncExternalStore,
 } from "react";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
+import { useFrozenWhile } from "../../hooks/useFrozenWhile";
 import { useIsOrchestratorPane } from "../../hooks/useIsOrchestratorPane";
+import { usePaneSubagents } from "../../hooks/usePaneStatus";
 import {
 	shortcutLabelFor,
 	useKeybindingOverrides,
 } from "../../hooks/useShortcutLabel";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
+import { FORGET_SUBAGENTS_LABEL } from "../../lib/agentMenu";
 import { useDragPaneStore } from "../../lib/dragPaneStore";
 import { firePromptAction } from "../../lib/firePromptAction";
 import { isOrchestratorPane } from "../../lib/orchestrator";
@@ -221,6 +224,8 @@ export function TerminalSlot({
 	const [pendingDelete, setPendingDelete] = useState<PromptAction | null>(null);
 	const [naming, setNaming] = useState(false);
 	const agentHandle = useAgentHandle(paneId);
+	const subagents = usePaneSubagents(paneId);
+	const offerForget = useFrozenWhile(subagents.count > 0, contextMenu !== null);
 
 	// The Agent this pane actually resolved to, which is what scopes its Prompt
 	// actions. Distinct from the `agentId` prop, which is the id the *layout*
@@ -583,6 +588,11 @@ export function TerminalSlot({
 			disabled: !isAgentMode,
 			onClick: () => setNaming(true),
 		},
+		// Only while there are any: the way out of a count a lost "subagent
+		// finished" message left stuck (ADR-0022).
+		...(offerForget
+			? [{ label: FORGET_SUBAGENTS_LABEL, onClick: subagents.forget }]
+			: []),
 		{
 			label: "Add Prompt Action…",
 			disabled: !isAgentMode,

@@ -16,9 +16,11 @@ vi.mock("../../../lib/ipc", () => ({
 		enabled: vi.fn(() => Promise.resolve(true)),
 		setEnabled: vi.fn(() => Promise.resolve()),
 	},
+	agentRegistry: { pathIsResolved: vi.fn(() => Promise.resolve(true)) },
 	fs: {},
 }));
 
+import { agentHooks, agentRegistry } from "../../../lib/ipc";
 import { useAgentRegistryStore } from "../../../stores/agentRegistryStore";
 import { useSettingsStore } from "../../../stores/settingsStore";
 import { AgentsSection } from "../AgentsSection";
@@ -71,5 +73,48 @@ describe("AgentsSection Add Custom Agent", () => {
 			.agents.find((a) => a.name === "Mine");
 		expect(mine?.command).toBe("my-agent");
 		expect(mine?.taskArgs).toEqual(["-i", "{prompt}"]);
+	});
+});
+
+describe("Match to installed on this computer", () => {
+	const match = async () => {
+		const button = Array.from(container.querySelectorAll("button")).find(
+			(b) => b.textContent?.trim() === "Match to installed",
+		);
+		await act(async () => button?.click());
+	};
+	const on = () =>
+		useSettingsStore
+			.getState()
+			.agents.filter((a) => a.builtin && a.enabled)
+			.map((a) => a.id);
+
+	beforeEach(() => {
+		vi.mocked(agentHooks.provision).mockClear();
+		act(() => {
+			useSettingsStore.setState((s) => ({
+				agents: s.agents.map((a) => ({ ...a, enabled: a.id === "codex" })),
+				declinedWatchOffers: ["gemini"],
+			}));
+			useAgentRegistryStore.setState({
+				installedCommands: new Set(["claude"]),
+			});
+		});
+	});
+
+	it("follows the scan", async () => {
+		await match();
+		expect(on()).toEqual(["claude"]);
+		expect(useSettingsStore.getState().declinedWatchOffers).toEqual([]);
+		expect(container.textContent).toContain("now match what's installed");
+	});
+
+	it("changes nothing on the stand-in PATH", async () => {
+		vi.mocked(agentRegistry.pathIsResolved).mockResolvedValueOnce(false);
+		await match();
+		expect(on()).toEqual(["codex"]);
+		expect(useSettingsStore.getState().declinedWatchOffers).toEqual(["gemini"]);
+		expect(agentHooks.provision).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("Couldn't read your shell's PATH");
 	});
 });

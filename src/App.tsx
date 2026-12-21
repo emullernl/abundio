@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppLoader } from "./components/AppLoader";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ContainerPanel } from "./components/Container/ContainerPanel";
+import { ForwardNotices } from "./components/Container/ForwardNotices";
 import { DragPanePreview } from "./components/DragPanePreview";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FileOpenDropOverlay } from "./components/FileOpenDropOverlay";
@@ -40,6 +42,7 @@ import { useGitDataSync } from "./hooks/useGitDataSync";
 import { useIncomingSync } from "./hooks/useIncomingSync";
 import { useMissingFolderRefresh } from "./hooks/useMissingFolderRefresh";
 import { useSplitPane } from "./hooks/useSplitPane";
+import { useSystemReduceTransparency } from "./hooks/useSystemReduceTransparency";
 import { useTerminalFileDrop } from "./hooks/useTerminalFileDrop";
 import { useWorkspace } from "./hooks/useWorkspace";
 import { useWorktreeSync } from "./hooks/useWorktreeSync";
@@ -60,6 +63,8 @@ import {
 } from "./lib/busyPty";
 import { type KeybindingOverrides, toTauriAccelerator } from "./lib/chords";
 import { decideWindowClose } from "./lib/closeDecision";
+import { containerPanelShown } from "./lib/containerInfo";
+import { startContainerSync } from "./lib/containerSync";
 import { useDemoBootstrap } from "./lib/demo/useDemoBootstrap";
 import {
 	cycleFleet,
@@ -134,10 +139,12 @@ import {
 	panesWantingAttention,
 	useAgentSignalsStore,
 } from "./stores/agentSignalsStore";
+import { useContainerStore } from "./stores/containerStore";
 import { useDevEnvironmentsStore } from "./stores/devEnvironmentsStore";
 import { useExplorerStore } from "./stores/explorerStore";
 import { confirmFileWindowsClean } from "./stores/fileWindowCloseConfirmStore";
 import { useHostLinkStore } from "./stores/hostLinkStore";
+import { startMachineLoad } from "./stores/machineLoadStore";
 import { useNotesStore } from "./stores/notesStore";
 import { useOrchestratorStore } from "./stores/orchestratorStore";
 import {
@@ -157,11 +164,13 @@ import {
 } from "./stores/promptActionStore";
 import { profilePrCounts, usePrStore } from "./stores/prStore";
 import {
+	decodeSubagentsByState,
 	selectErrorAgentCount,
 	selectErrorShellCount,
 	selectIdleAgentCount,
 	selectIdleShellCount,
 	selectReadyAgentCount,
+	selectSubagentsByState,
 	selectWaitingAgentCount,
 	selectWorkingAgentCount,
 	selectWorkingShellCount,
@@ -177,6 +186,7 @@ import { startWatchOffers } from "./stores/watchOfferStore";
 import { useWindowUiStore } from "./stores/windowUiStore";
 import { useWorkspaceGitStore } from "./stores/workspaceGitStore";
 import { useWorkspaceStore } from "./stores/workspaceStore";
+import { isRemovingWorkspace } from "./stores/worktreeRemovalStore";
 
 // Matches the native macOS title bar height. The React Titlebar component
 // renders a single-row strip of this exact height; all other layout (sidebar,
@@ -248,6 +258,11 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 	const waitingAgents = usePtyActivityStore(selectWaitingAgentCount);
 	const readyAgents = usePtyActivityStore(selectReadyAgentCount);
 	const errorAgents = usePtyActivityStore(selectErrorAgentCount);
+	const subagentsKey = usePtyActivityStore(selectSubagentsByState);
+	const subagentsByState = useMemo(
+		() => decodeSubagentsByState(subagentsKey),
+		[subagentsKey],
+	);
 	const idleShells = usePtyActivityStore(selectIdleShellCount);
 	const workingShells = usePtyActivityStore(selectWorkingShellCount);
 	const errorShells = usePtyActivityStore(selectErrorShellCount);
@@ -285,6 +300,7 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 			totalWorkspaces={totalWorkspaces}
 			idleAgents={idleAgents}
 			workingAgents={workingAgents}
+			subagentsByState={subagentsByState}
 			waitingAgents={waitingAgents}
 			readyAgents={readyAgents}
 			errorAgents={errorAgents}
@@ -377,6 +393,7 @@ const TabContent = memo(function TabContent({
 
 export function App() {
 	useWorkspace();
+	useSystemReduceTransparency();
 	useMissingFolderRefresh();
 	useDemoBootstrap();
 	useFileReloadWatcher();
@@ -438,22 +455,41 @@ export function App() {
 		[launchPicker, createTab, splitPaneWithChoice],
 	);
 
+	// Why the last New workspace was refused (its container could not be set up).
+	const [createError, setCreateError] = useState<string | null>(null);
 	const handleCreateWorkspace = useCallback(
 		({
 			name,
 			folderPath,
 			choice,
 			location,
+			container,
+			containerOwner,
+			machine,
 		}: {
 			name: string;
 			folderPath: string;
 			choice: LaunchChoice;
 			location: { hostId: string; profileId: string } | null;
+			container?: boolean;
+			containerOwner?: string | null;
+			machine?: string;
 		}) => {
 			const agent = choice.kind === "agent" ? choice.agent : undefined;
-			createWorkspace(name, folderPath, agent, location ?? undefined).catch(
-				(err) => console.error("Failed to create workspace:", err),
-			);
+			createWorkspace(name, folderPath, agent, location ?? undefined, {
+				container: !!container,
+				containerOwner: container ? (containerOwner ?? null) : null,
+			})
+				.then(() => {
+					// **Recent folders**: only a Workspace actually made counts.
+					if (machine) {
+						useSettingsStore.getState().noteRecentFolder(machine, folderPath);
+					}
+				})
+				.catch((err) => {
+					console.error("Failed to create workspace:", err);
+					setCreateError(err instanceof Error ? err.message : String(err));
+				});
 		},
 		[createWorkspace],
 	);
@@ -490,6 +526,10 @@ export function App() {
 	const switchingWorkspaceId = useWorkspaceStore((s) => s.switchingWorkspaceId);
 	const openedWorkspaceIds = usePtyActivityStore((s) => s.openedWorkspaceIds);
 	const missingFolderIds = useWorkspaceStore((s) => s.missingFolderIds);
+	// **Container workspaces** (ABIO-16): the Host's word on each container,
+	// kept in step for as long as this Window lives.
+	const containerInfos = useContainerStore((s) => s.byWorkspace);
+	useEffect(() => startContainerSync(), []);
 	// Active but not Opened: its folder is missing and nothing started
 	// (ADR-0053). The panel takes the place of its panes.
 	const missingActive =
@@ -966,6 +1006,8 @@ export function App() {
 	// The Agents a typed command can start, for Rust's shell integration.
 	useEffect(() => startAgentCommandsSync(), []);
 	useEffect(() => startWatchOffers(), []);
+	// This computer's and every joined Host's machine load (ADR-0011 amendment).
+	useEffect(() => startMachineLoad(), []);
 	// This computer's Host settings follow its app settings (ADR-0064).
 	useEffect(() => startHostSettingsMirror(), []);
 
@@ -1084,7 +1126,12 @@ export function App() {
 			// Step from a switch still in flight, so a held key keeps advancing.
 			const target = cycleOpenedWorkspace(
 				order,
-				usePtyActivityStore.getState().openedWorkspaceIds,
+				// A Removing worktree is skipped (ADR-0068).
+				new Set(
+					[...usePtyActivityStore.getState().openedWorkspaceIds].filter(
+						(id) => !isRemovingWorkspace(id),
+					),
+				),
 				ws.switchingWorkspaceId ?? ws.activeWorkspaceId,
 				step,
 			);
@@ -1526,6 +1573,15 @@ export function App() {
 												</div>
 											);
 										})}
+										{/* Over the panes, which wait refused underneath
+										    until the container runs (ABIO-16). */}
+										{!orchestrator &&
+											containerPanelShown(containerInfos[workspace.id]) && (
+												<ContainerPanel
+													workspace={workspace}
+													info={containerInfos[workspace.id]}
+												/>
+											)}
 									</div>
 								</div>
 							);
@@ -1582,9 +1638,20 @@ export function App() {
 			{/* Settings is now a dedicated OS-level window (label="settings"),
 			    not a modal here. See ADR-0007 + SettingsApp.tsx. */}
 			<TerminalPool />
+			<ForwardNotices />
 			<FileOpenDropOverlay />
 			{closeTerminalTabDialogProps && (
 				<ConfirmDialog {...closeTerminalTabDialogProps} />
+			)}
+			{createError && (
+				<ConfirmDialog
+					title="Workspace not created"
+					message={createError}
+					confirmLabel="OK"
+					hideCancel
+					onConfirm={() => setCreateError(null)}
+					onCancel={() => setCreateError(null)}
+				/>
 			)}
 			{closePanePendingId &&
 				(closePaneDirtyFileName ? (

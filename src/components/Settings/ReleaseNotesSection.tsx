@@ -2,9 +2,12 @@ import { ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { openExternal } from "../../lib/desktop";
 import {
+	betaUpdatesOn,
 	type ReleaseNotesEntry,
 	selectReleaseNotes,
+	visibleReleases,
 } from "../../lib/releaseNotes";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useUpdateStore } from "../../stores/updateStore";
 import { SectionLabel } from "./primitives";
 import { ReleaseNotesMarkdown } from "./ReleaseNotesMarkdown";
@@ -132,6 +135,7 @@ export function ReleaseNotesSection({
 	const notesStatus = useUpdateStore((s) => s.notesStatus);
 	const fetchNotes = useUpdateStore((s) => s.fetchNotes);
 	const info = useUpdateStore((s) => s.info);
+	const betaChoice = useSettingsStore((s) => s.betaUpdates);
 
 	// Expansion lives here, not in each row. A row is keyed by version, so a
 	// refreshed list re-uses the mounted component — a row that read
@@ -225,7 +229,11 @@ export function ReleaseNotesSection({
 
 	const view = selectReleaseNotes(
 		currentVersion,
-		notes.releases,
+		visibleReleases(
+			notes.releases,
+			currentVersion,
+			betaUpdatesOn(betaChoice, currentVersion),
+		),
 		notes.hasMore,
 	);
 

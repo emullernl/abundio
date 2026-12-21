@@ -2,9 +2,13 @@ import { createReadStream, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
 
 const host = process.env.TAURI_DEV_HOST;
+// With forward slashes on Windows too, as the watcher hands paths to `ignored`.
+const COMMAND_TABLE = normalizePath(
+	join(import.meta.dirname, "src-tauri/crates/abundio-core/commands.json"),
+);
 
 /**
  * pdf.js loads its CMaps (CJK text), standard fonts (PDFs that don't embed
@@ -78,7 +82,12 @@ export default defineConfig(async () => ({
 				}
 			: undefined,
 		watch: {
-			ignored: ["**/src-tauri/**"],
+			// Cargo writes there all the time; the frontend imports only the
+			// command table (ADR-0089), and the folders on the way to it must
+			// stay watched too.
+			ignored: (path: string) =>
+				/[\\/]src-tauri([\\/]|$)/.test(path) &&
+				!`${COMMAND_TABLE}/`.startsWith(`${path}/`),
 		},
 	},
 }));

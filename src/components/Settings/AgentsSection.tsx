@@ -9,6 +9,7 @@ import {
 	type AgentSkillStatus,
 	agentControl,
 	agentHooks,
+	agentRegistry,
 	agentSkill,
 	fs as fsApi,
 } from "../../lib/ipc";
@@ -76,6 +77,7 @@ export function skillBadge(
 const SKILL_LOCATION_LABEL: Record<AgentSkillStatus["location"], string> = {
 	shared: "Shared",
 	claude: "Claude",
+	lumo: "Lumo",
 };
 
 /** **Agent control** (ADR-0054): the master switch, which lives in Rust so
@@ -114,17 +116,17 @@ function AgentControlSettings() {
 					<>
 						Agents in your panes can use the <code>abundio</code> command to
 						list panes and agents, read them, prompt another agent and wait for
-						its answer, start a new agent (also in a new git worktree), run
-						commands in idle shells and wait for their output, read and change
-						the workspace's notes, and call you over or show their progress on
-						their own pane: in their own workspace, and in the other workspaces
-						of this profile when asked (one that is closed is opened in the
-						background). They can type into, run commands in and close any pane,
-						answer another agent's permission prompts and rename any tab of this
-						profile, but never reach another profile. A badge on a pane shows
-						when another agent is driving it. Any program a pane runs can do the
-						same, not only its agent, so turn this off if you run code you do
-						not trust.
+						its answer, start a new agent (also in a new git worktree), remove a
+						git worktree with its folder, run commands in idle shells and wait
+						for their output, read and change the workspace's notes, and call
+						you over or show their progress on their own pane: in their own
+						workspace, and in the other workspaces of this profile when asked
+						(one that is closed is opened in the background). They can type
+						into, run commands in and close any pane, answer another agent's
+						permission prompts and rename any tab of this profile, but never
+						reach another profile. A badge on a pane shows when another agent is
+						driving it. Any program a pane runs can do the same, not only its
+						agent, so turn this off if you run code you do not trust.
 					</>
 				}
 			/>
@@ -736,8 +738,17 @@ export function AddAgentForm({
  * *Installed* / *Watched* entries in GLOSSARY.md.
  *
  * No confirm dialog — every effect is one toggle-flip away from undone.
+ *
+ * `match` does the work for one Host (this computer's or another's); a throw
+ * shows as "failed".
  */
-function MatchToInstalledButton({ onDone }: { onDone: () => void }) {
+export function MatchToInstalledButton({
+	match,
+	onDone,
+}: {
+	match: () => Promise<MatchOutcome>;
+	onDone: () => void;
+}) {
 	const [busy, setBusy] = useState(false);
 	const [result, setResult] = useState<MatchOutcome | null>(null);
 	const [hovered, setHovered] = useState(false);
@@ -756,15 +767,7 @@ function MatchToInstalledButton({ onDone }: { onDone: () => void }) {
 		setResult(null);
 		let outcome: MatchOutcome = "failed";
 		try {
-			const { agents, matchAgentsToInstalled } = useSettingsStore.getState();
-			// Rescan first: the section's last scan may predate an install made
-			// minutes ago, and matching against a stale set is the one way this
-			// button could switch off an Agent that is actually there.
-			await useAgentRegistryStore
-				.getState()
-				.reload(agents.map((a) => a.command));
-			const installed = useAgentRegistryStore.getState().installedCommands;
-			outcome = await matchAgentsToInstalled(installed);
+			outcome = await match();
 		} catch {
 			// Stays "failed" — deliberately not "empty-scan". That message names
 			// the PATH as the culprit, and it is only allowed to say so when the
@@ -778,7 +781,7 @@ function MatchToInstalledButton({ onDone }: { onDone: () => void }) {
 		// *after* the toggles have already moved, and must not be reported as a
 		// match that didn't happen while the rows below visibly changed.
 		onDone();
-	}, [onDone]);
+	}, [match, onDone]);
 
 	const message = result ? MATCH_MESSAGE[result] : null;
 
@@ -830,10 +833,31 @@ function MatchToInstalledButton({ onDone }: { onDone: () => void }) {
 	);
 }
 
+/** Match this computer's built-ins. */
+async function matchThisComputer(): Promise<MatchOutcome> {
+	const { agents, matchAgentsToInstalled } = useSettingsStore.getState();
+	// Rescan first: the section's last scan may predate an install made
+	// minutes ago, and matching against a stale set is the one way this
+	// button could switch off an Agent that is actually there.
+	await useAgentRegistryStore.getState().reload(agents.map((a) => a.command));
+	// So could a scan on the stand-in `$PATH`: it finds some Agents and
+	// misses others. A rule of the button only; first-run seeding keeps its
+	// own (ADR-0037).
+	if (!(await agentRegistry.pathIsResolved())) return "empty-scan";
+	return matchAgentsToInstalled(
+		useAgentRegistryStore.getState().installedCommands,
+	);
+}
+
 /** `settingsStore.matchAgentsToInstalled`'s result, plus `"failed"` for a throw
  *  on the way there — which is not the same thing and must not borrow the
- *  empty-scan wording. */
-type MatchOutcome = "changed" | "already-matching" | "empty-scan" | "failed";
+ *  empty-scan wording. `"empty-scan"` is also a scan on the stand-in `$PATH`:
+ *  either way the shell's PATH could not be read. */
+export type MatchOutcome =
+	| "changed"
+	| "already-matching"
+	| "empty-scan"
+	| "failed";
 
 const MATCH_MESSAGE: Record<MatchOutcome, { text: string; tone: HookTone }> = {
 	changed: { text: "Toggles now match what's installed.", tone: "success" },
@@ -937,7 +961,10 @@ export function AgentsSection() {
 						>
 							Copy from…
 						</button>
-						<MatchToInstalledButton onDone={refreshHookStatuses} />
+						<MatchToInstalledButton
+							match={matchThisComputer}
+							onDone={refreshHookStatuses}
+						/>
 					</div>
 				</div>
 				<p

@@ -4,13 +4,14 @@ version = 4
 
 [[package]]
 name = "abundio"
-version = "4.2.1"
+version = "4.6.1"
 dependencies = [
  "abundio-core",
  "aes-gcm",
  "alacritty_terminal",
  "arboard",
  "base64 0.22.1",
+ "block2",
  "chrono",
  "crossbeam-channel",
  "dashmap",
@@ -60,10 +61,11 @@ dependencies = [
 
 [[package]]
 name = "abundio-core"
-version = "4.2.1"
+version = "4.6.1"
 dependencies = [
  "aes-gcm",
  "alacritty_terminal",
+ "anyhow",
  "base64 0.22.1",
  "chrono",
  "crossbeam-channel",
@@ -72,6 +74,7 @@ dependencies = [
  "git2",
  "ignore",
  "keyring",
+ "libz-sys",
  "log",
  "nix 0.30.1",
  "notify",
@@ -81,6 +84,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.18",
  "tiny_http",
@@ -91,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "abundio-server"
-version = "4.2.1"
+version = "4.6.1"
 dependencies = [
  "abundio-core",
  "chrono",
@@ -100,6 +104,8 @@ dependencies = [
  "nix 0.30.1",
  "rusqlite",
  "serde_json",
+ "signal-hook 0.4.6",
+ "sysinfo",
  "tempfile",
  "tiny_http",
 ]
@@ -823,9 +829,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",

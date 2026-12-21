@@ -12,6 +12,34 @@ vi.mock("../../../lib/ipc", async (orig) => ({
 		setFolder: (...a: unknown[]) => setFolder(...a),
 	},
 	fs: { revealInFolder: (...a: unknown[]) => reveal(...(a as [])) },
+	folderBrowse: {
+		list: (_h: unknown, path: string) =>
+			Promise.resolve(
+				path === "/Users/me"
+					? [
+							{
+								name: "Orch",
+								path: "/Users/me/Orch",
+								isDir: true,
+								isSymlink: false,
+								size: 0,
+								extension: null,
+							},
+							{
+								name: "project",
+								path: "/Users/me/project",
+								isDir: true,
+								isSymlink: false,
+								size: 0,
+								extension: null,
+							},
+						]
+					: [],
+			),
+		home: () => Promise.resolve("/Users/me"),
+		roots: () => Promise.resolve(["/"]),
+		create: () => Promise.resolve(),
+	},
 }));
 vi.mock("@tauri-apps/api/path", () => ({
 	homeDir: () => Promise.resolve("/Users/me"),
@@ -65,12 +93,21 @@ describe("OrchestratorFolderRow", () => {
 			isDefault: false,
 			defaultPath: "/data/orchestrator/Personal",
 		});
-		pick.mockResolvedValue("/Users/me/project");
 		setFolder.mockRejectedValue("Choose an empty folder");
 		act(() => root.render(<OrchestratorFolderRow profileId="p" />));
 		await flush();
 		await act(async () => button(container, "Choose…")?.click());
 		await flush();
+		// Abundio's own Folder picker, opened beside the current folder; never
+		// the OS dialog (ADR-0081).
+		const row = document.body.querySelector<HTMLElement>(
+			'[data-path="/Users/me/project"]',
+		);
+		expect(row).not.toBeNull();
+		await act(async () => row?.click());
+		await act(async () => button(document.body, "Choose “project”")?.click());
+		await flush();
+		expect(pick).not.toHaveBeenCalled();
 		// Nothing moves until the user says yes.
 		expect(setFolder).not.toHaveBeenCalled();
 		expect(document.body.textContent).toContain("starts a new conversation");

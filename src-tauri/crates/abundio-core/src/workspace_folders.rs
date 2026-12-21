@@ -56,7 +56,7 @@ fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-fn clean(path: &Path) -> PathBuf {
+pub fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

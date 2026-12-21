@@ -27,8 +27,9 @@ pane has a **Pane number** (`p1`, `p2`, …), and every agent has a name, its
 **Agent handle** ("Claude 1" or "Codex 2" by default, or one the user chose,
 like "Reviewer"). Address a pane by either; a name is matched ignoring case, so
 `reviewer` finds "Reviewer". Quote a name with spaces: `"Claude 2"`.
-`"self": true` is you. `abundio agent rename "<name>"` names you, if the user
-asks.
+`"self": true` is you. `"subagents"` is how many subagents an agent is running;
+0 can also mean it does not report them, and Copilot's can be too low.
+`abundio agent rename "<name>"` names you, if the user asks.
 
 ## Talk to another agent
 
@@ -166,6 +167,67 @@ working or waiting for the user, or a command is running; `--force` closes
 anyway, so use it only when the user asks. It is always refused while that
 Workspace has unsaved edits. Close a Workspace you made with `worktree new`
 once its helper's work is done, or one the user names; leave the rest open.
+
+### Add and remove Workspaces
+
+`abundio workspace add <folder> [--name <name>]` adds a Workspace for a
+folder (absolute, or relative to your folder), as the user's New Workspace
+does. It opens in the background: the user is not switched to it. It is
+named after the folder unless you give `--name`. The answer gives its name
+and folder; use that name with `--workspace`. A folder in a git repository
+with several worktrees is moved to its worktree's top folder, and the
+repository's other worktrees are listed too, closed (`worktrees`), named
+after their folders.
+
+- It is refused for a folder that does not exist (`folder_missing`: create
+  it first, if the user wants that), one another Workspace already has
+  (`folder_taken`: work in that one instead), and a name already in use
+  (`name_taken`: pick another with `--name`), and the Orchestrator's own
+  folder (`orchestrator_folder`: choose another folder).
+- When the user runs all of a Profile's Workspaces in one container, the
+  new Workspace goes into it too. If that container is running, its
+  terminals wait until the user restarts it: the answer's `note` says so.
+  Ask the user to restart it; never wait for it. A folder the container
+  cannot take stays on the host, and the `note` says why.
+
+`abundio workspace remove <name> [--force]` takes another Workspace off the
+list, as the user's Remove does: its terminals and agents stop, and no file
+or folder is ever deleted. Removing a repository's main folder also removes
+its worktree Workspaces. It is refused like `close`: never your own
+Workspace (nor a main folder one of whose worktrees is yours), always over
+unsaved edits, and over live work unless `--force`.
+
+- Remove only Workspaces you added, or ones the user asked you to remove.
+  Use `--force` only when the user asks.
+- Removing a Workspace that runs in a container also deletes its container
+  and that container's home folder (`containersRemoved`); the project's own
+  files stay.
+
+### Remove a worktree
+
+`abundio worktree remove <name> [--force]` deletes the git worktree of
+another Workspace: its folder and the Workspace go, its branch stays. Use it
+instead of `git worktree remove` once a helper's work in a worktree is done
+and committed. It answers when the deletion has ended, which can take
+minutes, with the Workspace's name, its folder and the kept `branch` (`null`
+when it was on none). Interrupting it ends the wait, not the deletion.
+
+- Remove only worktrees you made, or ones the user named. Use `--force` only
+  when the user asks: what it overrides can lose work for good.
+- Refused unless `--force`: uncommitted changes (`uncommitted`), commits no
+  branch or tag holds (`commits_lost`), a git state that cannot be read or a
+  rebase or merge halfway (`state_unknown`), and live work (`busy`). Commits
+  on a branch are no problem.
+- Always refused: your own worktree, unsaved edits (`unsaved`), a locked
+  worktree (`locked`), and a folder that is not a linked worktree, such as a
+  repository's main folder (`not_a_worktree`).
+- Files git ignores, such as `.env`, go with the folder without a warning.
+- Refused unless `--force`, too: another worktree inside the folder
+  (`contains_worktree`) and submodules (`submodules`). Always refused: a
+  folder another Workspace uses (`folder_taken`).
+- If it fails (`remove_failed`), the Workspace is still there, and part of
+  the folder may be gone; the message says how to finish it. After a lost
+  connection, check `abundio workspace list` before trying again.
 
 ## Show the user a file
 

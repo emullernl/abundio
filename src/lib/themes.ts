@@ -828,6 +828,7 @@ export function applyTheme(theme: AppTheme) {
 	// A card a shade darker than the sidebar (the Agents list's groups): a
 	// dark theme takes a lot of black for it to show, a light one very little.
 	root.style.setProperty("--sunken-card-bg", sunkenCardBg(theme.variant));
+	root.style.setProperty("--subagent-count", subagentCountColor(theme));
 	rememberWindowBackground(theme.ui.bgPrimary);
 
 	// Re-define the Monaco editor theme with the new CSS variable values
@@ -863,6 +864,12 @@ function rememberWindowBackground(color: string): void {
 	void import("./ipc")
 		.then((m) => m.windowBackground.set(color))
 		.catch(() => {});
+}
+
+/** The **Subagent count**'s colour: white, or the text colour on a light
+ *  theme, where white would not show. */
+export function subagentCountColor(theme: AppTheme): string {
+	return theme.variant === "light" ? theme.ui.fgPrimary : "#ffffff";
 }
 
 /** The background of a card sunk into the sidebar, by the theme's variant. */

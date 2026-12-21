@@ -9,6 +9,7 @@ export type AgentMenuId =
 	| "rename"
 	| "copy-handle"
 	| "clear-flag"
+	| "forget-subagents"
 	| "restart"
 	| "close";
 
@@ -16,10 +17,15 @@ export type AgentMenuEntry =
 	| { id: AgentMenuId; label: string }
 	| { separator: true };
 
+/** Drops a Subagent count a lost stop left stuck; also in the pane menu. */
+export const FORGET_SUBAGENTS_LABEL = "Forget Running Subagents";
+
 /** The menu's entries. Items that do not apply are left out, not greyed. */
 export function agentMenuEntries(opts: {
 	handle: string | undefined;
 	flagged: boolean;
+	/** The Agent has tracked Subagents. */
+	subagents: boolean;
 }): AgentMenuEntry[] {
 	const entries: AgentMenuEntry[] = [
 		{ id: "switch-to", label: "Switch To" },
@@ -30,6 +36,9 @@ export function agentMenuEntries(opts: {
 	if (opts.handle) entries.push({ id: "copy-handle", label: "Copy Handle" });
 	if (opts.flagged) {
 		entries.push({ id: "clear-flag", label: "Clear Attention Flag" });
+	}
+	if (opts.subagents) {
+		entries.push({ id: "forget-subagents", label: FORGET_SUBAGENTS_LABEL });
 	}
 	entries.push(
 		{ separator: true },

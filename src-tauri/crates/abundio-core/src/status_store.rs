@@ -57,6 +57,22 @@ pub struct StatusStore {
     gates: DashMap<String, OutputGate>,
     /// The **Activity byte threshold** setting; 0 means the default.
     byte_threshold: std::sync::atomic::AtomicI64,
+    /// **Screen status** (ADR-0070, `screen_status.rs`): the PTYs of a
+    /// Screen-status Agent whose output has not been read off the screen
+    /// yet: when the first and the last of it came.
+    screen_dirty: DashMap<String, (i64, i64)>,
+    /// PTYs whose Waiting a prompt on the screen set, and only the screen
+    /// may lift.
+    screen_waits: dashmap::DashSet<String>,
+    /// The session file Copilot keeps in each PTY, as its last Subagent start
+    /// named it (`copilot_log.rs`).
+    subagent_logs: DashMap<String, std::path::PathBuf>,
+    /// Each pane's sessions and Turn starts, to read a Turn's tokens by.
+    turns: std::sync::Arc<crate::turn_tokens::PaneTurns>,
+    /// Held while the screen checks a pane's state and applies its change,
+    /// and while a hook is applied (`hook_apply::apply`), so a hook that
+    /// lands between the two (a `Stop`) is never overwritten by the screen.
+    screen_gate: std::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,13 +87,51 @@ struct OutputGate {
 struct TitleEntry {
     agent: Option<String>,
     track: crate::title_status::TitleTrack,
+    /// The last **Program status** (ADR-0090) of this agent session. Once
+    /// there is one, its titles, the output heuristic and the Cancel check
+    /// no longer move the pane.
+    program: Option<crate::program_status::ProgramStatus>,
+    /// What Lumo's progress sequence and hooks have said this agent session.
+    progress: ProgressTrack,
+    /// The main session Vibe or Lumo said it opened (`session_start`), until
+    /// it ends.
+    session: Option<String>,
     /// Bumped whenever a grace window must no longer end the Turn.
     grace: u64,
+}
+
+/// One agent session's **Progress status** (ADR-0091).
+#[derive(Default)]
+struct ProgressTrack {
+    /// The last one announced. Once there is one, the output heuristic and
+    /// the Cancel check no longer move the pane.
+    last: Option<crate::progress_status::Progress>,
+    /// Whether any of its hooks arrived: only then does a Turn's end without
+    /// a `turn_end` mean a cancel or a failure.
+    hooks_heard: bool,
+    /// `turn_end` came while the Turn still showed as running: its end means
+    /// Ready. A queued message starts the next Turn with no end between.
+    finished: bool,
+    /// The Turn's end came without a `turn_end`: the grace window runs.
+    awaiting: bool,
+    /// Sessions of Lumos started inside the pane's own one.
+    inner: Vec<String>,
+    /// The pane's own Lumo sent `user_prompt` and no `turn_end` since: what
+    /// tells a Turn at work when there is no Progress status
+    /// (`LUMO_NO_PROGRESS`).
+    hook_turn: bool,
+    /// The pane's Agent is not known to mean its status by this, but said it
+    /// is busy: kept for when a hook shows that it is one that does (a custom
+    /// Agent that wraps Lumo).
+    unread: Option<crate::progress_status::Progress>,
 }
 
 impl TitleEntry {
     fn reset(&mut self) {
         self.track = Default::default();
+        self.program = None;
+        self.progress = Default::default();
+        self.session = None;
         self.grace += 1;
     }
 }
@@ -88,6 +142,14 @@ pub struct TitleOutcome {
     pub update: Option<StatusUpdate>,
     /// A grace window to run: call `title_grace_ended` with this after
     /// `title_status::TURN_END_GRACE_MS`.
+    pub grace: Option<u64>,
+}
+
+/// What a Progress status did (`StatusStore::progress_status`).
+#[derive(Debug, Default)]
+pub struct ProgressOutcome {
+    pub updates: Vec<StatusUpdate>,
+    /// A grace window to run, as in `TitleOutcome`.
     pub grace: Option<u64>,
 }
 
@@ -125,8 +187,8 @@ impl From<&StatusState> for StoreView {
     }
 }
 
-/// The frontend's `hydrate`: the heuristic and ESC fields never survive
-/// between store-level events (terminalManager keeps those itself).
+/// The frontend's `hydrate`: the heuristic fields never survive between
+/// store-level events (`gates` keeps them for output). A Cancel check does.
 fn hydrate(s: Option<StatusState>, touched: Option<i64>) -> StatusState {
     let mut s = s.unwrap_or_else(|| {
         let mut fresh = StatusState::initial(Mode::Shell);
@@ -137,7 +199,6 @@ fn hydrate(s: Option<StatusState>, touched: Option<i64>) -> StatusState {
     s.threshold_hit_times = Vec::new();
     s.last_input_at = 0;
     s.last_output_chunk_at = None;
-    s.last_esc_at = None;
     s
 }
 
@@ -230,6 +291,12 @@ impl StatusStore {
         self.by_pty.remove(pty_id);
         self.touched.remove(pty_id);
         self.owners.remove(pty_id);
+        self.subagent_logs.remove(pty_id);
+        self.turns.closed(pty_id, crate::hook_apply::now_ms());
+    }
+
+    pub fn turns(&self) -> &std::sync::Arc<crate::turn_tokens::PaneTurns> {
+        &self.turns
     }
 
     pub fn view(&self, pty_id: &str) -> Option<StoreView> {
@@ -375,6 +442,8 @@ impl StatusStore {
                 self.shell_started.remove(&pty_id);
                 self.gates.remove(&pty_id);
                 self.open_code_cancelled.remove(&pty_id);
+                self.screen_dirty.remove(&pty_id);
+                self.screen_waits.remove(&pty_id);
                 let existed = self.by_pty.contains_key(&pty_id);
                 self.remove(&pty_id);
                 let update = existed.then(|| self.update(&pty_id, None));
@@ -417,6 +486,11 @@ impl StatusStore {
             Some(b) => entry_key(b) != entry_key(&after),
         };
         let starts_turn = crate::status_machine::event_starts_turn(&event);
+        match &event {
+            StatusEvent::Hook { now, .. } if starts_turn => self.turns.started(pty_id, *now, true),
+            StatusEvent::Title { now, .. } if starts_turn => self.turns.started(pty_id, *now, false),
+            _ => {}
+        }
         let change = (changed || starts_turn).then(|| Change {
             prev: Snapshot::from(&prev_view),
             next: Snapshot::from(&after),
@@ -454,8 +528,261 @@ impl StatusStore {
         }
     }
 
+    /// A hook moved the pane: whatever Waiting the screen set is no longer
+    /// the screen's to lift.
+    /// Serialises the screen's check-then-apply with hooks (`screen_gate`).
+    pub fn screen_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.screen_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn forget_screen_wait(&self, pty_id: &str) {
+        self.screen_waits.remove(pty_id);
+    }
+
+    /// The files that tell which Subagents of a PTY still run.
+    pub fn subagent_logs(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.subagent_logs.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
+    }
+
+    pub fn set_subagent_log(&self, pty_id: &str, path: std::path::PathBuf) {
+        self.subagent_logs.insert(pty_id.to_string(), path);
+    }
+
     pub fn title_status_seen(&self, pty_id: &str) -> bool {
         self.titles.get(pty_id).is_some_and(|t| t.track.seen)
+    }
+
+    /// Whether this agent session has announced a **Program status**.
+    pub fn program_status_seen(&self, pty_id: &str) -> bool {
+        self.titles.get(pty_id).is_some_and(|t| t.program.is_some())
+    }
+
+    /// The Agent known to run in the PTY.
+    pub fn agent(&self, pty_id: &str) -> Option<String> {
+        self.titles.get(pty_id).and_then(|t| t.agent.clone())
+    }
+
+    /// The main session of the Vibe or Lumo in the PTY, if it said which.
+    pub fn main_session(&self, pty_id: &str) -> Option<String> {
+        self.titles.get(pty_id).and_then(|t| t.session.clone())
+    }
+
+    pub fn set_main_session(&self, pty_id: &str, session: Option<String>) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.session = session;
+        }
+    }
+
+    /// The PTY's Agent announced a **Program status** (ADR-0090), in agent
+    /// mode only: what the owning Window should take. Applied as the title
+    /// and hook events that mean the same, so the reducer needs no new one:
+    /// Working and Waiting hold the idle backstop off, as a busy title does,
+    /// and the end of a Turn releases it. An end said twice (Vibe repeats
+    /// `done` when its title changes) must not bring back a Ready or Error
+    /// the user has already seen.
+    pub fn program_status(
+        &self,
+        pty_id: &str,
+        said: crate::program_status::ProgramStatus,
+        now: i64,
+        config: &StatusConfig,
+    ) -> Vec<StatusUpdate> {
+        use crate::program_status::ProgramStatus as P;
+        use crate::status_machine::{TitleStatus, Transition};
+        if !self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent) {
+            return Vec::new();
+        }
+        let prev = {
+            let mut t = self.titles.entry(pty_id.to_string()).or_default();
+            // A Turn end read from a title before this is decided here now.
+            t.grace += 1;
+            t.progress.last = None;
+            t.progress.awaiting = false;
+            t.program.replace(said)
+        };
+        if !said.busy() && prev == Some(said) {
+            return Vec::new();
+        }
+        let title = |status, starts_turn| StatusEvent::Title { status, now, starts_turn: Some(starts_turn) };
+        let ended = |transition| {
+            vec![title(TitleStatus::None, false), StatusEvent::Hook { transition, now, starts_turn: Some(false) }]
+        };
+        let events = match said {
+            P::Working => vec![title(TitleStatus::Working, !prev.is_some_and(P::busy))],
+            P::Blocked => vec![title(TitleStatus::Waiting, false)],
+            P::Done => ended(Transition::Ready),
+            P::Idle => ended(Transition::Idle),
+            P::Error => ended(Transition::Error),
+        };
+        events.into_iter().filter_map(|e| self.apply_from_host(pty_id, e, config)).collect()
+    }
+
+    /// Whether this agent session has announced a **Progress status**.
+    pub fn progress_seen(&self, pty_id: &str) -> bool {
+        self.titles.get(pty_id).is_some_and(|t| t.progress.last.is_some())
+    }
+
+    /// The PTY's Agent announced a **Progress status** (ADR-0091): read in
+    /// agent mode only, for an Agent that means its status by it, and not
+    /// once it shows a Program status. Busy and paused are applied as a busy
+    /// title is. The end of a Turn is Ready when its `turn_end` hook came, or
+    /// when no hook ever did (they are off: better one Ready too many than
+    /// never one). Otherwise the hook gets the grace window to arrive, and
+    /// then it was a cancel or a failure: Idle.
+    pub fn progress_status(
+        &self,
+        pty_id: &str,
+        said: crate::progress_status::Progress,
+        now: i64,
+        config: &StatusConfig,
+    ) -> ProgressOutcome {
+        // A hook decides on the same facts: one at a time.
+        let _gate = self.screen_gate();
+        self.progress_status_gated(pty_id, said, now, config)
+    }
+
+    /// `progress_status`, called with the `screen_gate` held.
+    pub fn progress_status_gated(
+        &self,
+        pty_id: &str,
+        said: crate::progress_status::Progress,
+        now: i64,
+        config: &StatusConfig,
+    ) -> ProgressOutcome {
+        use crate::progress_status::Progress as P;
+        use crate::status_machine::{TitleStatus, Transition};
+        let Some(view) = self.view(pty_id).filter(|v| v.mode == Mode::Agent) else {
+            return ProgressOutcome::default();
+        };
+        let (prev, ready, grace) = {
+            let Some(mut t) = self.titles.get_mut(pty_id) else { return ProgressOutcome::default() };
+            if t.program.is_some() || !t.agent.as_deref().is_some_and(crate::progress_status::has_progress_status) {
+                t.progress.unread = said.busy().then_some(said);
+                return ProgressOutcome::default();
+            }
+            let prev = t.progress.last.replace(said);
+            let was_busy = prev.is_some_and(P::busy);
+            if said.busy() {
+                t.grace += 1;
+                t.progress.awaiting = false;
+                // A question after `turn_end`: the user's own hook sent Lumo
+                // back to work.
+                if !was_busy || said == P::Waiting {
+                    t.progress.finished = false;
+                }
+            }
+            let ended = was_busy && !said.busy();
+            let ready = ended && (std::mem::take(&mut t.progress.finished) || !t.progress.hooks_heard);
+            if ended {
+                t.grace += 1;
+                t.progress.awaiting = !ready;
+            }
+            (prev, ready, (ended && !ready).then_some(t.grace))
+        };
+        let title = |status, starts_turn| StatusEvent::Title { status, now, starts_turn: Some(starts_turn) };
+        let hook = |transition| StatusEvent::Hook { transition, now, starts_turn: Some(false) };
+        let was_busy = prev.is_some_and(P::busy);
+        let events = match said {
+            // Said again, as Lumo does when its title changes.
+            P::Working if prev == Some(said) && view.state == DotState::Working => vec![],
+            P::Waiting if prev == Some(said) && view.state == DotState::Waiting => vec![],
+            P::Working => vec![title(TitleStatus::Working, !was_busy)],
+            P::Waiting => vec![title(TitleStatus::Waiting, false)],
+            P::Over if ready => vec![title(TitleStatus::None, false), hook(Transition::Ready)],
+            P::Over if was_busy => vec![title(TitleStatus::None, false)],
+            P::Over if prev.is_some() => vec![],
+            // The first word, with no Turn before it: whatever the output
+            // heuristic made of the Agent's start is over.
+            P::Over if view.state == DotState::Working => vec![hook(Transition::Idle)],
+            P::Over => vec![hook(Transition::Attach)],
+        };
+        ProgressOutcome {
+            updates: events.into_iter().filter_map(|e| self.apply_from_host(pty_id, e, config)).collect(),
+            grace,
+        }
+    }
+
+    /// What the PTY's Agent last said it is busy with, while that was not
+    /// read as its status.
+    pub fn progress_unread(&self, pty_id: &str) -> Option<crate::progress_status::Progress> {
+        self.titles.get(pty_id).and_then(|t| t.progress.unread)
+    }
+
+    /// A hook of the pane's own Lumo, `session` open in it.
+    pub fn progress_hook(&self, pty_id: &str, session: Option<String>) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.hooks_heard = true;
+            if session.is_some() {
+                t.session = session;
+            }
+        }
+    }
+
+    /// Lumo's `user_prompt`, or a Cancel key: a reply that was finished is
+    /// not the last one.
+    pub fn progress_prompt(&self, pty_id: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.finished = false;
+        }
+    }
+
+    /// Lumo's `turn_end`: the reply is finished. The Turn's end, which
+    /// follows at once, shows it as Ready; here only when that came first.
+    /// Called with the `screen_gate` held.
+    pub fn progress_turn_end(&self, pty_id: &str, now: i64, config: &StatusConfig) -> Option<StatusUpdate> {
+        {
+            let mut t = self.titles.get_mut(pty_id)?;
+            if t.progress.last.is_some_and(crate::progress_status::Progress::busy) {
+                t.progress.finished = true;
+            }
+            if !std::mem::take(&mut t.progress.awaiting) {
+                return None;
+            }
+            t.grace += 1;
+        }
+        let event = StatusEvent::Hook { transition: crate::status_machine::Transition::Ready, now, starts_turn: Some(false) };
+        self.apply_from_host(pty_id, event, config)
+    }
+
+    /// Whether `session` belongs to a Lumo started inside the pane's own one
+    /// (`lumo -p …`, run by the Agent). It opens its session while the
+    /// pane's is still open and at work; an id the pane's own Lumo moves to
+    /// (a fork, a rewind) is never announced with a start. One that starts
+    /// while the pane's Turn is over is a new Lumo there, after one whose
+    /// `session_end` never came. With no Progress status the pane's own
+    /// hooks tell whether its Turn is at work.
+    pub fn is_inner_session(&self, pty_id: &str, session: &str, starts: bool, ends: bool) -> bool {
+        let Some(mut t) = self.titles.get_mut(pty_id) else { return false };
+        if t.session.as_deref() == Some(session) {
+            return false;
+        }
+        let known = t.progress.inner.iter().any(|s| s == session);
+        let at_work = t.progress.last.map_or(t.progress.hook_turn, crate::progress_status::Progress::busy);
+        if ends {
+            t.progress.inner.retain(|s| s != session);
+        } else if starts && t.session.is_some() && !known && at_work {
+            t.progress.inner.push(session.to_string());
+            return true;
+        }
+        known
+    }
+
+    /// A hook of the pane's own Lumo that opens (`user_prompt`) or closes
+    /// (`turn_end`) a Turn.
+    pub fn progress_hook_turn(&self, pty_id: &str, open: bool) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.progress.hook_turn = open;
+        }
+    }
+
+    /// The pane's own Lumo ended its session: no Turn of it runs, and the
+    /// Lumos it started are over with it, also those whose end was lost.
+    pub fn progress_session_end(&self, pty_id: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.session = None;
+            t.progress.hook_turn = false;
+            t.progress.inner.clear();
+        }
     }
 
     /// Which Agent the PTY runs. A different one starts its titles afresh.
@@ -464,7 +791,76 @@ impl StatusStore {
         if t.agent != agent {
             t.agent = agent;
             t.reset();
+            self.screen_dirty.remove(pty_id);
+            self.screen_waits.remove(pty_id);
         }
+    }
+
+    /// The Agent that has shown a **Program status** turned out to be `agent`
+    /// (a custom Agent that wraps it): the same program, so what it said
+    /// stays.
+    pub fn name_agent(&self, pty_id: &str, agent: &str) {
+        if let Some(mut t) = self.titles.get_mut(pty_id) {
+            t.agent = Some(agent.to_string());
+        }
+    }
+
+    /// The PTYs whose screen has been quiet for `quiet_ms` since output last
+    /// came, or has had output for `max_ms` without a quiet moment (an
+    /// animation never settles), with their Agent: each is handed out once
+    /// per burst of output.
+    pub fn screens_settled(&self, now: i64, quiet_ms: i64, max_ms: i64) -> Vec<(String, String)> {
+        let due = |(first, last): &(i64, i64)| now - last >= quiet_ms || now - first >= max_ms;
+        let ready: Vec<String> = self
+            .screen_dirty
+            .iter()
+            .filter(|e| due(e.value()))
+            .map(|e| e.key().clone())
+            .collect();
+        ready
+            .into_iter()
+            .filter_map(|pty| {
+                self.screen_dirty.remove_if(&pty, |_, at| due(at))?;
+                let agent = self.titles.get(&pty)?.agent.clone()?;
+                Some((pty, agent))
+            })
+            .collect()
+    }
+
+    /// What the screen shows, read once its output settled: a prompt during
+    /// a Turn (Working, in agent mode) turns the pane Waiting; the prompt
+    /// gone lifts a Waiting the screen set, and no other. Only in a pane
+    /// whose hooks are live (a screen change is applied as a hook would be,
+    /// which would take a pane off the output heuristic), and never while a
+    /// Cancel check runs (a hook would end it; the check settles the pane).
+    pub fn screen_prompt(&self, pty_id: &str, shown: bool, now: i64, config: &StatusConfig) -> Option<StatusUpdate> {
+        let _gate = self.screen_gate();
+        let (mode, hook_driven, checking) = {
+            let s = self.by_pty.get(pty_id)?;
+            (s.mode, s.hook_driven, s.cancel_check_since.is_some())
+        };
+        if mode != Mode::Agent || !hook_driven {
+            self.screen_waits.remove(pty_id);
+            return None;
+        }
+        if checking {
+            return None;
+        }
+        let view = self.view(pty_id)?;
+        let transition = if shown {
+            if view.state != DotState::Working {
+                return None;
+            }
+            self.screen_waits.insert(pty_id.to_string());
+            crate::status_machine::Transition::Waiting
+        } else {
+            if self.screen_waits.remove(pty_id).is_none() || view.state != DotState::Waiting {
+                return None;
+            }
+            crate::status_machine::Transition::Resume
+        };
+        let event = StatusEvent::Hook { transition, now, starts_turn: Some(false) };
+        self.apply_from_host(pty_id, event, config)
     }
 
     /// The PTY's terminal title changed (`title_status::change`), in agent
@@ -476,6 +872,9 @@ impl StatusStore {
         }
         let (dispatch, grace) = {
             let mut t = self.titles.entry(pty_id.to_string()).or_default();
+            if t.program.is_some() {
+                return TitleOutcome::default();
+            }
             let c = crate::title_status::change(t.track, t.agent.as_deref(), title);
             t.track = c.track;
             if c.dispatch.is_some() {
@@ -488,12 +887,10 @@ impl StatusStore {
         TitleOutcome { update: self.apply_from_host(pty_id, event, config), grace }
     }
 
-    /// What the PTY's shell reported (shell integration, phase 6d-4), as the
-    /// Window's output handler applied it: a typed Agent enters agent mode
-    /// (`setAgentPty`); another command is Working (`setShellCommandRunning`,
-    /// `recordOutput`); its end is an Error or a clean finish
-    /// (`classifyShellExit`), and an Agent's end leaves agent mode
-    /// (`applyAgentExit`). What the owning Window should take.
+    /// What the PTY's shell reported (shell integration, phase 6d-4): a typed
+    /// Agent enters agent mode; another command is Working; its end is an Error
+    /// or a clean finish, and an Agent's end leaves agent mode. What the owning
+    /// Window should take.
     pub fn shell_commands(
         &self,
         pty_id: &str,
@@ -552,13 +949,38 @@ impl StatusStore {
     /// Input reached the PTY (a keystroke, a paste, a mouse report, an
     /// Agent control prompt; not a focus report, which is no input): output
     /// right after it is its echo, not the Agent at work (the input gate).
-    pub fn input(&self, pty_id: &str, data: &[u8], now: i64) {
+    /// A **Cancel key** into an agent-mode pane also starts a **Cancel
+    /// check** (ADR-0069): Rust reads it here, from whoever typed it (the
+    /// user, Agent control's `send-keys`), and the idle scan settles it.
+    /// Only on a busy Agent, or one a Mid-turn failure turned red: a Cancel
+    /// key Agent control sends into a Ready or failed pane must not
+    /// acknowledge it for the user. No check either once the Agent announces
+    /// its own state (a Program or Progress status): it says so itself when it stops. An
+    /// update only when the key acknowledged a Mid-turn failure.
+    pub fn input(&self, pty_id: &str, data: &[u8], now: i64) -> Option<StatusUpdate> {
         if data == b"\x1b[I" || data == b"\x1b[O" {
-            return;
+            return None;
         }
-        let mut g = self.gates.entry(pty_id.to_string()).or_default();
-        g.last_input_at = now;
-        g.bytes_since_idle = 0;
+        {
+            let mut g = self.gates.entry(pty_id.to_string()).or_default();
+            g.last_input_at = now;
+            g.bytes_since_idle = 0;
+        }
+        let starts_check = self.view(pty_id).is_some_and(|v| {
+            v.mode == Mode::Agent
+                && (matches!(v.state, DotState::Working | DotState::Waiting)
+                    || (v.state == DotState::Error && v.pre_error_state.is_some()))
+        });
+        if !crate::status_machine::is_cancel_key(data) || !starts_check {
+            return None;
+        }
+        // Cancelled after a `turn_end` that did not end the Turn (the user's
+        // own hook sent Lumo back to work): not a finished reply any more.
+        self.progress_prompt(pty_id);
+        use crate::status_machine::Key;
+        let key = if self.program_status_seen(pty_id) || self.progress_seen(pty_id) { Key::Other } else { Key::Cancel };
+        let event = StatusEvent::Keystroke { key, now };
+        self.by_host(self.apply_change(pty_id, event, &self.config()))
     }
 
     /// One read of the PTY's output (`bytes` long), for the output heuristic
@@ -568,6 +990,17 @@ impl StatusStore {
     pub fn output(&self, pty_id: &str, bytes: usize, now: i64) -> Option<StatusUpdate> {
         if !self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent) {
             return None;
+        }
+        let screen = self
+            .titles
+            .get(pty_id)
+            .and_then(|t| t.agent.as_deref().map(crate::screen_status::has_screen_status))
+            .unwrap_or(false);
+        if screen {
+            self.screen_dirty
+                .entry(pty_id.to_string())
+                .and_modify(|(_, last)| *last = now)
+                .or_insert((now, now));
         }
         let event = StatusEvent::Output { bytes: bytes as i64, now };
         let update = self.apply_change(pty_id, event, &self.config())?;
@@ -591,6 +1024,7 @@ impl StatusStore {
                 return None;
             }
             t.track = crate::title_status::grace_ended(t.track);
+            t.progress.awaiting = false;
         }
         if !self.has(pty_id) {
             return None;
@@ -660,7 +1094,11 @@ impl StatusStore {
                 cause: StatusEvent::Tick {
                     now,
                     rule: Some(
-                        if b.active_subagents.is_empty() {
+                        // An agent's backstops end at Ready: only a settled
+                        // Cancel check takes one to Idle (ADR-0069).
+                        if after.mode == Mode::Agent && after.state == DotState::Idle {
+                            "cancel_check"
+                        } else if b.active_subagents.is_empty() {
                             "idle_backstop"
                         } else {
                             "subagent_drain"
@@ -741,8 +1179,13 @@ pub fn listen_activity(
 ) {
     use crate::event_sink::EventsExt;
     let input = store.clone();
+    let input_events = events.clone();
     ptys.on_input(std::sync::Arc::new(move |pty: &str, data: &[u8]| {
-        input.input(pty, data, crate::hook_apply::now_ms());
+        if let Some(update) = input.input(pty, data, crate::hook_apply::now_ms()) {
+            for watcher in input.watchers(pty) {
+                input_events.to_client(&watcher, "status-updates", vec![update.clone()]);
+            }
+        }
     }));
     ptys.on_output(std::sync::Arc::new(move |pty: &str, data: &[u8]| {
         if let Some(update) = store.output(pty, data.len(), crate::hook_apply::now_ms()) {
@@ -895,7 +1338,7 @@ mod tests {
         // Output carries its counters from one read to the next (phase
         // 6d-5); any other event starts them empty, as the frontend store's
         // `hydrate` does, so a keystroke event is no input here (`input` is).
-        store.apply("p", &StatusEvent::Keystroke { key: crate::status_machine::Key::Other, esc_required: 2, now: 10_000 }, &c);
+        store.apply("p", &StatusEvent::Keystroke { key: crate::status_machine::Key::Other, now: 10_000 }, &c);
         for i in 0..5 {
             store.apply("p", &StatusEvent::Output { bytes: 2000, now: 10_001 + i }, &c);
         }
@@ -1081,6 +1524,127 @@ mod tests {
         assert_eq!(store.titles.get("p").unwrap().agent, None);
     }
 
+    fn agy_pane() -> StatusStore {
+        let store = StatusStore::new();
+        let config = StatusConfig::default();
+        store.run_op(
+            &crate::event_sink::ClientId::from("w"),
+            StatusOp::Init { pty_id: "p".into(), mode: Some(Mode::Agent) },
+            &config,
+        );
+        store.set_agent("p", Some("agy".into()));
+        store
+    }
+
+    fn agy_hook(store: &StatusStore, transition: crate::status_machine::Transition, now: i64) {
+        let event = StatusEvent::Hook { transition, now, starts_turn: None };
+        store.apply_from_host("p", event, &StatusConfig::default());
+    }
+
+    #[test]
+    fn a_screen_status_agents_output_is_read_once_it_settles() {
+        let store = agy_pane();
+        store.output("p", 10, 1_000);
+        assert!(store.screens_settled(1_100, 200, 500).is_empty());
+        store.output("p", 10, 1_150);
+        assert!(store.screens_settled(1_300, 200, 500).is_empty());
+        assert_eq!(store.screens_settled(1_350, 200, 500), vec![("p".to_string(), "agy".to_string())]);
+        // Handed out once per burst.
+        assert!(store.screens_settled(2_000, 200, 500).is_empty());
+        // Output that never pauses (an animation) is still read now and then.
+        for t in (3_000..3_600).step_by(100) {
+            store.output("p", 10, t);
+            let due = store.screens_settled(t, 200, 500);
+            assert_eq!(due.is_empty(), t < 3_500, "{t}");
+        }
+        // Another Agent's screen is never read.
+        let vibe = vibe_pane();
+        vibe.output("p", 10, 1_000);
+        assert!(vibe.screens_settled(5_000, 200, 500).is_empty());
+    }
+
+    #[test]
+    fn an_approval_prompt_on_screen_waits_during_a_turn_only() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        // Before a Turn (Idle) a prompt-shaped menu changes nothing.
+        assert!(store.screen_prompt("p", true, 1, &config).is_none());
+        agy_hook(&store, T::Working, 2);
+        let u = store.screen_prompt("p", true, 3, &config).unwrap();
+        assert_eq!(u.view.unwrap().state, DotState::Waiting);
+        // Still shown: nothing new.
+        assert!(store.screen_prompt("p", true, 4, &config).is_none());
+        let u = store.screen_prompt("p", false, 5, &config).unwrap();
+        assert_eq!(u.view.unwrap().state, DotState::Working);
+        // Gone again: nothing to lift.
+        assert!(store.screen_prompt("p", false, 6, &config).is_none());
+    }
+
+    #[test]
+    fn the_screen_never_lifts_a_waiting_it_did_not_set() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        // The question tool's hook set this Waiting.
+        agy_hook(&store, T::Waiting, 2);
+        assert!(store.screen_prompt("p", true, 3, &config).is_none());
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Waiting);
+    }
+
+    #[test]
+    fn the_screen_leaves_a_pane_without_hooks_and_a_cancel_check_alone() {
+        use crate::status_machine::{Key, Transition as T};
+        let config = StatusConfig::default();
+        // No hooks: the pane is on the output heuristic and stays there.
+        let store = agy_pane();
+        store.apply_from_host("p", StatusEvent::Output { bytes: 100_000, now: 1 }, &config);
+        assert!(store.screen_prompt("p", true, 2, &config).is_none());
+        assert!(!store.view("p").unwrap().hook_driven);
+        // Esc on the prompt: the Cancel check settles the pane, not the screen.
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        store.apply_from_host("p", StatusEvent::Keystroke { key: Key::Cancel, now: 3 }, &config);
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert!(store.by_pty.get("p").unwrap().cancel_check_since.is_some());
+    }
+
+    #[test]
+    fn a_hook_takes_the_screens_waiting_away() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        // The next model call resumed it before the screen saw the prompt go.
+        crate::hook_apply::apply(&store, "p", "agy", "PreInvocation", r#"{"invocationNum":1}"#, 3, &config);
+        // Then the question tool's hook waits; the screen must not lift that.
+        crate::hook_apply::apply(&store, "p", "agy", "PreToolUse", "{}", 4, &config);
+        assert!(store.screen_prompt("p", false, 5, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Waiting);
+    }
+
+    #[test]
+    fn a_turn_that_ends_under_a_prompt_is_not_lifted_later() {
+        use crate::status_machine::Transition as T;
+        let config = StatusConfig::default();
+        let store = agy_pane();
+        agy_hook(&store, T::Working, 1);
+        store.screen_prompt("p", true, 2, &config).unwrap();
+        // Esc on the prompt cancelled the Turn: Stop said so.
+        agy_hook(&store, T::Idle, 3);
+        assert!(store.screen_prompt("p", false, 4, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        // A new Agent in the pane starts afresh.
+        agy_hook(&store, T::Working, 5);
+        store.screen_prompt("p", true, 6, &config).unwrap();
+        store.set_agent("p", Some("claude".into()));
+        assert!(store.screen_prompt("p", false, 7, &config).is_none());
+    }
+
     fn vibe_pane() -> StatusStore {
         let store = StatusStore::new();
         let w = crate::event_sink::ClientId::from("w");
@@ -1108,6 +1672,70 @@ mod tests {
         let w = crate::event_sink::ClientId::from("w");
         store.run_op(&w, StatusOp::Init { pty_id: "p".into(), mode: Some(Mode::Agent) }, &StatusConfig::default());
         store
+    }
+
+    fn working_agent() -> StatusStore {
+        let store = agent_pane();
+        let hook = StatusEvent::Hook { transition: Transition::Working, now: 10_000, starts_turn: None };
+        store.apply_from_host("p", hook, &StatusConfig::default());
+        store
+    }
+
+    #[test]
+    fn a_cancel_key_typed_into_a_working_agent_settles_to_idle_once_quiet() {
+        let store = working_agent();
+        // Nothing changes at the key itself: the check runs.
+        assert!(store.input("p", b"\x1b", 20_000).is_none());
+        assert!(store.output("p", 300, 20_100).is_none()); // the popup redraw
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert!(store.tick_updates(22_900, &StatusConfig::default()).is_empty());
+        let updates = store.tick_updates(23_000, &StatusConfig::default());
+        assert_eq!(updates.len(), 1);
+        let change = updates[0].1.change.clone().unwrap();
+        assert!(matches!(change.cause, StatusEvent::Tick { rule: Some(ref r), .. } if r == "cancel_check"));
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn typing_after_a_cancel_key_is_echo_not_the_agent_carrying_on() {
+        let store = working_agent();
+        store.input("p", b"\x1b", 20_000);
+        for t in [20_500, 21_500, 22_500, 23_200] {
+            store.input("p", b"x", t);
+            store.output("p", 1, t + 1);
+        }
+        store.tick_updates(30_000, &StatusConfig::default());
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_cancel_key_from_agent_control_never_acknowledges_a_ready_pane() {
+        let store = agent_pane();
+        let ready = StatusEvent::Hook { transition: Transition::Ready, now: 10_000, starts_turn: None };
+        store.apply_from_host("p", ready, &StatusConfig::default());
+        assert!(store.input("p", b"\x1b", 20_000).is_none());
+        assert!(store.input("p", b"\x03", 20_100).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn ctrl_c_into_an_agent_that_carries_on_keeps_it_working() {
+        let store = working_agent();
+        store.input("p", b"\x03", 20_000);
+        store.output("p", 50, 23_500);
+        assert!(store.tick_updates(26_000, &StatusConfig::default()).is_empty());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+    }
+
+    #[test]
+    fn a_cancel_key_into_a_shell_or_a_longer_sequence_starts_nothing() {
+        let store = working_agent();
+        store.input("p", b"\x1b[A", 20_000);
+        assert!(store.tick_updates(41_000, &StatusConfig::default()).len() == 1);
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready, "the 30 s hook backstop, not a cancel");
+        let shell = shell_pane();
+        shell.input("p", b"\x03", 20_000);
+        assert!(shell.tick_updates(40_000, &StatusConfig::default()).is_empty());
     }
 
     #[test]
@@ -1249,6 +1877,272 @@ mod tests {
         let shell = StatusStore::new();
         shell.set_agent("p", Some("vibe".into()));
         assert!(shell.title_changed("p", ">> Vibe", 1, &config).update.is_none());
+    }
+
+    use crate::program_status::ProgramStatus as P;
+
+    fn say(store: &StatusStore, said: P, now: i64) -> DotState {
+        store.program_status("p", said, now, &StatusConfig::default());
+        store.view("p").unwrap().state
+    }
+
+    #[test]
+    fn a_program_status_drives_any_agent_at_once() {
+        // `agent_pane` runs an Agent Abundio knows nothing about.
+        for store in [vibe_pane(), agent_pane()] {
+            assert_eq!(say(&store, P::Idle, 1), DotState::Idle);
+            assert!(store.view("p").unwrap().hook_driven);
+            assert_eq!(say(&store, P::Working, 2), DotState::Working);
+            assert_eq!(say(&store, P::Blocked, 3), DotState::Waiting);
+            assert_eq!(say(&store, P::Working, 4), DotState::Working);
+            assert_eq!(say(&store, P::Done, 5), DotState::Ready);
+            assert_eq!(say(&store, P::Working, 6), DotState::Working);
+            assert_eq!(say(&store, P::Error, 7), DotState::Error);
+            assert_eq!(say(&store, P::Working, 8), DotState::Working);
+            assert_eq!(say(&store, P::Idle, 9), DotState::Idle);
+        }
+    }
+
+    #[test]
+    fn only_a_new_turn_starts_one() {
+        let store = vibe_pane();
+        let starts = |said, now| {
+            store
+                .program_status("p", said, now, &StatusConfig::default())
+                .iter()
+                .any(|u| u.change.as_ref().is_some_and(|c| crate::status_machine::event_starts_turn(&c.cause)))
+        };
+        assert!(starts(P::Working, 1));
+        assert!(!starts(P::Blocked, 2));
+        assert!(!starts(P::Working, 3));
+        assert!(!starts(P::Done, 4));
+        assert!(starts(P::Working, 5));
+    }
+
+    #[test]
+    fn an_end_said_twice_does_not_bring_back_what_the_user_saw() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        for end in [P::Done, P::Error] {
+            say(&store, P::Working, 1);
+            say(&store, end, 2);
+            store.apply("p", &StatusEvent::Click, &config);
+            assert!(store.program_status("p", end, 3, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        }
+        // A prompt asked again (the next question) does count.
+        say(&store, P::Blocked, 4);
+        store.apply("p", &hook(Transition::Working, 5), &config);
+        assert_eq!(say(&store, P::Blocked, 6), DotState::Waiting);
+    }
+
+    #[test]
+    fn a_program_status_makes_the_other_sources_stand_down() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        // A Turn end read from the title just before waits for its hook.
+        store.title_changed("p", ">> Vibe", 1, &config);
+        let grace = store.title_changed("p", "Vibe", 2, &config).grace.unwrap();
+        say(&store, P::Working, 3);
+        assert!(store.title_grace_ended("p", grace, 4, &config).is_none());
+        // Titles.
+        let o = store.title_changed("p", "? Vibe", 5, &config);
+        assert!(o.update.is_none() && o.grace.is_none());
+        // The Cancel check, for a Working and a Waiting pane; and a long
+        // quiet tool run is still running.
+        for said in [P::Working, P::Blocked] {
+            let state = say(&store, said, 10_000);
+            assert!(store.input("p", b"\x1b", 20_000).is_none());
+            store.output("p", 300, 24_000);
+            assert!(store.tick_updates(90_000, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, state);
+        }
+        // The output heuristic.
+        say(&store, P::Idle, 100_000);
+        for t in 0..20 {
+            assert!(store.output("p", 5000, 110_000 + t * 200).is_none());
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_program_status_counts_only_in_agent_mode_and_for_one_session() {
+        let store = vibe_pane();
+        let config = StatusConfig::default();
+        say(&store, P::Working, 1);
+        store.apply_from_host("p", StatusEvent::AgentExited, &config);
+        assert!(!store.program_status_seen("p"));
+        assert!(store.program_status("p", P::Done, 2, &config).is_empty());
+        assert!(!store.program_status_seen("p"));
+        // The next Agent's titles are read again.
+        store.apply_from_host("p", StatusEvent::AgentDetected, &config);
+        store.set_agent("p", Some("vibe".into()));
+        assert!(store.title_changed("p", ">> Vibe", 3, &config).update.is_some());
+        let shell = shell_pane();
+        assert!(shell.program_status("p", P::Working, 1, &config).is_empty());
+    }
+
+    use crate::progress_status::Progress;
+
+    fn lumo_pane() -> StatusStore {
+        let store = agent_pane();
+        store.set_agent("p", Some("lumo".into()));
+        store
+    }
+
+    fn progress(store: &StatusStore, said: Progress, now: i64) -> DotState {
+        store.progress_status("p", said, now, &StatusConfig::default());
+        store.view("p").unwrap().state
+    }
+
+    #[test]
+    fn a_progress_status_works_waits_and_ends() {
+        let store = lumo_pane();
+        assert_eq!(progress(&store, Progress::Working, 1), DotState::Working);
+        assert_eq!(progress(&store, Progress::Waiting, 2), DotState::Waiting);
+        assert_eq!(progress(&store, Progress::Working, 3), DotState::Working);
+        // No hook was ever heard: hooks are off, so an end is Ready at once.
+        assert_eq!(progress(&store, Progress::Over, 4), DotState::Ready);
+        // Said again as the title changes: what the user saw stays seen.
+        store.apply("p", &StatusEvent::Click, &StatusConfig::default());
+        assert_eq!(progress(&store, Progress::Over, 5), DotState::Idle);
+    }
+
+    #[test]
+    fn only_a_new_turn_after_an_end_starts_one() {
+        let store = lumo_pane();
+        let starts = |said, now| {
+            store
+                .progress_status("p", said, now, &StatusConfig::default())
+                .updates
+                .iter()
+                .any(|u| u.change.as_ref().is_some_and(|c| crate::status_machine::event_starts_turn(&c.cause)))
+        };
+        assert!(starts(Progress::Working, 1));
+        assert!(!starts(Progress::Waiting, 2));
+        assert!(!starts(Progress::Working, 3));
+        assert!(!starts(Progress::Working, 4));
+        assert!(!starts(Progress::Over, 5));
+        assert!(starts(Progress::Working, 6));
+    }
+
+    #[test]
+    fn a_progress_status_said_again_tells_the_window_nothing() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        for said in [Progress::Working, Progress::Waiting, Progress::Over] {
+            store.progress_status("p", said, 1, &config);
+            assert!(store.progress_status("p", said, 2, &config).updates.is_empty(), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn with_hooks_an_end_without_turn_end_waits_then_shows_idle() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", Some("s".into()));
+        progress(&store, Progress::Working, 1);
+        let o = store.progress_status("p", Progress::Over, 2, &config);
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        store.title_grace_ended("p", o.grace.unwrap(), 3, &config).unwrap();
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+        // Too late now.
+        assert!(store.progress_turn_end("p", 4, &config).is_none());
+        // A new Turn within the window cancels it.
+        progress(&store, Progress::Working, 5);
+        let grace = store.progress_status("p", Progress::Over, 6, &config).grace.unwrap();
+        progress(&store, Progress::Working, 7);
+        assert!(store.title_grace_ended("p", grace, 8, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+    }
+
+    #[test]
+    fn a_turn_end_on_either_side_of_the_end_is_ready() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        // First the hook, as Lumo sends it: nothing shows yet.
+        assert!(store.progress_turn_end("p", 2, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert_eq!(progress(&store, Progress::Over, 3), DotState::Ready);
+        // Then the end, with the hook late.
+        progress(&store, Progress::Working, 4);
+        let grace = store.progress_status("p", Progress::Over, 5, &config).grace.unwrap();
+        store.progress_turn_end("p", 6, &config).unwrap();
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+        assert!(store.title_grace_ended("p", grace, 7, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn a_queued_message_cancelled_after_a_finished_reply_is_not_ready() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        store.progress_turn_end("p", 2, &config);
+        store.progress_prompt("p");
+        assert!(store.progress_status("p", Progress::Over, 3, &config).grace.is_some());
+    }
+
+    #[test]
+    fn a_progress_status_makes_the_guesses_stand_down() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        for said in [Progress::Working, Progress::Waiting] {
+            let state = progress(&store, said, 10_000);
+            assert!(store.input("p", b"\x1b", 20_000).is_none());
+            assert!(store.tick_updates(90_000, &config).is_empty());
+            assert_eq!(store.view("p").unwrap().state, state);
+        }
+        progress(&store, Progress::Over, 100_000);
+        store.apply("p", &StatusEvent::Click, &config);
+        for t in 0..20 {
+            assert!(store.output("p", 5000, 110_000 + t * 200).is_none());
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Idle);
+    }
+
+    #[test]
+    fn a_first_end_settles_what_the_output_heuristic_made_of_the_start() {
+        let store = lumo_pane();
+        for t in 0..20 {
+            store.output("p", 5000, 10_000 + t * 200);
+        }
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
+        assert_eq!(progress(&store, Progress::Over, 20_000), DotState::Idle);
+        assert!(store.view("p").unwrap().hook_driven);
+    }
+
+    #[test]
+    fn a_progress_sequence_counts_only_for_a_lumo_in_agent_mode() {
+        // A build tool or another Agent draws its own progress bar.
+        for store in [agent_pane(), vibe_pane(), shell_pane()] {
+            let before = store.view("p");
+            progress(&store, Progress::Working, 1);
+            assert_eq!(store.view("p"), before);
+            assert!(!store.progress_seen("p"));
+        }
+        // It ends with the agent session.
+        let store = lumo_pane();
+        progress(&store, Progress::Working, 1);
+        store.apply_from_host("p", StatusEvent::AgentExited, &StatusConfig::default());
+        assert!(!store.progress_seen("p"));
+    }
+
+    #[test]
+    fn a_program_status_takes_over_from_a_progress_status() {
+        let store = lumo_pane();
+        let config = StatusConfig::default();
+        store.progress_hook("p", None);
+        progress(&store, Progress::Working, 1);
+        let grace = store.progress_status("p", Progress::Over, 2, &config).grace.unwrap();
+        assert_eq!(say(&store, P::Working, 3), DotState::Working);
+        assert!(store.title_grace_ended("p", grace, 4, &config).is_none());
+        assert_eq!(progress(&store, Progress::Waiting, 5), DotState::Working);
+        assert!(store.progress_turn_end("p", 6, &config).is_none());
+        assert_eq!(store.view("p").unwrap().state, DotState::Working);
     }
 
     #[test]

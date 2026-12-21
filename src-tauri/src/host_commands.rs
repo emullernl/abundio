@@ -44,6 +44,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let files = app.state::<crate::file_watcher::FileWatcher>();
     let git = app.state::<crate::git_scheduler::GitScheduler>();
     let worktrees = app.state::<crate::worktree_watcher::WorktreeWatcher>();
+    let removals = app.state::<crate::worktree_removals::WorktreeRemovals>();
     let search = app.state::<crate::search::SearchManager>();
     let prompt_actions = app.state::<crate::prompt_actions::PromptActionStore>();
     let handles = app.state::<crate::agent_names::HandleReservations>();
@@ -51,6 +52,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let skill_guard = app.state::<crate::agent_skills::SkillStartupGuard>();
     let pending = app.state::<crate::control_protocol::PendingRequests>();
     let waits = app.state::<crate::control_protocol::WaitGraph>();
+    let containers = app.state::<crate::container::Containers>();
     f(&Host {
         workspaces: &workspaces,
         profiles: &profiles,
@@ -66,6 +68,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         files: &files,
         git: &git,
         worktrees: &worktrees,
+        removals: &removals,
         search: &search,
         prompt_actions: &prompt_actions,
         handles: &handles,
@@ -73,6 +76,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         skill_guard: &skill_guard,
         pending: &pending,
         waits: &waits,
+        containers: &containers,
     })
 }
 
@@ -110,6 +114,7 @@ pub(crate) fn remote_error(e: crate::host_router::CallError) -> AbundioError {
         CallError::ConnectionLost => AbundioError::Channel(
             "the connection to the Host was lost; the action may have happened, so check before retrying".into(),
         ),
+        CallError::TimedOut => AbundioError::Channel("the Host did not answer in time".into()),
     }
 }
 

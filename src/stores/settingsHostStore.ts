@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { HostCall } from "../lib/commands";
 import type { HostSettings } from "../lib/hostSettings";
 import { hostsApi, joinedApi, listenToThisWindow } from "../lib/ipc";
 
@@ -29,7 +30,7 @@ interface SettingsHostState {
 	/** Change its settings; resolves once the Host has them. */
 	update: (change: (s: HostSettings) => HostSettings) => Promise<void>;
 	/** A command on the picked Host. */
-	call: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+	call: <T>(...call: HostCall) => Promise<T>;
 }
 
 export const useSettingsHostStore = create<SettingsHostState>((set, get) => ({
@@ -77,12 +78,18 @@ export const useSettingsHostStore = create<SettingsHostState>((set, get) => ({
 		if (!current) return;
 		const next = change(current);
 		set({ settings: next });
-		await get().call<void>("host_settings_set", { settings: next });
+		try {
+			await get().call<void>("host_settings_set", { settings: next });
+		} catch (e) {
+			// Not written: show what the Host still has.
+			if (get().settings === next) set({ settings: current });
+			throw e;
+		}
 	},
-	call: <T>(command: string, args: Record<string, unknown> = {}) => {
+	call: <T>(...call: HostCall) => {
 		const hostId = get().hostId;
 		if (!hostId) return Promise.reject(new Error("no Host picked"));
-		return joinedApi.callOn<T>(hostId, command, args);
+		return joinedApi.callOn<T>(hostId, ...call);
 	},
 }));
 

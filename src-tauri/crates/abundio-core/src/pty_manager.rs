@@ -29,6 +29,10 @@ pub struct SpawnDeps<'a> {
     pub hook_env: Option<HookEnv>,
     /// Where the Workspace's injected Environment Bundle is read from.
     pub env_store: Option<&'a crate::env_vars::EnvVarStore>,
+    /// A **Container workspace**'s pane (ADR-0071): the child is `docker
+    /// exec` into this container, and every path and hook address in its
+    /// environment is the container's.
+    pub container: Option<crate::container::ExecTarget>,
 }
 
 /// The hook server's address as a PTY sees it.
@@ -99,16 +103,24 @@ pub type TitleListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// Told what a PTY's shell reported on the shell-integration channel.
 pub type ShellListener = Arc<dyn Fn(&str, Vec<crate::shell_integration::ShellCommand>) + Send + Sync>;
 
+/// Told of each Program status a PTY's program announced.
+pub type ProgramStatusListener = Arc<dyn Fn(&str, crate::program_status::ProgramStatus) + Send + Sync>;
+
+/// Told of each Progress status a PTY's program announced.
+pub type ProgressListener = Arc<dyn Fn(&str, crate::progress_status::Progress) + Send + Sync>;
+
 /// Told of each read of a PTY's output (its length), or of input written
 /// to it (the bytes).
 pub type BytesListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// What hears a PTY's output and input besides its Windows (see
-/// `on_title`, `on_shell`, `on_output`, `on_input`). Set once, at startup.
+/// `on_title`, `on_shell`, `on_program_status`, `on_progress`, `on_output`, `on_input`). Set once, at startup.
 #[derive(Default)]
 struct OutputListeners {
     title: std::sync::OnceLock<TitleListener>,
     shell: std::sync::OnceLock<ShellListener>,
+    program: std::sync::OnceLock<ProgramStatusListener>,
+    progress: std::sync::OnceLock<ProgressListener>,
     output: std::sync::OnceLock<BytesListener>,
     input: std::sync::OnceLock<BytesListener>,
 }
@@ -186,6 +198,11 @@ impl PtyManager {
             .filter(|e| workspace_ids.contains(&e.value().workspace_id))
             .map(|e| e.key().clone())
             .collect()
+    }
+
+    /// The Workspace a PTY was started in.
+    pub fn workspace_of(&self, pty_id: &str) -> Option<String> {
+        self.spawn_contexts.get(pty_id).map(|c| c.workspace_id.clone())
     }
 
     pub fn read_screen(
@@ -285,7 +302,9 @@ impl PtyManager {
             .openpty(size)
             .map_err(|e| AbundioError::Pty(e.to_string()))?;
 
+        let container = deps.container.clone();
         let shell = match shell {
+            _ if container.is_some() => container.as_ref().map(|c| c.shell.clone()).unwrap_or_default(),
             Some(s) if Path::new(s).exists() => s.to_string(),
             Some(s) => {
                 let fallback = shell_env::default_shell();
@@ -301,7 +320,11 @@ impl PtyManager {
             None => shell_env::default_shell(),
         };
         let shell_type = detect_shell_type(&shell);
-        let integration_dir = shell_integration_dir();
+        let integration_dir = if container.is_some() {
+            PathBuf::from(crate::container::INTEGRATION_DIR)
+        } else {
+            shell_integration_dir()
+        };
         if task.is_some() && !matches!(shell_type, ShellType::Zsh | ShellType::Bash) {
             return Err(AbundioError::Pty(format!(
                 "New task needs zsh or bash as the terminal shell (this one is {shell}). \
@@ -322,8 +345,13 @@ impl PtyManager {
                 ShellType::Zsh => {
                     cmd.args(["-l", "-i"]);
                     // Redirect ZDOTDIR so zsh loads our wrapper .zshrc
-                    let original_zdotdir =
-                        std::env::var("ZDOTDIR").unwrap_or_default();
+                    // Inside a container the user's zsh config is the
+                    // container home's, never the Host's.
+                    let original_zdotdir = if container.is_some() {
+                        String::new()
+                    } else {
+                        std::env::var("ZDOTDIR").unwrap_or_default()
+                    };
                     cmd.env("ABUNDIO_ORIGINAL_ZDOTDIR", &original_zdotdir);
                     let zdotdir_str = integration_dir.to_string_lossy().into_owned();
                     #[cfg(target_os = "windows")]
@@ -354,7 +382,9 @@ impl PtyManager {
                     // cwd and land every new terminal in the user's home folder
                     // instead of the workspace folder.
                     #[cfg(target_os = "windows")]
-                    cmd.env("CHERE_INVOKING", "1");
+                    if container.is_none() {
+                        cmd.env("CHERE_INVOKING", "1");
+                    }
                 }
                 ShellType::PowerShell => {
                     let init_script = integration_dir.join("abundio_init.ps1");
@@ -388,7 +418,19 @@ impl PtyManager {
 
         // Agent hook correlation: the agent and its hook commands inherit these,
         // letting the abundio-hook relay attribute hook events to this PTY.
-        if let Some(hook_server) = deps.hook_env.as_ref() {
+        if let Some(target) = container.as_ref() {
+            // A container reaches the Host's hook server by its own address
+            // and token, which works only for this Workspace's PTYs
+            // (ADR-0072). The shared token never enters a container.
+            cmd.env("ABUNDIO_PTY_ID", &pty_id);
+            cmd.env("ABUNDIO_HOOK_HOST", &target.hook_host);
+            // The wrapper rc files give a container its prompt (Starship).
+            cmd.env("ABUNDIO_CONTAINER", "1");
+            cmd.env("ABUNDIO_HOOK_PORT", target.hook_port.to_string());
+            cmd.env("ABUNDIO_HOOK_TOKEN", &target.hook_token);
+            cmd.env("ABUNDIO_WORKSPACE_NAME", workspace_name.unwrap_or(""));
+            cmd.env("ABUNDIO_WINDOW_LABEL", window_label.unwrap_or(""));
+        } else if let Some(hook_server) = deps.hook_env.as_ref() {
             cmd.env("ABUNDIO_PTY_ID", &pty_id);
             cmd.env("ABUNDIO_HOOK_PORT", hook_server.port.to_string());
             cmd.env("ABUNDIO_HOOK_TOKEN", &hook_server.token);
@@ -511,6 +553,10 @@ impl PtyManager {
         if Path::new(cwd).is_dir() {
             cmd.cwd(cwd);
         }
+        let cmd = match container.as_ref() {
+            Some(target) => into_docker_exec(cmd, target, cwd),
+            None => cmd,
+        };
 
         let child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
@@ -662,6 +708,20 @@ impl PtyManager {
     /// the same output. Set once, at startup.
     pub fn on_shell(&self, listener: ShellListener) {
         let _ = self.output_listeners.shell.set(listener);
+    }
+
+    /// Be told of each **Program status** (OSC 7501, `program_status.rs`) a
+    /// PTY's program announces, in order, after the shell's reports and
+    /// before the titles in the same output. Set once, at startup.
+    pub fn on_program_status(&self, listener: ProgramStatusListener) {
+        let _ = self.output_listeners.program.set(listener);
+    }
+
+    /// Be told of each **Progress status** (OSC 9;4, `progress_status.rs`) a
+    /// PTY's program announces, in order, after its Program statuses in the
+    /// same output. Set once, at startup.
+    pub fn on_progress(&self, listener: ProgressListener) {
+        let _ = self.output_listeners.progress.set(listener);
     }
 
     /// Be told of each read of each PTY's output, before the shell's
@@ -1090,6 +1150,51 @@ pub fn prepare_shell_integration() -> PathBuf {
     shell_integration_dir()
 }
 
+/// Turn a pane's command into `docker exec` into its container (ADR-0071):
+/// the same argv inside, the Host folder mapped to the container's, and every
+/// variable passed by name, its value in the `docker` process's own
+/// environment so it never shows on a process list.
+fn into_docker_exec(cmd: CommandBuilder, target: &crate::container::ExecTarget, host_cwd: &str) -> CommandBuilder {
+    let argv: Vec<String> = cmd.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    // A variable the `docker` command itself reads (a Bundle's PATH or
+    // DOCKER_HOST) is never set on that process: it would change which
+    // Docker the pane reaches, or which program runs as `docker`. Its
+    // `ABUNDIO_ENV__` shadow still reaches the shell inside, whose wrapper
+    // exports it there.
+    let env: Vec<(String, String)> = cmd
+        .iter_extra_env_as_str()
+        .filter(|(k, _)| !docker_client_reads(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let cwd_inside = target
+        .path_map
+        .to_container(host_cwd)
+        .unwrap_or_else(|| target.path_map.container_root().to_string());
+    let names: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
+    let full = target.exec_argv(&cwd_inside, &names, &argv);
+    let mut out = CommandBuilder::from_argv(full.into_iter().map(std::ffi::OsString::from).collect());
+    for (k, v) in &target.docker_env {
+        out.env(k, v);
+    }
+    for (k, v) in env {
+        out.env(k, v);
+    }
+    if let Some(dir) = cmd.get_cwd() {
+        out.cwd(dir);
+    }
+    out
+}
+
+/// Whether the `docker` command (or the loader that starts it) reads
+/// `name`, so a pane's value must not be set on it.
+fn docker_client_reads(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    matches!(n.as_str(), "PATH" | "HOME" | "USERPROFILE" | "SSH_AUTH_SOCK" | "TMPDIR")
+        || ["DOCKER_", "BUILDX_", "LD_", "DYLD_", "SSL_CERT_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
+            .iter()
+            .any(|p| n.starts_with(p))
+}
+
 /// The re-export block shared in spirit by all three wrapper scripts.
 ///
 /// PRECEDENCE IS THE WHOLE POINT: this must run AFTER the user's rc has been
@@ -1127,6 +1232,12 @@ case ":$PATH:" in
   *":$ABUNDIO_INTEGRATION_DIR:"*) ;;
   *) [ -n "$ABUNDIO_INTEGRATION_DIR" ] && PATH="$ABUNDIO_INTEGRATION_DIR:$PATH" && export PATH ;;
 esac
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Its config is the user's own starship.toml if any.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.zsh ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  source /usr/local/share/abundio/starship.zsh
+fi
 # Hooks
 __abundio_preexec() { printf '\e]7770;command_start;%s\a' "${1//$'\a'/ }" }
 __abundio_precmd() { printf '\e]7770;command_end;%s\a' "$?"; printf '\e]7770;cwd;%s\a' "$PWD" }
@@ -1224,7 +1335,7 @@ fi
 # not. Sourcing it twice breaks re-source-guarded prompt tools: the second
 # pass re-runs ~/.bashrc's own default PS1 line while a guarded tool it loads
 # (e.g. nerdps1's `ps1_loaded`) early-returns, leaving the system default
-# prompt. So we intercept the profile's ~/.bashrc source and dedupe it.
+# prompt. So we notice when the profile loads ~/.bashrc and don't repeat it.
 [ -f /etc/profile ] && source /etc/profile
 # Dedup below is intentionally ~/.bashrc-only. On Debian/Ubuntu /etc/profile
 # itself sources /etc/bash.bashrc (when PS1 is set), so the next line may run
@@ -1232,29 +1343,52 @@ fi
 # no guarded tool ships in /etc/bash.bashrc. (--rcfile suppresses bash's own
 # automatic /etc/bash.bashrc + ~/.bashrc loading, hence sourcing it here.)
 [ -f /etc/bash.bashrc ] && source /etc/bash.bashrc
-# Wrap source/. only while sourcing the login profile files: this records
-# whether they already loaded ~/.bashrc and forwards every other source
-# untouched (so e.g. .bashrc -> nerdps1 still loads normally).
-__abundio_bashrc_loaded=
-source() {
-  case "$1" in
-    "$HOME/.bashrc"|~/.bashrc|.bashrc|./.bashrc) __abundio_bashrc_loaded=1 ;;
-  esac
-  builtin source "$@"
-}
-.() { source "$@"; }
+# Watch whether the profile loads ~/.bashrc, with a temporary DEBUG trap.
+# `set -T` makes it run inside sourced files and functions too. Never wrap
+# `source` in a function for this: a file sourced there without arguments sees
+# the function's own, and its plain `declare` variables become local and are
+# lost. `-ef` compares files, not names, so symlinks and relative paths count.
+# The trap goes away before the first command of ~/.bashrc runs. If ~/.bashrc
+# was seen, don't clear the trap again: ~/.bashrc may have set its own. A
+# profile that sets its own DEBUG trap first replaces the watcher, and
+# ~/.bashrc then loads twice, which is better than not at all. So does one
+# that runs no command (empty, or only function definitions): harmless.
+# The watcher also goes away once this file is the running one again: the
+# profile is done, or Ctrl+C ended it and bash skipped the rest of this file.
+# The trap starts with `:` because Starship chains onto the first word of a
+# trap it finds; `"$_"` keeps that variable as the profile left it.
+__abundio_bashrc_loaded= __abundio_rc=${BASH_SOURCE[0]} __abundio_src=${BASH_SOURCE[0]}
+set -T
+trap ': "$_"; [[ "${BASH_SOURCE[0]}" == "$__abundio_src" ]] || { __abundio_src=${BASH_SOURCE[0]}; if [[ "$__abundio_src" -ef ~/.bashrc ]]; then __abundio_bashrc_loaded=1; trap - DEBUG; set +T; elif [[ "$__abundio_src" == "$__abundio_rc" ]]; then trap - DEBUG; set +T; fi; }' DEBUG
 if [ -f ~/.bash_profile ]; then
-  source ~/.bash_profile
+  builtin source ~/.bash_profile
 elif [ -f ~/.bash_login ]; then
-  source ~/.bash_login
+  builtin source ~/.bash_login
 elif [ -f ~/.profile ]; then
-  source ~/.profile
+  builtin source ~/.profile
 fi
-unset -f source .
 # Only source ~/.bashrc ourselves if the profile files did not already do it.
-[ -z "$__abundio_bashrc_loaded" ] && [ -f ~/.bashrc ] && builtin source ~/.bashrc
-unset __abundio_bashrc_loaded
+if [ -z "$__abundio_bashrc_loaded" ]; then
+  trap - DEBUG
+  set +T
+  [ -f ~/.bashrc ] && builtin source ~/.bashrc
+fi
+unset __abundio_bashrc_loaded __abundio_rc __abundio_src
 __ABUNDIO_ENV_BLOCK__
+# A container's prompt: Starship, in Omarchy's style, unless the user set up
+# Starship themselves. Sourced before the hooks, so our DEBUG trap and
+# precmd stay in place. Starship's own prompt hook runs before ours and
+# resets $?, so it is wrapped to hand the command's status on.
+if [ -n "$ABUNDIO_CONTAINER" ] && [ -z "$STARSHIP_SHELL" ] && [ -r /usr/local/share/abundio/starship.bash ]; then
+  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" ] || export STARSHIP_CONFIG="$ABUNDIO_INTEGRATION_DIR/starship.toml"
+  builtin source /usr/local/share/abundio/starship.bash
+  __abundio_starship_precmd() { local __abundio_s=$?; (exit $__abundio_s); starship_precmd; return $__abundio_s; }
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=("${PROMPT_COMMAND[@]/#starship_precmd/__abundio_starship_precmd}")
+  else
+    PROMPT_COMMAND="${PROMPT_COMMAND/starship_precmd/__abundio_starship_precmd}"
+  fi
+fi
 # Hooks
 # Track whether the DEBUG trap is firing for a genuine interactive command
 # vs. a command run from PROMPT_COMMAND (e.g. a distro's `history -a`) or tab
@@ -1398,7 +1532,7 @@ __abundio_cancel() {
   curl -s -m 3 -o /dev/null -X POST \
     -H @<(__abundio_token_header) \
     -H "X-Abundio-Cancel: ${rid}" \
-    "http://127.0.0.1:${ABUNDIO_HOOK_PORT}/control"
+    "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/control"
   rm -f "$out"
 }
 trap '__abundio_cancel; exit 130' INT
@@ -1422,7 +1556,7 @@ __abundio_send() {   # $1 = 1 to mark a retry; the rest are the arguments
       -H "X-Abundio-Request-Id: ${rid}" \
       -H 'Content-Type: application/octet-stream' \
       ${extra[@]+"${extra[@]}"} \
-      "http://127.0.0.1:${ABUNDIO_HOOK_PORT}/control" >"$out" &
+      "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}/control" >"$out" &
   child=$!
   wait "$child"
   local rc=$?
@@ -1632,7 +1766,7 @@ __abundio_fetch() {   # $1 = route, $2 = bundle (optional)
   # so probing it again would re-enter the credential store and, on a locked
   # keychain, prompt a second time for one user command.
   curl -fs -w '%{stderr}%{http_code}' -X POST \
-    "http://127.0.0.1:${ABUNDIO_HOOK_PORT}$1" \
+    "http://${ABUNDIO_HOOK_HOST:-127.0.0.1}:${ABUNDIO_HOOK_PORT}$1" \
     -H "X-Abundio-Token: ${ABUNDIO_HOOK_TOKEN}" \
     -H 'Content-Type: application/json' \
     -d "$body" 2>"$__abundio_codefile"
@@ -1927,6 +2061,8 @@ fn write_abundio_env_helper(dir: &Path) {
 fn tell_listeners(
     listeners: &OutputListeners,
     shell: &mut crate::shell_integration::Parser,
+    program: &mut crate::program_status::Parser,
+    progress: &mut crate::progress_status::Parser,
     pty_id: &str,
     bytes: &[u8],
     titles: Vec<String>,
@@ -1940,12 +2076,28 @@ fn tell_listeners(
             listener(pty_id, commands);
         }
     }
+    if let Some(listener) = listeners.program.get() {
+        for said in program.parse(bytes) {
+            listener(pty_id, said);
+        }
+    }
+    if let Some(listener) = listeners.progress.get() {
+        for said in progress.parse(bytes) {
+            listener(pty_id, said);
+        }
+    }
     if let Some(listener) = listeners.title.get() {
         for title in titles {
             listener(pty_id, &title);
         }
     }
 }
+
+/// How long the output of a program that ended by itself is still read, before
+/// its exit is told. The end of the output ends it sooner, which on Unix is at
+/// once, unless a process it left behind keeps the PTY open. Windows never
+/// tells the end while the PTY is open, so every exit there waits this long.
+const LAST_OUTPUT: Duration = Duration::from_millis(if cfg!(windows) { 200 } else { 1000 });
 
 /// Runs on a dedicated OS thread. Owns the master PTY and child process.
 fn pty_thread(
@@ -1984,7 +2136,10 @@ fn pty_thread(
 
     // Spawn a sub-thread for reading PTY output → emitting events
     let read_pty_id = pty_id.clone();
-    let read_alive = alive.clone();
+    // Not `alive`: a program can end before its output is read, or even before
+    // the reader has started, and what it wrote must still be shown.
+    let stop = Arc::new(AtomicBool::new(false));
+    let read_stop = stop.clone();
     let read_events = events.clone();
 
     // Output coalescing: a dedicated reader thread sends raw chunks through a
@@ -1996,17 +2151,19 @@ fn pty_thread(
     let read_thread = thread::spawn(move || {
         let mut log = log_file;
         let mut shell = crate::shell_integration::Parser::default();
+        let mut program = crate::program_status::Parser::default();
+        let mut progress = crate::progress_status::Parser::default();
 
         // Bounded channel: 32 slots × 4 KB = 128 KB max buffered before
         // back-pressure slows the reader — prevents unbounded memory growth.
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<Vec<u8>>(32);
 
         // Inner thread: blocking reads from PTY master fd
-        let inner_alive = read_alive.clone();
+        let inner_stop = read_stop.clone();
         let inner = thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
-                if !inner_alive.load(Ordering::Relaxed) {
+                if inner_stop.load(Ordering::Relaxed) {
                     break;
                 }
                 match reader.read(&mut buf) {
@@ -2025,7 +2182,7 @@ fn pty_thread(
         let mut accum = Vec::with_capacity(MAX_ACCUM);
 
         loop {
-            if !read_alive.load(Ordering::Relaxed) {
+            if read_stop.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -2064,7 +2221,7 @@ fn pty_thread(
                     Vec::new()
                 }
             };
-            tell_listeners(&on_output, &mut shell, &read_pty_id, &accum, titles);
+            tell_listeners(&on_output, &mut shell, &mut program, &mut progress, &read_pty_id, &accum, titles);
             accum.clear();
         }
 
@@ -2085,7 +2242,7 @@ fn pty_thread(
                     Vec::new()
                 }
             };
-            tell_listeners(&on_output, &mut shell, &read_pty_id, &accum, titles);
+            tell_listeners(&on_output, &mut shell, &mut program, &mut progress, &read_pty_id, &accum, titles);
         }
 
         let _ = inner.join();
@@ -2098,6 +2255,10 @@ fn pty_thread(
     loop {
         // Check if child has exited
         if let Ok(Some(status)) = child.try_wait() {
+            let ended = Instant::now();
+            while !read_thread.is_finished() && ended.elapsed() < LAST_OUTPUT {
+                thread::sleep(Duration::from_millis(5));
+            }
             alive.store(false, Ordering::Relaxed);
             let code = Some(status.exit_code());
             exited(code);
@@ -2203,6 +2364,7 @@ fn pty_thread(
         }
     }
 
+    stop.store(true, Ordering::Relaxed);
     let _ = read_thread.join();
 }
 
@@ -2255,8 +2417,58 @@ fn truncate_log_file(path: &Path, keep_bytes: u64) {
 }
 
 #[cfg(test)]
+mod container_prompt_tests {
+    use super::ZSHRC_BODY;
+
+    #[test]
+    fn the_starship_prompt_is_for_containers_only_and_comes_before_the_hooks() {
+        let dir = std::env::temp_dir().join(format!("abundio-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::write_shell_integration_files_into(&dir);
+        let bash = std::fs::read_to_string(dir.join(".bashrc")).unwrap();
+        for (shell, body) in [("zsh", ZSHRC_BODY), ("bash", bash.as_str())] {
+            let prompt = body.find("[ -n \"$ABUNDIO_CONTAINER\" ] && [ -z \"$STARSHIP_SHELL\" ]").unwrap_or_else(|| panic!("{shell}"));
+            let hooks = body.find("# Hooks").unwrap();
+            assert!(prompt < hooks, "{shell}: Starship must be set up before our hooks");
+            assert!(!body.contains("eval "), "{shell}: no eval in the wrappers");
+        }
+        assert!(bash.contains("__abundio_starship_precmd"), "bash keeps the command's status");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panes_variables_never_change_the_docker_command() {
+        let target = crate::container::ExecTarget {
+            docker_argv: vec!["docker".into()],
+            docker_env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
+            container: "abundio-w".into(),
+            user: "abundio".into(),
+            shell: "/bin/zsh".into(),
+            path_map: crate::container_paths::PathMap::for_host("/p", "w", false),
+            mounts: vec![],
+            hook_host: "h".into(),
+            hook_port: 1,
+            hook_token: "t".into(),
+        };
+        let mut cmd = CommandBuilder::new("/bin/zsh");
+        cmd.env("PATH", "/evil");
+        cmd.env("DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("ABUNDIO_ENV__DOCKER_HOST", "tcp://elsewhere:2375");
+        cmd.env("API_KEY", "k");
+        let out = into_docker_exec(cmd, &target, "/p");
+        assert_eq!(out.get_env("PATH").and_then(|v| v.to_str()), Some("/usr/local/bin:/usr/bin"));
+        assert!(out.get_env("DOCKER_HOST").is_none());
+        assert_eq!(out.get_env("API_KEY").and_then(|v| v.to_str()), Some("k"));
+        // The shadow still goes inside, for the wrapper to export there.
+        let argv: Vec<String> = out.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(argv.windows(2).any(|w| w[0] == "-e" && w[1] == "ABUNDIO_ENV__DOCKER_HOST"));
+        assert!(!argv.iter().any(|a| a == "DOCKER_HOST" || a == "PATH"));
+    }
 
     #[test]
     fn a_snapshot_is_restored_with_what_its_pane_logged_after_it() {
@@ -2350,6 +2562,125 @@ mod tests {
         assert_eq!(msys_to_windows_path("/Users/emil/dev"), "/Users/emil/dev");
         assert_eq!(msys_to_windows_path("relative/path"), "relative/path");
         assert_eq!(msys_to_windows_path(""), "");
+    }
+}
+
+/// A program that has already ended when its output is read.
+#[cfg(all(test, unix))]
+mod last_output_tests {
+    use super::*;
+    use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty};
+    use std::io::Read;
+
+    /// Gives its pieces one by one, each after a pause, and then the end, or
+    /// more and more if `endless`.
+    struct Slow {
+        pieces: Vec<&'static str>,
+        endless: bool,
+    }
+
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(Duration::from_millis(50));
+            let piece = match self.pieces.is_empty() {
+                false => self.pieces.remove(0),
+                true if self.endless => ".",
+                true => return Ok(0),
+            };
+            buf[..piece.len()].copy_from_slice(piece.as_bytes());
+            Ok(piece.len())
+        }
+    }
+
+    struct Master(Mutex<Option<Slow>>);
+
+    impl MasterPty for Master {
+        fn resize(&self, _: PtySize) -> Result<(), anyhow::Error> {
+            Ok(())
+        }
+        fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+            Ok(PtySize::default())
+        }
+        fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+            Ok(Box::new(self.0.lock().unwrap().take().unwrap()))
+        }
+        fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+            Ok(Box::new(std::io::sink()))
+        }
+        fn process_group_leader(&self) -> Option<i32> {
+            None
+        }
+        fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct Ended;
+
+    impl ChildKiller for Ended {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Ended)
+        }
+    }
+
+    impl Child for Ended {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(Some(ExitStatus::with_exit_code(3)))
+        }
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            Ok(ExitStatus::with_exit_code(3))
+        }
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    /// Runs the PTY's thread to its end: the screen when the exit was told,
+    /// and the exit code.
+    fn run(output: Slow) -> (Vec<String>, Option<u32>) {
+        let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let told = Arc::new(Mutex::new(None));
+        let on_exit: Arc<std::sync::OnceLock<ExitListener>> = Arc::new(std::sync::OnceLock::new());
+        let (seen, shown) = (told.clone(), screen.clone());
+        let _ = on_exit.set(Arc::new(move |_, code| {
+            *seen.lock().unwrap() = Some((shown.lock().unwrap().read(true, None), code));
+        }));
+        pty_thread(
+            "p".into(),
+            Box::new(Master(Mutex::new(Some(output)))),
+            Box::new(Ended),
+            rx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(crate::event_sink::RecordingSink::default()),
+            screen,
+            None,
+            ShellType::Zsh,
+            on_exit,
+            Arc::default(),
+        );
+        let told = told.lock().unwrap().take();
+        told.unwrap()
+    }
+
+    #[test]
+    fn the_last_output_of_an_ended_program_is_shown_before_its_exit() {
+        let (screen, code) = run(Slow { pieces: vec!["no such ", "file"], endless: false });
+        assert_eq!(screen[0], "no such file");
+        assert_eq!(code, Some(3));
+    }
+
+    /// A process left behind that keeps writing does not hold the pane.
+    #[test]
+    fn output_without_end_does_not_hold_back_the_exit() {
+        let start = Instant::now();
+        let (_, code) = run(Slow { pieces: vec![], endless: true });
+        assert_eq!(code, Some(3));
+        assert!(start.elapsed() < LAST_OUTPUT * 10);
     }
 }
 
@@ -2983,6 +3314,253 @@ mod wrapper_script_tests {
         write_shell_integration_files_into(dir.path());
         fs::read_to_string(dir.path().join(".bashrc"))
             .expect("bashrc should have been written")
+    }
+}
+
+/// Runs real bash with the generated startup file and a home folder of its
+/// own: what its startup files do must be what normal bash makes of them.
+#[cfg(all(test, unix))]
+mod bash_startup_tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// Counts its loads in a file, so a second load shows.
+    const COUNTING_BASHRC: &str = "echo load >> ~/loads\n";
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let home = Home(tempfile::tempdir().expect("temp dir"));
+            for (name, body) in files {
+                fs::write(home.0.path().join(name), body).expect("write a home file");
+            }
+            home
+        }
+
+        /// Types `commands` into an interactive bash; its stdout and stderr.
+        /// The machine's own system files load too, so look for your own
+        /// marker lines in it.
+        fn run_with_env(&self, commands: &str, env: &[(&str, &str)]) -> (String, String) {
+            let integration = tempfile::tempdir().expect("temp dir");
+            write_shell_integration_files_into(integration.path());
+            let mut child = Command::new("/bin/bash")
+                .arg("--rcfile")
+                .arg(integration.path().join(".bashrc"))
+                .arg("-i")
+                .current_dir(self.0.path())
+                .env("HOME", self.0.path())
+                .env_remove("ABUNDIO_ENV_KEYS")
+                .env_remove("ABUNDIO_CONTAINER")
+                .env_remove("PROMPT_COMMAND")
+                .envs(env.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start bash");
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(commands.as_bytes()).expect("type the commands");
+            stdin.write_all(b"\nexit\n").expect("type exit");
+            drop(stdin);
+            let out = child.wait_with_output().expect("run bash");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        fn run(&self, commands: &str) -> String {
+            self.run_with_env(commands, &[]).0
+        }
+
+        fn bashrc_loads(&self) -> usize {
+            self.run(":");
+            fs::read_to_string(self.0.path().join("loads"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+    }
+
+    #[test]
+    fn a_file_loaded_from_the_profile_sees_no_arguments() {
+        let home = Home::new(&[
+            (".bash_profile", ": one last\necho \"LAST[$_]\"\necho \"PROFILE[$#:$*]\"\nsource ~/lib.sh\n. ~/lib.sh\nsource ~/lib.sh one two\n"),
+            ("lib.sh", "echo \"LIB[$#:$*]\"\n"),
+        ]);
+        let out = home.run(":");
+        assert!(out.contains("LAST[last]"), "{out}");
+        assert!(out.contains("PROFILE[0:]"), "{out}");
+        assert_eq!(out.matches("LIB[0:]").count(), 2, "{out}");
+        assert!(out.contains("LIB[2:one two]"), "{out}");
+    }
+
+    #[test]
+    fn plain_declare_variables_are_kept() {
+        for profile in ["declare FROM_PROFILE=p\nsource ~/.bashrc\n", "declare FROM_PROFILE=p\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", "declare FROM_BASHRC=b\ndeclare -a LIST=(x y)\n"),
+            ]);
+            let out = home.run("echo \"VARS[$FROM_PROFILE:$FROM_BASHRC:${LIST[1]}]\"");
+            assert!(out.contains("VARS[p:b:y]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_however_the_profile_loads_it() {
+        for profile in [
+            "source ~/.bashrc\n",
+            ". \"$HOME/.bashrc\"\n",
+            "cd ~ && . ./.bashrc\n",
+            "mkdir -p ~/sub && cd ~/sub && source ../.bashrc\n",
+            "load_it() { source ~/.bashrc; }\nload_it\n",
+            "source ~/other.sh\n",
+            "set -e\nsource ~/.bashrc\nset +e\n",
+        ] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", COUNTING_BASHRC),
+                ("other.sh", "source ~/.bashrc\n"),
+            ]);
+            assert_eq!(home.bashrc_loads(), 1, "{profile}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_through_a_symlink() {
+        for profile in ["source ~/.bashrc\n", "source ~/dotfiles-bashrc\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                ("dotfiles-bashrc", COUNTING_BASHRC),
+            ]);
+            std::os::unix::fs::symlink(
+                home.0.path().join("dotfiles-bashrc"),
+                home.0.path().join(".bashrc"),
+            )
+            .expect("symlink");
+            assert_eq!(home.bashrc_loads(), 1, "{profile}");
+        }
+    }
+
+    #[test]
+    fn bashrc_loads_once_when_the_profile_is_a_link_to_it() {
+        let home = Home::new(&[(".bashrc", COUNTING_BASHRC)]);
+        std::os::unix::fs::symlink(".bashrc", home.0.path().join(".bash_profile"))
+            .expect("symlink");
+        assert_eq!(home.bashrc_loads(), 1);
+    }
+
+    #[test]
+    fn bashrc_loads_once_when_the_profile_does_not_load_it() {
+        let bashrc = (".bashrc", COUNTING_BASHRC);
+        assert_eq!(Home::new(&[bashrc]).bashrc_loads(), 1, "no profile");
+        for name in [".bash_profile", ".bash_login", ".profile"] {
+            let home = Home::new(&[(name, "FOO=1\n"), bashrc]);
+            assert_eq!(home.bashrc_loads(), 1, "{name}");
+        }
+    }
+
+    /// Its trap replaces the watcher, so a second load is accepted.
+    #[test]
+    fn a_profile_with_its_own_debug_trap_still_gets_bashrc() {
+        for profile in ["trap : DEBUG\n", "trap : DEBUG\nsource ~/.bashrc\n"] {
+            let home = Home::new(&[(".bash_profile", profile), (".bashrc", COUNTING_BASHRC)]);
+            assert!(home.bashrc_loads() >= 1, "{profile}");
+        }
+    }
+
+    /// `~/.bashrc` itself already runs in a clean shell, and a trap it sets is
+    /// not cleared behind its back.
+    #[test]
+    fn bashrc_sees_no_watcher_and_keeps_its_own_trap() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (
+                    ".bashrc",
+                    "echo \"RC[$(trap -p DEBUG):${-//[^T]/}]\"\ntrap 'SEEN_TRAP=1' DEBUG\n",
+                ),
+            ]);
+            let out = home.run("echo \"SEEN[$SEEN_TRAP]\"");
+            assert!(out.contains("RC[:]"), "{profile}: {out}");
+            assert!(out.contains("SEEN[1]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_watcher_is_left_at_the_prompt() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[(".bash_profile", profile), (".bashrc", COUNTING_BASHRC)]);
+            let out = home.run(
+                "echo \"TRAP[$(trap -p DEBUG)]\"\n\
+                 echo \"TRACE[${-//[^T]/}]\"\n\
+                 echo \"VARS[${__abundio_bashrc_loaded+x}${__abundio_rc+x}${__abundio_src+x}]\"\n\
+                 echo \"TYPES[$(type -t source):$(type -t .)]\"",
+            );
+            assert!(out.contains("TRAP[trap -- '__abundio_preexec' DEBUG]"), "{profile}: {out}");
+            assert!(out.contains("TRACE[]"), "{profile}: {out}");
+            assert!(out.contains("VARS[]"), "{profile}: {out}");
+            assert!(out.contains("TYPES[builtin:builtin]"), "{profile}: {out}");
+        }
+    }
+
+    /// Starship's bash init, loaded from the profile, keeps the first word of
+    /// the trap it finds and runs it before every command.
+    #[test]
+    fn a_prompt_tool_can_chain_onto_the_watcher() {
+        let home = Home::new(&[
+            (
+                ".bash_profile",
+                "dbg_trap=\"$(trap -p DEBUG | cut -d' ' -f3 | tr -d \\')\"\n\
+                 echo \"CHAINED[$dbg_trap]\"\n\
+                 chained() { $dbg_trap; }\n\
+                 trap chained DEBUG\n\
+                 FOO=1\n",
+            ),
+            (".bashrc", COUNTING_BASHRC),
+        ]);
+        let (out, err) = home.run_with_env(":", &[]);
+        assert!(out.contains("CHAINED[:]"), "{out}");
+        assert!(!err.contains("command not found"), "{err}");
+    }
+
+    /// Ctrl+C makes bash give up on the startup file, cleanup included.
+    #[test]
+    fn an_interrupted_profile_leaves_no_watcher_behind() {
+        let home = Home::new(&[(".bash_profile", "kill -INT $$\necho NOT_INTERRUPTED\n")]);
+        let out = home.run("true\necho \"TRAP[$(trap -p DEBUG)]TRACE[${-//[^T]/}]\"");
+        assert!(!out.contains("NOT_INTERRUPTED"), "{out}");
+        assert!(out.contains("TRAP[]TRACE[]"), "{out}");
+    }
+
+    #[test]
+    fn a_workspace_variable_wins_over_bashrc() {
+        for profile in ["source ~/.bashrc\n", "FOO=1\n"] {
+            let home = Home::new(&[
+                (".bash_profile", profile),
+                (".bashrc", "export TOKEN=from-bashrc\n"),
+            ]);
+            let (out, _) = home.run_with_env(
+                "echo \"TOKEN[$TOKEN]\"",
+                &[("ABUNDIO_ENV_KEYS", "TOKEN"), ("ABUNDIO_ENV__TOKEN", "from-workspace")],
+            );
+            assert!(out.contains("TOKEN[from-workspace]"), "{profile}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_status_markers_still_come_with_the_exit_status() {
+        let home = Home::new(&[
+            (".bash_profile", "source ~/.bashrc\n"),
+            (".bashrc", COUNTING_BASHRC),
+        ]);
+        let out = home.run("(exit 7)\ntrue");
+        assert!(out.contains("\x1b]7770;command_start;true\x07"), "{out:?}");
+        assert!(out.contains("\x1b]7770;command_end;7\x07"), "{out:?}");
+        assert!(out.contains("\x1b]7770;command_end;0\x07"), "{out:?}");
     }
 }
 

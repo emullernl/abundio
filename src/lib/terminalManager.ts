@@ -5,11 +5,12 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type ITerminalOptions, type ITheme, Terminal } from "@xterm/xterm";
+import { useContainerStore } from "../stores/containerStore";
 import { agentsForPane, hostOfWorkspace } from "../stores/hostAgentsStore";
 import { isNotConnectedError } from "../stores/hostLinkStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import {
-	hasActiveSubagent,
+	noteCancelCheckOutput,
 	peekPreErrorState,
 	touchLastOutput,
 	usePtyActivityStore,
@@ -18,29 +19,27 @@ import { useSettingsStore } from "../stores/settingsStore";
 import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { classifyShellExit, recordThresholdHit } from "./activityGate";
+import { recordThresholdHit } from "./activityGate";
 import { setShellIntegrationSeen } from "./agentControl/integrationSeen";
-import { type HookTransition, routeHookEvent } from "./agentHookMap";
 import {
 	activityAction,
 	applyAgentExit,
-	applySessionEnd,
-	isSessionEnd,
 	noteSessionEnd,
 } from "./agentModeEvents";
-import { agentSessionIdFrom } from "./agentSessionId";
-import { escPressesToCancelAgent, matchTitleToAgent } from "./agents";
-import {
-	NO_TITLE_TRACK,
-	TITLE_TURN_END_GRACE_MS,
-	type TitleTrack,
-	titleChange,
-	titleGraceEnded,
-} from "./agentTitleMap";
+import { matchTitleToAgent } from "./agents";
 import { currentWindowLabel } from "./appWindow";
 import { writeClipboardText } from "./clipboard";
+import {
+	containerSpawnBlock,
+	containerUnavailableReason,
+} from "./containerUnavailable";
 import { openExternal } from "./desktop";
-import { targetPaneId } from "./fleetFocus";
+import { fleetTiles } from "./fleetConsole";
+import {
+	fleetGridPaneIds,
+	orchestratorViewShowing,
+	targetPaneId,
+} from "./fleetFocus";
 import { outsideWorkspaceView } from "./hiddenAgentStart";
 import { startUnlessShown } from "./hiddenSpawn";
 import { agentHooks, type HookNotice, pty, statusApi } from "./ipc";
@@ -68,12 +67,21 @@ import {
 	takePendingTask,
 } from "./pendingAgentRegistry";
 import { isMac } from "./platform";
+import { shouldRefocusAfterProjection } from "./projectionFocus";
 import { trackPtyResize } from "./projectionResize";
 import { stripControlChars } from "./promptActions";
 import { resyncSnapshot } from "./ptyResync";
+import {
+	createRevealHolds,
+	holdUntilRendered,
+	PENDING_LOAD_TIMEOUT_MS,
+	type RevealHolds,
+} from "./revealHold";
 import { ShellIntegrationParser } from "./shellIntegration";
 import { shiftEnterSequence } from "./shiftEnter";
+import { shownTitle } from "./shownTitle";
 import { registerSnapshot, unregisterSnapshot } from "./snapshotRegistry";
+import { isCancelKey } from "./statusReducer";
 import { isRustStatusAuthority } from "./statusSync";
 import { installFileLinkProvider } from "./terminalFileLinks";
 import {
@@ -89,8 +97,17 @@ import { terminalThemeFor } from "./themeUtils";
 import { typedLine } from "./typedLine";
 import type { PaneNode } from "./types";
 import {
+	type BudgetTabs,
+	budgetInputsChanged,
+	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
-	pickWebglPanes,
+	mayRetryWebgl,
+	noteContextLoss,
+	noteViewedTab,
+	panesToFreeFor,
+	pickWebglBudget,
+	sameBudgetTabs,
+	type TabRef,
 	webglLoadStep,
 	webglReconcilePlan,
 } from "./webglBudget";
@@ -105,9 +122,6 @@ import { createWriteBatcher, type WriteBatcher } from "./writeBatcher";
  * a process restart, which is fine — startup provisioning re-covers everything.
  */
 const ensuredAgentsThisSession = new Set<string>();
-
-/** OpenCode 1.x PTYs whose last turn was cancelled — see `openCodeCancelGate`. */
-const openCodeCancelledPtys = new Set<string>();
 
 /** Per PTY: what to do with a hook Rust applied (`agent-hook-applied`). One
  *  Window-wide listener, started with the first terminal. */
@@ -166,7 +180,7 @@ const CSS_GENERIC_FAMILIES =
  *  hidden canvas. On silent fall-through xterm keeps its DOM renderer, which
  *  has different glyph metrics and looks like the wrong font. */
 function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
-	if (managed.webglAddon || retries <= 0) return;
+	if (managed.webglAddon || managed.webglGaveUp || retries <= 0) return;
 	if (liveWebglContexts >= MAX_WEBGL_CONTEXTS) {
 		if (!loggedWebglCap) {
 			loggedWebglCap = true;
@@ -182,9 +196,23 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 			// A loss on an addon this pane no longer holds was already counted
 			// out by whoever dropped it.
 			if (managed.webglAddon !== webgl) return;
-			webgl.dispose();
+			releaseWebglAddon(webgl);
 			managed.webglAddon = null;
 			liveWebglContexts--;
+			// Now on the DOM renderer: hidden until it has drawn (ADR-0080).
+			holdUntilRendered(managed.reveal, managed.term);
+			const { losses, giveUp } = noteContextLoss(
+				managed.webglLosses,
+				Date.now(),
+			);
+			managed.webglLosses = losses;
+			if (giveUp) {
+				managed.webglGaveUp = true;
+				console.warn(
+					`[abundio] WebGL context lost ${losses.length} times within a minute; pane ${managed.paneId} stays on the DOM renderer.`,
+				);
+				return;
+			}
 			// Only retry for a pane that is still supposed to hold a context.
 			// A loss usually means the browser evicted us to satisfy someone
 			// else's request, and retrying then just evicts them back — the two
@@ -204,7 +232,58 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
 			"[abundio] WebGL renderer failed to load; xterm will fall back to DOM renderer (glyph metrics will look off).",
 			err,
 		);
+		// Not hidden again while waiting for a context that keeps failing
+		// (a GPU blocklist, no WebGL at all): it would blink on every store
+		// update. Cleared by the GPU setting and by the next projection.
+		managed.webglFailed = true;
+		return;
 	}
+	managed.webglFailed = false;
+	// The renderer changed: hidden until WebGL has drawn, or the text would
+	// jump into place (ADR-0080). That hold takes over from the wait for the
+	// context.
+	holdUntilRendered(managed.reveal, managed.term);
+	releasePendingLoad(managed);
+}
+
+/**
+ * Hide every pane on screen that has no WebGL context yet, in the same update
+ * that put it on screen, so the browser never paints it with the DOM renderer
+ * first (ADR-0080). A pane already projected while its Workspace or Tab was
+ * hidden is shown again without a new projection, so projection's own hold
+ * does not cover it. Released when its context loads (the render hold takes
+ * over), when the reconcile cannot give it one, or, should the reconcile never
+ * run, after PENDING_LOAD_TIMEOUT_MS.
+ */
+function holdOnScreenWithoutWebgl(): void {
+	if (!webglEnabled) return;
+	for (const paneId of webglOnScreen) {
+		const managed = instances.get(paneId);
+		if (
+			!managed ||
+			managed.webglAddon ||
+			managed.webglFailed ||
+			managed.webglGaveUp ||
+			managed.pendingLoad
+		) {
+			continue;
+		}
+		const release = managed.reveal.hold();
+		const timer = setTimeout(
+			() => releasePendingLoad(managed),
+			PENDING_LOAD_TIMEOUT_MS,
+		);
+		managed.pendingLoad = () => {
+			clearTimeout(timer);
+			release();
+		};
+	}
+}
+
+function releasePendingLoad(managed: ManagedTerminal): void {
+	const release = managed.pendingLoad;
+	managed.pendingLoad = null;
+	release?.();
 }
 
 /** Pane ids the reconciler has decided may hold a WebGL context, newest
@@ -212,6 +291,9 @@ function tryLoadWebgl(managed: ManagedTerminal, retries = 3): void {
  *  tryLoadWebgl is what actually bounds context creation, and this set only
  *  decides who is worth retrying after a loss. */
 let webglBudget: ReadonlySet<string> = new Set();
+
+/** The part of `webglBudget` on screen (`pickWebglBudget`). */
+let webglOnScreen: ReadonlySet<string> = new Set();
 
 /** Live WebGL contexts in this window, maintained by tryLoadWebgl/unloadWebgl
  *  rather than counted, so the reconcile loop stays linear and the number is
@@ -224,6 +306,14 @@ let liveWebglContexts = 0;
  *  rendering on xterm's DOM renderer. */
 export function webglContextCount(): number {
 	return liveWebglContexts;
+}
+
+/** How many times this Window has computed the WebGL budget, for the debug
+ *  overlay: it should grow by a handful per switch, not on every keystroke,
+ *  status change or divider move. */
+let budgetRecomputes = 0;
+export function webglBudgetRecomputeCount(): number {
+	return budgetRecomputes;
 }
 
 /** Logged once per session, not per refusal: at the cap this fires on every
@@ -254,10 +344,7 @@ let webglEnabled = true;
  *  spend a slot on a pane the budget doesn't cover, and the next reconcile
  *  takes it back. */
 function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
-	const loaded = new Set<string>();
-	for (const [paneId, managed] of instances) {
-		if (managed.webglAddon) loaded.add(paneId);
-	}
+	const loaded = loadedWebglPanes();
 	const budget: ReadonlySet<string> = webglEnabled ? webglBudget : new Set();
 	const { toUnload, toLoad } = webglReconcilePlan(loaded, budget);
 	for (const paneId of toUnload) unloadWebgl(paneId);
@@ -266,15 +353,24 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 		toLoad,
 		(paneId) => {
 			const managed = instances.get(paneId);
-			return managed !== undefined && !managed.webglAddon;
+			return (
+				managed !== undefined && !managed.webglAddon && !managed.webglGaveUp
+			);
 		},
 		maxLoads,
+		webglEnabled ? webglOnScreen : new Set(),
 	);
 	let refused = false;
 	for (const paneId of now) {
 		const managed = instances.get(paneId) as ManagedTerminal;
 		tryLoadWebgl(managed);
 		if (!managed.webglAddon) refused = true;
+	}
+	// A pane on screen still waiting for a context it did not get (the cap,
+	// a refused canvas) is shown on the DOM renderer rather than kept blank.
+	for (const paneId of webglOnScreen) {
+		const managed = instances.get(paneId);
+		if (managed && !managed.webglAddon) releasePendingLoad(managed);
 	}
 	// More to load? Not after a refusal (the cap, or a canvas the browser
 	// won't give a context yet): stepping again would retry it every frame
@@ -294,6 +390,11 @@ function reconcileWebgl(maxLoads = Number.POSITIVE_INFINITY): boolean {
 export function setWebglEnabled(enabled: boolean): void {
 	if (webglEnabled === enabled) return;
 	webglEnabled = enabled;
+	for (const managed of instances.values()) {
+		managed.webglFailed = false;
+		managed.webglGaveUp = false;
+		managed.webglLosses = [];
+	}
 	reconcileWebgl();
 }
 
@@ -313,14 +414,40 @@ export function ensureWebglLoaded(paneId: string): void {
 	// update that opened the Console). Ask the policy fresh, or a pane outside
 	// the budget would keep a context until the next reconcile.
 	webglBudget = computeWebglBudget();
+	// Whatever else this changed (a Fleet tile that must give its context up)
+	// is left to the reconcile, after the paint.
+	scheduleWebglReconcile();
 	if (!webglBudget.has(paneId)) return;
+	// A new projection tries again even after a failure, and after giving
+	// up once the losses have stopped for a while.
+	managed.webglFailed = false;
+	if (managed.webglGaveUp && mayRetryWebgl(managed.webglLosses, Date.now())) {
+		managed.webglGaveUp = false;
+		managed.webglLosses = [];
+	}
+	// The panes being left still hold the cap until the deferred reconcile:
+	// free them now, or this visible pane is refused and drawn on the DOM
+	// renderer first (ADR-0080).
+	for (const id of panesToFreeFor(paneId, loadedWebglPanes(), webglBudget)) {
+		unloadWebgl(id);
+	}
 	tryLoadWebgl(managed);
+}
+
+/** Panes holding a live WebGL context now. */
+function loadedWebglPanes(): Set<string> {
+	const loaded = new Set<string>();
+	for (const [paneId, managed] of instances) {
+		if (managed.webglAddon) loaded.add(paneId);
+	}
+	return loaded;
 }
 
 /** Dispose this pane's WebGL addon and free its GPU context. The terminal,
  *  PTY, and scrollback all keep running — only the GPU canvas is detached.
- *  A later ensureWebglLoaded() call will recreate it. */
-export function unloadWebgl(paneId: string): void {
+ *  A later ensureWebglLoaded() call will recreate it. The terminal is hidden
+ *  until the DOM renderer has drawn (ADR-0080), unless `hide` is false. */
+export function unloadWebgl(paneId: string, { hide = true } = {}): void {
 	const managed = instances.get(paneId);
 	const addon = managed?.webglAddon;
 	if (!managed || !addon) return;
@@ -329,7 +456,75 @@ export function unloadWebgl(paneId: string): void {
 	// out a second time.
 	managed.webglAddon = null;
 	liveWebglContexts--;
+	releaseWebglAddon(addon);
+	if (hide) holdUntilRendered(managed.reveal, managed.term);
+}
+
+/**
+ * Dispose a WebGL addon and give its context back to the browser at once.
+ *
+ * `dispose()` only removes the canvas: the browser keeps counting its context
+ * against its own limit (16 in WebKit) until garbage collection, so after a
+ * few switches it can count more than `liveWebglContexts` does, and drop the
+ * oldest — possibly a visible pane's. Losing the context explicitly frees the
+ * slot now. In that order: after `dispose()` the addon's own context-loss
+ * listener is gone, so this is not mistaken for a loss. Reaches into the
+ * addon's private renderer (as Orca and Dash do); if that ever moves, this
+ * degrades to a plain dispose.
+ */
+let loggedNoGlHandle = false;
+
+function releaseWebglAddon(addon: WebglAddon): void {
+	let gl: WebGL2RenderingContext | undefined;
+	try {
+		gl = (addon as unknown as { _renderer?: { _gl?: WebGL2RenderingContext } })
+			._renderer?._gl;
+	} catch {
+		// No context to free; dispose still detaches the canvas.
+	}
+	if (!gl && !loggedNoGlHandle) {
+		loggedNoGlHandle = true;
+		console.debug(
+			"[abundio] WebGL addon has no `_renderer._gl`; disposed contexts now wait for garbage collection. Check releaseWebglAddon after an @xterm/addon-webgl upgrade.",
+		);
+	}
 	addon.dispose();
+	try {
+		gl?.getExtension("WEBGL_lose_context")?.loseContext();
+	} catch {
+		// Already lost.
+	}
+}
+
+/** Hide a terminal until the returned release is called (projection holds it
+ *  while fitting). See `revealHold.ts`. */
+export function holdReveal(paneId: string): () => void {
+	const managed = instances.get(paneId);
+	return managed ? managed.reveal.hold() : () => {};
+}
+
+/** Run `fn` once nothing hides the terminal any more. */
+export function whenRevealed(paneId: string, fn: () => void): void {
+	const managed = instances.get(paneId);
+	if (managed) managed.reveal.whenRevealed(fn);
+	else fn();
+}
+
+/** On every reveal: hiding a focused terminal drops its focus, so hand it
+ *  back by the projection rule (`projectionFocus.ts`). */
+function refocusOnReveal(paneId: string, term: Terminal): void {
+	const termEl = term.element;
+	if (!termEl || typeof document === "undefined") return;
+	if (
+		shouldRefocusAfterProjection({
+			isTarget: targetPaneId() === paneId,
+			active: document.activeElement,
+			body: document.body,
+			termEl,
+		})
+	) {
+		term.focus();
+	}
 }
 
 /** Strip the comma-separated fallback list and any quotes from a CSS font-family
@@ -372,6 +567,20 @@ export interface ManagedTerminal {
 	/** Active WebGL addon, if loaded — used to clear the texture atlas after
 	 *  font/theme changes so glyphs are re-rasterized with the new settings. */
 	webglAddon: WebglAddon | null;
+	/** What keeps the terminal hidden for a moment: projection, and a
+	 *  renderer change until the new renderer has drawn (ADR-0080). */
+	reveal: RevealHolds;
+	/** Releases the hold taken while this pane is on screen waiting for its
+	 *  WebGL context (`holdOnScreenWithoutWebgl`). */
+	pendingLoad: (() => void) | null;
+	/** The last attempt to load WebGL threw; such a pane is not hidden while
+	 *  it waits for a context (`holdOnScreenWithoutWebgl`). */
+	webglFailed: boolean;
+	/** When this pane lost its WebGL context recently (`noteContextLoss`). */
+	webglLosses: number[];
+	/** Lost its context too often: stays on the DOM renderer until the GPU
+	 *  setting is toggled. */
+	webglGaveUp: boolean;
 	ptyId: string;
 	cleanup: (() => void) | null;
 	/** Scrollback data loaded from disk, waiting to be written. For new PTYs this
@@ -434,19 +643,16 @@ export interface ManagedTerminal {
 	 *  there is no PTY behind `ptyId`, so input is dropped instead of being
 	 *  written to an id Rust never spawned. Cleared by the next spawn. */
 	refused: boolean;
+	/** The refusal was a **Container workspace**'s container not being ready
+	 *  (ABIO-16): the Workspace and folder to retry in once it is. Cleared by
+	 *  the next spawn. */
+	containerRefusal: { workspaceId: string; cwd: string } | null;
 	/** A typed agent launch (after the startup flush) whose Agent has not
 	 *  started yet. The pane is already in agent mode, but until the Agent's
 	 *  `command_start` the output is still the shell's, so the reset filter keeps
 	 *  cleaning it. Cleared on that `command_start`, or when the filter window
 	 *  ends, so it can never exempt the Agent's own redraws later. */
 	awaitingTypedAgentStart: boolean;
-	/** What this agent session's titles have said (**Title status**, ADR-0047;
-	 *  `agentTitleMap` `titleChange`). Where Rust is the authority it reads the
-	 *  titles itself (`title_status.rs`) and this stays empty. */
-	titleTrack: TitleTrack;
-	/** The grace window after the title ended a Turn, waiting for the
-	 *  turn-finished hook before calling it a cancel or failure. */
-	titleTurnEndTimer: ReturnType<typeof setTimeout> | null;
 	/** Output chunks waiting to be written to xterm as one batch. See
 	 *  `writeBatcher.ts` for why a frame alone cannot be trusted to drain it. */
 	writes: WriteBatcher;
@@ -713,20 +919,6 @@ const backgroundTrackers = new Map<
 	{ unlistenOutput: () => void; unlistenStatus: () => void }
 >();
 
-/** Window in which two ESC presses count as a double-ESC cancel for agents
- *  that don't interrupt on a single press (copilot, codex, opencode, kimi, grok, custom agents).
- *  Sized to mirror the rhythm of a deliberate ESC-ESC tap — long enough not
- *  to demand a sprint, short enough that it can't be triggered by accident
- *  during a normal editing session. */
-const ESC_DOUBLE_PRESS_WINDOW_MS = 750;
-
-/** Per-PTY timestamp of the most recent ESC press while the agent was active.
- *  Stored outside Zustand because it's purely transient input-rhythm state;
- *  the dot doesn't need to re-render when this changes. Cleared on cancel,
- *  on any non-ESC input (so "ESC, x, ESC" doesn't accidentally fire), and
- *  on PTY removal. */
-const escPressTimestamps = new Map<string, number>();
-
 let ACTIVITY_BYTE_THRESHOLD = 1024;
 
 export function getActivityByteThreshold(): number {
@@ -777,6 +969,7 @@ async function startBackgroundTracking(ptyId: string) {
 				const entry = usePtyActivityStore.getState().activities[ptyId];
 				if (entry?.detectionMode !== "agent") return;
 				const now = Date.now();
+				noteCancelCheckOutput(ptyId, now);
 				if (
 					bgLastOutputChunkAt &&
 					now - bgLastOutputChunkAt > INACTIVITY_RESET_MS
@@ -800,18 +993,7 @@ async function startBackgroundTracking(ptyId: string) {
 				}
 			});
 	const unlistenStatus = await pty.onStatus(ptyId, (status) => {
-		// Rust sees the exit first and its status arrives as `status-updates`
-		// (phase 6d); only tests and the demo record it here.
-		if (status.type === "exited" && !isRustStatusAuthority()) {
-			// Telemetry finalizes this Turn as a pty_exit off the StatusChange cause
-			// (recordExitSuccess/recordError below) — no inline call needed.
-			const actStore = usePtyActivityStore.getState();
-			if (status.code !== 0 && status.code !== null) {
-				actStore.recordError(ptyId);
-			} else {
-				actStore.recordExitSuccess(ptyId);
-			}
-		}
+		// The exit's effect on the status comes from Rust (`exit_update`).
 		useWorkspaceStore.getState().setPtyStatus(ptyId, status);
 	});
 	backgroundTrackers.set(ptyId, { unlistenOutput, unlistenStatus });
@@ -890,15 +1072,28 @@ addWindowFocusListener((focused) => {
 // timer fires (e.g. in the Vitest jsdom environment after a test finishes).
 setTimeout(() => {
 	if (!useWorkspaceStore?.subscribe || !useWindowUiStore?.subscribe) return;
-	useWorkspaceStore.subscribe((state) => {
+	useWorkspaceStore.subscribe((state, prev) => {
 		// No early return when no workspace is active: terminals can still be
 		// live — a Workspace opened from the Fleet Console before any was
 		// activated — and they need their activity entries (the Overview bar,
 		// status icons and the Console's agent-mode membership all read them)
 		// and a WebGL budget like any other.
-		void state;
-		webglBudget = computeWebglBudget();
 		syncFocusFlags();
+		// PTY statuses, focus and search change far more often than anything
+		// the budget reads.
+		if (!budgetInputsChanged(state, prev)) return;
+		// Only the Workspace list changed: skip it unless a Tab or its pane
+		// ids did. A divider drag replaces the list on every move.
+		if (
+			state.activeWorkspaceId === prev.activeWorkspaceId &&
+			state.activeTabByWorkspace === prev.activeTabByWorkspace &&
+			lastBudgetTabs &&
+			sameBudgetTabs(budgetWorkspaces(state.workspaces), lastBudgetTabs)
+		) {
+			return;
+		}
+		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 
 		// Then WebGL, in its own pass. Panes that lost their place in the budget
 		// give their contexts up before the panes that gained one ask for them,
@@ -911,6 +1106,14 @@ setTimeout(() => {
 		// measured ~85 ms for one, ~260 ms for eight), and doing it in the
 		// store update held the new Workspace or Tab off the screen until every
 		// context was ready. Meanwhile those panes draw with the DOM renderer.
+		scheduleWebglReconcile();
+	});
+	// The budget only counts Opened workspaces, and opening or closing one
+	// may not touch the Workspace store at all.
+	usePtyActivityStore?.subscribe?.((state, prev) => {
+		if (state.openedWorkspaceIds === prev.openedWorkspaceIds) return;
+		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 		scheduleWebglReconcile();
 	});
 	// The focus flags follow the Focused tile while the Console is on screen
@@ -934,13 +1137,20 @@ setTimeout(() => {
 		) {
 			syncFocusFlags();
 		}
+		// The Peek goes first in the budget (ADR-0080).
+		if (state.peekPaneId !== prev.peekPaneId) {
+			webglBudget = computeWebglBudget();
+			holdOnScreenWithoutWebgl();
+			scheduleWebglReconcile();
+		}
 	});
-	// The Fleet Console decides the budget while it is on screen: opening or
-	// closing it, Statistics covering it, and moving the spotlight all change
-	// which terminals may hold a context.
+	// The Fleet Console and the Orchestrator view shape the budget while on
+	// screen: opening or closing either, Statistics covering them, and moving
+	// the spotlight all change which terminals may hold a context.
 	useWindowUiStore.subscribe((state, prev) => {
 		if (
 			state.fleetConsoleOpen === prev.fleetConsoleOpen &&
+			state.orchestratorViewOpen === prev.orchestratorViewOpen &&
 			state.statisticsOverlayOpen === prev.statisticsOverlayOpen &&
 			state.spotlightTileId === prev.spotlightTileId
 		) {
@@ -949,7 +1159,10 @@ setTimeout(() => {
 		// After the view change has painted, not inside it: disposing and
 		// creating contexts swaps renderers on every pane involved, and doing
 		// that in the click's own frame is what kept the Console from
-		// appearing at all until the swaps were done.
+		// appearing at all until the swaps were done. Panes now on screen
+		// without a context are hidden meanwhile.
+		webglBudget = computeWebglBudget();
+		holdOnScreenWithoutWebgl();
 		scheduleWebglReconcile();
 	});
 }, 0);
@@ -973,16 +1186,6 @@ function scheduleWebglReconcile(): void {
 	});
 }
 
-/** Forget a pane's **Title status** — a new agent session, or none. (Rust
- *  forgets its own when the PTY's Agent or mode changes.) */
-function resetTitleStatus(managed: ManagedTerminal): void {
-	managed.titleTrack = NO_TITLE_TRACK;
-	if (managed.titleTurnEndTimer) {
-		clearTimeout(managed.titleTurnEndTimer);
-		managed.titleTurnEndTimer = null;
-	}
-}
-
 /** Mark which terminal is the one receiving input — the Focused tile in the
  *  Fleet Console, the Focused pane otherwise (`targetPaneId`) — for cursor
  *  blink, activity suppression and restore handling; and make sure every live
@@ -1003,15 +1206,81 @@ function syncFocusFlags(): void {
 	}
 }
 
-// The Tab on screen, and the one before it — kept warm so switching back is
-// instant (ADR-0041). Updated as the budget is computed.
-let visibleTab: { workspaceId: string; tabId: string } | null = null;
-let previousTab: { workspaceId: string; tabId: string } | null = null;
+// The Tab on screen, and the Tabs viewed before it, most recent first — the
+// candidates for **Warm Tabs** (ADR-0080). Updated as the budget is computed.
+let visibleTab: TabRef | null = null;
+let recentTabs: readonly TabRef[] = [];
+
+// The Fleet tiles by the Console's own rule, kept while its inputs are the
+// same objects: the budget is computed on every store change and projection,
+// and `fleetTiles` parses every layout.
+let tileMemo: {
+	workspaces: unknown;
+	opened: unknown;
+	activities: unknown;
+	panePtyMap: unknown;
+	paneIds: string[];
+} | null = null;
+
+function agentTilePaneIds(
+	workspaces: Parameters<typeof fleetTiles>[0]["workspaces"],
+	act: ReturnType<typeof usePtyActivityStore.getState>,
+): string[] {
+	if (
+		tileMemo &&
+		tileMemo.workspaces === workspaces &&
+		tileMemo.opened === act.openedWorkspaceIds &&
+		tileMemo.activities === act.activities &&
+		tileMemo.panePtyMap === act.panePtyMap
+	) {
+		return tileMemo.paneIds;
+	}
+	const paneIds = fleetTiles({
+		workspaces,
+		sidebarOrder: [],
+		openedWorkspaceIds: act.openedWorkspaceIds,
+		activities: act.activities,
+		panePtyMap: act.panePtyMap,
+	}).map((tile) => tile.paneId);
+	tileMemo = {
+		workspaces,
+		opened: act.openedWorkspaceIds,
+		activities: act.activities,
+		panePtyMap: act.panePtyMap,
+		paneIds,
+	};
+	return paneIds;
+}
+
+const tabPaneIds = createTabPaneIdsCache((layoutJson) => {
+	const layout = parseTabLayout(layoutJson);
+	return layout ? collectPaneIds(layout) : [];
+});
+
+/** Every Workspace's Tabs with their pane ids, for the budget. */
+/** The Tabs the budget was last computed from (`sameBudgetTabs`). */
+let lastBudgetTabs: BudgetTabs[] | null = null;
+
+function budgetWorkspaces(
+	workspaces: ReturnType<typeof useWorkspaceStore.getState>["workspaces"],
+) {
+	const live = new Set<string>();
+	const result = workspaces.map((workspace) => ({
+		id: workspace.id,
+		tabs: workspace.tabs.map((tab) => {
+			live.add(tab.id);
+			return { id: tab.id, paneIds: tabPaneIds.get(tab.id, tab.layoutJson) };
+		}),
+	}));
+	tabPaneIds.retain(live);
+	return result;
+}
 
 /** Which panes should hold a WebGL context right now. Policy and its reasons
- *  live in `webglBudget.ts` / ADR-0041; panes outside it render on xterm's DOM
+ *  live in `webglBudget.ts` / ADR-0080; panes outside it render on xterm's DOM
  *  renderer. */
 function computeWebglBudget(): Set<string> {
+	budgetRecomputes++;
 	const state = useWorkspaceStore.getState();
 	const { activeWorkspaceId, activeTabByWorkspace } = state;
 	const tabId = activeWorkspaceId
@@ -1026,33 +1295,49 @@ function computeWebglBudget(): Set<string> {
 		(visibleTab?.workspaceId !== now.workspaceId ||
 			visibleTab?.tabId !== now.tabId)
 	) {
-		if (visibleTab) previousTab = visibleTab;
 		visibleTab = now;
+		recentTabs = noteViewedTab(recentTabs, now);
 	}
 
 	const ui = useWindowUiStore.getState();
+	const act = usePtyActivityStore.getState();
 	const fleetShowing = ui.fleetConsoleOpen && !ui.statisticsOverlayOpen;
-	return pickWebglPanes({
-		workspaces: state.workspaces.map((workspace) => ({
-			id: workspace.id,
-			tabs: workspace.tabs.map((tab) => {
-				const layout = parseTabLayout(tab.layoutJson);
-				return { id: tab.id, paneIds: layout ? collectPaneIds(layout) : [] };
-			}),
-		})),
-		openedWorkspaceIds: usePtyActivityStore.getState().openedWorkspaceIds,
+	let fleetConsole: {
+		spotlightPaneId: string | null;
+		tilePaneIds: ReadonlySet<string>;
+	} | null = null;
+	if (fleetShowing) {
+		// The grid as drawn, plus every pane that is a tile by the Console's
+		// own rule: the grid is published after it renders, and a tile must
+		// not take a context in the meantime.
+		const tilePaneIds = new Set(fleetGridPaneIds());
+		for (const paneId of agentTilePaneIds(state.workspaces, act)) {
+			tilePaneIds.add(paneId);
+		}
+		fleetConsole = { spotlightPaneId: ui.spotlightTileId, tilePaneIds };
+	}
+	lastBudgetTabs = budgetWorkspaces(state.workspaces);
+	const budget = pickWebglBudget({
+		workspaces: lastBudgetTabs,
+		openedWorkspaceIds: act.openedWorkspaceIds,
 		activeWorkspaceId,
 		activeTabByWorkspace,
-		previousTab,
-		fleetConsole: fleetShowing ? { spotlightPaneId: ui.spotlightTileId } : null,
+		recentTabs,
+		fleetConsole,
+		peekPaneId:
+			!fleetShowing && orchestratorViewShowing()
+				? useOrchestratorStore.getState().peekPaneId
+				: null,
 	});
+	webglOnScreen = budget.onScreen;
+	return budget.panes;
 }
 
 /**
  * What a deliberate keystroke into a pane does besides reaching its PTY:
  * the input clock (it gates the output heuristic), the Attention flag, and
- * the status moves a key makes (an answer to a Waiting Agent, ESC cancelling
- * a turn, any key acknowledging an Error). The terminal's own input and an
+ * the status moves a key makes (an answer to a Waiting Agent, a Cancel key
+ * starting a Cancel check, any key acknowledging an Error). The terminal's own input and an
  * Agent control prompt Rust typed (`noteControlInput`) both come here.
  */
 function noteInput(
@@ -1072,7 +1357,7 @@ function noteInput(
 	// working (ADR-0026). Acknowledge it up front and re-read, so the
 	// branches below see what the pane was actually doing and the keystroke
 	// means what it would have meant without the failure — answering a
-	// permission prompt still answers it, ESC still cancels the turn.
+	// permission prompt still answers it, a Cancel key still starts a check.
 	// Without this the pane is in `error`, every branch below is skipped, and
 	// the fallthrough drops it to Idle for the rest of the turn.
 	if (entry?.state === "error" && peekPreErrorState(ptyId) !== null) {
@@ -1085,10 +1370,10 @@ function noteInput(
 		// sequences already returned above, so anything reaching here is
 		// real input. Agent-mode panes only — terminal-mode panes keep the
 		// normal behaviour.
-		if (data === "\x1b") {
-			// Bare ESC dismisses the prompt without a choice — the agent
-			// goes back to idle, not busy.
-			actStore.clearWaiting(ptyId);
+		if (isCancelKey(data)) {
+			// A **Cancel key** may dismiss the prompt and stop the Agent, or
+			// the Agent may carry on: a Cancel check decides (ADR-0069).
+			actStore.cancelKey(ptyId);
 		} else if (data === "\r" || data === "\n" || /^[0-9]$/.test(data)) {
 			// Enter or a 0-9 choice answers the prompt — the agent resumes
 			// working, so show it as busy right away. Any other key (typing
@@ -1096,29 +1381,12 @@ function noteInput(
 			actStore.applyHookEvent(ptyId, "active");
 		}
 	} else if (entry?.state === "active" && entry.detectionMode === "agent") {
-		// ESC is the user's cancel keystroke for an in-flight agent task.
-		// Claude/Gemini/Qwen interrupt on a single press; the others
-		// (Copilot, Codex, OpenCode, custom agents) require a deliberate double-ESC
-		// within ESC_DOUBLE_PRESS_WINDOW_MS. Any other key resets the
-		// double-ESC tracker so "ESC, x, ESC" can't fire it by accident.
-		// Multi-byte ESC-prefixed sequences (arrows, focus reports) are
-		// longer than one byte and naturally bypass this branch.
-		if (data === "\x1b") {
-			const agentId = actStore.detectedAgentIds[ptyId];
-			const required = escPressesToCancelAgent(agentId);
-			const now = Date.now();
-			const lastEsc = escPressTimestamps.get(ptyId);
-			const isFollowUp =
-				lastEsc !== undefined && now - lastEsc <= ESC_DOUBLE_PRESS_WINDOW_MS;
-			if (required === 1 || isFollowUp) {
-				actStore.clearActive(ptyId);
-				escPressTimestamps.delete(ptyId);
-			} else {
-				escPressTimestamps.set(ptyId, now);
-			}
-		} else {
-			escPressTimestamps.delete(ptyId);
-		}
+		// A **Cancel key** (bare ESC or Ctrl+C) may cancel the Turn or only
+		// close a menu, so it changes nothing yet: it starts a Cancel check,
+		// which Rust runs from the PTY's input where it is the authority
+		// (ADR-0069). Multi-byte ESC-prefixed sequences (arrows, focus
+		// reports) are never a Cancel key.
+		if (isCancelKey(data)) actStore.cancelKey(ptyId);
 	} else {
 		actStore.clearError(ptyId);
 		actStore.markIdle(ptyId);
@@ -1252,7 +1520,7 @@ export async function createTerminal(
 		// light-theme text weight, the contrast floor and any Dim slot override —
 		// in one spread, so this site and setAllTerminalsTheme cannot drift.
 		// See ADR-0035.
-		...terminalThemeFor(options.theme),
+		...terminalThemeFor(options.theme, solidBackground),
 	});
 
 	// Open a URL in the OS browser — unless the foreground app is reporting
@@ -1315,6 +1583,18 @@ export async function createTerminal(
 		searchAddon,
 		serializeAddon,
 		webglAddon: null,
+		reveal: createRevealHolds(
+			// Opacity, not visibility: a terminal hidden with `visibility` loses
+			// keyboard focus, and keys typed until the reveal would go nowhere.
+			(hidden) => {
+				if (term.element) term.element.style.opacity = hidden ? "0" : "";
+			},
+			() => refocusOnReveal(paneId, term),
+		),
+		pendingLoad: null,
+		webglFailed: false,
+		webglLosses: [],
+		webglGaveUp: false,
 		ptyId: initialPtyId,
 		cleanup: null,
 		restoreData: null,
@@ -1336,9 +1616,8 @@ export async function createTerminal(
 		shellIntegrationSeen: false,
 		awaitingTaskStart: false,
 		refused: false,
+		containerRefusal: null,
 		awaitingTypedAgentStart: false,
-		titleTrack: NO_TITLE_TRACK,
-		titleTurnEndTimer: null,
 		writes: createWriteBatcher((data) => term.write(data)),
 		queuedAltScreen: false,
 		wantedMouseModes: new Set(),
@@ -1649,6 +1928,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	// spawning so no shell output is lost in the gap between spawn and listen.
 	if (isNewPty) {
 		managed.refused = false;
+		managed.containerRefusal = null;
 		currentPtyId = crypto.randomUUID();
 		managed.ptyId = currentPtyId;
 		// Spawned below at the terminal's grid, so it starts out sized.
@@ -1706,6 +1986,21 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	// Nothing runs: the pane prints why and shows as exited, and Restart
 	// tries again (the pending agent, if any, is kept for that retry).
 	let refusedReason: string | null = null;
+	// A **Container workspace** whose container is known not to be ready
+	// (ABIO-16) is refused here, without asking Rust, which would refuse it
+	// the same way. Nothing falls back to the Host.
+	const owner = isNewPty
+		? useWorkspaceStore.getState().findWorkspaceForPane(paneId)
+		: undefined;
+	const containerBlock = owner
+		? containerSpawnBlock(useContainerStore.getState().byWorkspace[owner.id])
+		: null;
+	if (containerBlock && owner) {
+		refusedReason = containerBlock;
+		// Recorded now, not after the awaits below: the container may become
+		// ready meanwhile, and its retry must find this pane.
+		managed.containerRefusal = { workspaceId: owner.id, cwd };
+	}
 
 	// Register all event listeners and spawn PTY in parallel — each is an async
 	// IPC round-trip, so running them concurrently cuts init time significantly.
@@ -1724,447 +2019,294 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				.stampAgentSessionOnPane(paneId, notice.agent, notice.sessionId);
 		}
 	});
-	const [unlistenOutput, unlistenActivity, unlistenStatus, unlistenHook] =
-		await Promise.all([
-			pty.onOutput(currentPtyId, (data) => {
-				// A remote pane's screen after this Window fell behind (phase 9
-				// skip-ahead): it replaces everything the terminal had.
-				const snapshot = resyncSnapshot(data);
-				if (snapshot) {
-					console.info(
-						`[skip-ahead] ${paneId}: drawing the Host's screen (${snapshot.length} bytes)`,
-					);
-					if (managed.startupBuffer) managed.startupBuffer.length = 0;
-					managed.restoreData = null;
-					// The output still waiting to be written is older than the
-					// snapshot, which replaces it; RIS (ESC c) clears the terminal
-					// in step with what xterm has already been given.
-					managed.writes.discard();
-					const ris = new Uint8Array([0x1b, 0x63]);
-					const replace = new Uint8Array(ris.length + snapshot.length);
-					replace.set(ris);
-					replace.set(snapshot, ris.length);
-					managed.writes.push(replace);
-					managed.queuedAltScreen = scanAlternateScreen(snapshot, false).after;
-					return;
-				}
-				// Always parse and strip shell integration sequences in both modes,
-				// so command_end is detected even while in agent mode.
-				const { cleaned, commands } = shellIntegration.parse(data);
-				if (commands.length > 0 && !managed.shellIntegrationSeen) {
-					managed.shellIntegrationSeen = true;
-					setShellIntegrationSeen(paneId, true);
-				}
+	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
+		pty.onOutput(currentPtyId, (data) => {
+			// A remote pane's screen after this Window fell behind (phase 9
+			// skip-ahead): it replaces everything the terminal had.
+			const snapshot = resyncSnapshot(data);
+			if (snapshot) {
+				console.info(
+					`[skip-ahead] ${paneId}: drawing the Host's screen (${snapshot.length} bytes)`,
+				);
+				if (managed.startupBuffer) managed.startupBuffer.length = 0;
+				managed.restoreData = null;
+				// The output still waiting to be written is older than the
+				// snapshot, which replaces it; RIS (ESC c) clears the terminal
+				// in step with what xterm has already been given.
+				managed.writes.discard();
+				const ris = new Uint8Array([0x1b, 0x63]);
+				const replace = new Uint8Array(ris.length + snapshot.length);
+				replace.set(ris);
+				replace.set(snapshot, ris.length);
+				managed.writes.push(replace);
+				managed.queuedAltScreen = scanAlternateScreen(snapshot, false).after;
+				return;
+			}
+			// Always parse and strip shell integration sequences in both modes,
+			// so command_end is detected even while in agent mode.
+			const { cleaned, commands } = shellIntegration.parse(data);
+			if (commands.length > 0 && !managed.shellIntegrationSeen) {
+				managed.shellIntegrationSeen = true;
+				setShellIntegrationSeen(paneId, true);
+			}
 
-				// Cache store state once per chunk to avoid repeated getState() calls
-				const actState = usePtyActivityStore.getState();
-				const entry = actState.activities[currentPtyId];
-				const isAgentMode = entry?.detectionMode === "agent";
+			// Cache store state once per chunk to avoid repeated getState() calls
+			const actState = usePtyActivityStore.getState();
+			const entry = actState.activities[currentPtyId];
+			const isAgentMode = entry?.detectionMode === "agent";
 
-				// The task script's command_end before its command_start: setup
-				// failed and the Agent never ran. Forget the Agent the seed
-				// stamped, or it would auto-launch on the next start, and hand
-				// the pane over as a plain shell. Checked before the
-				// command_start test below, which would otherwise clear the flag.
-				if (taskSetupFailed(managed.awaitingTaskStart, commands)) {
-					managed.awaitingTaskStart = false;
-					disarmFilterResets(managed);
-					useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
-				}
-				// The task script's command_start: the Agent starts now, so stop
-				// stripping clears and cursor-home moves — they are its first frame.
-				if (
-					managed.awaitingTaskStart &&
-					commands.some((c) => c.type === "command_start")
-				) {
-					managed.awaitingTaskStart = false;
-					disarmFilterResets(managed);
-				}
-				// A typed launch's command_start: from here on the output is the
-				// Agent's, so its clears and cursor-home moves pass through.
-				if (
-					managed.awaitingTypedAgentStart &&
-					commands.some((c) => c.type === "command_start")
-				) {
-					managed.awaitingTypedAgentStart = false;
-				}
+			// The task script's command_end before its command_start: setup
+			// failed and the Agent never ran. Forget the Agent the seed
+			// stamped, or it would auto-launch on the next start, and hand
+			// the pane over as a plain shell. Checked before the
+			// command_start test below, which would otherwise clear the flag.
+			if (taskSetupFailed(managed.awaitingTaskStart, commands)) {
+				managed.awaitingTaskStart = false;
+				disarmFilterResets(managed);
+				useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
+			}
+			// The task script's command_start: the Agent starts now, so stop
+			// stripping clears and cursor-home moves — they are its first frame.
+			if (
+				managed.awaitingTaskStart &&
+				commands.some((c) => c.type === "command_start")
+			) {
+				managed.awaitingTaskStart = false;
+				disarmFilterResets(managed);
+			}
+			// A typed launch's command_start: from here on the output is the
+			// Agent's, so its clears and cursor-home moves pass through.
+			if (
+				managed.awaitingTypedAgentStart &&
+				commands.some((c) => c.type === "command_start")
+			) {
+				managed.awaitingTypedAgentStart = false;
+			}
 
-				if (managed.startupBuffer) {
-					managed.startupBuffer.push(cleaned);
-				} else {
-					// `isAgentMode` is read before this chunk's command_start is
-					// processed below, so a *manually typed* agent is only seen as
-					// one from its next chunk: if a filter window is open, the chunk
-					// carrying its command_start still loses its clears. Accepted:
-					// it takes a non-alternate-screen agent (Claude Code) typed within
-					// a filter window (at most 1.5 s after a projection or tab
-					// switch), and only that one chunk. Likewise the launch-into-a-live-shell
-					// paths (CommandPalette, TerminalSlot) set agent mode without
-					// `awaitingTypedAgentStart`, so the shell's pre-agent output is
-					// exempt there — the safe direction for #207, unlike
-					// `flushStartupBuffer`.
-					const output =
-						managed.filterResets &&
-						shouldStripResets({
-							agentMode: isAgentMode,
-							alternateScreen: isAlternateScreenOutput(
-								altScreenBeforeChunk(managed),
-								cleaned,
-							),
-							awaitingAgentStart:
-								managed.awaitingTaskStart || managed.awaitingTypedAgentStart,
-						})
-							? stripResetSequences(cleaned)
-							: cleaned;
-					scheduleWrite(managed, output);
-				}
+			if (managed.startupBuffer) {
+				managed.startupBuffer.push(cleaned);
+			} else {
+				// `isAgentMode` is read before this chunk's command_start is
+				// processed below, so a *manually typed* agent is only seen as
+				// one from its next chunk: if a filter window is open, the chunk
+				// carrying its command_start still loses its clears. Accepted:
+				// it takes a non-alternate-screen agent (Claude Code) typed within
+				// a filter window (at most 1.5 s after a projection or tab
+				// switch), and only that one chunk. Likewise the launch-into-a-live-shell
+				// paths (CommandPalette, TerminalSlot) set agent mode without
+				// `awaitingTypedAgentStart`, so the shell's pre-agent output is
+				// exempt there — the safe direction for #207, unlike
+				// `flushStartupBuffer`.
+				const output =
+					managed.filterResets &&
+					shouldStripResets({
+						agentMode: isAgentMode,
+						alternateScreen: isAlternateScreenOutput(
+							altScreenBeforeChunk(managed),
+							cleaned,
+						),
+						awaitingAgentStart:
+							managed.awaitingTaskStart || managed.awaitingTypedAgentStart,
+					})
+						? stripResetSequences(cleaned)
+						: cleaned;
+				scheduleWrite(managed, output);
+			}
 
-				// Process shell integration commands (agent detection + shell
-				// activity). Where Rust is the authority it reads them from the
-				// PTY itself and applies their status (shell_integration.rs,
-				// phase 6d-4); the Window keeps its own bookkeeping only.
+			// Process shell integration commands (agent detection + shell
+			// activity) for the Window's own bookkeeping. Their effect on the
+			// status is Rust's, which reads them from the PTY itself
+			// (`StatusStore::shell_commands`).
+			for (const cmd of commands) {
+				if (cmd.type === "cwd_change") {
+					actState.setCwd(currentPtyId, cmd.path ?? "");
+					if (cmd.path) {
+						useWorkspaceStore.getState().stampCwdOnPane(paneId, cmd.path);
+					}
+					continue;
+				}
+				if (cmd.type === "command_start") {
+					// Agent detection from command text. noteAgentFromHost mutates
+					// the store, so we have to track the transition with a
+					// local flag — the captured `isAgentMode` from the top of
+					// this chunk is now stale.
+					let nowIsAgent = isAgentMode;
+					if (cmd.commandText) {
+						// The Agents of this pane's Host (ADR-0064).
+						const agents = agentsForPane(paneId);
+						const matched = matchTitleToAgent(cmd.commandText, agents);
+						if (matched) {
+							actState.noteAgentFromHost(currentPtyId, matched.id);
+							// Persist the agent identity onto the layout so a
+							// manually-typed agent re-runs after a restart, mirroring
+							// the cwd stamp above.
+							useWorkspaceStore.getState().stampAgentOnPane(paneId, matched.id);
+							nowIsAgent = true;
+							// Manually-typed launch (not via the picker): register
+							// this agent's hooks if missing. Best-effort and once
+							// per session — the agent already read its config, so
+							// this only takes effect on its NEXT run. See ADR-0003.
+							if (
+								useSettingsStore.getState().agentHooksEnabled &&
+								!ensuredAgentsThisSession.has(matched.id)
+							) {
+								// Only cache on success — a transient failure here must
+								// not permanently suppress retries for the session, since
+								// a re-typed command is the user's only recourse.
+								agentHooks
+									.ensure(matched.id, true)
+									.then(() => {
+										ensuredAgentsThisSession.add(matched.id);
+									})
+									.catch((err) => {
+										console.error("[agentHooks] ensure failed:", err);
+									});
+							}
+						}
+					}
+					if (!nowIsAgent) {
+						actState.setRunningCommand(currentPtyId, cmd.commandText ?? "");
+					}
+				} else if (cmd.type === "command_end") {
+					actState.setRunningCommand(currentPtyId, null);
+					managed.startupShellReady = true;
+					tryFlushStartup(managed);
+					// The Agent's own command ended: forget the Agent.
+					applyAgentExit(currentPtyId, paneId, true);
+				}
+			}
+
+			// Agent mode: activity tracking. Where Rust is the authority it
+			// runs this on the PTY's output itself (phase 6d-5); the counters
+			// here then only feed the debug activity meter.
+			if (isAgentMode) {
 				const statusFromRust = isRustStatusAuthority();
-				for (const cmd of commands) {
-					if (cmd.type === "cwd_change") {
-						actState.setCwd(currentPtyId, cmd.path ?? "");
-						if (cmd.path) {
-							useWorkspaceStore.getState().stampCwdOnPane(paneId, cmd.path);
-						}
-						continue;
-					}
-					if (cmd.type === "command_start") {
-						// Agent detection from command text. setAgentPty mutates
-						// the store, so we have to track the transition with a
-						// local flag — the captured `isAgentMode` from the top of
-						// this chunk is now stale.
-						let nowIsAgent = isAgentMode;
-						if (cmd.commandText) {
-							// The Agents of this pane's Host (ADR-0064).
-							const agents = agentsForPane(paneId);
-							const matched = matchTitleToAgent(cmd.commandText, agents);
-							if (matched) {
-								resetTitleStatus(managed);
-								if (statusFromRust) {
-									actState.noteAgentFromHost(currentPtyId, matched.id);
-								} else {
-									actState.setAgentPty(currentPtyId, matched.id);
-								}
-								// Persist the agent identity onto the layout so a
-								// manually-typed agent re-runs after a restart, mirroring
-								// the cwd stamp above.
-								useWorkspaceStore
-									.getState()
-									.stampAgentOnPane(paneId, matched.id);
-								nowIsAgent = true;
-								// Manually-typed launch (not via the picker): register
-								// this agent's hooks if missing. Best-effort and once
-								// per session — the agent already read its config, so
-								// this only takes effect on its NEXT run. See ADR-0003.
-								if (
-									useSettingsStore.getState().agentHooksEnabled &&
-									!ensuredAgentsThisSession.has(matched.id)
-								) {
-									// Only cache on success — a transient failure here must
-									// not permanently suppress retries for the session, since
-									// a re-typed command is the user's only recourse.
-									agentHooks
-										.ensure(matched.id, true)
-										.then(() => {
-											ensuredAgentsThisSession.add(matched.id);
-										})
-										.catch((err) => {
-											console.error("[agentHooks] ensure failed:", err);
-										});
-								}
-							}
-						}
-						if (!nowIsAgent) {
-							actState.setRunningCommand(currentPtyId, cmd.commandText ?? "");
-						}
-						// Critical: the !nowIsAgent guard keeps us from setting
-						// shellCommandRunning=true for the agent's own command_start.
-						// If that flag stays true, the idle scanner will never
-						// transition active → ready (purple) for the agent.
-						if (!statusFromRust && !managed.suppressActivity && !nowIsAgent) {
-							actState.setShellCommandRunning(currentPtyId, true);
-							actState.recordOutput(currentPtyId);
-						}
-					} else if (cmd.type === "command_end") {
-						actState.setRunningCommand(currentPtyId, null);
-						managed.startupShellReady = true;
-						tryFlushStartup(managed);
-						// Exit agent mode when the command finishes (reads fresh state,
-						// since setAgentPty above may have mutated it).
-						const wasAgentMode = applyAgentExit(
-							currentPtyId,
-							paneId,
-							statusFromRust,
-						);
-						if (wasAgentMode) resetTitleStatus(managed);
-						const freshState = usePtyActivityStore.getState();
-						if (!statusFromRust && !managed.suppressActivity && !wasAgentMode) {
-							freshState.setShellCommandRunning(currentPtyId, false);
-							const outcome = classifyShellExit(cmd.exitCode);
-							if (outcome === "error") {
-								freshState.recordError(currentPtyId);
-							} else {
-								// Shell-mode success: skip the Ready hop entirely.
-								// recordExitSuccess routes shells straight to Idle.
-								freshState.recordExitSuccess(currentPtyId);
-							}
-						}
-					}
+				const now = Date.now();
+				// Not the echo of the user's own typing (the input gate).
+				if (!statusFromRust && now - managed.lastInputAt > INPUT_GATE_MS) {
+					noteCancelCheckOutput(currentPtyId, now);
 				}
-
-				// Agent mode: activity tracking. Where Rust is the authority it
-				// runs this on the PTY's output itself (phase 6d-5); the counters
-				// here then only feed the debug activity meter.
-				if (isAgentMode) {
-					const now = Date.now();
-					if (entry?.hookDriven) {
-						// Hook-driven PTYs trust hook events for state transitions.
-						// Just keep lastOutput fresh so the idle-scanner backstop
-						// only fires on a genuinely stuck agent (a dropped Stop).
-						if (!statusFromRust) touchLastOutput(currentPtyId, now);
-					} else if (
-						!managed.suppressActivity &&
-						now - managed.lastInputAt > INPUT_GATE_MS
+				if (entry?.hookDriven) {
+					// Hook-driven PTYs trust hook events for state transitions.
+					// Just keep lastOutput fresh so the idle-scanner backstop
+					// only fires on a genuinely stuck agent (a dropped Stop).
+					if (!statusFromRust) touchLastOutput(currentPtyId, now);
+				} else if (
+					!managed.suppressActivity &&
+					now - managed.lastInputAt > INPUT_GATE_MS
+				) {
+					if (
+						managed.lastOutputChunkAt &&
+						now - managed.lastOutputChunkAt > INACTIVITY_RESET_MS
 					) {
-						if (
-							managed.lastOutputChunkAt &&
-							now - managed.lastOutputChunkAt > INACTIVITY_RESET_MS
-						) {
-							managed.bytesSinceIdle = 0;
-							// Note: do NOT clear thresholdHitTimes here. Agents
-							// naturally pause for several seconds between bursts
-							// while thinking; the sliding window in
-							// recordThresholdHit handles pruning at its own
-							// (longer) cadence. Wiping hits on every 3s gap would
-							// prevent the count from ever reaching the threshold.
-						}
-						managed.lastOutputChunkAt = now;
-						managed.bytesSinceIdle += cleaned.length;
+						managed.bytesSinceIdle = 0;
+						// Note: do NOT clear thresholdHitTimes here. Agents
+						// naturally pause for several seconds between bursts
+						// while thinking; the sliding window in
+						// recordThresholdHit handles pruning at its own
+						// (longer) cadence. Wiping hits on every 3s gap would
+						// prevent the count from ever reaching the threshold.
+					}
+					managed.lastOutputChunkAt = now;
+					managed.bytesSinceIdle += cleaned.length;
 
-						if (entry?.state === "active") {
-							if (!statusFromRust) touchLastOutput(currentPtyId, now);
-						} else if (managed.bytesSinceIdle >= ACTIVITY_BYTE_THRESHOLD) {
-							managed.bytesSinceIdle = 0;
-							const result = recordThresholdHit(managed.thresholdHitTimes, now);
-							managed.thresholdHitTimes = result.hitTimes;
-							if (result.fire && !statusFromRust) {
-								usePtyActivityStore.getState().recordOutput(currentPtyId);
-							}
+					if (entry?.state === "active") {
+						if (!statusFromRust) touchLastOutput(currentPtyId, now);
+					} else if (managed.bytesSinceIdle >= ACTIVITY_BYTE_THRESHOLD) {
+						managed.bytesSinceIdle = 0;
+						const result = recordThresholdHit(managed.thresholdHitTimes, now);
+						managed.thresholdHitTimes = result.hitTimes;
+						if (result.fire && !statusFromRust) {
+							usePtyActivityStore.getState().recordOutput(currentPtyId);
 						}
 					}
 				}
-			}),
+			}
+		}),
 
-			pty.onActivity(currentPtyId, (activity) => {
-				// The child-process poll (shells without integration). See
-				// activityAction: an agent-mode commandFinished is the Agent
-				// process exiting, handled even while suppressActivity is set.
-				const actStore = usePtyActivityStore.getState();
-				const entry = actStore.activities[currentPtyId];
-				const action = activityAction(
-					activity.type,
-					entry?.detectionMode,
-					managed.suppressActivity,
-				);
-				if (action === "agentExit") {
-					applyAgentExit(currentPtyId, paneId);
-					resetTitleStatus(managed);
-					return;
+		pty.onActivity(currentPtyId, (activity) => {
+			// The child-process poll (shells without integration). See
+			// activityAction: an agent-mode commandFinished is the Agent
+			// process exiting, handled even while suppressActivity is set.
+			const actStore = usePtyActivityStore.getState();
+			const entry = actStore.activities[currentPtyId];
+			const action = activityAction(
+				activity.type,
+				entry?.detectionMode,
+				managed.suppressActivity,
+			);
+			if (action === "agentExit") {
+				applyAgentExit(currentPtyId, paneId);
+				return;
+			}
+			if (action === "ignore" || !entry) return;
+			if (activity.type === "commandStarted") {
+				actStore.setShellCommandRunning(currentPtyId, true);
+				actStore.recordOutput(currentPtyId);
+			} else if (activity.type === "commandFinished") {
+				actStore.setShellCommandRunning(currentPtyId, false);
+				if (entry.state === "active") {
+					// Shells skip the Ready hop — recordExitSuccess routes a
+					// shell-mode PTY straight to Idle regardless of focus.
+					actStore.recordExitSuccess(currentPtyId);
 				}
-				if (action === "ignore" || !entry) return;
-				if (activity.type === "commandStarted") {
-					actStore.setShellCommandRunning(currentPtyId, true);
-					actStore.recordOutput(currentPtyId);
-				} else if (activity.type === "commandFinished") {
-					actStore.setShellCommandRunning(currentPtyId, false);
-					if (entry.state === "active") {
-						// Shells skip the Ready hop — recordExitSuccess routes a
-						// shell-mode PTY straight to Idle regardless of focus.
-						actStore.recordExitSuccess(currentPtyId);
-					}
-				}
-			}),
+			}
+		}),
 
-			pty.onStatus(currentPtyId, (status) => {
-				// Rust sees the exit first and its status arrives as
-				// `status-updates` (phase 6d); only tests and the demo record it.
-				if (status.type === "exited" && !isRustStatusAuthority()) {
-					// Telemetry finalizes this Turn as a pty_exit off the StatusChange
-					// cause (recordExitSuccess/recordError below) — no inline call.
-					// Set activity state BEFORE setPtyStatus to avoid subscriber race
-					const actStore = usePtyActivityStore.getState();
-					const outcome = classifyShellExit(status.code);
-					if (outcome === "error") {
-						actStore.recordError(currentPtyId);
-					} else {
-						// Clean exit: shell goes to Idle, agent (if this PTY was in
-						// agent mode at exit time) goes to Ready. recordExitSuccess
-						// branches per detectionMode.
-						actStore.recordExitSuccess(currentPtyId);
-					}
-				}
-				useWorkspaceStore.getState().setPtyStatus(currentPtyId, status);
-			}),
+		pty.onStatus(currentPtyId, (status) => {
+			// The exit's effect on the status comes from Rust (`exit_update`).
+			useWorkspaceStore.getState().setPtyStatus(currentPtyId, status);
+		}),
 
-			pty.onHook(currentPtyId, (hookEvent) => {
-				// Rust applies hooks where the PTY runs (phase 6d) and sends
-				// `agent-hook-applied`; only tests and the demo route them here.
-				if (isRustStatusAuthority()) return;
-				console.debug(
-					"[abundio:hook] frontend received",
-					hookEvent.agent,
-					hookEvent.event,
-					"pty=",
-					currentPtyId,
-				);
-				// The payload carries `toolName` on tool-scoped events (mapHookEvent
-				// special-cases tools like exit_plan_mode) and the Subagent identity
-				// on subagent lifecycle events.
-				let payload: unknown;
-				try {
-					payload = JSON.parse(hookEvent.payload);
-				} catch {
-					// payload is not JSON — leave undefined
-				}
-				// A hook event proves an agent runs in this PTY — adopt agent mode
-				// even if title-based detection missed it, and persist the agent
-				// identity so a hook-detected agent re-runs after a restart.
-				// Idempotent: stampAgentOnPane no-ops when already stamped.
-				const adoptAgent = () => {
-					usePtyActivityStore
-						.getState()
-						.setAgentPty(currentPtyId, hookEvent.agent);
-					useWorkspaceStore
-						.getState()
-						.stampAgentOnPane(paneId, hookEvent.agent);
-					// After the stamp above: the session is kept only on a pane
-					// running this Agent. Never on a Session end, which does not
-					// adopt (ADR-0050). No write when the id is unchanged.
-					const sessionId = agentSessionIdFrom(
-						hookEvent.agent,
-						hookEvent.event,
-						payload,
-					);
-					if (sessionId) {
-						useWorkspaceStore
-							.getState()
-							.stampAgentSessionOnPane(paneId, hookEvent.agent, sessionId);
-					}
-				};
-				const applyTransition = (
-					transition: HookTransition,
-					turnStart: boolean,
-				) => {
-					if (isSessionEnd(transition)) {
-						// A Session end (`/clear`, or a real exit — Copilot's payload
-						// cannot tell them apart). Handled before adoption: it must
-						// never put an exited Agent's PTY back into agent mode.
-						applySessionEnd(currentPtyId);
-						return;
-					}
-					adoptAgent();
-					usePtyActivityStore
-						.getState()
-						.applyHookEvent(currentPtyId, transition, turnStart);
-				};
-				// Every routing rule, in order (agentHookMap.ts routeHookEvent,
-				// mirrored in Rust's hook_route.rs).
-				const route = routeHookEvent(
-					hookEvent.agent,
-					hookEvent.event,
-					payload,
-					{
-						hasSubagent: (id) => hasActiveSubagent(currentPtyId, id),
-						titleStatusSeen: managed.titleTrack.seen,
-						openCodeCancelled: openCodeCancelledPtys.has(currentPtyId),
-					},
-				);
-				if (route.openCodeCancelled) openCodeCancelledPtys.add(currentPtyId);
-				else openCodeCancelledPtys.delete(currentPtyId);
-				if (route.dropped) {
-					console.debug(
-						"[abundio:hook] dropped",
-						route.dropped,
-						hookEvent.agent,
-						hookEvent.event,
-					);
-				}
-				for (const step of route.steps) {
-					switch (step.kind) {
-						case "sessionEnd":
-							// A Session end (`/clear`, or a real exit — Copilot's
-							// payload cannot tell them apart): it must never put an
-							// exited Agent's PTY back into agent mode.
-							applySessionEnd(currentPtyId);
-							break;
-						case "transition":
-							applyTransition(step.transition, step.turnStart);
-							break;
-						case "subagentStarted":
-						case "subagentStopped": {
-							// A subagent hook proves an agent runs here as much as
-							// any hook. Its set holds the Ready flip while delegated
-							// work runs (ADR-0022).
-							adoptAgent();
-							const actStore = usePtyActivityStore.getState();
-							if (step.kind === "subagentStarted") {
-								actStore.subagentStarted(currentPtyId, step.id);
-							} else {
-								actStore.subagentStopped(currentPtyId, step.id);
-							}
-							break;
-						}
-					}
-				}
-			}),
-
-			// Spawn PTY concurrently with listener registration — listeners use
-			// event names that include the ptyId, so they won't miss output even
-			// if spawn completes first (Tauri buffers events until listen resolves).
-			...(isNewPty
-				? [
-						spawnNewPty(
-							{
-								cwd,
-								cols: term.cols,
-								rows: term.rows,
-								// This computer's shell setting is for this computer;
-								// a pane on a Host starts its Host's (ADR-0064).
-								shell:
-									hostOfWorkspace(
-										useWorkspaceStore.getState().findWorkspaceForPane(paneId)
-											?.id,
-									) === null
-										? (useSettingsStore.getState().shellPath ?? undefined)
-										: undefined,
-								logId: paneId,
-								ptyId: currentPtyId,
-								// Resolved from the pane's OWN workspace, not the active
-								// one: TerminalPool mounts panes for every opened
-								// workspace, so a background pane would otherwise be
-								// labelled — and given the environment of — whichever
-								// workspace happens to be in front.
-								...ownerSpawnContext(paneId),
-								windowLabel: currentWindowLabel(),
-							},
-							pendingTask,
-							managed,
-						).catch((err) => {
-							const reason = folderMissingReason(err);
-							if (!reason) throw err;
-							refusedReason = reason;
-							return currentPtyId;
-						}),
-					]
-				: []),
-		]);
+		// Spawn PTY concurrently with listener registration — listeners use
+		// event names that include the ptyId, so they won't miss output even
+		// if spawn completes first (Tauri buffers events until listen resolves).
+		...(isNewPty && !containerBlock
+			? [
+					spawnNewPty(
+						{
+							cwd,
+							cols: term.cols,
+							rows: term.rows,
+							// This computer's shell setting is for this computer;
+							// a pane on a Host starts its Host's (ADR-0064).
+							shell:
+								hostOfWorkspace(
+									useWorkspaceStore.getState().findWorkspaceForPane(paneId)?.id,
+								) === null
+									? (useSettingsStore.getState().shellPath ?? undefined)
+									: undefined,
+							logId: paneId,
+							ptyId: currentPtyId,
+							// Resolved from the pane's OWN workspace, not the active
+							// one: TerminalPool mounts panes for every opened
+							// workspace, so a background pane would otherwise be
+							// labelled — and given the environment of — whichever
+							// workspace happens to be in front.
+							...ownerSpawnContext(paneId),
+							windowLabel: currentWindowLabel(),
+						},
+						pendingTask,
+						managed,
+					).catch((err) => {
+						const reason =
+							folderMissingReason(err) ?? containerUnavailableReason(err);
+						if (!reason) throw err;
+						refusedReason = reason;
+						return currentPtyId;
+					}),
+				]
+			: []),
+	]);
 
 	if (refusedReason) {
 		managed.refused = true;
+		if (owner && containerUnavailableReason(refusedReason)) {
+			managed.containerRefusal = { workspaceId: owner.id, cwd };
+		}
+		// Kept for the retry, as a pending Agent is: a refused spawn never
+		// started the Task.
+		if (pendingTask) setPendingTask(paneId, pendingTask);
 		managed.startupBuffer = null;
 		managed.startupShellReady = true;
 		managed.awaitingTaskStart = false;
@@ -2219,37 +2361,8 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	}
 
 	const onTitleSub = term.onTitleChange((title) => {
-		const actStore = usePtyActivityStore.getState();
-		actStore.setTitle(paneId, title);
-		// **Title status** (ADR-0047): an agent-mode pane whose Agent announces
-		// its state in the title. Rust reads it from its own screen where it is
-		// the authority (phase 6d-3). Replayed scrollback is a dead session's title.
-		if (isRustStatusAuthority()) return;
-		if (managed.restoring || !actStore.agentPtyIds.has(currentPtyId)) return;
-		const change = titleChange(
-			managed.titleTrack,
-			actStore.detectedAgentIds[currentPtyId],
-			title,
-		);
-		managed.titleTrack = change.track;
-		if (!change.dispatch) return;
-		if (managed.titleTurnEndTimer) {
-			clearTimeout(managed.titleTurnEndTimer);
-			managed.titleTurnEndTimer = null;
-		}
-		actStore.applyTitleStatus(
-			currentPtyId,
-			change.dispatch.status,
-			change.dispatch.startsTurn,
-		);
-		if (change.awaitTurnEnd) {
-			const ptyId = currentPtyId;
-			managed.titleTurnEndTimer = setTimeout(() => {
-				managed.titleTurnEndTimer = null;
-				managed.titleTrack = titleGraceEnded(managed.titleTrack);
-				usePtyActivityStore.getState().titleTurnEnded(ptyId);
-			}, TITLE_TURN_END_GRACE_MS);
-		}
+		// A **Title status** (ADR-0047) is Rust's to read, from its own screen.
+		usePtyActivityStore.getState().setTitle(paneId, shownTitle(title));
 	});
 
 	// NOTE: a click in the terminal is handled by TerminalSlot's onMouseDown, which
@@ -2269,17 +2382,30 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		unlistenOutput();
 		unlistenActivity();
 		unlistenStatus();
-		unlistenHook();
 		hookNoticeHandlers.delete(currentPtyId);
 		onDataSub.dispose();
 		onTitleSub.dispose();
-		resetTitleStatus(managed);
-		escPressTimestamps.delete(currentPtyId);
 		managed.writes.flush();
 	};
 
 	managed.ready = true;
 	bumpPaneRevision(paneId);
+
+	// Refused for a container that became ready while this ran: no event is
+	// coming to start it again, so start it now.
+	// Only for a refusal of our own: one Rust made while this Window thought
+	// the container ready waits for the Host's next word, or it would loop.
+	const refusal = managed.containerRefusal;
+	if (
+		containerBlock &&
+		managed.refused &&
+		refusal &&
+		!containerSpawnBlock(
+			useContainerStore.getState().byWorkspace[refusal.workspaceId],
+		)
+	) {
+		setTimeout(() => void retryContainerRefusedPanes(refusal.workspaceId), 0);
+	}
 }
 
 /** Try to flush the startup buffer. Only flushes once BOTH the terminal is
@@ -2580,14 +2706,31 @@ export function clearGlyphCaches(): void {
 	}
 }
 
+/** The theme last pushed to every terminal, so a **Reduce transparency**
+ *  change can re-derive it. */
+let lastTerminalTheme: ITheme | null = null;
+/** **Reduce transparency** (ADR-0087): terminals paint the theme's solid
+ *  background. `allowTransparency` stays on either way, so a change never
+ *  rebuilds a WebGL renderer. */
+let solidBackground = false;
+
+/** Turn the theme's solid terminal background on or off for every terminal,
+ *  and for every terminal made from now on. */
+export function setTerminalsSolidBackground(solid: boolean): void {
+	if (solid === solidBackground) return;
+	solidBackground = solid;
+	if (lastTerminalTheme) setAllTerminalsTheme(lastTerminalTheme);
+}
+
 /** Update theme on all terminal instances */
 export function setAllTerminalsTheme(theme: ITheme): void {
-	const derived = terminalThemeFor(theme);
+	lastTerminalTheme = theme;
+	const derived = terminalThemeFor(theme, solidBackground);
 	for (const managed of instances.values()) {
+		// No atlas clear: the colours are part of the WebGL glyph atlas's key,
+		// so xterm acquires a fresh one on the theme change by itself. Clearing
+		// it here would only empty that new, shared atlas once per terminal.
 		applyDerivedThemeOptions(managed.term.options, derived);
-		// WebGL caches rasterized glyphs in a texture atlas with the old fg/bg
-		// colors baked in — clear it so refresh() rebuilds against the new theme.
-		managed.webglAddon?.clearTextureAtlas();
 		managed.term.refresh(0, managed.term.rows - 1);
 	}
 }
@@ -2617,11 +2760,9 @@ export async function setAllTerminalsFontFamily(
 	}
 
 	for (const managed of instances.values()) {
+		// No atlas clear: the font family is part of the WebGL glyph atlas's
+		// key, so xterm acquires a fresh one for the new font by itself.
 		managed.term.options.fontFamily = fontFamily;
-		// WebGL caches rasterized glyphs in a texture atlas — refresh() alone
-		// re-renders from the existing atlas and won't pick up the new font.
-		// Clearing the atlas forces glyphs to be re-rasterized on next paint.
-		managed.webglAddon?.clearTextureAtlas();
 		managed.term.refresh(0, managed.term.rows - 1);
 		managed.fitAddon.fit();
 		if (managed.ptyId) resizePtyToTerminal(managed);
@@ -2657,10 +2798,13 @@ export async function restartPanePty(
 	const managed = instances.get(paneId);
 	if (!managed) return;
 
-	// Snapshot BEFORE anything tears down the terminal.
-	const snapshot = opts.preserveScrollback
-		? managed.serializeAddon.serialize()
-		: null;
+	// Snapshot BEFORE anything tears down the terminal. A refused spawn never
+	// showed its parked scrollback (only the refusal line), so that is kept.
+	const snapshot = !opts.preserveScrollback
+		? null
+		: managed.refused
+			? managed.restoreData
+			: managed.serializeAddon.serialize();
 
 	const oldPtyId = managed.ptyId;
 
@@ -2728,6 +2872,32 @@ export async function restartPanePty(
 	await initPty(paneId, managed, opts.cwd);
 }
 
+/**
+ * Start again every pane of a Workspace whose spawn was refused because its
+ * container was not ready (ABIO-16), now that it is. Each keeps its parked
+ * scrollback and its pending Agent or Task. Sequential, as
+ * `restartWorkspacePtys` is.
+ */
+export async function retryContainerRefusedPanes(
+	workspaceId: string,
+): Promise<number> {
+	const waiting = [...instances.values()].filter(
+		(m) => m.refused && m.containerRefusal?.workspaceId === workspaceId,
+	);
+	for (const m of waiting) {
+		// Another retry may have started it meanwhile.
+		if (!m.refused || m.containerRefusal?.workspaceId !== workspaceId) continue;
+		if (instances.get(m.paneId) !== m) continue;
+		const cwd = m.containerRefusal?.cwd ?? ".";
+		try {
+			await restartPanePty(m.paneId, { cwd, preserveScrollback: true });
+		} catch (e) {
+			console.warn("[container] cannot start pane again", m.paneId, e);
+		}
+	}
+	return waiting.length;
+}
+
 /** Reset a terminal: kill the current PTY and spawn a fresh one, clearing the
  *  screen. Delegates to `restartPanePty` so the two paths cannot drift. */
 export async function resetTerminal(paneId: string): Promise<void> {
@@ -2764,7 +2934,8 @@ function disposeInstance(paneId: string, snapshot: boolean): string | null {
 	managed.cleanup?.();
 	// Through unloadWebgl, not term.dispose() alone, so the context leaves the
 	// live count — otherwise every closed pane holds a slot of the cap forever.
-	unloadWebgl(paneId);
+	unloadWebgl(paneId, { hide: false });
+	releasePendingLoad(managed);
 	managed.term.dispose();
 	instances.delete(paneId);
 	bumpPaneRevision(paneId);
@@ -2886,4 +3057,5 @@ registerTerminalSettings({
 	setActivityByteThreshold,
 	setWebglEnabled,
 	setMouseReportingBlocked,
+	setTerminalsSolidBackground,
 });

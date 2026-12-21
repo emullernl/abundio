@@ -1,0 +1,13 @@
+{"type":"user","timestamp":"2026-01-05T10:00:37.479Z"}
+{"type":"user","timestamp":"2026-01-05T10:00:37.488Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:39.148Z","message":{"id":"msg_5","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":4196,"cache_read_input_tokens":0,"output_tokens":376}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:39.599Z","message":{"id":"msg_5","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":4196,"cache_read_input_tokens":0,"output_tokens":376}}}
+{"type":"user","timestamp":"2026-01-05T10:00:40.232Z"}
+{"type":"user","timestamp":"2026-01-05T10:00:40.382Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:42.163Z","message":{"id":"msg_6","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":7859,"cache_read_input_tokens":4196,"output_tokens":391}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:42.723Z","message":{"id":"msg_6","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":7859,"cache_read_input_tokens":4196,"output_tokens":391}}}
+{"type":"user","timestamp":"2026-01-05T10:00:43.496Z"}
+{"type":"assistant","timestamp":"2026-01-05T10:00:46.324Z","message":{"id":"msg_7","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":9961,"cache_read_input_tokens":12055,"output_tokens":1841}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:49.113Z","message":{"id":"msg_7","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":9961,"cache_read_input_tokens":12055,"output_tokens":1841}}}
+{"type":"assistant","timestamp":"2026-01-05T10:00:51.028Z","message":{"id":"msg_7","model":"claude-haiku-5-5","role":"assistant","usage":{"input_tokens":2,"cache_creation_input_tokens":9961,"cache_read_input_tokens":12055,"output_tokens":1841}}}
+{"type":"user","timestamp":"2026-01-05T10:00:51.146Z"}

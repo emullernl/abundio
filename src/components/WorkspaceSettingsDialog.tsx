@@ -1,10 +1,28 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { useEffect, useRef, useState } from "react";
+import { hasOverlay } from "../hooks/useEscapeKey";
+import {
+	reportContainerFailure,
+	takeContainerInfo,
+} from "../lib/containerSync";
+import { containersApi } from "../lib/ipc";
 import { collectLivePanes } from "../lib/paneRestart";
+import { isOrchestrator } from "../lib/workspaceKind";
 import { inheritSourceWorkspaceId } from "../lib/worktreeGrouping";
+import { useContainerInfo } from "../stores/containerStore";
 import { useWorkspaceEnvStore } from "../stores/workspaceEnvStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { ConfirmDialog } from "./ConfirmDialog";
+import {
+	applyContainerSwitch,
+	applyRunIn,
+	ContainerSettingsSection,
+	RunInConfirm,
+	runInTarget,
+	switchConfirmText,
+} from "./Container/ContainerSettingsSection";
+import { secondaryButtonClass } from "./PromptActions/fieldStyles";
 import { ApplyEnvToTerminalsDialog } from "./WorkspaceEnv/ApplyEnvToTerminalsDialog";
 import { EnvUsageView } from "./WorkspaceEnv/EnvUsageView";
 import { EnvVarsSection } from "./WorkspaceEnv/EnvVarsSection";
@@ -16,7 +34,7 @@ interface Props {
 	onClose: () => void;
 }
 
-type Tab = "general" | "environment";
+type Tab = "general" | "environment" | "container";
 /** Sub-view of the Environment tab. Reference material is a *view of*
  *  Environment, not a peer of it — making it a third top-level tab read as an
  *  unrelated section. */
@@ -39,6 +57,30 @@ export function WorkspaceSettingsDialog({
 	const inheritFromName = workspaces.find((w) => w.id === inheritFromId)?.name;
 	const livePanes = collectLivePanes(workspaceId);
 	const [applyOpen, setApplyOpen] = useState(false);
+	// The Run in container switch, applied on Save / Done (never at once).
+	const containerInfo = useContainerInfo(workspaceId);
+	const [containerDraft, setContainerDraft] = useState<boolean | undefined>();
+	const containerDirty =
+		!!containerInfo &&
+		containerDraft !== undefined &&
+		containerDraft !== containerInfo.enabled;
+	const [copySkillsDraft, setCopySkillsDraft] = useState<boolean | undefined>();
+	const copySkillsDirty =
+		!!containerInfo &&
+		copySkillsDraft !== undefined &&
+		copySkillsDraft !== containerInfo.copySkills;
+	const [copyMcpDraft, setCopyMcpDraft] = useState<boolean | undefined>();
+	const copyMcpDirty =
+		!!containerInfo &&
+		copyMcpDraft !== undefined &&
+		copyMcpDraft !== (containerInfo.copyMcp ?? true);
+	// **Run in** (ADR-0084), applied on Done like the switch.
+	const [runInDraft, setRunInDraft] = useState<string | undefined>();
+	const [runInConfirm, setRunInConfirm] = useState(false);
+	const [switchConfirm, setSwitchConfirm] = useState<{
+		on: boolean;
+		count: number;
+	} | null>(null);
 	const workspace = useWorkspaceStore((s) =>
 		s.workspaces.find((w) => w.id === workspaceId),
 	);
@@ -71,6 +113,21 @@ export function WorkspaceSettingsDialog({
 		return () => resetEnv();
 	}, [workspaceId, inheritFromId, loadEnv, resetEnv]);
 
+	// Escape cancels even when focus has left the card (a click on its
+	// text puts focus on <body>, so the card's own handler never hears it).
+	// Nested dialogs take the key first through `useEscapeKey`.
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key !== "Escape" || hasOverlay()) return;
+			const active = document.activeElement;
+			if (active && active !== document.body) return;
+			e.preventDefault();
+			onClose();
+		};
+		document.addEventListener("keydown", onKey);
+		return () => document.removeEventListener("keydown", onKey);
+	}, [onClose]);
+
 	if (!workspace) return null;
 
 	// Only the General tab holds a draft. Environment writes take effect as they
@@ -82,6 +139,52 @@ export function WorkspaceSettingsDialog({
 		(name.trim().length > 0 && name.trim() !== workspace.name) ||
 		(isMainWorktree && commands !== workspace.worktreeSetupCommands);
 
+	/** Close, then apply the container changes, if any. What needs a confirm
+	 *  (terminals that restart, a Run in change) asks first, while the dialog
+	 *  is still open; the work itself runs after it closed, since a container
+	 *  can take a while. A failure shows on the Workspace's Container panel. */
+	const finish = async (restartConfirmed = false, runInConfirmed = false) => {
+		// A Run in change (never while the switch is drafted off): joining
+		// also makes it a Container workspace, so the switch needs nothing.
+		const runIn =
+			runInDraft !== undefined && containerDraft !== false
+				? runInTarget(runInDraft)
+				: undefined;
+		if (runIn !== undefined && !runInConfirmed) {
+			setRunInConfirm(true);
+			return;
+		}
+		const switchTo =
+			runIn === undefined && containerDirty && containerDraft !== undefined
+				? containerDraft
+				: undefined;
+		const count = collectLivePanes(workspaceId).length;
+		if (switchTo !== undefined && count > 0 && !restartConfirmed) {
+			setSwitchConfirm({ on: switchTo, count });
+			return;
+		}
+		const copySkills = copySkillsDirty ? copySkillsDraft : undefined;
+		const copyMcp = copyMcpDirty ? copyMcpDraft : undefined;
+		onClose();
+		try {
+			// First, so a container switched on now starts with the choice.
+			if (copySkills !== undefined) {
+				takeContainerInfo(
+					await containersApi.setCopySkills(workspaceId, copySkills),
+				);
+			}
+			if (copyMcp !== undefined) {
+				takeContainerInfo(await containersApi.setCopyMcp(workspaceId, copyMcp));
+			}
+			if (runIn !== undefined) await applyRunIn(workspaceId, runIn);
+			else if (switchTo !== undefined) {
+				await applyContainerSwitch(workspaceId, switchTo, count > 0);
+			}
+		} catch (e) {
+			reportContainerFailure(workspaceId, e);
+		}
+	};
+
 	const save = () => {
 		const trimmed = name.trim();
 		if (trimmed && trimmed !== workspace.name) {
@@ -90,7 +193,7 @@ export function WorkspaceSettingsDialog({
 		if (isMainWorktree && commands !== workspace.worktreeSetupCommands) {
 			setWorktreeSetupCommands(workspace.id, commands);
 		}
-		onClose();
+		void finish();
 	};
 
 	return (
@@ -104,8 +207,8 @@ export function WorkspaceSettingsDialog({
 				transition={{ duration: 0.15 }}
 				style={{
 					backgroundColor: "rgba(0,0,0,0.55)",
-					backdropFilter: "blur(6px)",
-					WebkitBackdropFilter: "blur(6px)",
+					backdropFilter: "var(--dialog-backdrop-filter)",
+					WebkitBackdropFilter: "var(--dialog-backdrop-filter)",
 				}}
 				onClick={onClose}
 			>
@@ -118,8 +221,8 @@ export function WorkspaceSettingsDialog({
 					exit={{ opacity: 0, scale: 0.96, y: 12 }}
 					transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
 					style={{
-						width: 660,
-						maxHeight: "min(86vh, 840px)",
+						width: "min(780px, 94vw)",
+						maxHeight: "min(92vh, 980px)",
 						backgroundColor: "var(--bg-secondary)",
 						border: "1px solid var(--border)",
 						boxShadow:
@@ -196,6 +299,23 @@ export function WorkspaceSettingsDialog({
 								active={tab === "environment"}
 								onSelect={setTab}
 							/>
+							{/* The Orchestrator never runs in a container. */}
+							{!isOrchestrator(workspace) && (
+								<TabButton
+									id="container"
+									label="Container"
+									active={tab === "container"}
+									badge={
+										containerDirty ||
+										copySkillsDirty ||
+										copyMcpDirty ||
+										runInDraft !== undefined
+											? "•"
+											: undefined
+									}
+									onSelect={setTab}
+								/>
+							)}
 						</div>
 					</div>
 
@@ -292,6 +412,21 @@ export function WorkspaceSettingsDialog({
 											</div>
 										)}
 									</>
+								) : tab === "container" ? (
+									<ContainerSettingsSection
+										workspaceId={workspaceId}
+										draftEnabled={containerDraft}
+										onDraftEnabled={(on) => {
+											setContainerDraft(on);
+											if (!on) setRunInDraft(undefined);
+										}}
+										draftRunIn={runInDraft}
+										onDraftRunIn={setRunInDraft}
+										draftCopySkills={copySkillsDraft}
+										onDraftCopySkills={setCopySkillsDraft}
+										draftCopyMcp={copyMcpDraft}
+										onDraftCopyMcp={setCopyMcpDraft}
+									/>
 								) : envView === "variables" ? (
 									<EnvVarsSection
 										workspaceId={workspaceId}
@@ -325,16 +460,35 @@ export function WorkspaceSettingsDialog({
 						<span>
 							{tab === "general"
 								? "Esc to cancel"
-								: envView === "usage"
-									? "Click any command to copy it"
-									: "Changes are saved as you make them"}
+								: tab === "container"
+									? "Switches apply when you press Done. Esc to cancel"
+									: envView === "usage"
+										? "Click any command to copy it"
+										: "Changes are saved as you make them"}
 						</span>
+						{/* The Environment tab saves as it goes: nothing to cancel. */}
+						{tab !== "environment" && (
+							<button
+								type="button"
+								onClick={onClose}
+								className={`${secondaryButtonClass} rounded-md`}
+								style={{
+									marginLeft: "auto",
+									marginRight: -8,
+									padding: "7px 16px",
+									fontSize: 12,
+									fontWeight: 600,
+								}}
+							>
+								Cancel
+							</button>
+						)}
 						<button
 							type="button"
-							onClick={tab === "general" ? save : onClose}
+							onClick={tab === "general" ? save : () => void finish()}
 							className="flex items-center transition-opacity"
 							style={{
-								marginLeft: "auto",
+								marginLeft: tab === "environment" ? "auto" : undefined,
 								gap: 8,
 								padding: "7px 16px",
 								borderRadius: 6,
@@ -352,6 +506,28 @@ export function WorkspaceSettingsDialog({
 					</div>
 				</motion.div>
 
+				{runInConfirm && runInDraft !== undefined && (
+					<RunInConfirm
+						workspaceId={workspaceId}
+						draft={runInDraft}
+						onConfirm={() => {
+							setRunInConfirm(false);
+							void finish(false, true);
+						}}
+						onCancel={() => setRunInConfirm(false)}
+					/>
+				)}
+				{switchConfirm && (
+					<ConfirmDialog
+						{...switchConfirmText(switchConfirm.count, switchConfirm.on)}
+						confirmLabel="Restart terminals"
+						onConfirm={() => {
+							setSwitchConfirm(null);
+							void finish(true);
+						}}
+						onCancel={() => setSwitchConfirm(null)}
+					/>
+				)}
 				{applyOpen && (
 					<ApplyEnvToTerminalsDialog
 						workspaceId={workspaceId}

@@ -7,11 +7,17 @@ import {
 import { isHostOffline } from "../stores/hostLinkStore";
 import { appWebview } from "./appWindow";
 import { decodeBase64 } from "./base64";
+import {
+	type Call,
+	type HandlerCall,
+	type HostCall,
+	isHandlerCommand,
+} from "./commands";
 import { isDemoMode } from "./demo";
 import { mockInvoke } from "./demo/mockInvoke";
 import { mockListen } from "./demo/mockListen";
-import { HOST_API_COMMANDS } from "./hostApiCommands";
 import {
+	joinSettledAnswers,
 	mergeAnswers,
 	type RoutedCall,
 	routeCall,
@@ -24,28 +30,39 @@ import type { LayoutState } from "./layoutSync";
 import type { PdfPosition } from "./pdfView";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
-	AgentHookEvent,
+	AgentVersion,
 	AppMetrics,
 	AvailableShell,
+	BlockedSite,
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
+	ContainerInfo,
+	ContextUsage,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerCheck,
+	DockerContext,
 	FetchOutcome,
 	FileContent,
 	FileEntry,
+	Firewall,
 	GitChangedFile,
 	GitFileDiff,
 	LaunchFile,
 	MarkdownView,
+	PortPolicy,
 	PrChange,
 	Profile,
+	ProfileContainerOff,
+	ProfileContainerState,
+	ProfilePlan,
 	ProfileUpdate,
 	PromptActionCreate,
 	PromptActionRow,
 	PromptActionUpdate,
 	PrStatePayload,
+	PrUnreadCleared,
 	PtyActivityType,
 	PtyStatusType,
 	PullOutcome,
@@ -54,20 +71,25 @@ import type {
 	Tab,
 	TabUpdate,
 	UpstreamState,
+	UsedDockerfile,
+	WindowRepository,
 	WorkspaceUpdate,
 	WorkspaceWithTabs,
 	WorktreeEntry,
+	WorktreeRemoval,
 } from "./types";
 
 // Demo-mode chokepoint. In normal builds these are zero-overhead pass-throughs
 // to Tauri; when `VITE_ABUNDIO_DEMO=true` they route every command/event to
 // in-memory fixtures so the whole app renders fictional data. Every IPC call
 // in this file funnels through these, so no call site below needs to change.
-function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+// The command and its argument names are checked against the command table
+// (`commands.ts`); the result type is the wrapper's word.
+function invoke<T>(...[cmd, args]: Call): Promise<T> {
 	if (isDemoMode()) return mockInvoke<T>(cmd, args);
 	// The host commands run through one handler (`host_api.rs`), the same
 	// code an Abundio server runs for a remote Profile (phase 7b).
-	if (HOST_API_COMMANDS.has(cmd)) {
+	if (isHandlerCommand(cmd)) {
 		// To the backend of the Workspace it concerns: a Joined profile's
 		// Host, or the Window's own (phase 10, `hostRouting.ts`).
 		const calls = routeCall(cmd, args ?? {});
@@ -79,6 +101,16 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 					: { command: cmd, args: c.args },
 			);
 		if (calls.length === 1) return run(calls[0]);
+		// A Workspace summary split across backends: each backend answers by
+		// itself, so one offline Host never fails the others. The Workspaces of
+		// a backend that failed are simply absent from the joined list, and
+		// `workspaceGitStore` keeps what it knew for them. Other split commands
+		// keep rejecting on any failure.
+		if (cmd === "git_workspaces_summary") {
+			return Promise.allSettled(calls.map(run)).then(
+				(results) => joinSettledAnswers(results) as T,
+			);
+		}
 		return Promise.all(calls.map(run)).then((a) => mergeAnswers(a) as T);
 	}
 	return realInvoke<T>(cmd, args);
@@ -102,6 +134,24 @@ export function listen<T>(
 export function emit(event: string, payload?: unknown): Promise<void> {
 	return isDemoMode() ? Promise.resolve() : realEmit(event, payload);
 }
+
+/** The **User guide** on the website (ADR-0083). Rust holds the URL and opens
+ *  it in the system browser, as Help ▸ Abundio Documentation does. */
+export const userGuide = {
+	open: (): Promise<void> => invoke<void>("open_docs"),
+};
+
+/** The computer's own **Reduce transparency** option (ADR-0087), read on
+ *  this computer whatever the Profile's Host. macOS also sends
+ *  `SYSTEM_REDUCE_TRANSPARENCY_CHANGED` when it changes. */
+export const systemAppearance = {
+	reduceTransparency: (): Promise<boolean> =>
+		invoke<boolean>("system_reduce_transparency"),
+};
+/** Must equal Rust's `system_appearance::CHANGED_EVENT` (a Rust test
+ *  checks it). */
+export const SYSTEM_REDUCE_TRANSPARENCY_CHANGED =
+	"system-reduce-transparency-changed";
 
 /** The Settings window: its own OS window, never a modal (CLAUDE.md). */
 export const settingsWindow = {
@@ -261,6 +311,15 @@ export interface WatchOfferEvent {
 	kind: "watch" | "restart";
 }
 
+export interface WatchOfferClosedEvent {
+	agentId: string;
+	watched?: boolean;
+	paneId?: string;
+	/** Only `paneId`'s banner: a restart offer is each pane's own. */
+	paneOnly?: boolean;
+	fromHost?: string;
+}
+
 export const watchOfferApi = {
 	/** Raised for one of this Window's PTYs. */
 	onOffer: (cb: (e: WatchOfferEvent) => void) =>
@@ -275,30 +334,26 @@ export const watchOfferApi = {
 					cb(e.payload);
 			},
 		),
-	/** Answered somewhere (any Window, any Client of the Host). */
-	/** `fromHost` says whose answer it was: only that Host's panes follow
+	/** Answered somewhere (any Window, any Client of the Host), in `paneId`.
+	 *  `fromHost` says whose answer it was: only that Host's panes follow
 	 *  it (`sentByOwnerOf`). */
-	onClosed: (
-		cb: (agentId: string, watched: boolean, fromHost: unknown) => void,
-	) =>
-		listen<{ agentId: string; watched?: boolean; fromHost?: string }>(
-			"watch-offer-closed",
-			(e) => cb(e.payload.agentId, !!e.payload.watched, e.payload.fromHost),
-		),
+	onClosed: (cb: (e: WatchOfferClosedEvent) => void) =>
+		listen<WatchOfferClosedEvent>("watch-offer-closed", (e) => cb(e.payload)),
 	/** Close every banner for `agentId`; `snooze` (*Not now*) also stops
 	 *  offering it until the Host starts again, and `watched` (Enable) turns
-	 *  the other panes' banners into a restart offer. Sent to the pane's
-	 *  Host. */
+	 *  the other panes' banners into a restart offer. `paneId`'s own closes
+	 *  in every Window showing it, and with `paneOnly` no other does. Sent to the pane's Host. */
 	close: (
 		paneId: string,
 		agentId: string,
-		opts: { snooze?: boolean; watched?: boolean },
+		opts: { snooze?: boolean; watched?: boolean; paneOnly?: boolean },
 	) =>
 		invoke<void>("watch_offer_close", {
 			paneId,
 			agentId,
 			snooze: !!opts.snooze,
 			watched: !!opts.watched,
+			paneOnly: !!opts.paneOnly,
 		}),
 };
 
@@ -370,11 +425,7 @@ export const joinedApi = {
 		invoke<void>("host_attach", { hostId, ask }),
 	/** A host command on a joined Host, before its Workspaces are known to
 	 *  the router (`hostRouting.ts`). */
-	callOn: <T>(
-		hostId: string,
-		command: string,
-		args: Record<string, unknown>,
-	) =>
+	callOn: <T>(hostId: string, ...[command, args = {}]: HostCall) =>
 		isDemoMode()
 			? Promise.reject(new Error("no Hosts in the demo"))
 			: realInvoke<T>("host_call", { command, args, host: hostId }),
@@ -393,11 +444,8 @@ export const hostsApi = {
 	connectSaved: (hostId: string) =>
 		invoke<string>("host_connect_saved", { hostId }),
 	/** Run a host command on a Host this Window is not on. */
-	request: <T>(
-		hostId: string,
-		command: string,
-		args: Record<string, unknown>,
-	) => invoke<T>("host_request", { hostId, command, args }),
+	request: <T>(hostId: string, ...[command, args = {}]: HostCall) =>
+		invoke<T>("host_request", { hostId, command, args }),
 	/** Open a Remote profile in a Window of its own (or focus the one that
 	 *  shows it). Refused while a Window has it joined. */
 	openRemoteProfile: (hostId: string, profileId: string, profileName: string) =>
@@ -577,7 +625,6 @@ export const pty = {
 			callback(event.payload),
 		),
 
-	/** Agent lifecycle hook events relayed in via the loopback hook server. */
 	/** An Agent's hook, applied in Rust (phase 6d): what this Window keeps
 	 *  besides the status, which follows as `status-updates`. */
 	onHookApplied: (
@@ -591,14 +638,6 @@ export const pty = {
 				if (sentByOwnerOf(p.fromHost, "pty", p.ptyId, { unknownOk: true }))
 					callback(p);
 			},
-		),
-
-	onHook: (
-		ptyId: string,
-		callback: (hookEvent: AgentHookEvent) => void,
-	): Promise<UnlistenFn> =>
-		listen<AgentHookEvent>(`agent-hook-${ptyId}`, (event) =>
-			callback(event.payload),
 		),
 
 	readLog: async (logId: string): Promise<Uint8Array | null> => {
@@ -770,6 +809,185 @@ export const workspaces = {
 /** How Rust words a spawn refused for a **Missing folder** (ADR-0053),
  *  followed by the folder's path. Matches `AbundioError::FolderMissing`. */
 export const FOLDER_MISSING_PREFIX = "Folder not found: ";
+
+/** How Rust words a pane spawn refused because the Workspace's container is
+ *  not ready (**Container workspace**, ABIO-16), followed by why. Matches
+ *  `AbundioError::ContainerUnavailable`. Nothing falls back to the Host. */
+export const CONTAINER_UNAVAILABLE_PREFIX = "Container not ready: ";
+
+/** **Run all Workspaces in one container** (ADR-0086), per Profile, on the
+ *  Profile's Host. */
+export const profileContainersApi = {
+	/** One Profile's switch. `hostId`: in a Joined profile, on its Host. */
+	get: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfileContainerState>(hostId, "profile_container_get", {
+			profileId,
+		}),
+	/** Every Profile of this backend's Host (Settings ▸ Containers). */
+	list: () => invoke<ProfileContainerState[]>("profile_container_list"),
+	/** What switching on would move and leave out. */
+	plan: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfilePlan>(hostId, "profile_container_plan", { profileId }),
+	/** Switch on: what moved and what was left out. */
+	enable: (profileId: string, hostId: string | null = null) =>
+		onHost<ProfilePlan>(hostId, "profile_container_enable", { profileId }),
+	/** Switch off: the Workspaces taken out of containers. */
+	disable: (profileId: string, mode: ProfileContainerOff) =>
+		invoke<string[]>("profile_container_disable", { profileId, mode }),
+	/** A Profile's switch or its Profile container's members changed. */
+	onChanged: (cb: (profileId: string) => void): Promise<UnlistenFn> =>
+		listen<{ profileId: string }>("profile-container-changed", (e) =>
+			cb(e.payload.profileId),
+		),
+	/** Workspaces moved into the Profile container (`into`) or out of
+	 *  containers: each Window restarts its own of them. */
+	onMoved: (
+		cb: (moved: {
+			profileId: string;
+			workspaceIds: string[];
+			into: boolean;
+		}) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ profileId: string; workspaceIds: string[]; into: boolean }>(
+			"profile-container-moved",
+			(e) => cb(e.payload),
+		),
+};
+
+/** **Container workspaces** (ABIO-16, docs/plans/container-workspaces.md):
+ *  host commands, run where the Workspace's PTYs run. */
+export const containersApi = {
+	get: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_get", { workspaceId }),
+	setEnabled: (workspaceId: string, enabled: boolean) =>
+		invoke<ContainerInfo>("container_set_enabled", { workspaceId, enabled }),
+	/** Build or start it; the work goes on in the background, reported by
+	 *  `container-changed` and `container-log`. */
+	prepare: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_prepare", { workspaceId }),
+	stop: (workspaceId: string) =>
+		invoke<void>("container_stop", { workspaceId }),
+	/** A new worktree's Workspace becomes a Container workspace when the one
+	 *  it was added from is; `true` when it did. `madeBy`: the Workspace whose
+	 *  Agent made it (`worktree new`). */
+	inherit: (
+		workspaceId: string,
+		fromWorkspaceId: string,
+		madeBy: string | null,
+	) =>
+		invoke<boolean>("container_inherit", {
+			workspaceId,
+			fromWorkspaceId,
+			madeBy,
+		}),
+	/** **Reset container**: remove it and its home folder (for every
+	 *  Workspace of a **Shared container**). */
+	reset: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_reset", { workspaceId }),
+	/** **Restart container**: make the running container again now, with
+	 *  every member's folder. Every member's panes stop with it. */
+	restart: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_restart", { workspaceId }),
+	/** **Run in** (ADR-0084): run in `ownerWorkspaceId`'s container, or
+	 *  (`null`) in one of its own again. Joining deletes the Workspace's own
+	 *  container and home, and makes a running shared one again. */
+	setSharedWith: (workspaceId: string, ownerWorkspaceId: string | null) =>
+		invoke<ContainerInfo>("container_set_shared_with", {
+			workspaceId,
+			ownerWorkspaceId,
+		}),
+	/** Into its Profile's **Profile container** (ADR-0086). `restart`: a
+	 *  running one is made again at once (a **Run in** move); else the
+	 *  Workspace waits for **Restart the shared container**. */
+	joinProfile: (workspaceId: string, restart: boolean) =>
+		invoke<ContainerInfo>("container_join_profile", { workspaceId, restart }),
+	/** **Copy now**: the user's skills, and the MCP servers while that
+	 *  switch is on. */
+	copyNow: (workspaceId: string) =>
+		invoke<void>("container_copy_now", { workspaceId }),
+	/** Copy the user's own skills in each time the container starts. */
+	setCopySkills: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_skills", { workspaceId, copy }),
+	/** Copy this computer's MCP servers in each time the container starts
+	 *  (**Shared MCP servers**, ADR-0075); off removes what was copied. */
+	setCopyMcp: (workspaceId: string, copy: boolean) =>
+		invoke<ContainerInfo>("container_set_copy_mcp", { workspaceId, copy }),
+	/** Give the Workspace its own **Container firewall**, or (`null`) the
+	 *  Host's default again; a running container gets it at once. */
+	setFirewall: (workspaceId: string, firewall: Firewall | null) =>
+		invoke<ContainerInfo>("container_set_firewall", { workspaceId, firewall }),
+	/** The Host's default Container firewall. */
+	defaultFirewall: () => invoke<Firewall>("container_default_firewall"),
+	setDefaultFirewall: (firewall: Firewall) =>
+		invoke<Firewall>("container_set_default_firewall", { firewall }),
+	/** The sites the container asked for and the firewall refused. */
+	blockedSites: (workspaceId: string) =>
+		invoke<BlockedSite[]>("container_blocked_sites", { workspaceId }),
+	/** Switch a Port forward on or off; `null` forgets the choice (Not now). */
+	setPort: (workspaceId: string, port: number, forwarded: boolean | null) =>
+		invoke<ContainerInfo>("container_set_port", {
+			workspaceId,
+			port,
+			forwarded,
+		}),
+	setPortPolicy: (workspaceId: string, policy: PortPolicy) =>
+		invoke<ContainerInfo>("container_set_port_policy", { workspaceId, policy }),
+	/** A port appeared that the **Port policy** says to ask about. */
+	onPortAsk: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-ask",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	/** A port's question was answered (here or on another Client). */
+	onPortAnswered: (
+		cb: (ask: { workspaceId: string; port: number }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; port: number; fromHost?: string }>(
+			"container-port-answered",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+	log: (workspaceId: string) =>
+		invoke<string[]>("container_log", { workspaceId }),
+	/** Each Agent turned on, with its version in the running container. */
+	agentVersions: (workspaceId: string) =>
+		invoke<AgentVersion[]>("container_agent_versions", { workspaceId }),
+	/** **Update Agents**: their newest releases, installed in the running
+	 *  container; `agentsUpdating` says when it is done. */
+	updateAgents: (workspaceId: string) =>
+		invoke<ContainerInfo>("container_update_agents", { workspaceId }),
+	/** The Dockerfiles the container was built from, in build order. */
+	dockerfiles: (workspaceId: string) =>
+		invoke<UsedDockerfile[]>("container_dockerfiles", { workspaceId }),
+	dockerContexts: () => invoke<DockerContext[]>("docker_contexts"),
+	contextUsage: () => invoke<ContextUsage>("container_context_usage"),
+	/** Whether the Profile's Host can run containers right now. `hostId`:
+	 *  in a Joined profile, on its Host. */
+	dockerCheck: (profileId: string, hostId: string | null = null) =>
+		onHost<DockerCheck>(hostId, "docker_check", { profileId }),
+	onChanged: (cb: (info: ContainerInfo) => void): Promise<UnlistenFn> =>
+		listen<ContainerInfo & { fromHost?: string }>("container-changed", (e) => {
+			const p = e.payload;
+			if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+		}),
+	onLog: (
+		cb: (entry: { workspaceId: string; line: string }) => void,
+	): Promise<UnlistenFn> =>
+		listen<{ workspaceId: string; line: string; fromHost?: string }>(
+			"container-log",
+			(e) => {
+				const p = e.payload;
+				if (sentByOwnerOf(p.fromHost, "workspace", p.workspaceId)) cb(p);
+			},
+		),
+};
 
 /** See `workspaces.restoreSet`. `opened` is in sidebar order. */
 export interface WorkspaceRestoreSet {
@@ -1112,6 +1330,37 @@ export interface AgentTurnRecord {
 	gitAddedEnd: number | null;
 	gitDeletedEnd: number | null;
 	createdAt: number;
+	/** What each model used, largest first; null when the Turn's tokens were
+	 *  not measured (ADR-0093). The Host fills it in a moment after the Turn
+	 *  is recorded; left out when recording one. */
+	tokens?: ModelTokens[] | null;
+}
+
+/** What one model used in a Turn. "Tokens in" is `input + cacheWrite`. */
+export interface ModelTokens {
+	model: string;
+	input: number;
+	cacheWrite: number;
+	cacheRead: number;
+	output: number;
+}
+
+/** What one model used over many Turns. */
+export interface ModelUsage {
+	model: string;
+	turnCount: number;
+	tokensIn: number;
+	tokensOut: number;
+	tokensCached: number;
+}
+
+/** Which of a pane's Turn starts a recorded Turn took in, in the Host's time,
+ *  so the Host can read its tokens. Both must be the Host's own event
+ *  times, given back as they came: it finds a Turn start by its exact time,
+ *  so one by this computer's clock makes the Turn "not measured". */
+export interface TurnTokenSpan {
+	since: number;
+	lastStart: number;
 }
 
 export interface AgentTurnBucket {
@@ -1130,6 +1379,12 @@ export interface AgentTurnBucket {
 	totalFilesChanged: number;
 	totalPermissionRequests: number;
 	totalErrors: number;
+	/** Turns whose tokens were measured; the sums below are of these. "In"
+	 *  includes what was written to the cache, not what was read from it. */
+	tokenTurnCount: number;
+	totalTokensIn: number;
+	totalTokensOut: number;
+	totalTokensCached: number;
 }
 
 export interface AgentTurnTotals {
@@ -1145,6 +1400,12 @@ export interface AgentTurnTotals {
 	totalPermissionRequests: number;
 	totalErrors: number;
 	longestTurnMs: number;
+	/** Turns whose tokens were measured; the sums below are of these. "In"
+	 *  includes what was written to the cache, not what was read from it. */
+	tokenTurnCount: number;
+	totalTokensIn: number;
+	totalTokensOut: number;
+	totalTokensCached: number;
 }
 
 export type TelemetryBucket = "day" | "month" | "year";
@@ -1153,20 +1414,58 @@ export type TelemetryGroupBy = "none" | "agent" | "workspace";
 /** A host command on the Window's own backend, or on `hostId` (a Joined
  *  profile's Host: a Profile id alone names a Profile only within one
  *  backend). */
-function onHost<T>(
-	hostId: string | null,
-	command: string,
-	args: Record<string, unknown>,
-): Promise<T> {
-	return hostId
-		? joinedApi.callOn<T>(hostId, command, args)
-		: invoke<T>(command, args);
+function onHost<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
+	return hostId ? joinedApi.callOn<T>(hostId, ...call) : invoke<T>(...call);
+}
+
+/** A **Statistics filter**: only Turns of one of `agentIds` and in one of
+ *  `workspaceIds`. A missing or empty list means no filter on that dimension.
+ *  `UNKNOWN_WORKSPACE_KEY` (`telemetryFilter.ts`) picks the Turns with no
+ *  Workspace id. */
+export interface TelemetryFilter {
+	agentIds?: readonly string[];
+	workspaceIds?: readonly string[];
+}
+
+/** A Workspace the filter menu lists: `id` null for Turns with none; the
+ *  name and folder of its latest Turn in the range. */
+export interface TelemetryWorkspace {
+	id: string | null;
+	name: string;
+	path: string;
+}
+
+/** What the filter menus list: the Agents and Workspaces with finished Turns
+ *  in the range, whatever the filter. */
+export interface TelemetryDimensions {
+	agents: string[];
+	workspaces: TelemetryWorkspace[];
+}
+
+/** The filter as command arguments: an empty list is left out. */
+function filterArgs(filter: TelemetryFilter): {
+	agentIds?: readonly string[];
+	workspaceIds?: readonly string[];
+} {
+	const out: {
+		agentIds?: readonly string[];
+		workspaceIds?: readonly string[];
+	} = {};
+	if (filter.agentIds?.length) out.agentIds = filter.agentIds;
+	if (filter.workspaceIds?.length) out.workspaceIds = filter.workspaceIds;
+	return out;
 }
 
 export const telemetry = {
-	/** Persist a finalized Turn (idempotent by id). */
-	recordTurn: (turn: AgentTurnRecord) =>
-		invoke<void>("telemetry_record_turn", { turn }),
+	/** Fires in every Window when a Host saved a Turn's tokens, seconds after
+	 *  the Turn ended. Payload-free: the receiver reads again. */
+	onTokensSaved: (callback: () => void) =>
+		listen<unknown>("turn-tokens-saved", () => callback()),
+
+	/** Persist a finalized Turn (idempotent by id). With `tokens`, its Host
+	 *  then reads and saves the tokens it used. */
+	recordTurn: (turn: AgentTurnRecord, tokens?: TurnTokenSpan) =>
+		invoke<void>("telemetry_record_turn", tokens ? { turn, tokens } : { turn }),
 
 	/** Bucketed rollups for one Profile in the `[fromMs, toMs)` window.
 	 *  `hostId`: a Joined profile's, read from its Host. */
@@ -1177,6 +1476,7 @@ export const telemetry = {
 		bucket: TelemetryBucket,
 		groupBy: TelemetryGroupBy,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnBucket[]>(hostId, "telemetry_buckets", {
 			profileId,
@@ -1184,6 +1484,7 @@ export const telemetry = {
 			toMs,
 			bucket,
 			groupBy,
+			...filterArgs(filter),
 		}),
 
 	/** Overall totals for one Profile in the window. */
@@ -1192,11 +1493,28 @@ export const telemetry = {
 		fromMs: number,
 		toMs: number,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnTotals>(hostId, "telemetry_totals", {
 			profileId,
 			fromMs,
 			toMs,
+			...filterArgs(filter),
+		}),
+
+	/** Tokens per model, largest first. */
+	models: (
+		profileId: string,
+		fromMs: number,
+		toMs: number,
+		hostId: string | null = null,
+		filter: TelemetryFilter = {},
+	) =>
+		onHost<ModelUsage[]>(hostId, "telemetry_models", {
+			profileId,
+			fromMs,
+			toMs,
+			...filterArgs(filter),
 		}),
 
 	/** Raw Turn rows (drill-down table), newest first. */
@@ -1205,8 +1523,24 @@ export const telemetry = {
 		fromMs: number,
 		toMs: number,
 		hostId: string | null = null,
+		filter: TelemetryFilter = {},
 	) =>
 		onHost<AgentTurnRecord[]>(hostId, "telemetry_list_turns", {
+			profileId,
+			fromMs,
+			toMs,
+			...filterArgs(filter),
+		}),
+
+	/** The Agents and Workspaces with Turns in the window, for the filter
+	 *  menus. Ignores any filter. */
+	dimensions: (
+		profileId: string,
+		fromMs: number,
+		toMs: number,
+		hostId: string | null = null,
+	) =>
+		onHost<TelemetryDimensions>(hostId, "telemetry_dimensions", {
 			profileId,
 			fromMs,
 			toMs,
@@ -1220,30 +1554,75 @@ export const worktrees = {
 
 	/** Create a worktree of the primary's repo, checking out `branch` (created
 	 *  from the primary's HEAD if it doesn't exist) at absolute `path`. */
-	add: (primaryCwd: string, branch: string, path: string) =>
-		invoke<WorktreeEntry>("worktree_add", { primaryCwd, branch, path }),
+	add: (
+		primaryCwd: string,
+		branch: string,
+		path: string,
+		/** In a Joined profile, on its Host. */
+		hostId: string | null = null,
+	) =>
+		onHost<WorktreeEntry>(hostId, "worktree_add", {
+			primaryCwd,
+			branch,
+			path,
+		}),
 
 	/** Remove the worktree whose folder is `worktreePath` (deletes the folder,
-	 *  prunes git's admin link, keeps the branch). */
-	remove: (primaryCwd: string, worktreePath: string) =>
-		invoke<void>("worktree_remove", { primaryCwd, worktreePath }),
+	 *  prunes git's admin link, keeps the branch). With `workspaceId` it is a
+	 *  **Removing worktree** (ADR-0068): the Host lists it as removing while it
+	 *  runs and, on success, deletes the Workspace and kills its PTYs itself.
+	 *  Without, it only cleans up after a failed create. */
+	remove: (
+		primaryCwd: string,
+		worktreePath: string,
+		workspaceId?: string,
+		hostId: string | null = null,
+	) =>
+		onHost<void>(hostId, "worktree_remove", {
+			primaryCwd,
+			worktreePath,
+			workspaceId,
+		}),
+
+	/** The Profile's Removing worktrees, for a Window that opens or reloads
+	 *  while one runs. */
+	removals: (profileId: string) =>
+		invoke<WorktreeRemoval[]>("worktree_removals_list", { profileId }),
+
+	/** Drop this Profile's Workspaces whose worktree git no longer lists and
+	 *  whose folder is gone (`lib/removedWorktrees.ts`). */
+	dropRemoved: (profileId: string) =>
+		invoke<void>("worktrees_drop_removed", { profileId }),
 
 	/** True if the worktree at `cwd` has uncommitted/untracked changes. */
-	dirty: (cwd: string) => invoke<boolean>("worktree_dirty", { cwd }),
+	dirty: (cwd: string, hostId: string | null = null) =>
+		onHost<boolean>(hostId, "worktree_dirty", { cwd }),
 
 	/** Set this Window's desired set of watched repository common dirs. The
 	 *  Rust watcher emits `worktrees-changed` when a CLI add/remove touches one. */
 	watchSet: (commonDirs: string[]) =>
 		invoke<void>("worktree_watch_set", { commonDirs }),
 
-	/** Fires when a watched repo's worktree set changes on disk. */
-	onChanged: (callback: (commonDir: string) => void): Promise<UnlistenFn> =>
+	/** Fires when a watched repo's worktree set changes on disk. `fromHost`
+	 *  is the Host it is on (`null`: this computer). `known`: that backend
+	 *  owns the folder as far as this Window knows (ADR-0065); a path no
+	 *  Workspace holds counts as the Window's own backend's. */
+	onChanged: (
+		callback: (
+			commonDir: string,
+			fromHost: string | null,
+			known: boolean,
+		) => void,
+	): Promise<UnlistenFn> =>
 		listen<{ commonDir: string; fromHost?: string }>(
 			"worktrees-changed",
 			(event) => {
-				// A Host speaks only for its own repositories (ADR-0065).
 				const p = event.payload;
-				if (sentByOwnerOfPath(p.fromHost, p.commonDir)) callback(p.commonDir);
+				callback(
+					p.commonDir,
+					p.fromHost ?? null,
+					sentByOwnerOfPath(p.fromHost, p.commonDir),
+				);
 			},
 		),
 };
@@ -1292,8 +1671,15 @@ export const pr = {
 	refresh: () => invoke<void>("pr_poller_refresh"),
 
 	/** Mark a PR's notification thread read on GitHub. Rust clears the marker
-	 *  in every Window's cache first, then sends the PATCH. */
-	markRead: (threadId: string) => invoke<void>("pr_mark_read", { threadId }),
+	 *  in every Window's cache first, then sends the PATCH — to the Host's
+	 *  account when `hostId` names one (a **Host-account PR**). */
+	markRead: (threadId: string, hostId: string | null) =>
+		invoke<void>("pr_mark_read", { threadId, hostId }),
+
+	/** Tell the poller which repositories this Window shows, their Host and
+	 *  whether each is its Workspace's main remote. Sent when the set changes. */
+	setRepositories: (repositories: WindowRepository[]) =>
+		invoke<void>("pr_set_repositories", { repositories }),
 
 	/** Push the persisted polling config: enabled + focused interval (minutes). */
 	setConfig: (enabled: boolean, minutes: number) =>
@@ -1308,9 +1694,11 @@ export const pr = {
 	/** A thread was marked read (from any Window): clear its marker locally.
 	 *  Deliberately not a `pr-state` — that one ends a Refresh spin. */
 	onUnreadCleared: (
-		callback: (threadId: string) => void,
+		callback: (cleared: PrUnreadCleared) => void,
 	): Promise<UnlistenFn> =>
-		listen<string>("pr-unread-cleared", (event) => callback(event.payload)),
+		listen<PrUnreadCleared>("pr-unread-cleared", (event) =>
+			callback(event.payload),
+		),
 
 	/** Notification descriptors — emitted to ONE Window so N Windows don't
 	 *  each fire duplicate OS notifications. */
@@ -1320,10 +1708,38 @@ export const pr = {
 		),
 };
 
+/**
+ * What the **Folder picker** browses with (ADR-0081): the Window's own
+ * backend (`hostId` null: this computer, or a Remote profile's Host), or a
+ * Joined profile's Host.
+ */
+export const folderBrowse = {
+	list: (hostId: string | null, path: string) =>
+		onMachine<DirEntry[]>(hostId, "fs_list_dir", { path }),
+	home: (hostId: string | null) => onMachine<string>(hostId, "fs_home_dir", {}),
+	roots: (hostId: string | null) => onMachine<string[]>(hostId, "fs_roots", {}),
+	create: (hostId: string | null, path: string) =>
+		onMachine<void>(hostId, "fs_create_folder", { path }),
+};
+
+/**
+ * A host command on exactly one machine: `hostId`'s, or the Window's own
+ * backend. Unlike `invoke` it never routes by path: a folder being browsed
+ * may share its path with a Joined profile's Workspace on another machine.
+ */
+function onMachine<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
+	if (hostId) return joinedApi.callOn<T>(hostId, ...call);
+	const [command, args = {}] = call;
+	if (isDemoMode()) return mockInvoke<T>(command, args);
+	return realInvoke<T>("host_call", { command, args });
+}
+
 export const fs = {
 	listDir: (path: string) => invoke<DirEntry[]>("fs_list_dir", { path }),
 	/** The home folder where the Window's backend runs (a Host's, remotely). */
 	homeDir: () => invoke<string>("fs_home_dir"),
+	/** The tops of the folder tree there: each drive on Windows, `/` else. */
+	roots: () => invoke<string[]>("fs_roots"),
 
 	listFiles: (rootPath: string, maxFiles?: number) =>
 		invoke<FileEntry[]>("fs_list_files", { rootPath, maxFiles }),
@@ -1497,13 +1913,18 @@ export const agentHooks = {
 
 export const metrics = {
 	/**
-	 * Subscribe to system-wide CPU + memory load, pushed from Rust
-	 * (`app_metrics.rs`) roughly every 1.5s. One global event for all windows.
+	 * Subscribe to machine CPU + memory load, pushed from Rust
+	 * (`app_metrics.rs`) roughly every 1.5s. Heard on this Window only: a local
+	 * sample is unmarked, a Host's says `fromHost` (so a local Window never
+	 * picks up a Remote Window's Host).
 	 */
 	onAppMetrics: (
-		callback: (metrics: AppMetrics) => void,
+		callback: (metrics: AppMetrics & { fromHost?: string }) => void,
 	): Promise<UnlistenFn> =>
-		listen<AppMetrics>("app-metrics", (event) => callback(event.payload)),
+		listenToThisWindow<AppMetrics & { fromHost?: string }>(
+			"app-metrics",
+			(event) => callback(event.payload),
+		),
 };
 
 /** Metadata for an available app update. Mirrors the Rust `UpdateInfo`. */
@@ -1512,6 +1933,8 @@ export interface UpdateInfo {
 	currentVersion: string;
 	body: string | null;
 	date: string | null;
+	/** A Beta (ADR-0092), also one that only GitHub's mark makes so. */
+	beta: boolean;
 }
 
 /** A snapshot of the app-global updater state. Mirrors the Rust `UpdaterStatus`.
@@ -1535,11 +1958,13 @@ export interface ReleaseNote {
 	body: string;
 	publishedAt: string | null;
 	url: string;
+	/** A Beta (ADR-0092). Hidden off the Beta channel by `visibleReleases`. */
+	beta: boolean;
 }
 
 /** One page of release notes. `hasMore` is computed Rust-side **before**
- *  prereleases and non-semver tags are filtered out, so a full page of 30 can
- *  arrive here as a handful of entries and still report `true`. It is what lets
+ *  unreadable tags are filtered out, so a full page of 30 can arrive here as
+ *  fewer entries and still report `true`. It is what lets
  *  `selectReleaseNotes` tell "your version fell off the page" apart from "your
  *  version was never published". See ADR-0036. */
 export interface ReleaseNotesPage {
@@ -1555,8 +1980,11 @@ export interface UpdateDownloadProgress {
 
 export const updates = {
 	/** Manually check for an update. Resolves to null when up to date.
-	 *  Stashes any found update Rust-side for a subsequent `download()`. */
-	check: () => invoke<UpdateInfo | null>("updater_check"),
+	 *  Stashes any found update Rust-side for a subsequent `download()`.
+	 *  `refresh` makes the Beta channel read a fresh releases list, which
+	 *  `releaseNotes()` then shares. */
+	check: (refresh = false) =>
+		invoke<UpdateInfo | null>("updater_check", { refresh }),
 
 	/** Download the pending update and stage it for install (on quit, or via
 	 *  `installNow`). Emits progress via `onDownloadProgress`. */
@@ -1573,9 +2001,18 @@ export const updates = {
 	setAutoCheck: (enabled: boolean) =>
 		invoke<void>("updater_set_auto_check", { enabled }),
 
-	/** Published release notes, newest first — one page, prereleases dropped.
+	/** The user's *Get beta versions* choice, null when never made. Rust works
+	 *  out the channel from it and the running version (ADR-0092). Only with
+	 *  `toggled`, the user flipping the switch, does it replace a choice Rust
+	 *  already knows: a new Window's stored copy can be empty or stale. Resolves
+	 *  to the choice Rust follows. */
+	setBeta: (choice: boolean | null, toggled = false) =>
+		invoke<boolean | null>("updater_set_beta", { choice, toggled }),
+
+	/** Published release notes, newest first — one page, betas marked.
 	 *  Cached app-globally for an hour; `refresh` spends a request to bypass it.
-	 *  Which entries are shown is decided by `selectReleaseNotes`. */
+	 *  Which entries are shown is decided by `visibleReleases` and
+	 *  `selectReleaseNotes`. */
 	releaseNotes: (refresh = false) =>
 		invoke<ReleaseNotesPage>("updater_release_notes", { refresh }),
 
@@ -2147,9 +2584,9 @@ export const agentControl = {
 
 /** What is at one place the Abundio skill is installed (mirrors Rust
  *  `SkillEntryStatus`). `shared` is `~/.agents/skills/abundio`, read by every
- *  built-in Agent but Claude Code; `claude` is Claude Code's own entry. */
+ *  built-in Agent but two; `claude` and `lumo` are those Agents' own entries. */
 export interface AgentSkillStatus {
-	location: "shared" | "claude";
+	location: "shared" | "claude" | "lumo";
 	path: string;
 	state: "absent" | "installed" | "outdated" | "linked" | "conflict";
 }

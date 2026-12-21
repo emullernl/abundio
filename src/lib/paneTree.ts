@@ -103,6 +103,21 @@ export function setAgentId(
 	return { ...tree, first, second };
 }
 
+/** `tree` with no **Agent session id** on any pane: the sessions are left
+ *  behind, as when a Workspace moves into or out of its container. */
+export function clearAgentSessions(tree: PaneNode): PaneNode {
+	if (tree.type === "terminal") {
+		if (tree.agentSessionId === undefined) return tree;
+		const { agentSessionId: _session, ...rest } = tree;
+		return rest;
+	}
+	if (tree.type !== "split") return tree;
+	const first = clearAgentSessions(tree.first);
+	const second = clearAgentSessions(tree.second);
+	if (first === tree.first && second === tree.second) return tree;
+	return { ...tree, first, second };
+}
+
 /**
  * Remember `sessionId` as the **Agent session id** of the terminal node with
  * the given paneId — but only while that node runs `agentId`. A hook can land

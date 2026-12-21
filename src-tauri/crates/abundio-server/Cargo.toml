@@ -1,6 +1,6 @@
 [package]
 name = "abundio-server"
-version = "4.2.1"
+version = "4.6.1"
 description = "Abundio on a Host with no window: Workspaces, PTYs and Agents a desktop Client connects to over SSH"
 authors = ["Emil Müller"]
 edition = "2021"
@@ -20,9 +20,12 @@ crossbeam-channel = "0.5"
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 tiny_http = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Same version and features as abundio-core and the desktop app, for the
+# machine load the server pushes to connected apps (`serve.rs`).
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.30", default-features = false, features = ["signal"] }
+signal-hook = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

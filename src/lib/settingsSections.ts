@@ -18,6 +18,7 @@ export const SETTINGS_SECTIONS = [
 	"terminal",
 	"editor",
 	"agents",
+	"containers",
 	"prompt-actions",
 	"tasks",
 	"keyboard",
@@ -60,6 +61,7 @@ export const SETTINGS_NAV: ReadonlyArray<{
 		caption: "Application",
 		items: [
 			{ id: "agents", label: "Agents" },
+			{ id: "containers", label: "Containers" },
 			{ id: "prompt-actions", label: "Prompt actions" },
 			{ id: "tasks", label: "Tasks" },
 			{ id: "keyboard", label: "Keyboard" },
@@ -114,6 +116,7 @@ export function initialSection(search: string): SettingsSection {
  *  Settings shows only these, a filter on that Host. */
 export const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
 	"agents",
+	"containers",
 	"profiles",
 	"terminal",
 ]);

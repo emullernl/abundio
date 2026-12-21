@@ -85,6 +85,7 @@ describe("settingsNavFor (ADR-0064: a Host picked filters Settings)", () => {
 			nav.flatMap((g) => g.items.map((i) => i.id));
 		expect(ids(settingsNavFor(true)).sort()).toEqual([
 			"agents",
+			"containers",
 			"profiles",
 			"terminal",
 		]);

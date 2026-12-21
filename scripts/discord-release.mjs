@@ -17,6 +17,11 @@ const FENCE = /^\s*(```|~~~)/;
 
 // The app's default accent (themes.ts).
 const EMBED_COLOR = 0x58d5ba;
+// Amber, so a Beta stands out from a normal release (ADR-0092).
+const BETA_EMBED_COLOR = 0xf0b429;
+
+const HOW_TO_JOIN =
+	"This is a beta and may have bugs. To get betas, turn on **Get beta versions** in Settings ▸ Updates.";
 
 /**
  * Discord does not link `#123`, so point each one at the PR. GitHub
@@ -89,7 +94,10 @@ function hardCut(markdown, budget) {
 }
 
 export function buildPayload(release, repoUrl) {
-	const title = (release.name || release.tag_name).slice(0, TITLE_LIMIT);
+	const beta = release.prerelease === true;
+	const name = release.name || release.tag_name;
+	const title = (beta ? `Beta: ${name}` : name).slice(0, TITLE_LIMIT);
+	const footer = beta ? `\n\n${HOW_TO_JOIN}` : "";
 	const notes = linkifyPrRefs((release.body ?? "").trim(), repoUrl);
 	return {
 		embeds: [
@@ -97,8 +105,12 @@ export function buildPayload(release, repoUrl) {
 				title,
 				url: release.html_url,
 				description:
-					truncateNotes(notes, release.html_url) || "No release notes.",
-				color: EMBED_COLOR,
+					(truncateNotes(
+						notes,
+						release.html_url,
+						DESCRIPTION_LIMIT - footer.length,
+					) || "No release notes.") + footer,
+				color: beta ? BETA_EMBED_COLOR : EMBED_COLOR,
 			},
 		],
 		// Never ping, whatever the notes contain.
@@ -117,8 +129,8 @@ async function main() {
 	if (!webhook) throw new Error("DISCORD_WEBHOOK_URL is not set");
 
 	const release = JSON.parse(readFileSync(releaseFile, "utf8"));
-	if (release.draft || release.prerelease) {
-		console.log(`Skipping ${release.tag_name}: draft or prerelease.`);
+	if (release.draft) {
+		console.log(`Skipping ${release.tag_name}: draft.`);
 		return;
 	}
 

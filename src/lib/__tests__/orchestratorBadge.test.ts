@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import type { PtyActivityEntry } from "../../stores/ptyActivityStore";
 import {
@@ -118,5 +119,15 @@ describe("badgeAgents", () => {
 			{ paneId: "orch", tabId: "t1", status: "skyblue", isOrchestrator: true },
 			{ paneId: "h1", tabId: "t2", status: "amber", isOrchestrator: false },
 		]);
+		expect(orchestratorBadge(agents)?.subagents).toBe(0);
+
+		const busy = badgeAgents(
+			tabs,
+			{ orch: "p-orch" },
+			{ "p-orch": entry("waiting"), "p-h1": entry("active") },
+			{ "p-orch": { count: 1 }, "p-h1": { count: 2 } },
+		);
+		expect(orchestratorBadge(busy)?.subagents).toBe(3);
+		expect(orchestratorBadge(busy)?.tooltip).toContain("3 subagents running");
 	});
 });

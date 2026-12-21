@@ -79,6 +79,12 @@ interface WorkspaceGitState {
 	 *  yet", which is the whole resolution signal (`repoSlugsResolvedFor`). See
 	 *  ADR-0028. */
 	repoSlugsById: Record<string, string[]>;
+	/** Workspaces whose summary never answered and that have no known names
+	 *  yet (a Host that is not connected). Kept apart from an earlier answer of
+	 *  "none" (`[]`): they must not count as "no GitHub repositories", nor hold
+	 *  the profile view on "Loading repositories...". Retried when their Host
+	 *  connects. */
+	repoSlugsUnknown: Set<string>;
 	/** Whether each workspace is a **Dirty workspace**. Its own map, like
 	 *  `worktreeFacts`, because several writers replace `WorkspaceGitInfo`
 	 *  wholesale via `setInfo` and would clobber a field there.
@@ -128,28 +134,57 @@ interface WorkspaceGitState {
 	clearUncommitted: (workspaceId: string) => void;
 }
 
-/** Slug entries for every workspace the batch *asked* about, not just the ones
- *  it answered for. `git_workspaces_summary` ends in `unwrap_or_default()`, so a
- *  panic in the blocking task resolves to an empty vec rather than rejecting —
- *  keying off the response would leave those workspaces permanently `undefined`,
- *  i.e. permanently "still resolving", and hang the PR section on its loading
- *  message with no error anywhere. A workspace with no summary answers "none". */
-function slugsFromSummaries(
+/** Merge the slugs a batch answered with. A Workspace the batch answered for
+ *  gets its answer (`[]` means none); one that got no answer (its Host was
+ *  offline, or the whole call failed) keeps the names already known, and if it
+ *  has none it is marked unknown rather than recorded as "no repositories".
+ *  Never an entry for an unanswered Workspace: that would later read as a
+ *  confident none. */
+export function mergeRepoSlugs(
+	previous: {
+		repoSlugsById: Record<string, string[]>;
+		repoSlugsUnknown: Set<string>;
+	},
 	requests: { workspaceId: string }[],
 	summaries: WorkspaceGitSummary[],
-): Record<string, string[]> {
+): { repoSlugsById: Record<string, string[]>; repoSlugsUnknown: Set<string> } {
 	const byId = new Map(summaries.map((s) => [s.workspaceId, s]));
-	const slugs: Record<string, string[]> = {};
+	const repoSlugsById = { ...previous.repoSlugsById };
+	const repoSlugsUnknown = new Set(previous.repoSlugsUnknown);
 	for (const r of requests) {
-		slugs[r.workspaceId] = byId.get(r.workspaceId)?.repoSlugs ?? [];
+		const answer = byId.get(r.workspaceId);
+		if (answer) {
+			repoSlugsById[r.workspaceId] = answer.repoSlugs;
+			repoSlugsUnknown.delete(r.workspaceId);
+		} else if (repoSlugsById[r.workspaceId] === undefined) {
+			repoSlugsUnknown.add(r.workspaceId);
+		}
 	}
-	return slugs;
+	return { repoSlugsById, repoSlugsUnknown };
+}
+
+/** Record that a whole batch got no answer: known names stay, and Workspaces
+ *  with none yet become unknown (not a confident none). */
+function recordUnanswered(
+	previous: {
+		repoSlugsById: Record<string, string[]>;
+		repoSlugsUnknown: Set<string>;
+	},
+	requests: { workspaceId: string }[],
+): { repoSlugsById: Record<string, string[]>; repoSlugsUnknown: Set<string> } {
+	const repoSlugsUnknown = new Set(previous.repoSlugsUnknown);
+	for (const r of requests) {
+		if (previous.repoSlugsById[r.workspaceId] === undefined)
+			repoSlugsUnknown.add(r.workspaceId);
+	}
+	return { repoSlugsById: previous.repoSlugsById, repoSlugsUnknown };
 }
 
 export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 	byWorkspaceId: {},
 	worktreeFacts: {},
 	repoSlugsById: {},
+	repoSlugsUnknown: new Set<string>(),
 	uncommittedById: {},
 	inFlight: new Set(),
 
@@ -212,6 +247,7 @@ export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 		try {
 			summaries = await git.workspacesSummary(requests);
 		} catch {
+			set((state) => recordUnanswered(state, requests));
 			return;
 		}
 		// Single state update for all workspaces at once — one React render cycle
@@ -232,10 +268,7 @@ export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 		}
 		set((state) => ({
 			byWorkspaceId: { ...state.byWorkspaceId, ...updates },
-			repoSlugsById: {
-				...state.repoSlugsById,
-				...slugsFromSummaries(requests, summaries),
-			},
+			...mergeRepoSlugs(state, requests, summaries),
 		}));
 		// Persist the refreshed branch names so the next startup is instant.
 		// Sequential to avoid saturating the tokio worker threads with
@@ -290,10 +323,13 @@ export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 			const { [workspaceId]: _f, ...restFacts } = s.worktreeFacts;
 			const { [workspaceId]: _s, ...restSlugs } = s.repoSlugsById;
 			const { [workspaceId]: _u, ...restUncommitted } = s.uncommittedById;
+			const repoSlugsUnknown = new Set(s.repoSlugsUnknown);
+			repoSlugsUnknown.delete(workspaceId);
 			return {
 				byWorkspaceId: rest,
 				worktreeFacts: restFacts,
 				repoSlugsById: restSlugs,
+				repoSlugsUnknown,
 				uncommittedById: restUncommitted,
 			};
 		});
@@ -310,22 +346,11 @@ export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 		try {
 			summaries = await git.workspacesSummary(requests);
 		} catch {
-			// Answer "none found" for the workspaces we asked about that have no
-			// answer yet — a missing entry reads as *unresolved*, so leaving them
-			// absent would hang the PR section on "Loading repositories…" forever
-			// on a git-layer failure. Workspaces already resolved keep their slugs:
-			// a stale-but-correct set beats a confident empty one, which would
-			// claim the Profile has no repositories at all. Grouping facts are
-			// deliberately left untouched.
-			set((state) => {
-				const filled: Record<string, string[]> = {};
-				for (const r of requests) {
-					if (state.repoSlugsById[r.workspaceId] === undefined) {
-						filled[r.workspaceId] = [];
-					}
-				}
-				return { repoSlugsById: { ...state.repoSlugsById, ...filled } };
-			});
+			// Keep known names; only Workspaces with none yet become unknown (not
+			// a confident "no repositories"). The profile view treats those as
+			// resolved when their Host is off, and they are fetched again when
+			// their Host connects. Grouping facts are left untouched.
+			set((state) => recordUnanswered(state, requests));
 			return;
 		}
 		const facts: Record<string, WorktreeGroupFacts> = {};
@@ -338,10 +363,7 @@ export const useWorkspaceGitStore = create<WorkspaceGitState>((set, get) => ({
 		}
 		set((state) => ({
 			worktreeFacts: { ...state.worktreeFacts, ...facts },
-			repoSlugsById: {
-				...state.repoSlugsById,
-				...slugsFromSummaries(requests, summaries),
-			},
+			...mergeRepoSlugs(state, requests, summaries),
 			uncommittedById: uncommittedFromSummaries(
 				state.uncommittedById,
 				summaries,
@@ -425,9 +447,12 @@ export function repoSlugsResolvedFor(
 	workspaces: { id: string }[],
 	repoSlugsById: Record<string, string[]>,
 	workspacesInitialized: boolean,
+	repoSlugsUnknown: ReadonlySet<string> = new Set(),
 ): boolean {
 	if (!workspacesInitialized) return false;
-	return workspaces.every((ws) => repoSlugsById[ws.id] !== undefined);
+	return workspaces.every(
+		(ws) => repoSlugsById[ws.id] !== undefined || repoSlugsUnknown.has(ws.id),
+	);
 }
 
 export function profileRepoSlugs(

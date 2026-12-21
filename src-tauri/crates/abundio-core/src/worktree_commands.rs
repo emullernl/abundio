@@ -81,6 +81,22 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_folder_spelled_differently_still_has_its_record_pruned() {
+        let dir = setup_repo();
+        let primary = dir.path().to_str().unwrap().to_string();
+        let parent = std::fs::canonicalize(dir.path().parent().unwrap()).unwrap();
+        let wt_path = parent.join("wt-gone");
+        git_libgit2::add_worktree(&primary, "gone", wt_path.to_str().unwrap()).expect("add");
+        // The folder went (a first try), git still lists it.
+        std::fs::remove_dir_all(&wt_path).unwrap();
+        assert_eq!(git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 2);
+        // Named through a different spelling of the same parent.
+        let other = parent.join(".").join("wt-gone");
+        git_libgit2::remove_worktree(&primary, other.to_str().unwrap()).expect("prune by name");
+        assert_eq!(git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1);
+    }
+
+    #[test]
     fn add_then_list_then_remove_worktree() {
         let dir = setup_repo();
         let primary = dir.path().to_str().unwrap().to_string();

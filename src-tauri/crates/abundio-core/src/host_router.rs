@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::host_client::{HostClient, HostListener, HostProcess, RequestError};
+use crate::host_client::{HostClient, HostListener, HostProcess};
 
 /// Where a Window's events and PTY bytes go: the desktop app's Windows.
 pub trait WindowSink: Send + Sync + 'static {
@@ -73,6 +73,7 @@ impl HostTarget {
             }
             HostTarget::Direct { server, data_dir } => {
                 let mut c = Command::new(server);
+                crate::shell_env::no_window(&mut c);
                 c.arg("connect");
                 if let Some(d) = data_dir {
                     c.args(["--data-dir", d]);
@@ -96,6 +97,7 @@ impl HostTarget {
             }
             HostTarget::Direct { .. } => {
                 let mut c = Command::new("sh");
+                crate::shell_env::no_window(&mut c);
                 c.args(["-s", "--"]);
                 c
             }
@@ -124,6 +126,7 @@ impl HostTarget {
             }
             HostTarget::Direct { .. } => {
                 let mut c = Command::new("sh");
+                crate::shell_env::no_window(&mut c);
                 c.args(["-c", script, "abundio-setup"]).args(args);
                 c
             }
@@ -162,8 +165,13 @@ fn ssh(mode: &ConnectMode) -> Command {
     c.args(["-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10"]);
     match mode {
         ConnectMode::Batch => {
+            // Nothing is ever asked, so no console window (ADR-0088).
+            crate::shell_env::no_window(&mut c);
             c.args(["-o", "BatchMode=yes"]);
         }
+        // Keeps its console on Windows: the askpass helper is a `sh` script
+        // Windows cannot run, and Windows' own OpenSSH may ignore
+        // SSH_ASKPASS_REQUIRE, so ssh asks there, in its console window.
         ConnectMode::Interactive(env) => {
             c.envs(env.iter().map(|(k, v)| (k, v)));
         }
@@ -180,6 +188,8 @@ pub enum CallError {
     NotConnected(String),
     /// The connection ended before the answer; the command may have run.
     ConnectionLost,
+    /// No answer within the time allowed; the command may still run.
+    TimedOut,
 }
 
 struct Connection {
@@ -206,6 +216,9 @@ struct State {
     targets: HashMap<String, HostTarget>,
     /// Hosts being tried again in the background.
     retrying: HashSet<String>,
+    /// Host → the Workspaces whose container this computer asked about
+    /// (`container_*` calls): the only ones whose ports it forwards.
+    shown: HashMap<String, HashSet<String>>,
     generation: u64,
 }
 
@@ -217,7 +230,33 @@ pub struct HostRouter {
     connecting: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     backoff: Mutex<Vec<Duration>>,
     sink: Arc<dyn WindowSink>,
+    /// Port forwards of remote Hosts' containers, on this computer's
+    /// localhost: keyed `<host>\n<workspace id>`.
+    forwards: crate::port_forward::PortForwards,
+    /// Called after a Host connects, whatever opened it (retry, join,
+    /// sign-in): the PR poller refreshes a reconnected Host's PRs.
+    connected_hooks: Mutex<Vec<Arc<dyn Fn(&str) + Send + Sync>>>,
     me: Weak<HostRouter>,
+}
+
+/// How long a Port forward's connection waits for the Host to open its
+/// stream into the container.
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Opens a remote Host's Port forward streams over its connection, whichever
+/// connection it has at the time.
+struct HostStreamOpener {
+    router: Weak<HostRouter>,
+    host: String,
+    workspace_id: String,
+}
+
+impl crate::port_forward::StreamOpener for HostStreamOpener {
+    fn open(&self, _key: &str, port: u16) -> Result<Box<dyn crate::port_forward::Duplex>, String> {
+        let router = self.router.upgrade().ok_or("the app is quitting")?;
+        let client = router.client_of(&self.host).ok_or_else(|| format!("{} is not connected", self.host))?;
+        client.open_stream(&self.workspace_id, port, STREAM_OPEN_TIMEOUT)
+    }
 }
 
 /// Told after each failed retry: why, and when the next one is (none when
@@ -252,6 +291,13 @@ const HOST_EVENTS: &[&str] = &[
     "agent-control-pane-closed",
     "agent-control-request",
     "agent-hook-applied",
+    "app-metrics",
+    "container-changed",
+    "profile-container-changed",
+    "profile-container-moved",
+    "container-log",
+    "container-port-answered",
+    "container-port-ask",
     "env-vars-unavailable",
     "fs-change",
     "git-change",
@@ -263,7 +309,11 @@ const HOST_EVENTS: &[&str] = &[
     crate::prompt_actions::PROMPT_ACTIONS_CHANGED,
     "status-updates",
     "tabs-changed",
+    crate::turn_tokens::SAVED_EVENT,
+    crate::shell_integration::WATCH_OFFER_EVENT,
+    crate::shell_integration::WATCH_OFFER_CLOSED_EVENT,
     "workspaces-changed",
+    "worktree-removals-changed",
     "worktrees-changed",
 ];
 const HOST_EVENT_PREFIXES: &[&str] = &["pty-status-", "pty-activity-", "git-state-", "search-progress-"];
@@ -294,6 +344,11 @@ struct Listener {
 impl HostListener for Listener {
     fn event(&self, client: Option<&str>, name: &str, mut payload: Value) {
         let Some(router) = self.router.upgrade() else { return };
+        // Only a container this computer shows: a shared Host runs other
+        // Profiles' containers too.
+        if name == "container-changed" {
+            router.forward_shown_container_ports(&self.host, &mut payload);
+        }
         // A Host may be shared or less trusted (ADR-0065): only the events a
         // server sends reach a Window, never one the app's own Windows trust
         // from each other (settings, updates, prompts, quit).
@@ -380,6 +435,7 @@ impl HostListener for Listener {
             }
             s.connections.remove(&self.host);
         }
+        router.close_host_forwards(&self.host);
         let windows = router.windows_on(&self.host);
         if !windows.is_empty() {
             let first = router.backoff.lock().unwrap()[0];
@@ -395,6 +451,14 @@ impl HostListener for Listener {
     }
 }
 
+fn call_error(e: crate::host_client::RequestError) -> CallError {
+    match e {
+        crate::host_client::RequestError::Failed(v) => CallError::Failed(v),
+        crate::host_client::RequestError::ConnectionLost => CallError::ConnectionLost,
+        crate::host_client::RequestError::TimedOut => CallError::TimedOut,
+    }
+}
+
 impl HostRouter {
     pub fn new(sink: Arc<dyn WindowSink>) -> Arc<Self> {
         Arc::new_cyclic(|me| HostRouter {
@@ -402,8 +466,15 @@ impl HostRouter {
             connecting: Mutex::default(),
             backoff: Mutex::new(BACKOFF.to_vec()),
             sink,
+            forwards: Default::default(),
+            connected_hooks: Mutex::default(),
             me: me.clone(),
         })
+    }
+
+    /// Run `hook` after a Host connects.
+    pub fn on_connected(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.connected_hooks.lock().unwrap().push(hook);
     }
 
     /// Shorter waits between retries (tests).
@@ -441,6 +512,10 @@ impl HostRouter {
         log::info!("[host] connected to {host} (server {version})");
         for window in self.windows_on(host) {
             self.sink.emit_to(&window, CONNECTED_EVENT, serde_json::json!({ "host": host }));
+        }
+        let hooks: Vec<_> = self.connected_hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(host);
         }
         Ok(version)
     }
@@ -583,6 +658,9 @@ impl HostRouter {
         if !bound {
             self.forget_window_on(window, host);
         }
+        if self.windows_on(host).is_empty() {
+            self.close_host_forwards(host);
+        }
     }
 
     /// The Hosts `window` joined.
@@ -619,6 +697,9 @@ impl HostRouter {
         };
         for host in hosts {
             self.forget_window_on(window, &host);
+            if self.windows_on(&host).is_empty() {
+                self.close_host_forwards(&host);
+            }
         }
     }
 
@@ -628,10 +709,30 @@ impl HostRouter {
         let Some(client) = self.client_of(host) else {
             return Err(CallError::NotConnected(host.to_string()));
         };
-        client.request(window, command, args, None::<Duration>).map_err(|e| match e {
-            RequestError::Failed(v) => CallError::Failed(v),
-            RequestError::ConnectionLost | RequestError::TimedOut => CallError::ConnectionLost,
-        })
+        let mut answer = client.request(window, command, args, None::<Duration>).map_err(call_error);
+        if command.starts_with("container_") {
+            if let Ok(v) = &mut answer {
+                self.forward_container_ports(host, v);
+            }
+        }
+        answer
+    }
+
+    /// Run a host command for `window` on `host`, waiting at most `timeout`
+    /// for its answer. The PR poller uses it with 30 seconds so one slow
+    /// Host cannot hold up the others.
+    pub fn call_on_with_timeout(
+        &self,
+        host: &str,
+        window: &str,
+        command: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
+        let Some(client) = self.client_of(host) else {
+            return Err(CallError::NotConnected(host.to_string()));
+        };
+        client.request(window, command, args, Some(timeout)).map_err(call_error)
     }
 
     /// Run a host command for `window` on its Host. `None` when the Window is
@@ -642,10 +743,75 @@ impl HostRouter {
             return Some(Err(CallError::NotConnected(host)));
         };
         // No time limit: Agent control's waits run through here too.
-        Some(client.request(window, command, args, None::<Duration>).map_err(|e| match e {
-            RequestError::Failed(v) => CallError::Failed(v),
-            RequestError::ConnectionLost | RequestError::TimedOut => CallError::ConnectionLost,
-        }))
+        let mut answer = client.request(window, command, args, None::<Duration>).map_err(call_error);
+        // A container's state, asked for: its forwards, on this computer.
+        if command.starts_with("container_") {
+            if let Ok(v) = &mut answer {
+                self.forward_container_ports(&host, v);
+            }
+        }
+        Some(answer)
+    }
+
+    /// A remote Host's `ContainerInfo` (a `container-changed` payload, a
+    /// `container_*` answer): make its Port forwards on this computer's
+    /// localhost, the user's own, and write their local ports into it. A
+    /// Host sends `localPort: 0`; a port that cannot be forwarded here stays
+    /// `0`. Anything that is not a `ContainerInfo` is left alone.
+    pub fn forward_container_ports(&self, host: &str, info: &mut Value) {
+        let Some(workspace_id) = info.get("workspaceId").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        if info.get("forwards").is_some() {
+            self.state.lock().unwrap().shown.entry(host.to_string()).or_default().insert(workspace_id.clone());
+        }
+        self.forward_ports(host, workspace_id, info);
+    }
+
+    /// A `container-changed` a Host broadcast: forwarded only for a
+    /// Workspace this computer asked about.
+    fn forward_shown_container_ports(&self, host: &str, info: &mut Value) {
+        let Some(workspace_id) = info.get("workspaceId").and_then(Value::as_str).map(str::to_string) else {
+            return;
+        };
+        let shown = self.state.lock().unwrap().shown.get(host).is_some_and(|ws| ws.contains(&workspace_id));
+        if shown {
+            self.forward_ports(host, workspace_id, info);
+        }
+    }
+
+    /// Close a Host's Port forwards here (its connection ended, or no
+    /// Window here shows it any more).
+    fn close_host_forwards(&self, host: &str) {
+        let ids = self.state.lock().unwrap().shown.remove(host).unwrap_or_default();
+        for ws in ids {
+            self.forwards.stop(&format!("{host}\n{ws}"));
+        }
+    }
+
+    fn forward_ports(&self, host: &str, workspace_id: String, info: &mut Value) {
+        let Some(forwards) = info.get_mut("forwards").and_then(Value::as_array_mut) else { return };
+        let ports: Vec<u16> = forwards
+            .iter()
+            .filter_map(|f| f.get("containerPort").and_then(Value::as_u64))
+            .filter_map(|p| u16::try_from(p).ok())
+            .collect();
+        let key = format!("{host}\n{workspace_id}");
+        let opener = Arc::new(HostStreamOpener { router: self.me.clone(), host: host.to_string(), workspace_id });
+        self.forwards.set_ports(&key, ports, opener);
+        let local: HashMap<u16, u16> =
+            self.forwards.forwards(&key).into_iter().map(|f| (f.container_port, f.local_port)).collect();
+        for f in forwards.iter_mut() {
+            let port = f.get("containerPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+            if let (Some(port), Value::Object(map)) = (port, f) {
+                map.insert("localPort".into(), Value::from(local.get(&port).copied().unwrap_or(0)));
+            }
+        }
+    }
+
+    /// Close every remote Port forward (the app quits).
+    pub fn stop_forwards(&self) {
+        self.forwards.stop_all();
     }
 }
 
@@ -766,7 +932,7 @@ mod tests {
     /// A Host may send only a server's own events (ADR-0065).
     #[test]
     fn a_host_may_send_only_a_servers_events() {
-        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
+        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "app-metrics", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
             assert!(host_event_allowed(ok), "{ok}");
         }
         for bad in ["settings-store-changed", "ssh-prompt", "update-available", "whats-new", "save-all-before-quit",
@@ -779,6 +945,78 @@ mod tests {
         let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
         listener.event(None, "settings-store-changed", serde_json::json!({ "agents": [] }));
         assert!(sink.0.lock().unwrap().is_empty());
+
+        // A Watch offer and its answer arrive saying whose they are, so an
+        // answer on one Host leaves the others' banners alone.
+        listener.event(Some("local"), "watch-offer", serde_json::json!({ "ptyId": "p", "agentId": "codex", "kind": "watch" }));
+        listener.event(None, "watch-offer-closed", serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a" }));
+        let sent = sink.0.lock().unwrap().clone();
+        let names: Vec<&str> = sent.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert_eq!(names, ["watch-offer", "watch-offer-closed"]);
+        assert!(sent.iter().all(|(window, _, payload)| window == "local" && payload["fromHost"] == "box"));
+    }
+
+    #[test]
+    fn a_remote_containers_ports_are_forwarded_here_and_written_into_its_state() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let router = HostRouter::new(sink.clone());
+        router.join("w", "box");
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
+        // Another Profile's container on the shared Host: nothing here.
+        listener.event(
+            None,
+            "container-changed",
+            serde_json::json!({ "workspaceId": "theirs", "forwards": [{ "containerPort": free, "localPort": 0 }] }),
+        );
+        assert!(router.forwards.forwards("box\ntheirs").is_empty());
+        // This computer asked about "ws" (a Window shows it).
+        router.forward_container_ports("box", &mut serde_json::json!({ "workspaceId": "ws", "forwards": [] }));
+        listener.event(
+            None,
+            "container-changed",
+            serde_json::json!({ "workspaceId": "ws", "phase": "ready",
+                "forwards": [{ "containerPort": free, "localPort": 0 }] }),
+        );
+        let sent = sink.0.lock().unwrap().clone();
+        let (_, name, payload) = sent.last().unwrap();
+        assert_eq!(name, "container-changed");
+        // The same number when free (another test may have taken it since).
+        let local = router.forwards.forwards("box\nws")[0].local_port;
+        assert_ne!(local, 0);
+        assert_eq!(payload["forwards"][0]["localPort"], local);
+        assert_eq!(payload["fromHost"], "box");
+        // Listening here; with the Host not connected a connection is closed.
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        use std::io::Read;
+        assert!(c.read_to_end(&mut buf).map(|n| n == 0).unwrap_or(true));
+        // The ports went: so did the listener.
+        let mut info = serde_json::json!({ "workspaceId": "ws", "forwards": [] });
+        router.forward_container_ports("box", &mut info);
+        assert!(router.forwards.forwards("box\nws").is_empty());
+        // Not a ContainerInfo: untouched.
+        let mut other = serde_json::json!({ "forwards": [{ "containerPort": 1 }] });
+        router.forward_container_ports("box", &mut other);
+        assert_eq!(other["forwards"][0].get("localPort"), None);
+    }
+
+    #[test]
+    fn leaving_a_host_closes_its_forwards() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let router = HostRouter::new(sink.clone());
+        router.join("w", "box");
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let mut info = serde_json::json!({ "workspaceId": "ws", "forwards": [{ "containerPort": free, "localPort": 0 }] });
+        router.forward_container_ports("box", &mut info);
+        assert_eq!(router.forwards.forwards("box\nws").len(), 1);
+        router.leave("w", "box");
+        assert!(router.forwards.forwards("box\nws").is_empty());
+        // And an event after that opens none again.
+        let listener = Listener { host: "box".into(), router: Arc::downgrade(&router), generation: 0 };
+        listener.event(None, "container-changed", info);
+        assert!(router.forwards.forwards("box\nws").is_empty());
     }
 
     /// Ids are unique only within one backend: a forwarded event says
@@ -792,10 +1030,19 @@ mod tests {
         listener.event(None, "workspaces-changed", serde_json::json!({ "profileId": "p" }));
         listener.event(None, "profiles-changed", Value::Null);
         listener.event(None, "status-updates", serde_json::json!([{ "ptyId": "y" }]));
+        listener.event(
+            None,
+            "app-metrics",
+            serde_json::json!({ "cpuPercent": 5.0, "memoryUsedBytes": 1, "memoryTotalBytes": 2 }),
+        );
         let got = sink.0.lock().unwrap().clone();
         assert_eq!(got[0].2, serde_json::json!({ "profileId": "p", "fromHost": "box" }));
         assert_eq!(got[1].2, serde_json::json!({ "fromHost": "box" }));
         assert_eq!(got[2].2, serde_json::json!([{ "ptyId": "y", "fromHost": "box" }]));
+        assert_eq!(
+            got[3].2,
+            serde_json::json!({ "cpuPercent": 5.0, "memoryUsedBytes": 1, "memoryTotalBytes": 2, "fromHost": "box" })
+        );
         // What cannot say where it came from never reaches a Window.
         let before = sink.0.lock().unwrap().len();
         listener.event(None, "profiles-changed", serde_json::json!("text"));

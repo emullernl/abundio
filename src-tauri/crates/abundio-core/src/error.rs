@@ -49,6 +49,12 @@ pub enum AbundioError {
     /// `Folder not found: ` prefix (`FOLDER_MISSING_PREFIX` in ipc.ts).
     #[error("Folder not found: {0}")]
     FolderMissing(String),
+    /// A **Container workspace**'s pane cannot start: its container is not
+    /// ready (ADR-0071). Nothing falls back to the Host. The frontend
+    /// matches on the `Container not ready: ` prefix
+    /// (`CONTAINER_UNAVAILABLE_PREFIX` in ipc.ts).
+    #[error("Container not ready: {0}")]
+    ContainerUnavailable(String),
 }
 
 impl Serialize for AbundioError {

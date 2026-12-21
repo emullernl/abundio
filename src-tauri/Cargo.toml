@@ -1,6 +1,6 @@
 [package]
 name = "abundio"
-version = "4.2.1"
+version = "4.6.1"
 description = "A GPU-accelerated terminal multiplexer with AI agent support"
 authors = ["Emil Müller"]
 edition = "2021"
@@ -74,10 +74,11 @@ ignore = "0.4"
 regex = "1"
 tiny_http = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# System metrics (CPU + memory) for the status bar's app-usage readout.
-# `app_metrics.rs` samples the whole Abundio process tree on a background
-# thread and pushes an `app-metrics` event to the frontend. Only the `system`
-# feature is needed (processes + CPU); disk/network/component are excluded.
+# System metrics (CPU + memory) for the status bar's **Machine load** (ADR-0011).
+# The sampler itself is in `abundio_core::app_metrics`; `app_metrics.rs` pushes
+# its `app-metrics` event to the frontend. Same version and features as the
+# core crate and the server. Only the `system` feature is needed; disk,
+# network and components are excluded.
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tauri-plugin-clipboard-manager = "2"
 # Image decode + PNG re-encode for "Smart image drop" (see clipboard_image.rs).
@@ -142,11 +143,13 @@ nix = { version = "0.30", default-features = false, features = ["signal"] }
 # is downloaded.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSApplicationScripting", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWindowRestoration"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCoder", "NSData", "NSError", "NSKeyedArchiver", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSApplicationScripting", "NSPasteboard", "NSResponder", "NSView", "NSWindow", "NSWindowRestoration", "NSAccessibility", "NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCoder", "NSData", "NSError", "NSKeyedArchiver", "NSObject", "NSNotification", "NSOperation", "NSString", "block2"] }
+# The Reduce transparency change notification (system_appearance.rs).
+block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

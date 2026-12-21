@@ -167,6 +167,8 @@ pub struct LiveFacts {
     pub state: Option<DotState>,
     pub mode: Option<Mode>,
     pub exited: bool,
+    /// Subagents the Agent is running (ADR-0022).
+    pub subagents: usize,
     pub facts: PaneFacts,
 }
 
@@ -176,6 +178,7 @@ pub fn live_facts(live: &dyn Live, pane: &Pane) -> LiveFacts {
         state: view.as_ref().map(|v| v.state),
         mode: view.as_ref().map(|v| v.mode),
         exited: pane.pty_id().is_some_and(|p| !live.is_live(p)),
+        subagents: view.as_ref().map_or(0, |v| v.active_subagents.len()),
         facts: live.facts(pane.id()),
     }
 }
@@ -215,6 +218,7 @@ pub struct PaneDescription {
     pub command: Option<String>,
     pub spawned_by: Option<String>,
     pub progress: Option<String>,
+    pub subagents: usize,
 }
 
 /// One Agent as `abundio agent list` prints it.
@@ -223,6 +227,7 @@ pub fn describe_agent(p: &PaneDescription) -> Value {
         "pane": p.pane, "number": p.number, "handle": p.handle, "tab": p.tab,
         "self": p.is_self, "agent": p.agent, "status": p.status, "cwd": p.cwd,
         "title": p.title, "spawnedBy": p.spawned_by, "progress": p.progress,
+        "subagents": p.subagents,
     })
 }
 
@@ -259,6 +264,7 @@ pub fn describe_pane(scope: &Scope, pane: &Pane, f: &LiveFacts) -> PaneDescripti
         command: if agent_mode { None } else { non_empty(&f.facts.command) },
         spawned_by,
         progress: if agent_mode { f.facts.progress.clone() } else { None },
+        subagents: if agent_mode && !f.exited { f.subagents } else { 0 },
     }
 }
 
@@ -1192,13 +1198,13 @@ mod tests {
             v["panes"][0],
             json!({ "pane": "p1", "number": 1, "handle": null, "tab": "Tab 1", "self": true, "mode": "shell",
                     "agent": null, "status": "idle", "cwd": "/live", "title": "zsh", "command": "make",
-                    "spawnedBy": null, "progress": null })
+                    "spawnedBy": null, "progress": null, "subagents": 0 })
         );
         assert_eq!(
             v["panes"][1],
             json!({ "pane": "p2", "number": 2, "handle": "Reviewer", "tab": "Tab 1", "self": false, "mode": "agent",
                     "agent": "claude", "status": "ready", "cwd": null, "title": null, "command": null,
-                    "spawnedBy": "p1", "progress": "tests" })
+                    "spawnedBy": "p1", "progress": "tests", "subagents": 0 })
         );
     }
 
@@ -1231,6 +1237,21 @@ mod tests {
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0]["handle"], "Reviewer");
         assert!(agents[0].get("mode").is_none());
+    }
+
+    #[test]
+    fn an_agent_says_how_many_subagents_it_runs() {
+        let (fake, ws, caller) = world();
+        let mut v = view(DotState::Working, Mode::Agent);
+        v.active_subagents = ["a", "b"]
+            .map(|id| crate::status_machine::Subagent::new(id, 0, crate::status_machine::Listing::None))
+            .to_vec();
+        fake.views.lock().unwrap().insert("pty-ag".into(), v);
+        let list = |r| ok(run(&fake, &Recorded::default(), &caller, &ws, &r, &never(), None));
+        assert_eq!(list(Request::AgentList)["agents"][0]["subagents"], 2);
+        assert_eq!(list(Request::PaneList)["panes"][0]["subagents"], 0);
+        fake.live.lock().unwrap().clear();
+        assert_eq!(list(Request::AgentList)["agents"][0]["subagents"], 0, "an exited pane runs none");
     }
 
     #[test]

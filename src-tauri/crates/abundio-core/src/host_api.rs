@@ -6,8 +6,9 @@
 //!
 //! [`dispatch`] takes the command's name and the arguments the Window passed
 //! to `invoke` (camelCase, as Tauri would have read them) and answers with
-//! what the command returns, or its error. `src/lib/hostApiCommands.ts` lists
-//! the commands routed here; a test holds the two lists equal.
+//! what the command returns, or its error. `commands.json` declares every
+//! command routed here (ADR-0089); tests hold it to the branches below and
+//! the arguments they read.
 
 use std::collections::HashMap;
 
@@ -48,6 +49,8 @@ pub struct Host<'a> {
     pub files: &'a crate::file_watcher::FileWatcher,
     pub git: &'a crate::git_scheduler::GitScheduler,
     pub worktrees: &'a crate::worktree_watcher::WorktreeWatcher,
+    /// The Removing worktrees (ADR-0068).
+    pub removals: &'a crate::worktree_removals::WorktreeRemovals,
     pub search: &'a crate::search::SearchManager,
     pub prompt_actions: &'a crate::prompt_actions::PromptActionStore,
     pub handles: &'a crate::agent_names::HandleReservations,
@@ -59,6 +62,8 @@ pub struct Host<'a> {
     /// waits on whom (`control_host.rs`).
     pub pending: &'a crate::control_protocol::PendingRequests,
     pub waits: &'a crate::control_protocol::WaitGraph,
+    /// This Host's **Container workspaces** (ADR-0071).
+    pub containers: &'a crate::container::Containers,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -66,6 +71,10 @@ fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
 }
 
 fn args<T: DeserializeOwned>(command: &str, args: Value) -> Result<T, AbundioError> {
+    #[cfg(test)]
+    if crate::arg_probe::record::<T>() {
+        return Err(AbundioError::InvalidOperation("probe".into()));
+    }
     // `invoke` with no arguments sends nothing at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     serde_json::from_value(args).map_err(|e| bad_args(command, e))
@@ -222,14 +231,27 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         // ── Watch offer (docs/plans/watch-offer.md) ──
         "watch_offer_close" => {
             // `watched`: the answer was Enable, so the other panes running
-            // the Agent are offered a restart instead.
-            let a = a!(c, raw, { agent_id: String, snooze: bool, watched: Option<bool> });
+            // the Agent are offered a restart instead. `pane_id`: the pane
+            // answered, whose banner closes in every Window showing it. `pane_only`: the
+            // answer was about that pane alone (a restart offer's).
+            let a = a!(c, raw, {
+                agent_id: String,
+                pane_id: String,
+                snooze: bool,
+                watched: Option<bool>,
+                pane_only: Option<bool>,
+            });
             if a.snooze {
                 host.agents.snooze(&a.agent_id);
             }
             host.events.broadcast(
                 crate::shell_integration::WATCH_OFFER_CLOSED_EVENT,
-                serde_json::json!({ "agentId": a.agent_id, "watched": a.watched.unwrap_or(false) }),
+                serde_json::json!({
+                    "agentId": a.agent_id,
+                    "watched": a.watched.unwrap_or(false),
+                    "paneId": a.pane_id,
+                    "paneOnly": a.pane_only.unwrap_or(false),
+                }),
             );
             Value::Null
         }
@@ -289,9 +311,18 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_list" => json(host.workspaces.list(&a!(c, raw, { profile_id: String }).profile_id)?)?,
         "workspace_create" => {
             let a = a!(c, raw, { name: String, root_folder: String, profile_id: String });
+            // A Workspace is made only for a folder that is there (ADR-0079).
+            if !std::path::Path::new(&a.root_folder).is_dir() {
+                return Err(AbundioError::FolderMissing(a.root_folder));
+            }
             // One folder per Profile, never an Orchestrator folder (GLOSSARY.md).
             crate::workspace_folders::enforce(&folder_check(host, &a.root_folder, &a.profile_id, None)?)?;
             let made = host.workspaces.create(&a.name, &a.root_folder, &a.profile_id)?;
+            // Now, while its folder is there: it may be removed before any
+            // git summary.
+            if let Err(e) = crate::worktree_sync::remember(host, &made.workspace.id) {
+                log::warn!("[worktree] cannot remember the repository of {}: {e}", a.root_folder);
+            }
             workspaces_changed(host, client, &a.profile_id);
             json(made)?
         }
@@ -302,7 +333,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                     crate::workspace_folders::enforce(&folder_check(host, folder, &profile_id, Some(&a.id))?)?;
                 }
             }
+            let before = a.updates.root_folder.as_ref().and_then(|_| host.containers.folder_of(&a.id));
             host.workspaces.update(&a.id, a.updates)?;
+            // A container mounts the folder it was made for (ADR-0071).
+            if before.is_some_and(|b| host.containers.folder_of(&a.id).is_some_and(|now| now != b)) {
+                host.containers.folder_changed(&a.id);
+            }
             if let Some(profile_id) = host.workspaces.profile_of(&a.id)? {
                 workspaces_changed(host, client, &profile_id);
             }
@@ -311,12 +347,125 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_delete" => {
             let id = a!(c, raw, { id: String }).id;
             let profile_id = host.workspaces.profile_of(&id)?;
+            // Its container, home volume, network and fence go with it, once
+            // the delete is done; its record goes with the row, so read first.
+            let rows = host.containers.rows_of([&id]);
             host.workspaces.delete(&id)?;
+            for row in rows {
+                host.containers.remove_row(row);
+            }
             if let Some(profile_id) = profile_id {
                 workspaces_changed(host, client, &profile_id);
             }
             json(())?
         }
+        // ── Container workspaces (ADR-0071) ──
+        "container_get" => json(host.containers.info(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_set_enabled" => {
+            let a = a!(c, raw, { workspace_id: String, enabled: bool });
+            json(host.containers.set_enabled(&a.workspace_id, a.enabled)?)?
+        }
+        "container_prepare" => {
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            let info = host.containers.prepare(&ws)?;
+            host.containers.held_by(client.as_str(), &ws);
+            json(info)?
+        }
+        // Stops only once no other Window has it open.
+        "container_stop" => {
+            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
+            if host.containers.released_by(client.as_str(), &ws) {
+                host.containers.stop(&ws);
+            }
+            Value::Null
+        }
+        "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_restart" => json(host.containers.restart(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        // **Shared containers** (ADR-0084): run in another Workspace's
+        // container, or (`null`) in one of its own again.
+        "container_set_shared_with" => {
+            let a = a!(c, raw, { workspace_id: String, owner_workspace_id: Option<String> });
+            json(host.containers.set_shared_with(&a.workspace_id, a.owner_workspace_id.as_deref())?)?
+        }
+        "container_copy_now" => {
+            host.containers.copy_now(&a!(c, raw, { workspace_id: String }).workspace_id)?;
+            Value::Null
+        }
+        "container_set_copy_skills" => {
+            let a = a!(c, raw, { workspace_id: String, copy: bool });
+            json(host.containers.set_copy_skills(&a.workspace_id, a.copy)?)?
+        }
+        "container_set_copy_mcp" => {
+            let a = a!(c, raw, { workspace_id: String, copy: bool });
+            json(host.containers.set_copy_mcp(&a.workspace_id, a.copy)?)?
+        }
+        "container_set_firewall" => {
+            let a = a!(c, raw, { workspace_id: String, firewall: Option<crate::container_firewall::Firewall> });
+            json(host.containers.set_firewall(&a.workspace_id, a.firewall)?)?
+        }
+        "container_default_firewall" => json(host.containers.default_firewall()?)?,
+        "container_set_default_firewall" => {
+            let a = a!(c, raw, { firewall: crate::container_firewall::Firewall });
+            json(host.containers.set_default_firewall(a.firewall)?)?
+        }
+        "container_blocked_sites" => json(host.containers.blocked_sites(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_set_port" => {
+            let a = a!(c, raw, { workspace_id: String, port: u16, forwarded: Option<bool> });
+            json(match a.forwarded {
+                Some(on) => host.containers.set_port(&a.workspace_id, a.port, on)?,
+                None => host.containers.forget_port(&a.workspace_id, a.port)?,
+            })?
+        }
+        "container_set_port_policy" => {
+            let a = a!(c, raw, { workspace_id: String, policy: crate::container_store::PortPolicy });
+            json(host.containers.set_port_policy(&a.workspace_id, a.policy)?)?
+        }
+        "container_log" => json(host.containers.log_lines(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_agent_versions" => json(host.containers.agent_versions(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_update_agents" => json(host.containers.update_agents(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "container_dockerfiles" => json(host.containers.dockerfiles(&a!(c, raw, { workspace_id: String }).workspace_id))?,
+        "container_inherit" => {
+            let a = a!(c, raw, { workspace_id: String, from_workspace_id: String, made_by: Option<String> });
+            json(host.containers.inherit(&a.workspace_id, &a.from_workspace_id, a.made_by.as_deref())?)?
+        }
+        // **Profile containers** (ADR-0086).
+        "container_join_profile" => {
+            let a = a!(c, raw, { workspace_id: String, restart: bool });
+            json(host.containers.join_profile(&a.workspace_id, a.restart)?)?
+        }
+        "profile_container_get" => {
+            let id = a!(c, raw, { profile_id: String }).profile_id;
+            let name = host.profiles.list()?.into_iter().find(|p| p.id == id).map(|p| p.name).unwrap_or_default();
+            json(host.containers.profile_state(&id, &name)?)?
+        }
+        "profile_container_list" => {
+            let mut out = Vec::new();
+            for p in host.profiles.list()? {
+                out.push(host.containers.profile_state(&p.id, &p.name)?);
+            }
+            json(out)?
+        }
+        "profile_container_plan" => {
+            let id = a!(c, raw, { profile_id: String }).profile_id;
+            let mut plan = host.containers.profile_plan(&id)?;
+            let all = host.workspaces.list(&id)?;
+            for m in &mut plan.moves {
+                if let Some(w) = all.iter().find(|w| w.workspace.id == m.workspace_id) {
+                    (m.terminals, m.agents) = live_terminals(host, &w.tabs);
+                }
+            }
+            json(plan)?
+        }
+        "profile_container_enable" => {
+            json(host.containers.profile_enable(&a!(c, raw, { profile_id: String }).profile_id)?)?
+        }
+        "profile_container_disable" => {
+            let a = a!(c, raw, { profile_id: String, mode: crate::container::OffMode });
+            json(host.containers.profile_disable(&a.profile_id, a.mode)?)?
+        }
+        "docker_contexts" => json(host.containers.docker_contexts()?)?,
+        "container_context_usage" => json(host.containers.context_usage()?)?,
+        "docker_check" => json(host.containers.docker_check())?,
         "workspace_folder_check" => {
             let a = a!(c, raw, { root_folder: String, profile_id: String });
             json(folder_check(host, &a.root_folder, &a.profile_id, None)?)?
@@ -345,6 +494,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         // ── Files ──
         "fs_list_dir" => json(fe::fs_list_dir(a!(c, raw, { path: String }).path)?)?,
         "fs_home_dir" => json(fe::fs_home_dir()?)?,
+        "fs_roots" => json(fe::fs_roots()?)?,
         "fs_list_files" => {
             let a = a!(c, raw, { root_path: String, max_files: Option<usize> });
             json(fe::fs_list_files(a.root_path, a.max_files)?)?
@@ -439,7 +589,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "git_status_fingerprint" => json(gc::git_status_fingerprint(a!(c, raw, { cwd: String }).cwd)?)?,
         "git_list_branches" => json(gc::git_list_branches(a!(c, raw, { cwd: String }).cwd)?)?,
         "git_workspaces_summary" => {
-            json(gc::git_workspaces_summary(a!(c, raw, { requests: Vec<gc::WorkspaceGitRequest> }).requests))?
+            let requests = a!(c, raw, { requests: Vec<gc::WorkspaceGitRequest> }).requests;
+            let ids: Vec<String> = requests.iter().map(|r| r.workspace_id.clone()).collect();
+            let summaries = gc::git_workspaces_summary(requests);
+            // While the folders are there to say it (`worktree_sync.rs`).
+            for id in ids {
+                if let Err(e) = crate::worktree_sync::remember(host, &id) {
+                    log::warn!("[worktree] cannot remember {id}'s repository: {e}");
+                }
+            }
+            json(summaries)?
         }
         "git_scheduler_start" => {
             let a = a!(c, raw, { workspace_id: String, root_path: String, base_branch: Option<String> });
@@ -481,8 +640,19 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(wt::worktree_add(a.primary_cwd, a.branch, a.path)?)?
         }
         "worktree_remove" => {
-            let a = a!(c, raw, { primary_cwd: String, worktree_path: String });
-            json(wt::worktree_remove(a.primary_cwd, a.worktree_path)?)?
+            let a = a!(c, raw, { primary_cwd: String, worktree_path: String, workspace_id: Option<String> });
+            match a.workspace_id {
+                // Remove worktree: a Removing worktree, finished here (ADR-0068).
+                Some(id) => json(crate::worktree_removals::run(host, &id, &a.primary_cwd, &a.worktree_path)?)?,
+                // A failed create's clean-up: no Workspace yet.
+                None => json(wt::worktree_remove(a.primary_cwd, a.worktree_path)?)?,
+            }
+        }
+        "worktree_removals_list" => {
+            json(host.removals.of_profile(&a!(c, raw, { profile_id: String }).profile_id))?
+        }
+        "worktrees_drop_removed" => {
+            json(crate::worktree_sync::drop_removed(host, &a!(c, raw, { profile_id: String }).profile_id)?)?
         }
         "worktree_dirty" => json(wt::worktree_dirty(a!(c, raw, { cwd: String }).cwd)?)?,
         "worktree_watch_set" => {
@@ -551,7 +721,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "host_settings_get" => json(crate::host_settings::get(host.workspaces)?)?,
         "host_settings_set" => {
             let settings = a!(c, raw, { settings: crate::host_settings::HostSettings }).settings;
+            let agents_before = crate::host_settings::get(host.workspaces).ok().flatten().map(|s| s.enabled_builtins());
             crate::host_settings::set(host.workspaces, &settings)?;
+            // An Allow list lets in the sites of the Agents switched on.
+            if agents_before.as_ref() != Some(&settings.enabled_builtins()) {
+                host.containers.agents_changed();
+            }
             settings.apply_to(host.agents);
             if let Some(n) = settings.scrollback {
                 host.ptys.set_scrollback(n);
@@ -569,10 +744,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "agent_control_pane_numbers" => {
             let a = a!(c, raw, { workspace_id: String, pane_ids: Vec<String> });
             json(host.workspaces.pane_numbers(&a.workspace_id, &a.pane_ids)?)?
-        }
-        "agent_control_pane_for_number" => {
-            let a = a!(c, raw, { workspace_id: String, number: u32 });
-            json(host.workspaces.pane_for_number(&a.workspace_id, a.number)?)?
         }
 
         // ── Prompt actions ──
@@ -618,25 +789,69 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(())?
         }
         "telemetry_record_turn" => {
-            json(host.workspaces.record_agent_turn(&a!(c, raw, { turn: crate::workspace_store::AgentTurnRecord }).turn)?)?
+            let a = a!(c, raw, {
+                turn: crate::workspace_store::AgentTurnRecord,
+                tokens: Option<crate::turn_tokens::FinishedTurn>,
+            });
+            host.workspaces.record_agent_turn(&a.turn)?;
+            // The Window or the app closed on a Turn still at work. Its Agent
+            // is stopped in the middle of a reply, or works on with nobody to
+            // see the end (a remote Host): what it used so far is a part.
+            let cut_off = a.turn.end_reason.as_deref() == Some("app_quit");
+            if let Some(finished) = a.tokens.filter(|_| !cut_off) {
+                let containers = host.containers.clone();
+                let events = host.events.clone();
+                let id = a.turn.id;
+                crate::turn_tokens::finish(
+                    host.status.turns().clone(),
+                    crate::turn_tokens::Place { containers: containers.clone(), workspace_id: a.turn.workspace_id },
+                    (a.turn.pty_id, a.turn.agent_id),
+                    finished,
+                    move |models| match containers.db().set_turn_tokens(&id, models) {
+                        Ok(()) => events.broadcast(crate::turn_tokens::SAVED_EVENT, ()),
+                        Err(e) => log::warn!("[tokens] cannot save a Turn's tokens: {e}"),
+                    },
+                );
+            }
+            json(())?
+        }
+        "telemetry_models" => {
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.agent_turn_models(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_list_turns" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
-            json(host.workspaces.list_agent_turns(&a.profile_id, a.from_ms, a.to_ms)?)?
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.list_agent_turns(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_totals" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
-            json(host.workspaces.agent_turn_totals(&a.profile_id, a.from_ms, a.to_ms)?)?
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, agent_ids: Option<Vec<String>>, workspace_ids: Option<Vec<String>> });
+            let filter = crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids);
+            json(host.workspaces.agent_turn_totals(&a.profile_id, a.from_ms, a.to_ms, &filter)?)?
         }
         "telemetry_buckets" => {
-            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64, bucket: String, group_by: String });
+            let a = a!(c, raw, {
+                profile_id: String,
+                from_ms: i64,
+                to_ms: i64,
+                bucket: String,
+                group_by: String,
+                agent_ids: Option<Vec<String>>,
+                workspace_ids: Option<Vec<String>>,
+            });
             json(host.workspaces.agent_turn_buckets(
                 &a.profile_id,
                 a.from_ms,
                 a.to_ms,
                 crate::workspace_store::Bucket::parse(&a.bucket)?,
                 crate::workspace_store::GroupBy::parse(&a.group_by)?,
+                &crate::workspace_store::TurnFilter::new(a.agent_ids, a.workspace_ids),
             )?)?
+        }
+        "telemetry_dimensions" => {
+            let a = a!(c, raw, { profile_id: String, from_ms: i64, to_ms: i64 });
+            json(host.workspaces.agent_turn_dimensions(&a.profile_id, a.from_ms, a.to_ms)?)?
         }
 
         // ── The Orchestrator ──
@@ -690,6 +905,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { profile_id: String, id: String, position: crate::pdf_position::PdfPosition });
             json(orch::orchestrator_tab_set_pdf_position(host.workspaces, a.profile_id, a.id, a.position)?)?
         }
+        // ── A Host's GitHub account (ADR-0095): asked by the desktop's PR
+        // poller only for repositories this computer's account cannot see.
+        "pr_host_fetch" => {
+            let a = a!(c, raw, { repositories: Vec<String>, recheck_auth: Option<bool> });
+            json(crate::gh_commands::host_pr_fetch(a.repositories, a.recheck_auth.unwrap_or(false)))?
+        }
+        "pr_host_mark_read" => {
+            let a = a!(c, raw, { thread_id: String });
+            json(crate::gh_commands::mark_thread_read(&a.thread_id))?
+        }
         // ── Agent control: the Window's side of a call ──
         "agent_control_reply" => {
             let a = a!(c, raw, { id: String, reply: Value });
@@ -739,7 +964,19 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                 let rows = host.workspaces.all_folders().unwrap_or_default();
                 !crate::workspace_folders::holds_work(&rows, std::path::Path::new(f))
             });
+            // Their containers go too, only once the delete is allowed (it is
+            // refused for the last Profile). Their records go with the rows.
+            let containers = host.containers.rows_of(&workspaces);
+            let profile_container = host.workspaces.profile_container(&id).ok().flatten();
             host.profiles.delete(&id)?;
+            for row in containers {
+                host.containers.remove_row(row);
+            }
+            // Its **Profile container** goes with it (ADR-0086); one with
+            // members went with its owner's record above.
+            if let Some(pc) = profile_container.filter(|pc| pc.parked) {
+                host.containers.remove_parked(&pc);
+            }
             for pty in host.ptys.ptys_of_workspaces(&workspaces) {
                 let _ = host.ptys.kill(&pty);
             }
@@ -899,11 +1136,18 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
         None => crate::host_settings::get(host.workspaces).ok().flatten().and_then(|s| s.shell_path),
     };
     let shell = a.shell.as_deref().or(host_shell.as_deref());
+    // A Container workspace's pane runs in its container, or not at all
+    // (ADR-0071).
+    let container = match a.workspace_id.as_deref() {
+        Some(id) => host.containers.exec_target(id)?,
+        None => None,
+    };
     let pty_id = host.ptys.spawn(
         crate::pty_manager::SpawnDeps {
             events: host.events.clone(),
             hook_env: host.hook_env.clone(),
             env_store: host.env,
+            container,
         },
         client.as_str(),
         &cwd,
@@ -929,24 +1173,57 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
     Ok(pty_id)
 }
 
-/// The commands that may block on the disk for long (a `stat` on a hung
-/// mount): the desktop runs them off its async runtime.
-pub fn may_block(command: &str) -> bool {
-    matches!(command, "pty_spawn" | "workspace_missing_folders" | "workspace_create" | "workspace_update" | "workspace_folder_check")
-        || command.starts_with("fs_")
-        || command.starts_with("git_")
-        || command.starts_with("gh_")
-        || command.starts_with("worktree_")
-        || command == "list_repo_worktrees"
-        // The credential store can wait on a keychain prompt; a login shell's
-        // PATH on its timeout; provisioning and the Orchestrator write files.
-        || command.starts_with("env_")
-        || command.starts_with("agent_hook")
-        || command.starts_with("agent_skill")
-        || command.starts_with("agents_")
-        || command.starts_with("orchestrator_")
-        || matches!(command, "ensure_agent_hooks" | "list_installed_agent_commands")
+/// A Workspace's live terminals and the Agents running in them (the
+/// confirmation of a Profile container's switch, ADR-0086).
+fn live_terminals(host: &Host, tabs: &[crate::workspace_store::Tab]) -> (u32, Vec<String>) {
+    let mut terminals = 0;
+    let mut agents = Vec::new();
+    for pane in crate::control_local::workspace_panes(tabs) {
+        let Some(pty) = pane.pty_id() else { continue };
+        if host.ptys.alive(&[pty.to_string()]).is_empty() {
+            continue;
+        }
+        terminals += 1;
+        let agent = host.status.view(pty).is_some_and(|v| v.mode == crate::status_machine::Mode::Agent);
+        if agent {
+            let name = pane
+                .node
+                .get("agentHandle")
+                .or_else(|| pane.node.get("agentId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("an Agent");
+            agents.push(name.to_string());
+        }
+    }
+    (terminals, agents)
 }
+
+/// Whether a command may block for long (a `stat` on a hung mount, a
+/// keychain prompt, Docker): the desktop runs those off its async runtime.
+/// The command table says which (`blocks`, ADR-0089); a name it does not
+/// have counts as one that may.
+pub fn may_block(command: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Table {
+        handler: HashMap<String, Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        blocks: bool,
+    }
+    static TABLE: std::sync::OnceLock<HashMap<String, Entry>> = std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            serde_json::from_str::<Table>(COMMANDS_JSON).expect("commands.json, checked by a test").handler
+        })
+        .get(command)
+        .map_or(true, |c| c.blocks)
+}
+
+/// Every backend command, declared once; the frontend reads the same file
+/// (`src/lib/commands.ts`).
+const COMMANDS_JSON: &str = include_str!("../commands.json");
 
 #[cfg(test)]
 mod tests {
@@ -988,6 +1265,7 @@ mod tests {
         files: crate::file_watcher::FileWatcher,
         git: crate::git_scheduler::GitScheduler,
         worktrees: crate::worktree_watcher::WorktreeWatcher,
+        removals: crate::worktree_removals::WorktreeRemovals,
         search: crate::search::SearchManager,
         prompt_actions: crate::prompt_actions::PromptActionStore,
         handles: crate::agent_names::HandleReservations,
@@ -995,7 +1273,8 @@ mod tests {
         skill_guard: crate::agent_skills::SkillStartupGuard,
         pending: crate::control_protocol::PendingRequests,
         waits: crate::control_protocol::WaitGraph,
-    }
+            containers: crate::container::Containers,
+}
 
     const PID: &str = "00000000-0000-0000-0000-000000000001";
 
@@ -1003,6 +1282,11 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
         let sink = Arc::new(Sink::default());
+        let containers = {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::migrations::run_migrations(&conn).unwrap();
+            crate::container::Containers::new(WorkspaceStore::new(conn), sink.clone() as Events, Default::default())
+        };
         let profiles_conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&profiles_conn).unwrap();
         World {
@@ -1019,6 +1303,7 @@ mod tests {
             files: crate::file_watcher::FileWatcher::new(Default::default()),
             git: crate::git_scheduler::GitScheduler::new(Default::default()),
             worktrees: crate::worktree_watcher::WorktreeWatcher::new(),
+            removals: Default::default(),
             search: crate::search::SearchManager::new(),
             prompt_actions: {
                 let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1030,34 +1315,40 @@ mod tests {
             skill_guard: Default::default(),
             pending: Default::default(),
             waits: Default::default(),
+            containers,
         }
     }
 
+    fn host_of(w: &World) -> Host<'_> {
+        Host {
+        workspaces: &w.workspaces,
+        profiles: &w.profiles,
+        ptys: &w.ptys,
+        status: &w.status,
+        layouts: &w.layouts,
+        facts: &w.facts,
+        agents: &w.agents,
+        env: None,
+        hook_env: None,
+        events: &w.events,
+        clients: &w.clients,
+        files: &w.files,
+        git: &w.git,
+        worktrees: &w.worktrees,
+        removals: &w.removals,
+        search: &w.search,
+        prompt_actions: &w.prompt_actions,
+        handles: &w.handles,
+        hooks_guard: &w.hooks_guard,
+        skill_guard: &w.skill_guard,
+        pending: &w.pending,
+        waits: &w.waits,
+        containers: &w.containers,
+    }
+    }
+
     fn call(w: &World, client: &str, command: &str, a: Value) -> Result<Value, AbundioError> {
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-        };
-        dispatch(&host, &ClientId::from(client), command, a).expect("a host command")
+        dispatch(&host_of(w), &ClientId::from(client), command, a).expect("a host command")
     }
 
     /// ADR-0065: a Client carries an Agent control call for an Agent on its
@@ -1095,6 +1386,106 @@ mod tests {
         assert_eq!(run("w1", &["workspace", "list"]).0, 403);
     }
 
+    /// ADR-0079: a Workspace is made only for a folder that is there.
+    #[test]
+    fn workspace_create_refuses_a_missing_folder() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("not-made-yet").to_string_lossy().to_string();
+        let err = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "Gone", "rootFolder": gone, "profileId": PID }))
+            .unwrap_err();
+        assert!(err.to_string().starts_with("Folder not found: "), "{err}");
+        let all = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 0);
+    }
+
+    /// ADR-0079: `workspace add` is refused before any Window sees it, with
+    /// the reason an Agent can act on.
+    #[test]
+    fn workspace_add_refusals_reach_the_caller() {
+        let w = world();
+        let run = |argv: &[&str]| {
+            let v = call(
+                &w,
+                "w1",
+                "control_call",
+                serde_json::json!({ "argv": argv, "label": "Agent One@laptop", "owner": "pane-1" }),
+            )
+            .unwrap();
+            (v["status"].as_u64().unwrap(), v["body"].as_str().unwrap().to_string())
+        };
+        let app = tempfile::tempdir().unwrap();
+        let app_folder = app.path().to_string_lossy().to_string();
+        call(&w, "w1", "workspace_create", serde_json::json!({ "name": "App", "rootFolder": app_folder, "profileId": PID })).unwrap();
+
+        // An outside caller has no folder of its own to start from.
+        let (status, body) = run(&["workspace", "add", "some/folder"]);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("absolute path"), "{body}");
+
+        let missing = app.path().join("nope").to_string_lossy().to_string();
+        let (status, body) = run(&["workspace", "add", &missing]);
+        assert_eq!(status, 409);
+        assert!(body.contains("folder_missing"), "{body}");
+
+        let (status, body) = run(&["workspace", "add", &app_folder]);
+        assert_eq!(status, 409);
+        assert!(body.contains("folder_taken") && body.contains("App"), "{body}");
+
+        let other = tempfile::tempdir().unwrap();
+        let other_folder = other.path().to_string_lossy().to_string();
+        let (status, body) = run(&["workspace", "add", &other_folder, "--name", "app"]);
+        assert_eq!(status, 409);
+        assert!(body.contains("name_taken"), "{body}");
+
+        let orch = tempfile::tempdir().unwrap();
+        std::fs::write(orch.path().join(crate::workspace_folders::MARKER), PID).unwrap();
+        let (status, body) = run(&["workspace", "add", &orch.path().to_string_lossy()]);
+        assert_eq!(status, 409);
+        assert!(body.contains("orchestrator_folder"), "{body}");
+
+        let (status, _) = run(&["--workspace", "App", "workspace", "add", &other_folder]);
+        assert_eq!(status, 400);
+    }
+
+    /// ADR-0072: a Container workspace's caller is told only of its own
+    /// Workspace and the ones its Agents made.
+    #[test]
+    fn a_container_caller_lists_only_the_workspaces_it_reaches() {
+        let w = world();
+        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let mut ids = Vec::new();
+        for (name, dir) in ["Boxed", "Other", "Made"].iter().zip(&dirs) {
+            let folder = dir.path().to_string_lossy().to_string();
+            let made = call(&w, "w1", "workspace_create", serde_json::json!({ "name": name, "rootFolder": folder, "profileId": PID }))
+                .unwrap();
+            ids.push(made["id"].as_str().unwrap().to_string());
+        }
+        let row = |id: &str, made_by: Option<&str>| crate::container_store::ContainerRow {
+            workspace_id: id.to_string(),
+            enabled: true,
+            made_by: made_by.map(str::to_string),
+            ..Default::default()
+        };
+        w.workspaces.put_container_row(&row(&ids[0], None)).unwrap();
+        w.workspaces.put_container_row(&row(&ids[2], Some(&ids[0]))).unwrap();
+        let list = |named: &str| {
+            let v = call(
+                &w,
+                "w1",
+                "control_call",
+                serde_json::json!({ "argv": ["--workspace", named, "workspace", "list"], "label": "Agent One@laptop", "owner": "pane-1" }),
+            )
+            .unwrap();
+            assert_eq!(v["status"].as_u64(), Some(200), "{v}");
+            let body: Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+            body["workspaces"].as_array().unwrap().iter().map(|w| w["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(list("Boxed"), ["Boxed", "Made"]);
+        // An ordinary Workspace's caller still sees the whole Profile.
+        assert_eq!(list("Other").len(), 3);
+    }
+
     /// ADR-0065: when the owner on the Client's computer closes, or the
     /// Client leaves, the panes it owns here become ordinary.
     #[test]
@@ -1126,6 +1517,530 @@ mod tests {
         // w1 leaving releases the rest.
         assert_eq!(call(&w, "w1", "control_owner_gone", serde_json::json!({})).unwrap(), 1);
         assert_eq!(spawned("b"), None);
+    }
+
+    fn git(cwd: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository with one Linked worktree, and a Workspace on it.
+    fn worktree_world(w: &World) -> (tempfile::TempDir, String, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@t.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        let primary = repo.to_string_lossy().to_string();
+        let wt = dir.path().join("wt");
+        crate::git_libgit2::add_worktree(&primary, "feature", &wt.to_string_lossy()).unwrap();
+        std::fs::create_dir_all(wt.join("node_modules/x")).unwrap();
+        std::fs::write(wt.join("node_modules/x/i.js"), "1").unwrap();
+        let ws = call(w, "w1", "workspace_create", serde_json::json!({ "name": "wt", "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+        w.sink.0.lock().unwrap().clear();
+        (dir, primary, wt, ws["id"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn removing_a_worktree_deletes_its_folder_then_its_workspace_and_tells_every_window() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1, "git's record pruned");
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+        assert_eq!(w.removals.count(), 0);
+        let mut heard: Vec<(String, String)> = w.sink.0.lock().unwrap().clone();
+        heard.sort();
+        let mut want: Vec<(String, String)> = ["w1", "w2"]
+            .iter()
+            .flat_map(|c| {
+                ["worktree-removals-changed", "worktree-removals-changed", "workspaces-changed"]
+                    .map(|e| (c.to_string(), e.to_string()))
+            })
+            .collect();
+        want.sort();
+        assert_eq!(heard, want, "the starting Window too");
+    }
+
+    #[test]
+    fn a_failed_removal_leaves_the_folder_and_the_workspace() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        git(std::path::Path::new(&primary), &["worktree", "lock", &wt.to_string_lossy()]);
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        let err = call(&w, "w1", "worktree_remove", args).unwrap_err();
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert!(wt.join("node_modules/x/i.js").exists());
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 2);
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(w.removals.count(), 0, "ended, so Try again can start it again");
+    }
+
+    #[test]
+    fn a_removal_names_the_workspace_of_that_worktree() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id) = worktree_world(&w);
+        let other = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "o", "rootFolder": primary, "profileId": PID })).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": other["id"] });
+        assert!(call(&w, "w1", "worktree_remove", args).is_err());
+        assert!(wt.exists(), "nothing deleted");
+        assert_eq!(w.removals.count(), 0);
+    }
+
+    #[test]
+    fn try_again_after_the_folder_went_finishes_the_removal() {
+        let w = world();
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        // A first try removed the folder and git's record, then failed.
+        crate::git_libgit2::remove_worktree(&primary, &wt.to_string_lossy()).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        let listed = call(&w, "w1", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+    }
+
+    // ── Worktrees removed outside Abundio (`worktree_sync.rs`) ──
+
+    /// What a Window's git summary does, which is when the Host remembers.
+    fn summarize(w: &World, ws_id: &str) {
+        let folder = w.workspaces.root_folder(ws_id).unwrap().unwrap();
+        let requests = serde_json::json!([{ "workspaceId": ws_id, "cwd": folder, "baseBranch": null }]);
+        call(w, "w1", "git_workspaces_summary", serde_json::json!({ "requests": requests })).unwrap();
+    }
+
+    fn drop_removed(w: &World) -> Vec<String> {
+        serde_json::from_value(
+            call(w, "w1", "worktrees_drop_removed", serde_json::json!({ "profileId": PID })).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn has(w: &World, ws_id: &str) -> bool {
+        w.workspaces.root_folder(ws_id).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_worktree_removed_with_git_while_nobody_watched_is_dropped_for_every_window() {
+        let w = world();
+        // No summary yet: making the Workspace is enough to remember it.
+        let (_dir, primary, wt, ws_id) = worktree_world(&w);
+        assert_eq!(drop_removed(&w), Vec::<String>::new(), "still there");
+        git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        // A summary taken now has nothing to say, and forgets nothing.
+        summarize(&w, &ws_id);
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let c = closed.clone();
+        w.removals.set_teardown_listener(Arc::new(move |id| c.lock().unwrap().push(id.to_string())));
+        w.sink.0.lock().unwrap().clear();
+        assert_eq!(drop_removed(&w), vec![ws_id.clone()]);
+        assert!(!has(&w, &ws_id));
+        assert_eq!(*closed.lock().unwrap(), vec![ws_id.clone()], "its File windows close");
+        let mut heard = w.sink.0.lock().unwrap().clone();
+        heard.sort();
+        assert_eq!(heard, [("w1", "workspaces-changed"), ("w2", "workspaces-changed")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(drop_removed(&w), Vec::<String>::new(), "a second Window asks in vain");
+        assert_eq!(w.removals.count(), 0);
+    }
+
+    #[test]
+    fn a_folder_that_is_only_missing_keeps_its_workspace() {
+        let w = world();
+        let (_dir, _primary, wt, ws_id) = worktree_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(drop_removed(&w).is_empty());
+        assert!(has(&w, &ws_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_folder_behind_a_symlink_that_no_longer_resolves_keeps_its_workspace() {
+        let w = world();
+        let (dir, primary, _wt, _) = worktree_world(&w);
+        // A drive, reached through a link; both go when it is unplugged.
+        let drive = dir.path().join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&drive, &link).unwrap();
+        let wt = link.join("wt2");
+        git(std::path::Path::new(&primary), &["worktree", "add", "-b", "two", &wt.to_string_lossy()]);
+        let ws = call(&w, "w1", "workspace_create", serde_json::json!({ "name": "wt2", "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+        let ws_id = ws["id"].as_str().unwrap();
+        summarize(&w, ws_id);
+        assert!(w.workspaces.worktree_origin(ws_id).unwrap().is_some());
+        std::fs::remove_dir_all(&drive).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(drop_removed(&w).is_empty());
+        assert!(has(&w, ws_id));
+    }
+
+    #[test]
+    fn any_doubt_keeps_the_workspace() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        let git_dir = std::path::Path::new(&primary).join(".git");
+        let remove = || git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+
+        // Nothing remembered (a row from before this was recorded).
+        w.workspaces.set_worktree_origin(&ws_id, &wt.to_string_lossy(), None).unwrap();
+        remove();
+        assert!(drop_removed(&w).is_empty());
+
+        git(std::path::Path::new(&primary), &["worktree", "add", &wt.to_string_lossy(), "feature"]);
+        summarize(&w, &ws_id);
+        remove();
+        // Another worktree's record cannot be read.
+        let broken = git_dir.join("worktrees/broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        assert!(drop_removed(&w).is_empty(), "unreadable record");
+        std::fs::remove_dir_all(&broken).unwrap();
+        // The repository itself is missing, or its folder is an empty one.
+        let away = dir.path().join("away");
+        std::fs::rename(&git_dir, &away).unwrap();
+        assert!(drop_removed(&w).is_empty(), "no repository");
+        std::fs::create_dir(&git_dir).unwrap();
+        assert!(drop_removed(&w).is_empty(), "an empty folder is no repository");
+        std::fs::remove_dir(&git_dir).unwrap();
+        std::fs::rename(&away, &git_dir).unwrap();
+        // The folder is there, though git does not list it.
+        std::fs::create_dir(&wt).unwrap();
+        assert!(drop_removed(&w).is_empty(), "folder still there");
+        std::fs::remove_dir(&wt).unwrap();
+        // Being removed already.
+        let claim = crate::worktree_removals::Removal {
+            workspace_id: ws_id.clone(),
+            profile_id: PID.into(),
+            primary_cwd: primary.clone(),
+            worktree_path: wt.to_string_lossy().into(),
+        };
+        w.removals.begin(claim).unwrap();
+        assert!(drop_removed(&w).is_empty(), "a removal in progress");
+        assert!(w.removals.is_removing(&ws_id), "left to finish");
+        w.removals.end(&crate::worktree_removals::RemovalEnd { workspace_id: ws_id.clone(), error: None });
+        assert!(has(&w, &ws_id));
+        // With every doubt gone, it goes.
+        assert_eq!(drop_removed(&w), vec![ws_id]);
+    }
+
+    #[test]
+    fn what_is_remembered_follows_the_folder() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        let origin = || w.workspaces.worktree_origin(&ws_id).unwrap();
+        let update = |folder: &std::path::Path| {
+            w.workspaces
+                .update(&ws_id, serde_json::from_value(serde_json::json!({ "rootFolder": folder.to_string_lossy() })).unwrap())
+                .unwrap()
+        };
+        summarize(&w, &ws_id);
+        let first = origin().expect("a Linked worktree");
+        assert_eq!(first.common_dir, crate::git_libgit2::canonicalize_lossy(&std::path::Path::new(&primary).join(".git")));
+        // The same folder again changes nothing; another one forgets it.
+        update(&wt);
+        assert_eq!(origin(), Some(first.clone()));
+        update(std::path::Path::new(&primary));
+        assert_eq!(origin(), None);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None, "the main folder is no Linked worktree");
+        update(&wt);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), Some(first.clone()));
+        // Git partway through deleting it: `.git` gone, still listed.
+        let dot_git = std::fs::read(wt.join(".git")).unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), Some(first));
+        // Another repository in its place.
+        git(&wt, &["init"]);
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None);
+        // A folder inside a worktree is not the worktree.
+        std::fs::remove_dir_all(wt.join(".git")).unwrap();
+        std::fs::write(wt.join(".git"), dot_git).unwrap();
+        update(&wt.join("node_modules"));
+        summarize(&w, &ws_id);
+        assert_eq!(origin(), None);
+        drop(dir);
+    }
+
+    // ── `abundio worktree remove` ──
+
+    fn agent_caller(workspace_id: &str) -> crate::control_protocol::Caller {
+        crate::control_protocol::Caller {
+            pty_id: "pty".into(),
+            pane_id: "pane".into(),
+            workspace_id: workspace_id.into(),
+            window_label: "w1".into(),
+            label: None,
+        }
+    }
+
+    /// The refusal's code, or the checked request.
+    fn ask(w: &World, caller: &str, name: &str, force: bool) -> Result<Value, String> {
+        match crate::control_host::worktree_remove_scope(&host_of(w), &agent_caller(caller), name, force) {
+            Ok((request, scope)) => {
+                assert_eq!((scope.open, scope.window_label.as_str()), (false, "w1"), "never opened for the call");
+                Ok(serde_json::to_value(request).unwrap())
+            }
+            Err(answer) => {
+                let body: Value = serde_json::from_str(&answer.body).unwrap();
+                Err(body["error"]["code"].as_str().unwrap().to_string())
+            }
+        }
+    }
+
+    /// `worktree_world` and the Workspace of its main folder, the caller's.
+    fn remove_world(w: &World) -> (tempfile::TempDir, String, std::path::PathBuf, String, String) {
+        let (dir, primary, wt, ws_id) = worktree_world(w);
+        std::fs::write(std::path::Path::new(&primary).join(".git/info/exclude"), "node_modules\n").unwrap();
+        let home = call(w, "w1", "workspace_create", serde_json::json!({ "name": "home", "rootFolder": primary, "profileId": PID })).unwrap();
+        (dir, primary, wt, ws_id, home["id"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn an_agent_removes_a_worktree_and_its_branch_stays() {
+        let w = world();
+        let (_dir, primary, wt, ws_id, home) = remove_world(&w);
+        let r = ask(&w, &home, "WT", false).unwrap();
+        assert_eq!(r["op"], "worktree.remove");
+        assert_eq!(r["workspaceId"], ws_id.as_str());
+        assert_eq!(r["branch"], "feature");
+        assert_eq!(r["primaryCwd"], primary.as_str(), "as the main folder's Workspace spells it");
+        // What the Window then asks for.
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": r["workspaceId"] });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists() && !has(&w, &ws_id));
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1);
+        git(std::path::Path::new(&primary), &["rev-parse", "--verify", "refs/heads/feature"]);
+    }
+
+    #[test]
+    fn what_force_never_overrides() {
+        let w = world();
+        let (dir, primary, wt, ws_id, home) = remove_world(&w);
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        call(&w, "w1", "workspace_create", serde_json::json!({ "name": "plain", "rootFolder": plain.to_string_lossy(), "profileId": PID })).unwrap();
+        for force in [false, true] {
+            let code = |caller: &str, name: &str| ask(&w, caller, name, force).unwrap_err();
+            assert_eq!(code(&ws_id, "wt"), "own_workspace");
+            assert_eq!(code(&ws_id, "home"), "not_a_worktree", "a main folder");
+            assert_eq!(code(&home, "plain"), "not_a_worktree", "no git at all");
+            assert_eq!(code(&home, "nope"), "not_found");
+            git(std::path::Path::new(&primary), &["worktree", "lock", &wt.to_string_lossy()]);
+            assert_eq!(code(&home, "wt"), "locked");
+            git(std::path::Path::new(&primary), &["worktree", "unlock", &wt.to_string_lossy()]);
+            let claim = crate::worktree_removals::Removal {
+                workspace_id: ws_id.clone(),
+                profile_id: PID.into(),
+                primary_cwd: primary.clone(),
+                worktree_path: wt.to_string_lossy().into(),
+            };
+            w.removals.begin(claim).unwrap();
+            assert_eq!(code(&home, "wt"), "workspace_removing");
+            w.removals.end(&crate::worktree_removals::RemovalEnd { workspace_id: ws_id.clone(), error: None });
+        }
+    }
+
+    #[test]
+    fn what_could_be_lost_is_refused_unless_forced() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let code = || {
+            assert!(ask(&w, &home, "wt", true).is_ok(), "--force overrides it");
+            ask(&w, &home, "wt", false).err()
+        };
+        let commit = |text: &str| {
+            std::fs::write(wt.join("a.txt"), text).unwrap();
+            git(&wt, &["commit", "-am", text]);
+        };
+        // An untracked file, then a commit on the branch, which stays.
+        std::fs::write(wt.join("new.txt"), "1").unwrap();
+        assert_eq!(code().as_deref(), Some("uncommitted"));
+        std::fs::remove_file(wt.join("new.txt")).unwrap();
+        commit("on the branch");
+        assert_eq!(code(), None);
+        // On no branch: fine where a branch or a tag holds the commit.
+        git(&wt, &["checkout", "--detach"]);
+        assert_eq!(code(), None);
+        assert_eq!(ask(&w, &home, "wt", false).unwrap()["branch"], Value::Null);
+        commit("on nothing");
+        assert_eq!(code().as_deref(), Some("commits_lost"));
+        git(&wt, &["tag", "-a", "kept", "-m", "kept"]);
+        assert_eq!(code(), None);
+        git(&wt, &["tag", "-d", "kept"]);
+        git(&wt, &["update-ref", "refs/remotes/origin/team/x", "HEAD"]);
+        assert_eq!(code(), None);
+        git(&wt, &["checkout", "feature"]);
+        // Halfway through a merge.
+        let git_dir = std::path::Path::new(&primary).join(".git/worktrees/wt");
+        std::fs::copy(std::path::Path::new(&primary).join(".git/refs/heads/main"), git_dir.join("MERGE_HEAD")).unwrap();
+        assert_eq!(code().as_deref(), Some("state_unknown"));
+        std::fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+        // A state that cannot be read is not "clean".
+        std::fs::write(git_dir.join("index"), "not an index").unwrap();
+        assert_eq!(code().as_deref(), Some("state_unknown"));
+    }
+
+    #[test]
+    fn a_worktree_whose_folder_is_gone_is_finished_with_gits_record() {
+        let w = world();
+        let (_dir, primary, wt, ws_id, home) = remove_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_dir_all(&wt).unwrap();
+        let r = ask(&w, &home, "wt", false).unwrap();
+        assert_eq!(r["branch"], "feature");
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!has(&w, &ws_id));
+        assert_eq!(crate::git_libgit2::list_repo_worktrees(&primary).unwrap().len(), 1);
+    }
+
+    /// A container can write the worktrees folder and git's records, so it
+    /// can make both name a folder outside it (ADR-0072).
+    #[cfg(unix)]
+    #[test]
+    fn a_container_cannot_have_a_folder_outside_it_deleted() {
+        let w = world();
+        let (dir, primary, _wt, _ws_id, home) = remove_world(&w);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let mount = dir.path().join("app.worktrees");
+        std::fs::create_dir_all(mount.join("sub")).unwrap();
+        crate::container::mark_container_writable(&mount);
+        for (name, at) in [("x", "x"), ("nested", "sub/nested")] {
+            let wt = mount.join(at);
+            git(std::path::Path::new(&primary), &["worktree", "add", "-b", name, &wt.to_string_lossy()]);
+            let ws = call(&w, "w1", "workspace_create", serde_json::json!({ "name": name, "rootFolder": wt.to_string_lossy(), "profileId": PID })).unwrap();
+            let ws_id = ws["id"].as_str().unwrap().to_string();
+            summarize(&w, &ws_id);
+            assert!(ask(&w, &home, name, false).is_ok(), "an ordinary one can go");
+
+            let (swapped, target) = if name == "x" {
+                (wt.clone(), outside.clone())
+            } else {
+                std::fs::create_dir(outside.join("nested")).unwrap();
+                (mount.join("sub"), outside.join("nested"))
+            };
+            std::fs::rename(&swapped, dir.path().join(format!("moved-{name}"))).unwrap();
+            std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+            let record = std::path::Path::new(&primary).join(".git/worktrees").join(name).join("gitdir");
+            std::fs::write(record, format!("{}/.git\n", target.display())).unwrap();
+
+            assert_eq!(ask(&w, &home, name, true), Err("not_a_worktree".into()));
+            let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+            assert!(call(&w, "w1", "worktree_remove", args).is_err());
+            assert!(target.exists() && outside.join("keep.txt").exists());
+            assert!(has(&w, &ws_id));
+        }
+    }
+
+    #[test]
+    fn a_folder_others_use_is_never_deleted() {
+        let w = world();
+        let (_dir, _primary, wt, _ws_id, home) = remove_world(&w);
+        let add = |profile: &str, folder: &std::path::Path| {
+            w.workspaces.create("guest", &folder.to_string_lossy(), profile).unwrap().workspace.id
+        };
+        let refused = |caller: &str, code: &str| {
+            for force in [false, true] {
+                assert_eq!(ask(&w, caller, "wt", force), Err(code.into()));
+            }
+        };
+        // Another Profile's Workspace on the very same folder.
+        w.workspaces.add_test_profile("other");
+        let guest = add("other", &wt);
+        refused(&home, "folder_taken");
+        w.workspaces.delete(&guest).unwrap();
+        // One of this Profile on a folder inside it: not for others, nor itself.
+        let sub = add(PID, &wt.join("node_modules"));
+        refused(&home, "folder_taken");
+        refused(&sub, "own_workspace");
+        w.workspaces.delete(&sub).unwrap();
+        assert!(ask(&w, &home, "wt", false).is_ok());
+    }
+
+    #[test]
+    fn what_git_status_does_not_show_is_refused_unless_forced() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let inner = wt.join("node_modules/inner");
+        git(std::path::Path::new(&primary), &["worktree", "add", "-b", "inner", &inner.to_string_lossy()]);
+        assert_eq!(ask(&w, &home, "wt", false), Err("contains_worktree".into()));
+        assert!(ask(&w, &home, "wt", true).is_ok());
+        git(std::path::Path::new(&primary), &["worktree", "remove", "--force", &inner.to_string_lossy()]);
+        assert!(ask(&w, &home, "wt", false).is_ok());
+        let modules = std::path::Path::new(&primary).join(".git/worktrees/wt/modules");
+        std::fs::create_dir_all(modules.join("sub")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("submodules".into()));
+        assert!(ask(&w, &home, "wt", true).is_ok());
+    }
+
+    #[test]
+    fn a_broken_record_hides_neither_the_lock_nor_the_branch_from_force() {
+        let w = world();
+        let (_dir, primary, wt, _ws_id, home) = remove_world(&w);
+        let main = std::path::Path::new(&primary);
+        std::fs::create_dir_all(main.join(".git/worktrees/broken")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("state_unknown".into()));
+        assert_eq!(ask(&w, &home, "wt", true).unwrap()["branch"], "feature");
+        git(main, &["worktree", "lock", &wt.to_string_lossy()]);
+        assert_eq!(ask(&w, &home, "wt", true), Err("locked".into()));
+    }
+
+    #[test]
+    fn finishing_a_gone_worktree_leaves_another_missing_ones_record() {
+        let w = world();
+        let (dir, primary, wt, ws_id) = worktree_world(&w);
+        summarize(&w, &ws_id);
+        let main = std::path::Path::new(&primary);
+        git(main, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        // Git names this one "wt" too, and its drive is unplugged.
+        let drive = dir.path().join("drive");
+        git(main, &["worktree", "add", "-b", "away", &drive.join("wt").to_string_lossy()]);
+        std::fs::remove_dir_all(&drive).unwrap();
+        let args = serde_json::json!({ "primaryCwd": primary, "worktreePath": wt.to_string_lossy(), "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!has(&w, &ws_id));
+        assert!(main.join(".git/worktrees/wt").exists(), "the other one's record stays");
+    }
+
+    #[test]
+    fn a_half_deleted_worktree_can_be_removed_with_force() {
+        let w = world();
+        let (_dir, _primary, wt, ws_id, home) = remove_world(&w);
+        summarize(&w, &ws_id);
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        assert_eq!(ask(&w, &home, "wt", false), Err("state_unknown".into()));
+        let r = ask(&w, &home, "wt", true).unwrap();
+        let args = serde_json::json!({ "primaryCwd": r["primaryCwd"], "worktreePath": r["folder"], "workspaceId": ws_id });
+        call(&w, "w1", "worktree_remove", args).unwrap();
+        assert!(!wt.exists() && !has(&w, &ws_id));
+    }
+
+    #[test]
+    fn a_removal_in_flight_is_listed_for_its_profile() {
+        let w = world();
+        w.removals
+            .begin(crate::worktree_removals::Removal {
+                workspace_id: "ws".into(),
+                profile_id: PID.into(),
+                primary_cwd: "/r".into(),
+                worktree_path: "/r.wt".into(),
+            })
+            .unwrap();
+        let listed = call(&w, "w1", "worktree_removals_list", serde_json::json!({ "profileId": PID })).unwrap();
+        assert_eq!(listed[0]["workspaceId"], "ws");
+        assert_eq!(listed[0]["primaryCwd"], "/r");
     }
 
     #[test]
@@ -1208,74 +2123,113 @@ mod tests {
         let w = world();
         let e = call(&w, "w1", "pty_resize", serde_json::json!({ "ptyId": "p" })).unwrap_err();
         assert!(e.to_string().contains("pty_resize: bad arguments"), "{e}");
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-        };
-        assert!(dispatch(&host, &ClientId::from("w1"), "open_settings_window", Value::Null).is_none());
+        assert!(dispatch(&host_of(&w), &ClientId::from("w1"), "open_settings_window", Value::Null).is_none());
+    }
+
+    /// The command table's entries of one section.
+    fn declared(section: &str) -> serde_json::Map<String, Value> {
+        let table: Value = serde_json::from_str(COMMANDS_JSON).unwrap();
+        table[section].as_object().unwrap().clone()
+    }
+
+    /// Declared as a `namedHost` command, but answered by the server itself
+    /// (`abundio-server`'s `main.rs`).
+    const THE_SERVERS_OWN: &str = "pty_resync";
+
+    /// The names `run` and `env` have a branch for, read from this file.
+    fn branches() -> std::collections::BTreeSet<String> {
+        let source = include_str!("host_api.rs");
+        branches_in(&source[..source.find("#[cfg(test)]\nmod tests").unwrap()])
+    }
+
+    fn branches_in(code: &str) -> std::collections::BTreeSet<String> {
+        // An arm too long for one line continues with `| "name"` on the next.
+        let code = code.replace("\n        | \"", " | \"");
+        let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
+        code.lines()
+            .filter_map(|l| {
+                let arm = l.strip_prefix("        \"").and_then(|_| l.split_once(" =>")).map(|(names, _)| names);
+                arm.or_else(|| l.split_once("if c == ").map(|(_, r)| r))
+            })
+            .flat_map(quoted)
+            .collect()
     }
 
     #[test]
-    fn handles_every_command_the_window_routes_here() {
-        let ts = include_str!("../../../../src/lib/hostApiCommands.ts");
-        let listed: Vec<&str> = ts
-            .split('"')
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1)
-            .map(|(_, s)| s)
-            .collect();
-        assert!(listed.len() >= 30);
+    fn reads_the_names_of_an_arm_split_over_lines() {
+        let code = "        \"one\" => 1,\n        \"two\"\n        | \"three\"\n        | \"four\" => {\n            \"not_a_branch\"\n";
+        assert_eq!(branches_in(code).into_iter().collect::<Vec<_>>(), ["four", "one", "three", "two"]);
+    }
+
+    #[test]
+    fn every_branch_is_declared_and_every_declared_command_has_one() {
+        let mut names: std::collections::BTreeSet<String> = declared("handler").keys().cloned().collect();
+        names.extend(declared("namedHost").keys().filter(|n| *n != THE_SERVERS_OWN).cloned());
+        assert!(names.len() > 100);
+        let branches = branches();
+        let differ: Vec<_> = branches.symmetric_difference(&names).collect();
+        assert!(differ.is_empty(), "only a branch, or only in commands.json: {differ:?}");
+        let server = include_str!("../../abundio-server/src/main.rs");
+        assert!(server.contains(&format!("command == \"{THE_SERVERS_OWN}\"")));
+    }
+
+    #[test]
+    fn the_table_declares_the_arguments_each_command_reads() {
         let w = world();
-        let host = Host {
-            workspaces: &w.workspaces,
-            profiles: &w.profiles,
-            ptys: &w.ptys,
-            status: &w.status,
-            layouts: &w.layouts,
-            facts: &w.facts,
-            agents: &w.agents,
-            env: None,
-            hook_env: None,
-            events: &w.events,
-            clients: &w.clients,
-            files: &w.files,
-            git: &w.git,
-            worktrees: &w.worktrees,
-            search: &w.search,
-            prompt_actions: &w.prompt_actions,
-            handles: &w.handles,
-            hooks_guard: &w.hooks_guard,
-            skill_guard: &w.skill_guard,
-            pending: &w.pending,
-            waits: &w.waits,
-        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let env = crate::env_vars::EnvVarStore::new(conn);
+        let host = Host { env: Some(&env), ..host_of(&w) };
         // Commands that take no arguments run for real: never the ones that
         // reach the user's machine (the keychain, the login shell's PATH,
         // their Agents' and skill folders).
         const REACH_OUT: &[&str] =
             &["env_retry_key", "agents_path_is_resolved", "agent_hook_status", "agent_skill_status"];
-        for name in listed.into_iter().filter(|n| !REACH_OUT.contains(n)) {
-            // Missing arguments: a host command says so; any other is `None`.
-            assert!(dispatch(&host, &ClientId::from("w"), name, serde_json::json!({ "_": 0 })).is_some(), "{name}");
+        let mut entries = declared("handler");
+        entries.extend(declared("namedHost"));
+        entries.remove(THE_SERVERS_OWN);
+        for (name, entry) in entries {
+            let args = entry["args"].as_object().cloned().unwrap_or_default();
+            if REACH_OUT.contains(&name.as_str()) {
+                assert!(args.is_empty(), "{name}");
+                continue;
+            }
+            let mut known = false;
+            let read = crate::arg_probe::arguments_read(|| {
+                known = dispatch(&host, &ClientId::from("w1"), &name, Value::Null).is_some();
+            });
+            assert!(known, "{name}");
+            let mut reads: Vec<String> =
+                read.iter().map(|a| format!("{}{}", a.name, if a.optional { "?" } else { "" })).collect();
+            let mut says: Vec<String> =
+                args.iter().filter(|(_, v)| *v != "routing").map(|(k, _)| k.clone()).collect();
+            reads.sort();
+            says.sort();
+            assert_eq!(says, reads, "{name}: what commands.json declares, and what the command reads");
+
+            // A route that looks inside an argument names a field it has.
+            let route = &entry["route"];
+            let inside = match (route["split"].as_str(), route["arg"].as_str()) {
+                (Some(list), _) => route["key"].as_str().map(|key| (list, key)),
+                (None, Some(arg)) => arg.split_once('.'),
+                _ => None,
+            };
+            // `ids.0` is a list's first item; a status op is an enum, whose
+            // fields serde does not name (`hostRouting.test.ts` covers it).
+            if let Some((arg, field)) = inside.filter(|(_, f)| *f != "0" && name != "status_apply") {
+                let fields = &read.iter().find(|a| a.name == arg).unwrap().fields;
+                assert!(fields.iter().any(|f| f == field), "{name}: {arg} has no {field}, only {fields:?}");
+            }
         }
+    }
+
+    #[test]
+    fn the_table_says_which_commands_may_block() {
+        assert!(may_block("fs_read_file"));
+        assert!(may_block("workspace_delete"));
+        assert!(!may_block("pty_write"));
+        assert!(!may_block("status_apply"));
+        // Not one of these: off the async runtime, to be safe.
+        assert!(may_block("something_new"));
     }
 }

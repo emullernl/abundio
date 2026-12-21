@@ -1255,7 +1255,7 @@ pub fn detect_default_branch_uncached(cwd: &str) -> Result<String, AbundioError>
 //   - linked worktree: path() = <main>/.git/worktrees/<name>   → strip 2 = <main>/.git
 // This relies on git's standard on-disk worktree layout. See ADR-0017.
 
-fn canonicalize_lossy(p: &Path) -> String {
+pub(crate) fn canonicalize_lossy(p: &Path) -> String {
     std::fs::canonicalize(p)
         .map(|c| strip_verbatim_prefix(&c.to_string_lossy()))
         .unwrap_or_else(|_| p.to_string_lossy().to_string())
@@ -1506,31 +1506,92 @@ pub fn add_worktree(
 /// Remove the worktree whose folder is `worktree_path`: deletes the folder and
 /// prunes git's admin link. The branch is left intact. Errors (without forcing)
 /// if the worktree is locked.
+///
+/// The folder goes **first** and git's record last (ADR-0068). libgit2's own
+/// prune with `working_tree(true)` does it the other way round, so partway
+/// through a long delete git would no longer list the worktree (and the
+/// worktree sync would drop its Workspace), and a delete that failed halfway
+/// would leave a half-deleted folder git no longer tracks. This way a failure
+/// at any point leaves git listing it, and trying again finishes the job.
+///
+/// What is deleted is `worktree_path` itself, never the path git's record
+/// names: a container can write both the record and the worktrees folder, so
+/// together they could name any folder of the Host.
 pub fn remove_worktree(primary_cwd: &str, worktree_path: &str) -> Result<(), AbundioError> {
+    let refuse_link = || {
+        if crate::container::leaves_container_by_link(Path::new(worktree_path)) {
+            return Err(AbundioError::InvalidOperation(format!(
+                "{worktree_path} goes through a link inside a folder a container can write, so it is not deleted"
+            )));
+        }
+        Ok(())
+    };
+    refuse_link()?;
     let main_repo = open_main_repo(primary_cwd)?;
     let target = canonicalize_lossy(Path::new(worktree_path));
 
     let names = main_repo
         .worktrees()
         .map_err(|e| AbundioError::Git(format!("worktrees: {e}")))?;
+    // Once the folder is gone neither path can be resolved, and git's
+    // spelling may differ from ours (`/var` vs `/private/var`): then a gone
+    // worktree whose name is the folder's (as Add worktree names them) is it,
+    // so Try again still prunes git's record.
+    let target_name = Path::new(worktree_path).file_name().and_then(|n| n.to_str());
+    let is_target = |name: &str, wt: &git2::Worktree| {
+        canonicalize_lossy(wt.path()) == target
+            || (!wt.path().exists() && !Path::new(worktree_path).exists() && Some(name) == target_name)
+    };
     for name in names.iter().flatten() {
         let Ok(wt) = main_repo.find_worktree(name) else {
             continue;
         };
-        if canonicalize_lossy(wt.path()) == target {
-            let mut opts = WorktreePruneOptions::new();
-            // valid: prune even though the worktree still exists.
-            // working_tree: actually delete the folder on disk.
-            // locked stays false → a locked worktree errors instead of force-prune.
-            opts.valid(true).working_tree(true);
-            wt.prune(Some(&mut opts))
-                .map_err(|e| AbundioError::Git(format!("prune worktree: {e}")))?;
-            return Ok(());
+        if is_target(name, &wt) {
+            // A locked worktree is refused, as `git worktree remove` does.
+            refuse_locked(&wt, name)?;
+            // Again, right before deleting.
+            refuse_link()?;
+            let folder = Path::new(&target);
+            if folder.exists() {
+                crate::delete_folder::delete_folder(Path::new(worktree_path), folder).map_err(|e| {
+                    AbundioError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("could not delete {}: {e}", folder.display()),
+                    ))
+                })?;
+            }
+            return prune_unlocked(&wt, name);
         }
     }
     Err(AbundioError::NotFound(format!(
         "worktree not found: {worktree_path}"
     )))
+}
+
+/// Prune git's record `name` of a worktree whose folder is already gone.
+/// Refused if it is locked, as in [`remove_worktree`].
+pub fn prune_worktree_record(common_dir: &str, name: &str) -> Result<(), AbundioError> {
+    let repo = Repository::open(common_dir).map_err(|e| AbundioError::Git(format!("open main repo: {e}")))?;
+    let wt = repo.find_worktree(name).map_err(|e| AbundioError::Git(format!("worktree {name}: {e}")))?;
+    prune_unlocked(&wt, name)
+}
+
+fn refuse_locked(wt: &git2::Worktree, name: &str) -> Result<(), AbundioError> {
+    if matches!(wt.is_locked(), Ok(git2::WorktreeLockStatus::Unlocked)) {
+        return Ok(());
+    }
+    Err(AbundioError::Git(format!(
+        "the worktree '{name}' is locked; unlock it with `git worktree unlock` first"
+    )))
+}
+
+fn prune_unlocked(wt: &git2::Worktree, name: &str) -> Result<(), AbundioError> {
+    refuse_locked(wt, name)?;
+    let mut opts = WorktreePruneOptions::new();
+    // valid: prune even if git still thinks the worktree is there.
+    // working_tree stays false: the folder is already gone.
+    opts.valid(true);
+    wt.prune(Some(&mut opts)).map_err(|e| AbundioError::Git(format!("prune worktree: {e}")))
 }
 
 /// True if the worktree at `cwd` has any staged or unstaged change, or an
@@ -1552,29 +1613,32 @@ pub fn worktree_is_dirty(cwd: &str) -> bool {
 /// question, and nothing in the types keeps the two honest. The agreement is
 /// enforced by test (`dirtiness_agrees_between_the_status_walk_and_the_changed_file_sections`).
 pub fn worktree_is_dirty_in(repo: &Repository) -> bool {
+    worktree_dirty_strict(repo).unwrap_or(false)
+}
+
+/// [`worktree_is_dirty_in`], saying so when the state cannot be read.
+pub fn worktree_dirty_strict(repo: &Repository) -> Result<bool, git2::Error> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(false)
         .include_ignored(false);
-    let dirty = match repo.statuses(Some(&mut opts)) {
-        Ok(statuses) => statuses.iter().any(|s| {
-            s.status().intersects(
-                Status::WT_NEW
-                    | Status::WT_MODIFIED
-                    | Status::WT_DELETED
-                    | Status::WT_RENAMED
-                    | Status::WT_TYPECHANGE
-                    | Status::INDEX_NEW
-                    | Status::INDEX_MODIFIED
-                    | Status::INDEX_DELETED
-                    | Status::INDEX_RENAMED
-                    | Status::INDEX_TYPECHANGE
-                    | Status::CONFLICTED,
-            )
-        }),
-        Err(_) => false,
-    };
-    dirty
+    let statuses = repo.statuses(Some(&mut opts))?;
+    let dirty = statuses.iter().any(|s| {
+        s.status().intersects(
+            Status::WT_NEW
+                | Status::WT_MODIFIED
+                | Status::WT_DELETED
+                | Status::WT_RENAMED
+                | Status::WT_TYPECHANGE
+                | Status::INDEX_NEW
+                | Status::INDEX_MODIFIED
+                | Status::INDEX_DELETED
+                | Status::INDEX_RENAMED
+                | Status::INDEX_TYPECHANGE
+                | Status::CONFLICTED,
+        )
+    });
+    Ok(dirty)
 }
 
 /// Cap on bytes read per untracked file when counting lines. Bounds the I/O on

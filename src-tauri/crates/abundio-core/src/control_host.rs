@@ -41,6 +41,330 @@ fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, An
     close_scope_for(caller, &target, live)
 }
 
+/// Every Workspace of the caller's Profile, as resolution needs them, and
+/// the Profile's id.
+fn profile_rows(host: &Host<'_>, caller: &Caller) -> Result<(String, Vec<WorkspaceRow>), Answer> {
+    let store = host.workspaces;
+    let profile = store
+        .profile_of(&caller.workspace_id)
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?
+        .ok_or_else(|| error_answer(409, "not_found", "your Workspace no longer exists"))?;
+    let rows = store
+        .list_work(&profile)
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?
+        .into_iter()
+        .map(|w| WorkspaceRow {
+            id: w.workspace.id,
+            name: w.workspace.name,
+            folder: w.workspace.root_folder,
+        })
+        .collect();
+    Ok((profile, rows))
+}
+
+/// `workspace add`, checked (ADR-0079): carried out by the caller's own
+/// Window, with the folder made absolute and every refusal already made.
+fn add_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    cwd: Option<&str>,
+    folder: &str,
+    name: Option<String>,
+) -> Result<(Request, Scope), Answer> {
+    // A container pane reaches only what its Agents made (ADR-0072).
+    if container_reach(host, caller).is_some() {
+        return Err(container_scope_answer());
+    }
+    let path = add_folder_path(folder, cwd, caller.is_outside())?;
+    let (profile, rows) = profile_rows(host, caller)?;
+    let shown = path.to_string_lossy().into_owned();
+    let check = crate::workspace_folders::check(
+        host.workspaces,
+        &crate::app_paths::shared_root(),
+        &shown,
+        &profile,
+        None,
+    )
+    .map_err(|e| error_answer(500, "internal", &e.to_string()))?;
+    // Without --name it is named after the folder it gets, which worktree
+    // expansion may move to its worktree's top, as the Window will.
+    let wanted = name.clone().unwrap_or_else(|| {
+        let worktrees = crate::worktree_commands::list_repo_worktrees(shown.clone()).unwrap_or_default();
+        folder_name(&focal_folder(&path, &worktrees))
+    });
+    if let Some(answer) = add_refusal(&path, &wanted, &check, &rows) {
+        return Err(answer);
+    }
+    Ok((
+        Request::WorkspaceAdd {
+            folder: shown,
+            name,
+            other_profiles: check.other_profiles,
+        },
+        Scope::home(caller),
+    ))
+}
+
+/// `workspace remove`, checked (ADR-0079): the set it removes, found with
+/// git, none of it the caller's own, out of a container's reach, or being
+/// removed as a worktree.
+fn remove_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    name: &str,
+    force: bool,
+) -> Result<(Request, Scope), Answer> {
+    let (_, rows) = profile_rows(host, caller)?;
+    let target = pick_workspace(&rows, name)
+        .cloned()
+        .map_err(|(code, msg)| error_answer(409, code, &msg))?;
+    // A Missing folder has no worktrees to list: no cascade, and no refusal.
+    let worktrees = crate::worktree_commands::list_repo_worktrees(target.folder.clone()).unwrap_or_default();
+    let set = remove_set(&target, &rows, &worktrees);
+    let reach = container_reach(host, caller);
+    for row in &set {
+        if let Some(answer) = refusal_within(reach.as_deref(), &row.id) {
+            return Err(answer);
+        }
+        if host.removals.is_removing(&row.id) {
+            return Err(error_answer(
+                409,
+                "workspace_removing",
+                &format!("the Workspace {:?} is being removed", row.name),
+            ));
+        }
+    }
+    let live = set
+        .iter()
+        .find_map(|r| host.ptys.control_tokens().window_for_workspace(&r.id));
+    let scope = remove_scope_for(caller, &set, live)?;
+    let container_ids = set
+        .iter()
+        .filter(|r| host.workspaces.container_enabled(&r.id).unwrap_or(false))
+        .map(|r| r.id.clone())
+        .collect();
+    Ok((
+        Request::WorkspaceRemove {
+            name: target.name.clone(),
+            force,
+            ids: set.into_iter().map(|r| r.id).collect(),
+            container_ids,
+        },
+        scope,
+    ))
+}
+
+/// `worktree remove`, checked: another Workspace of the Profile that is a
+/// **Linked worktree**, nothing of it lost that git can tell. Found by what
+/// the Host remembers when its folder is already gone or half deleted.
+pub(crate) fn worktree_remove_scope(
+    host: &Host<'_>,
+    caller: &Caller,
+    name: &str,
+    force: bool,
+) -> Result<(Request, Scope), Answer> {
+    use crate::worktree_sync as sync;
+    let (_, rows) = profile_rows(host, caller)?;
+    let target = pick_workspace(&rows, name)
+        .cloned()
+        .map_err(|(code, msg)| error_answer(409, code, &msg))?;
+    let refuse = |code: &str, message: String| Err(error_answer(409, code, &message));
+    if target.id == caller.workspace_id && !caller.is_outside() {
+        return refuse(
+            "own_workspace",
+            "you cannot remove your own worktree; that would stop you too".into(),
+        );
+    }
+    if let Some(answer) = container_refusal(host, caller, &target.id) {
+        return Err(answer);
+    }
+    if host.removals.is_removing(&target.id) {
+        return refuse("workspace_removing", format!("the worktree {:?} is already being removed", target.name));
+    }
+
+    let folder = Path::new(&target.folder);
+    // The deletion refuses it too; nothing is read through such a link.
+    if crate::container::leaves_container_by_link(folder) {
+        return refuse(
+            "not_a_worktree",
+            "that Workspace's folder goes through a link inside a folder a container can write, so it is not deleted; --force does not override this. Ask the user".into(),
+        );
+    }
+    // The folder goes for everyone, so nobody else may be using it: another
+    // Profile may share it, and a Workspace may sit on a folder inside it.
+    let everyone = host
+        .workspaces
+        .all_folders()
+        .map_err(|e| error_answer(500, "internal", &e.to_string()))?;
+    let others: Vec<_> = everyone
+        .iter()
+        .filter(|r| r.id != target.id && crate::workspace_folders::is_within(Path::new(&r.root_folder), folder))
+        .collect();
+    if !caller.is_outside() && others.iter().any(|r| r.id == caller.workspace_id) {
+        return refuse(
+            "own_workspace",
+            "your own Workspace's folder is inside that worktree; removing it would stop you too".into(),
+        );
+    }
+    if !others.is_empty() {
+        let mine: Vec<_> = rows.iter().filter(|r| others.iter().any(|o| o.id == r.id)).collect();
+        let who = match mine.first() {
+            Some(r) => format!("the Workspace {:?} uses a folder in that worktree; `abundio workspace remove` it first", r.name),
+            None => "a Workspace of another Profile uses that worktree's folder. Ask the user".into(),
+        };
+        return refuse("folder_taken", format!("{who}. --force does not override this"));
+    }
+    let gone = sync::is_gone(folder);
+    let remembered = host.workspaces.worktree_origin(&target.id).unwrap_or_default();
+    let origin = match (sync::origin_of(folder), remembered) {
+        (Some(now), _) => Some(now),
+        // No longer readable as a worktree: gone, or left half deleted by a
+        // removal that failed, which git still lists.
+        (None, Some(known)) if gone || matches!(sync::find_record(&known, folder), Ok(Some(_))) => Some(known),
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        return refuse(
+            "not_a_worktree",
+            format!(
+                "the Workspace {:?} is not a linked git worktree; `abundio workspace remove` takes it off the list without deleting its folder",
+                target.name
+            ),
+        );
+    };
+    let common = Path::new(&origin.common_dir);
+    let record = match sync::find_record(&origin, folder) {
+        Ok(r) => r,
+        // Forced: another record is broken, so look past the ones that are.
+        Err(_) if force => sync::find_readable_record(&origin, folder),
+        Err(e) => return refuse("state_unknown", format!("cannot read that worktree's repository ({e})")),
+    };
+    let mut branch = None;
+    if let Some(record) = &record {
+        if sync::is_locked(common, &record.name) {
+            return refuse(
+                "locked",
+                "that worktree is locked with `git worktree lock`; --force does not override this. Ask the user".into(),
+            );
+        }
+        branch = sync::kept_branch(common, &record.name);
+        if !force {
+            match sync::nested_worktrees(common, &record.name, folder) {
+                Ok(inside) if inside.is_empty() => {}
+                Ok(inside) => {
+                    return refuse(
+                        "contains_worktree",
+                        format!(
+                            "another worktree is inside that folder and would be deleted too: {}. Remove it first, or add --force only if the user asked",
+                            inside.join(", ")
+                        ),
+                    )
+                }
+                Err(e) => return refuse("state_unknown", format!("cannot read that worktree's repository ({e})")),
+            }
+            if sync::has_submodules(common, &record.name) {
+                return refuse(
+                    "submodules",
+                    "that worktree has submodules, and commits made in them go with it unless they were pushed. Add --force only if the user asked".into(),
+                );
+            }
+        }
+    }
+    if !force && !gone {
+        if let Some((code, why)) = sync::loss_refusal(folder) {
+            return refuse(code, format!("{why}. Add --force only if the user asked"));
+        }
+    }
+
+    // The main folder as its own Workspace spells it, so the Window can take
+    // the user there.
+    let main = git2::Repository::open(common)
+        .ok()
+        .and_then(|r| r.workdir().map(Path::to_path_buf))
+        .filter(|p| p.is_dir());
+    let primary_cwd = match main {
+        Some(main) => {
+            let key = crate::workspace_folders::folder_key(&main);
+            rows.iter()
+                .find(|r| crate::workspace_folders::folder_key(Path::new(&r.folder)) == key)
+                .map(|r| r.folder.clone())
+                .unwrap_or_else(|| crate::git_libgit2::canonicalize_lossy(&main))
+        }
+        None => origin.common_dir.clone(),
+    };
+    let live = host.ptys.control_tokens().window_for_workspace(&target.id);
+    let scope = close_scope_for(caller, &target, live)?;
+    Ok((
+        Request::WorktreeRemove {
+            name: target.name,
+            force,
+            workspace_id: target.id,
+            primary_cwd,
+            folder: target.folder,
+            branch,
+        },
+        scope,
+    ))
+}
+
+fn host_path_of(host: &Host<'_>, workspace_id: &str, path: String) -> String {
+    if !cfg!(windows) {
+        return path;
+    }
+    host.containers.host_path(workspace_id, &path).unwrap_or(path)
+}
+
+/// Refuse a call from a **Container workspace**'s pane that names any other
+/// Workspace than its own or one its Agents made (ADR-0072). `None`: allowed.
+fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<Answer> {
+    refusal_within(container_reach(host, caller).as_deref(), target)
+}
+
+/// Refused unless `target` is within `reach` (`None`: everything is).
+fn refusal_within(reach: Option<&[String]>, target: &str) -> Option<Answer> {
+    if reach.is_none_or(|reach| reach.iter().any(|w| w == target)) {
+        return None;
+    }
+    Some(container_scope_answer())
+}
+
+fn container_scope_answer() -> Answer {
+    error_answer(
+        403,
+        "container_scope",
+        "this pane runs in a container, so it reaches only its own Workspace and the worktrees it made",
+    )
+}
+
+/// The Workspaces a **Container workspace**'s pane reaches: its own and the
+/// ones its Agents made (ADR-0072). `None`: not a container pane, so its
+/// whole Profile.
+fn container_reach(host: &Host<'_>, caller: &Caller) -> Option<Vec<String>> {
+    reach_of(host.workspaces, &caller.workspace_id)
+}
+
+/// `container_reach` from the store. Fails closed: when the store cannot
+/// say whether the Workspace runs in a container, it counts as one, and when
+/// it cannot list the worktrees it made, it reaches only its own.
+fn reach_of(store: &crate::workspace_store::WorkspaceStore, workspace_id: &str) -> Option<Vec<String>> {
+    if let Ok(false) = store.container_enabled(workspace_id) {
+        return None;
+    }
+    // Every Workspace of its container (a **Shared container**'s members,
+    // ADR-0084), and the Container workspaces any of them made.
+    let group = store.container_group(workspace_id).unwrap_or_else(|_| vec![workspace_id.to_string()]);
+    let mut reach = group.clone();
+    for ws in &group {
+        reach.extend(store.containers_made_by(ws).unwrap_or_default());
+    }
+    if !reach.iter().any(|w| w == workspace_id) {
+        reach.push(workspace_id.to_string());
+    }
+    reach.sort();
+    reach.dedup();
+    Some(reach)
+}
+
 /// Where a call naming `workspace` goes, for `caller`.
 fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> Result<Scope, Answer> {
     let Some(name) = workspace else {
@@ -50,6 +374,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
     let target = workspace_in_profile(store, caller, name)?;
     if target.id == caller.workspace_id {
         return Ok(Scope::home(caller));
+    }
+    // A Removing worktree's folder is on its way out (ADR-0068).
+    if host.removals.is_removing(&target.id) {
+        return Err(error_answer(
+            409,
+            "workspace_removing",
+            &format!("the Workspace {:?} is being removed", target.name),
+        ));
     }
     // Nothing new starts in a Missing folder (ADR-0053).
     if !std::path::Path::new(&target.folder).is_dir() {
@@ -80,11 +412,14 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
 fn workspace_list_answer(host: &Host<'_>, caller: &Caller) -> Answer {
     let store = host.workspaces;
     let is_open = |ws: &str| host.ptys.control_tokens().window_for_workspace(ws).is_some();
-    match workspace_listing(store, caller, &is_open) {
+    // A container pane is not told of Workspaces it cannot reach.
+    let reach = container_reach(host, caller);
+    let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
+    match crate::control_protocol::workspace_listing_within(store, caller, &is_open, &within) {
         Ok(mut v) => {
             // Then each Joined profile's Host's, by their `@host` names
             // (ADR-0065); never for a caller that is not this computer's.
-            if caller.label.is_none() {
+            if caller.label.is_none() && reach.is_none() {
                 if let (Some(f), Some(list)) = (FORWARD.get(), v.get_mut("workspaces").and_then(Value::as_array_mut)) {
                     list.extend(f.joined_workspaces(host, caller));
                 }
@@ -341,7 +676,7 @@ pub fn handle(
     };
 
     let Some((target, timeout_ms)) = wait else {
-        return match ask_window(host, caller, scope, &value, Some(PLAIN_REPLY_TIMEOUT)) {
+        return match ask_window(host, caller, scope, &value, Some(reply_limit(&request))) {
             Ok(reply) => answer_from_reply(reply),
             Err(answer) => answer,
         };
@@ -499,10 +834,17 @@ fn serve_inner(
         Err(e) => return (error_answer(400, "usage", &e), who),
     };
     let (cwd, argv) = split_cwd(argv);
+    // A container pane's folder, as the Host knows it (ADR-0071: the same
+    // path on macOS and Linux, translated on Windows).
+    let cwd = cwd.map(|c| host_path_of(host, &caller.workspace_id, c));
     // An Agent or Workspace of a Joined profile's Host (ADR-0065): carried
     // there by the desktop app. A server never forwards: a Host's Agents
     // never reach another computer.
     if let (Some(forward), Some((host_name, argv))) = (FORWARD.get(), remote_address(&argv)) {
+        // Never from inside a container (ADR-0072).
+        if container_reach(host, &caller).is_some() {
+            return (container_scope_answer(), format!("{who} op=forward refused"));
+        }
         if let Some(answer) = forward.forward(host, &caller, &host_name, argv, client_id.clone()) {
             let who = format!("caller={} ws={} op=forward host={host_name}", caller.pane_id, caller.workspace_id);
             return (answer, who);
@@ -641,14 +983,37 @@ fn run_call(
     if let Some(answer) = refuse_workspace_flag(&request, workspace.as_deref()) {
         return (answer, format!("{who} op=usage-error"));
     }
-    let scope = match &request {
-        Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),
-        _ => resolve_scope(host, &caller, workspace.as_deref()),
+    let prepared = match request {
+        Request::WorkspaceAdd { folder, name, .. } => {
+            add_scope(host, &caller, cwd.as_deref(), &folder, name)
+        }
+        Request::WorkspaceRemove { name, force, .. } => remove_scope(host, &caller, &name, force),
+        Request::WorktreeRemove { name, force, .. } => worktree_remove_scope(host, &caller, &name, force),
+        other => {
+            let scope = match &other {
+                Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),
+                _ => resolve_scope(host, &caller, workspace.as_deref()),
+            };
+            scope.map(|s| (other, s))
+        }
     };
-    let scope = match scope {
-        Ok(s) => Scope { client_id, ..s },
+    let (request, scope) = match prepared {
+        Ok((r, s)) => (r, Scope { client_id, ..s }),
         Err(answer) => return (answer, format!("{who} op={op} target=?")),
     };
+    // A pane inside a container reaches its own Workspace and the Container
+    // workspaces its Agents made, nothing else (ADR-0072).
+    if let Some(answer) = container_refusal(host, &caller, &scope.workspace_id) {
+        return (answer, format!("{who} op={op} target=refused"));
+    }
+    // Nothing new starts or types in a Removing worktree, the caller's own
+    // included: its folder is being deleted (ADR-0068). Reads still answer.
+    if crate::control_protocol::is_mutating(&request) && host.removals.is_removing(&scope.workspace_id) {
+        return (
+            error_answer(409, "workspace_removing", "this Workspace's worktree is being removed"),
+            format!("{who} op={op} target=?"),
+        );
+    }
     // A file to show: resolved and checked here, so the Window never sees a
     // path outside the Workspace (ADR-0058).
     let request = match request {
@@ -1005,6 +1370,103 @@ mod tests {
         let mut one = Vec::new();
         owned_panes(&tree, &|by| by == "outside:window-1:p7", &mut one);
         assert_eq!(one, vec!["b"]);
+    }
+
+    fn store_with(names: &[&str]) -> (crate::workspace_store::WorkspaceStore, Vec<String>) {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        let store = crate::workspace_store::WorkspaceStore::new(conn);
+        let pid = "00000000-0000-0000-0000-000000000001";
+        let ids = names
+            .iter()
+            .map(|n| store.create(n, &format!("/tmp/abundio-reach-{n}"), pid).unwrap().workspace.id)
+            .collect();
+        (store, ids)
+    }
+
+    fn boxed(store: &crate::workspace_store::WorkspaceStore, ws: &str, made_by: Option<&str>) {
+        store
+            .put_container_row(&crate::container_store::ContainerRow {
+                workspace_id: ws.to_string(),
+                enabled: true,
+                made_by: made_by.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// ADR-0084: a pane of a **Shared container** reaches every member and
+    /// what any member made, and nothing else.
+    #[test]
+    fn a_shared_container_pane_reaches_every_member() {
+        let (store, ids) = store_with(&["owner", "member", "made", "other"]);
+        let (owner, member, made, other) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        boxed(&store, owner, None);
+        store
+            .put_container_row(&crate::container_store::ContainerRow {
+                workspace_id: member.clone(),
+                enabled: true,
+                shares_with: Some(owner.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        boxed(&store, made, Some(member));
+        boxed(&store, other, None);
+        for from in [owner, member] {
+            let reach = reach_of(&store, from).unwrap();
+            assert!(reach.contains(owner) && reach.contains(member) && reach.contains(made), "{reach:?}");
+            assert!(!reach.contains(other), "{reach:?}");
+        }
+        let reach = reach_of(&store, other).unwrap();
+        assert_eq!(reach, vec![other.clone()]);
+    }
+
+    /// ADR-0072: a container pane reaches its own Workspace and the Container
+    /// workspaces it made; an ordinary pane, its whole Profile.
+    #[test]
+    fn a_container_pane_reaches_only_its_own_and_what_it_made() {
+        let (store, ids) = store_with(&["main", "made", "other"]);
+        let (main, made, other) = (&ids[0], &ids[1], &ids[2]);
+        assert_eq!(reach_of(&store, main), None, "an ordinary pane");
+        boxed(&store, main, None);
+        boxed(&store, made, Some(main));
+        let reach = reach_of(&store, main).unwrap();
+        assert!(reach.contains(main) && reach.contains(made) && !reach.contains(other), "{reach:?}");
+        assert!(refusal_within(Some(&reach), main).is_none());
+        assert!(refusal_within(Some(&reach), made).is_none(), "a worktree it made");
+        let refused = refusal_within(Some(&reach), other).expect("another Workspace is refused");
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("container_scope"));
+        assert!(refusal_within(None, other).is_none(), "an ordinary pane reaches everything");
+        // The made worktree's pane does not reach its maker.
+        assert!(refusal_within(reach_of(&store, made).as_deref(), main).is_some());
+    }
+
+    /// When the store cannot answer, the pane counts as a container's.
+    #[test]
+    fn the_container_scope_fails_closed_on_a_store_error() {
+        let (store, ids) = store_with(&["main"]);
+        store.conn.lock().unwrap().execute_batch("DROP TABLE workspace_containers").unwrap();
+        assert_eq!(reach_of(&store, &ids[0]), Some(vec![ids[0].clone()]));
+    }
+
+    /// `workspace list` from a container pane names only what it reaches.
+    #[test]
+    fn a_container_panes_workspace_list_is_its_reach() {
+        let (store, ids) = store_with(&["main", "other"]);
+        boxed(&store, &ids[0], None);
+        let caller = Caller {
+            pty_id: "p".into(),
+            pane_id: "pane".into(),
+            workspace_id: ids[0].clone(),
+            window_label: "w".into(),
+            label: None,
+        };
+        let reach = reach_of(&store, &ids[0]);
+        let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
+        let v = crate::control_protocol::workspace_listing_within(&store, &caller, &|_| false, &within).unwrap();
+        let names: Vec<&str> = v["workspaces"].as_array().unwrap().iter().filter_map(|w| w["name"].as_str()).collect();
+        assert_eq!(names, vec!["main"]);
     }
 
     #[test]

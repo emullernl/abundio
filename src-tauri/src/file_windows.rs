@@ -613,6 +613,17 @@ pub fn destroy_remembered(app: &AppHandle<Wry>, labels: &[String]) {
     }
 }
 
+/// Closes a Workspace's File windows just before its record, and their rows
+/// with it, are deleted (a worktree that is gone).
+pub fn close_for_workspace(app: &AppHandle<Wry>, workspace_id: &str) {
+    let Some(store) = app.try_state::<FileWindowStore>() else { return };
+    match labels_for_workspaces(&store, &[workspace_id.to_string()]) {
+        Ok(labels) if labels.is_empty() => {}
+        Ok(labels) => destroy_remembered(app, &labels),
+        Err(e) => eprintln!("[abundio] cannot list {workspace_id}'s File windows: {e}"),
+    }
+}
+
 /// Cleans up after a File window's `Destroyed`. Its row is untouched.
 pub fn on_destroyed(app: &AppHandle<Wry>, label: &str) {
     let placement = app

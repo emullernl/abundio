@@ -304,7 +304,12 @@ export function dimColorOverrideFor(theme: ITheme): string | null {
  * to `setAllTerminalsTheme`, harmless only while it was a constant. Now that it
  * varies by theme, a live switch would otherwise carry the old theme's floor.
  */
-export function terminalThemeFor(theme: ITheme): {
+export function terminalThemeFor(
+	theme: ITheme,
+	/** **Reduce transparency** (ADR-0087): keep the theme's solid background
+	 *  instead of the see-through one. */
+	solidBackground = false,
+): {
 	theme: ITheme;
 	fontWeight: FontWeight;
 	minimumContrastRatio: number;
@@ -312,7 +317,7 @@ export function terminalThemeFor(theme: ITheme): {
 	const override = dimColorOverrideFor(theme);
 	const corrected = override ? { ...theme, brightBlack: override } : theme;
 	return {
-		theme: transparentBg(corrected),
+		theme: solidBackground ? corrected : transparentBg(corrected),
 		fontWeight: normalFontWeightFor(corrected),
 		minimumContrastRatio: contrastFloorFor(corrected),
 	};

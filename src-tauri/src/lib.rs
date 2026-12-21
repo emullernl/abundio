@@ -1,4 +1,6 @@
 pub mod agent_control;
+mod user_guide;
+mod worktree_quit;
 pub mod hosts;
 pub mod host_setup_commands;
 mod joined_commands;
@@ -8,6 +10,7 @@ pub use abundio_core::agent_names;
 pub use abundio_core::agent_skills;
 pub mod host_commands;
 pub use abundio_core::agent_hooks;
+pub use abundio_core::container;
 pub mod app_badge;
 pub use abundio_core::app_paths;
 pub use abundio_core::askpass;
@@ -38,6 +41,8 @@ pub use abundio_core::db_open;
 pub use abundio_core::env_vars_commands;
 pub mod tauri_sink;
 pub use abundio_core::status_store;
+pub use abundio_core::program_status;
+pub use abundio_core::progress_status;
 pub use abundio_core::title_status;
 pub use abundio_core::events;
 pub use abundio_core::file_explorer;
@@ -68,6 +73,7 @@ pub mod window_management;
 pub mod window_persistence;
 pub mod window_placement;
 pub mod window_frame;
+pub mod system_appearance;
 pub mod window_background;
 pub mod control_forward;
 pub mod desktop;
@@ -76,6 +82,7 @@ pub use abundio_core::workspace_store;
 pub use abundio_core::workspace_folders;
 pub use abundio_core::worktree_commands;
 pub use abundio_core::worktree_watcher;
+pub use abundio_core::worktree_removals;
 pub use abundio_core::shell_env;
 pub use abundio_core::shell_integration;
 pub mod unsaved_edits;
@@ -434,13 +441,28 @@ pub fn build_menu(
         ],
     )?;
 
+    // Help menu: the User guide on every platform (ADR-0083); About sits in
+    // the app menu on macOS, here elsewhere.
+    let docs_item = MenuItem::with_id(
+        handle,
+        user_guide::MENU_ID,
+        "Abundio Documentation",
+        true,
+        None::<&str>,
+    )?;
     #[cfg(not(target_os = "macos"))]
     let help_menu = Submenu::with_items(
         handle,
         "Help",
         true,
-        &[&PredefinedMenuItem::about(handle, None, Some(about_metadata))?],
+        &[
+            &docs_item,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::about(handle, None, Some(about_metadata))?,
+        ],
     )?;
+    #[cfg(target_os = "macos")]
+    let help_menu = Submenu::with_items(handle, "Help", true, &[&docs_item])?;
 
     Menu::with_items(
         handle,
@@ -453,7 +475,6 @@ pub fn build_menu(
             &view_menu,
             &go_menu,
             &window_menu,
-            #[cfg(not(target_os = "macos"))]
             &help_menu,
         ],
     )
@@ -603,6 +624,10 @@ fn on_app_exit(app: &AppHandle<Wry>) {
             eprintln!("[abundio] failed to persist windows.json at exit: {e}");
         }
     }
+    // Container workspaces stop with the app (ADR-0071).
+    if let Some(containers) = app.try_state::<container::Containers>() {
+        containers.stop_all();
+    }
     // Apply a staged update (if any) AFTER persisting windows.json, so the
     // restoration snapshot is never lost to a stalled or failed install.
     // See ADR-0014.
@@ -637,6 +662,158 @@ fn windows_snapshot(
         }
     }
     entries
+}
+
+/// The custom Quit (`quit-app`, Cmd+Q). A worktree still being removed is
+/// asked about first (ADR-0068); then [`quit_checks`].
+pub(crate) fn request_quit(app: &AppHandle<Wry>) {
+    if worktree_quit::ask_first(app) {
+        return;
+    }
+    quit_checks(app);
+}
+
+/// Quit, asking first about unsaved edits and busy work.
+pub(crate) fn quit_checks(app: &AppHandle<Wry>) {
+    // Custom Quit handler — must run BEFORE Tauri starts
+    // destroying windows so we can snapshot windows.json with the
+    // full pre-quit set. Tauri 2 fires RunEvent::ExitRequested
+    // only after the LAST window destroys (see ADR-0007 / source
+    // of tauri-runtime-wry::lib.rs), so we can't rely on it for
+    // the menu-driven quit path.
+    //
+    // Confirm first only if something is actually **Busy** — a
+    // Working agent, an agent waiting on the user, or a running
+    // command. A quiet Abundio quits without asking: scrollback,
+    // Windows, Workspaces and layouts all restore, and a prompt the
+    // user always gets is a prompt they stop reading (ADR-0034,
+    // superseding ADR-0016's Opened-workspace count). The per-window
+    // tallies live in each window's frontend and are mirrored into
+    // BusyCountsState, so this is the only place a cross-window
+    // total exists. Shown as a NATIVE
+    // dialog because the quit decision runs here in Rust (the
+    // frontend never sees the quit-app path) and it must work even
+    // if a webview is hung. This gates ONLY the custom quit-app menu
+    // item (Cmd+Q / "Quit Abundio"); dock-icon Quit and OS shutdown
+    // go through ExitRequested AFTER windows tear down — too late to
+    // gate gracefully. See ADR-0016.
+    let totals = app
+        .try_state::<profile_store::BusyCountsState>()
+        .map(|s| s.total())
+        .unwrap_or_default();
+
+    // Unsaved edits come first, and get three answers: they can be
+    // saved, which busy work cannot. Busy work, if any, is named
+    // in the same dialog so there is only ever one. File panes
+    // and File windows (ADR-0046) both count.
+    let unsaved = unsaved_edits::unsaved_paths(app);
+    if !unsaved.is_empty() {
+        if let Some(flag) =
+            app.try_state::<profile_store::QuitConfirmInFlight>()
+        {
+            let mut in_flight = flag.0.lock().unwrap();
+            if *in_flight {
+                return;
+            }
+            *in_flight = true;
+        }
+        let busy = window_management::describe_busy(&totals);
+        let busy = (totals.blocks_quit() && !busy.is_empty()).then_some(busy);
+        let message = unsaved_edits::unsaved_quit_message(&unsaved, busy.as_deref());
+        let app_handle = app.clone();
+        app.dialog()
+            .message(message)
+            .title("Quit Abundio?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                unsaved_edits::SAVE_AND_QUIT.to_string(),
+                unsaved_edits::QUIT_WITHOUT_SAVING.to_string(),
+                "Cancel".to_string(),
+            ))
+            .show_with_result(move |result| {
+                let choice = unsaved_edits::quit_choice(&result);
+                if choice == unsaved_edits::QuitChoice::Save {
+                    // The guard stays up while the saves land, so
+                    // a second Cmd+Q cannot stack another dialog;
+                    // `save_all_then_quit` lowers it if it gives up.
+                    unsaved_edits::save_all_then_quit(&app_handle, perform_quit);
+                    return;
+                }
+                if let Some(flag) =
+                    app_handle.try_state::<profile_store::QuitConfirmInFlight>()
+                {
+                    *flag.0.lock().unwrap() = false;
+                }
+                if choice == unsaved_edits::QuitChoice::Discard {
+                    perform_quit(&app_handle);
+                }
+            });
+        return;
+    }
+
+    if totals.blocks_quit() {
+        // The native dialog is non-blocking, so a second Cmd+Q while
+        // it's open would re-enter here and stack another dialog.
+        // Skip if one is already in flight. See ADR-0016.
+        if let Some(flag) =
+            app.try_state::<profile_store::QuitConfirmInFlight>()
+        {
+            let mut in_flight = flag.0.lock().unwrap();
+            if *in_flight {
+                return;
+            }
+            *in_flight = true;
+        }
+        let window_count = app
+            .webview_windows()
+            .keys()
+            .filter(|l| window_management::is_profile_window_label(l))
+            .count();
+        // `blocks_quit()` above already established there is
+        // something to say; `None` here would mean the two had
+        // drifted apart, so fall through to quitting rather than
+        // show a dialog with a hole in it.
+        let Some(message) =
+            window_management::quit_confirm_message(&totals, window_count)
+        else {
+            // Release the in-flight guard set just above, so a
+            // cancelled quit could still re-prompt later.
+            if let Some(flag) =
+                app.try_state::<profile_store::QuitConfirmInFlight>()
+            {
+                *flag.0.lock().unwrap() = false;
+            }
+            perform_quit(app);
+            return;
+        };
+        let app_handle = app.clone();
+        // Non-blocking: the callback fires when the dialog is
+        // dismissed. Returning from the menu handler without exiting
+        // is safe — quit-app is a custom MenuItem with no default
+        // behaviour, so nothing quits unless we say so.
+        app.dialog()
+            .message(message)
+            .title("Quit Abundio?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Quit Abundio".to_string(),
+                "Cancel".to_string(),
+            ))
+            .show(move |confirmed| {
+                // Clear the in-flight guard on both paths so a later
+                // cancelled quit can re-prompt.
+                if let Some(flag) =
+                    app_handle.try_state::<profile_store::QuitConfirmInFlight>()
+                {
+                    *flag.0.lock().unwrap() = false;
+                }
+                if confirmed {
+                    perform_quit(&app_handle);
+                }
+            });
+        return;
+    }
+    perform_quit(app);
 }
 
 /// Runs the actual app quit: the shared quit-time work, then exit. Used by the
@@ -952,6 +1129,8 @@ pub fn run() {
             // summed at quit time to drive the quit confirmation. See ADR-0016.
             app.manage(profile_store::BusyCountsState::default());
             app.manage(app_badge::AttentionCountsState::default());
+            // Reduce transparency's System choice follows macOS live (ADR-0087).
+            system_appearance::watch(app.handle());
             app.manage(unsaved_edits::UnsavedFilesState::default());
             // Guards against stacking quit-confirmation dialogs on a repeated
             // Cmd+Q (the native dialog is non-blocking). See ADR-0016.
@@ -1045,6 +1224,35 @@ pub fn run() {
                 status_store.clone(),
                 app.state::<event_sink::Events>().inner().clone(),
             );
+            // And the status an Agent announces itself with OSC 7501
+            // (Mistral Vibe 3), which its titles then yield to (ADR-0090).
+            program_status::listen(
+                &app.state::<PtyManager>(),
+                status_store.clone(),
+                app.state::<event_sink::Events>().inner().clone(),
+            );
+            // And what Lumo Code says with the progress sequence (ADR-0091).
+            progress_status::listen(
+                &app.state::<PtyManager>(),
+                status_store.clone(),
+                app.state::<event_sink::Events>().inner().clone(),
+            );
+            // And, for an Agent with a Screen status (Antigravity), its
+            // approval prompts from the PTY's screen (ADR-0070).
+            {
+                let handle = app.handle().clone();
+                abundio_core::screen_status::listen(
+                    status_store.clone(),
+                    std::sync::Arc::new(move |pty: &str| {
+                        handle.state::<PtyManager>().read_screen(pty, true, None).ok()
+                    }),
+                    app.state::<event_sink::Events>().inner().clone(),
+                );
+            }
+            abundio_core::copilot_log::start(
+                status_store.clone(),
+                app.state::<event_sink::Events>().inner().clone(),
+            );
             status_store::start_ticker(
                 status_store,
                 app.state::<event_sink::Events>().inner().clone(),
@@ -1057,6 +1265,8 @@ pub fn run() {
             app.manage(git_scheduler::GitScheduler::new(change_hub));
             // Per-repo live-sync watcher for git worktree add/remove. See ADR-0017.
             app.manage(worktree_watcher::WorktreeWatcher::new());
+            app.manage(worktree_removals::WorktreeRemovals::default());
+            worktree_quit::install(app.handle());
 
             // Initialize search manager
             app.manage(search::SearchManager::new());
@@ -1076,6 +1286,20 @@ pub fn run() {
             // poller must be managed before `start` (it reads its own state).
             // See ADR-0019.
             app.manage(pr_poller::PrPoller::new());
+            {
+                // A Host reconnecting asks again for PRs of the repositories a
+                // Window shows there (ADR-0095), unless polling is Off.
+                let router = app
+                    .state::<std::sync::Arc<host_router::HostRouter>>()
+                    .inner()
+                    .clone();
+                let handle = app.handle().clone();
+                router.on_connected(std::sync::Arc::new(move |host: &str| {
+                    if let Some(poller) = handle.try_state::<pr_poller::PrPoller>() {
+                        poller.on_host_connected(host);
+                    }
+                }));
+            }
             pr_poller::start(app.handle().clone());
 
             // Start the resource-usage sampler. Pushes `app-metrics` events
@@ -1085,16 +1309,54 @@ pub fn run() {
 
             // Initialize the agent hook server (loopback HTTP receiver for
             // Agent lifecycle hooks). Non-fatal if it fails to bind.
-            match hook_server::HookServer::start(std::sync::Arc::new(
+            let hook_started = hook_server::HookServer::start(std::sync::Arc::new(
                 agent_control::AppHookHost(app.handle().clone()),
-            )) {
+            ));
+            // Container workspaces (ADR-0071), with a database connection of
+            // their own: a build writes from its own thread.
+            let containers = {
+                let handle = app.handle().clone();
+                let bridge_handle = app.handle().clone();
+                let bridge_token = hook_started.as_ref().map(|s| s.token.clone()).unwrap_or_default();
+                container::Containers::new(
+                    workspace_store::WorkspaceStore::new(db_startup::open_db_or_quit()),
+                    app.state::<event_sink::Events>().inner().clone(),
+                    container::ContainersConfig {
+                        local_forwards: true,
+                        server_binary: Box::new(move |cpu| server_binary::for_container(&handle, cpu)),
+                        bridge_listener: Box::new(move |ip| {
+                            hook_server::HookServer::listen_extra(
+                                std::sync::Arc::new(agent_control::AppHookHost(bridge_handle.clone())),
+                                bridge_token.clone(),
+                                ip,
+                            )
+                        }),
+                        docker: None,
+                        contexts: None,
+                        agents_asked_file: None,
+                        dns_dir: None,
+                    },
+                )
+            };
+            match hook_started {
                 Ok(server) => {
+                    containers.set_hook_port(server.port);
                     app.manage(server);
                 }
                 Err(e) => {
                     eprintln!("[abundio] agent hook server failed to start: {e}");
                 }
             }
+            containers.remove_orphans();
+            {
+                let (handle, containers) = (app.handle().clone(), containers.clone());
+                let turns = app.state::<std::sync::Arc<status_store::StatusStore>>().turns().clone();
+                abundio_core::turn_tokens::start_marking(turns, move |pty| abundio_core::turn_tokens::Place {
+                    containers: containers.clone(),
+                    workspace_id: handle.state::<pty_manager::PtyManager>().workspace_of(pty),
+                });
+            }
+            app.manage(containers);
 
             // Always refresh the relay scripts on disk so they match this
             // binary's RELAY_SH/RELAY_PS1. Independent of the user's
@@ -1269,6 +1531,9 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => {
                 let app_handle = window.app_handle().clone();
                 let label = window.label().to_string();
+                // React cleanup never runs on a destroyed webview: the PR
+                // poller forgets this Window's repositories here.
+                pr_poller::forget_window(&app_handle, &label);
 
                 // A File window is Workspace-bound: no Profile, not in
                 // windows.json, not counted by the quit rule. Its row stays
@@ -1346,6 +1611,11 @@ pub fn run() {
                 }
                 if let Some(pm) = app_handle.try_state::<PtyManager>() {
                     pm.sizes.forget_client(&label);
+                }
+                // The Workspaces it had open: React cleanup never ran, so no
+                // `container_stop` came for them.
+                if let Some(c) = app_handle.try_state::<container::Containers>() {
+                    c.release_client(&label);
                 }
                 // And its PTYs. Snapshots were saved before the window was
                 // destroyed, and the logs stay, so nothing is lost; a Profile
@@ -1449,146 +1719,14 @@ pub fn run() {
                 );
                 return;
             }
+            if id == user_guide::MENU_ID {
+                if let Err(e) = user_guide::open(app) {
+                    eprintln!("[abundio] {e}");
+                }
+                return;
+            }
             if id == "quit-app" {
-                // Custom Quit handler — must run BEFORE Tauri starts
-                // destroying windows so we can snapshot windows.json with the
-                // full pre-quit set. Tauri 2 fires RunEvent::ExitRequested
-                // only after the LAST window destroys (see ADR-0007 / source
-                // of tauri-runtime-wry::lib.rs), so we can't rely on it for
-                // the menu-driven quit path.
-                //
-                // Confirm first only if something is actually **Busy** — a
-                // Working agent, an agent waiting on the user, or a running
-                // command. A quiet Abundio quits without asking: scrollback,
-                // Windows, Workspaces and layouts all restore, and a prompt the
-                // user always gets is a prompt they stop reading (ADR-0034,
-                // superseding ADR-0016's Opened-workspace count). The per-window
-                // tallies live in each window's frontend and are mirrored into
-                // BusyCountsState, so this is the only place a cross-window
-                // total exists. Shown as a NATIVE
-                // dialog because the quit decision runs here in Rust (the
-                // frontend never sees the quit-app path) and it must work even
-                // if a webview is hung. This gates ONLY the custom quit-app menu
-                // item (Cmd+Q / "Quit Abundio"); dock-icon Quit and OS shutdown
-                // go through ExitRequested AFTER windows tear down — too late to
-                // gate gracefully. See ADR-0016.
-                let totals = app
-                    .try_state::<profile_store::BusyCountsState>()
-                    .map(|s| s.total())
-                    .unwrap_or_default();
-
-                // Unsaved edits come first, and get three answers: they can be
-                // saved, which busy work cannot. Busy work, if any, is named
-                // in the same dialog so there is only ever one. File panes
-                // and File windows (ADR-0046) both count.
-                let unsaved = unsaved_edits::unsaved_paths(app);
-                if !unsaved.is_empty() {
-                    if let Some(flag) =
-                        app.try_state::<profile_store::QuitConfirmInFlight>()
-                    {
-                        let mut in_flight = flag.0.lock().unwrap();
-                        if *in_flight {
-                            return;
-                        }
-                        *in_flight = true;
-                    }
-                    let busy = window_management::describe_busy(&totals);
-                    let busy = (totals.blocks_quit() && !busy.is_empty()).then_some(busy);
-                    let message = unsaved_edits::unsaved_quit_message(&unsaved, busy.as_deref());
-                    let app_handle = app.clone();
-                    app.dialog()
-                        .message(message)
-                        .title("Quit Abundio?")
-                        .kind(MessageDialogKind::Warning)
-                        .buttons(MessageDialogButtons::YesNoCancelCustom(
-                            unsaved_edits::SAVE_AND_QUIT.to_string(),
-                            unsaved_edits::QUIT_WITHOUT_SAVING.to_string(),
-                            "Cancel".to_string(),
-                        ))
-                        .show_with_result(move |result| {
-                            let choice = unsaved_edits::quit_choice(&result);
-                            if choice == unsaved_edits::QuitChoice::Save {
-                                // The guard stays up while the saves land, so
-                                // a second Cmd+Q cannot stack another dialog;
-                                // `save_all_then_quit` lowers it if it gives up.
-                                unsaved_edits::save_all_then_quit(&app_handle, perform_quit);
-                                return;
-                            }
-                            if let Some(flag) =
-                                app_handle.try_state::<profile_store::QuitConfirmInFlight>()
-                            {
-                                *flag.0.lock().unwrap() = false;
-                            }
-                            if choice == unsaved_edits::QuitChoice::Discard {
-                                perform_quit(&app_handle);
-                            }
-                        });
-                    return;
-                }
-
-                if totals.blocks_quit() {
-                    // The native dialog is non-blocking, so a second Cmd+Q while
-                    // it's open would re-enter here and stack another dialog.
-                    // Skip if one is already in flight. See ADR-0016.
-                    if let Some(flag) =
-                        app.try_state::<profile_store::QuitConfirmInFlight>()
-                    {
-                        let mut in_flight = flag.0.lock().unwrap();
-                        if *in_flight {
-                            return;
-                        }
-                        *in_flight = true;
-                    }
-                    let window_count = app
-                        .webview_windows()
-                        .keys()
-                        .filter(|l| window_management::is_profile_window_label(l))
-                        .count();
-                    // `blocks_quit()` above already established there is
-                    // something to say; `None` here would mean the two had
-                    // drifted apart, so fall through to quitting rather than
-                    // show a dialog with a hole in it.
-                    let Some(message) =
-                        window_management::quit_confirm_message(&totals, window_count)
-                    else {
-                        // Release the in-flight guard set just above, so a
-                        // cancelled quit could still re-prompt later.
-                        if let Some(flag) =
-                            app.try_state::<profile_store::QuitConfirmInFlight>()
-                        {
-                            *flag.0.lock().unwrap() = false;
-                        }
-                        perform_quit(app);
-                        return;
-                    };
-                    let app_handle = app.clone();
-                    // Non-blocking: the callback fires when the dialog is
-                    // dismissed. Returning from the menu handler without exiting
-                    // is safe — quit-app is a custom MenuItem with no default
-                    // behaviour, so nothing quits unless we say so.
-                    app.dialog()
-                        .message(message)
-                        .title("Quit Abundio?")
-                        .kind(MessageDialogKind::Warning)
-                        .buttons(MessageDialogButtons::OkCancelCustom(
-                            "Quit Abundio".to_string(),
-                            "Cancel".to_string(),
-                        ))
-                        .show(move |confirmed| {
-                            // Clear the in-flight guard on both paths so a later
-                            // cancelled quit can re-prompt.
-                            if let Some(flag) =
-                                app_handle.try_state::<profile_store::QuitConfirmInFlight>()
-                            {
-                                *flag.0.lock().unwrap() = false;
-                            }
-                            if confirmed {
-                                perform_quit(&app_handle);
-                            }
-                        });
-                    return;
-                }
-                perform_quit(app);
+                request_quit(app);
                 return;
             }
             if id == "settings" {
@@ -1663,6 +1801,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            user_guide::open_docs,
             host_commands::host_call,
             host_commands::host_connect,
             host_commands::host_bind,
@@ -1707,10 +1846,12 @@ pub fn run() {
             pr_poller::pr_poller_refresh,
             pr_poller::pr_poller_snapshot,
             pr_poller::pr_mark_read,
+            pr_poller::pr_set_repositories,
             commands::list_system_fonts,
             dev_environments::list_dev_environments,
             dev_environments::launch_dev_environment,
             window_background::window_background_set,
+            system_appearance::system_reduce_transparency,
             prompt_attachments::prompt_attachment_from_clipboard,
             file_windows::file_window_open,
             file_windows::file_window_info,
@@ -1730,6 +1871,7 @@ pub fn run() {
             updater::updater_install_now,
             updater::updater_status,
             updater::updater_set_auto_check,
+            updater::updater_set_beta,
             updater::updater_release_notes,
             updater::updater_mark_version_seen,
             clipboard_image::set_clipboard_image_from_path,
@@ -1754,6 +1896,11 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod background_spawn_scan;
+#[cfg(test)]
+mod command_table_scan;
 
 #[cfg(test)]
 mod window_state_file_tests {

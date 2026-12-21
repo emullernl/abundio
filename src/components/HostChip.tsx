@@ -20,23 +20,23 @@ export function useJoinedHostName(
 }
 
 /**
- * The **Host chip** (docs/plans/remote-hosts.md phase 10): `☁ host` beside
- * anything of a Joined profile's Workspace (an Agent row, a Fleet tile, a
- * Navigator row), so it is never taken for one of this Window's own. Draws
- * nothing for this Window's own Workspaces.
+ * The cloud-and-name look shared by the **Host chip** (a Joined profile's
+ * Workspace) and the **Host label** on a **Host-account PR** (ADR-0095).
  */
-export function HostChip({
-	workspaceId,
+export function HostBadge({
+	host,
+	title,
+	testId,
 }: {
-	workspaceId: string | null | undefined;
+	host: string;
+	title: string;
+	testId?: string;
 }) {
-	const host = useJoinedHostName(workspaceId);
-	if (!host) return null;
 	return (
 		<span
 			className="inline-flex items-center flex-shrink-0 rounded"
-			data-testid="host-chip"
-			title={`On ${host}`}
+			data-testid={testId}
+			title={title}
 			style={{
 				gap: 3,
 				padding: "0 4px",
@@ -51,4 +51,20 @@ export function HostChip({
 			<span className="truncate">{host}</span>
 		</span>
 	);
+}
+
+/**
+ * The **Host chip** (docs/plans/remote-hosts.md phase 10): `☁ host` beside
+ * anything of a Joined profile's Workspace (an Agent row, a Fleet tile, a
+ * Navigator row), so it is never taken for one of this Window's own. Draws
+ * nothing for this Window's own Workspaces.
+ */
+export function HostChip({
+	workspaceId,
+}: {
+	workspaceId: string | null | undefined;
+}) {
+	const host = useJoinedHostName(workspaceId);
+	if (!host) return null;
+	return <HostBadge host={host} title={`On ${host}`} testId="host-chip" />;
 }

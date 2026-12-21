@@ -14,6 +14,13 @@ function baseProps(): OverviewBarProps {
 		waitingAgents: 0,
 		readyAgents: 0,
 		errorAgents: 0,
+		subagentsByState: {
+			error: 0,
+			waiting: 0,
+			ready: 0,
+			working: 0,
+			idle: 0,
+		},
 		idleShells: 0,
 		workingShells: 0,
 		errorShells: 0,
@@ -69,6 +76,25 @@ describe("OverviewBar", () => {
 		expect(workspaceTile?.textContent).toBe("3");
 		expect(workspaceTile?.getAttribute("title")).toBe(
 			"3 of 8 workspaces opened",
+		);
+	});
+
+	it("puts each state's Subagents on that state's tile", () => {
+		const base = baseProps();
+		act(() => {
+			root.render(
+				<OverviewBar
+					{...base}
+					workingAgents={2}
+					waitingAgents={1}
+					subagentsByState={{ ...base.subagentsByState, working: 5 }}
+				/>,
+			);
+		});
+		const counts = container.querySelectorAll("[data-subagent-count]");
+		expect(counts).toHaveLength(1);
+		expect(counts[0].closest("[title]")?.getAttribute("title")).toBe(
+			"Working agents — agent mid-turn (2) · 5 subagents running",
 		);
 	});
 

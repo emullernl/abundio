@@ -16,6 +16,8 @@ describe("handlePrefixFor", () => {
 		expect(handlePrefixFor("claude", [])).toBe("Claude");
 		expect(handlePrefixFor("copilot", [])).toBe("Copilot");
 		expect(handlePrefixFor("vibe", [])).toBe("Mistral");
+		expect(handlePrefixFor("agy", [])).toBe("Antigravity");
+		expect(handlePrefixFor("lumo", [])).toBe("Lumo");
 	});
 
 	it("takes a custom Agent's first word, else Agent", () => {

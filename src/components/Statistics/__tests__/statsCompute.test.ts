@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { AgentTurnBucket, AgentTurnRecord } from "../../../lib/ipc";
+import { metricText, metricValue } from "../StatsActivityChart";
 import {
+	aggregateBy,
 	densifyBuckets,
 	formatCompactCount,
+	formatTokenSum,
 	turnsToCsv,
 } from "../statsCompute";
 
@@ -22,6 +25,10 @@ function bucket(key: string, turnCount: number): AgentTurnBucket {
 		totalFilesChanged: 0,
 		totalPermissionRequests: 0,
 		totalErrors: 0,
+		tokenTurnCount: 0,
+		totalTokensIn: 0,
+		totalTokensOut: 0,
+		totalTokensCached: 0,
 	};
 }
 
@@ -142,9 +149,25 @@ describe("turnsToCsv", () => {
 		const csv = turnsToCsv([
 			turn({ linesAdded: null, linesDeleted: null, filesChanged: null }),
 		]);
-		// Trailing columns are lines_added,lines_deleted,files_changed → three
-		// empty fields, i.e. the row ends with ",,,".
-		expect(csv.split("\r\n")[1].endsWith(",,,")).toBe(true);
+		// lines_added, lines_deleted and files_changed, then four token columns.
+		expect(csv.split("\r\n")[1].endsWith(",,,,,,,")).toBe(true);
+	});
+
+	it("has the tokens as separate numbers, with the models", () => {
+		const use = { input: 10, cacheWrite: 5, cacheRead: 900, output: 3 };
+		const csv = turnsToCsv([
+			turn({
+				tokens: [
+					{ model: "opus", ...use },
+					{ model: "haiku", ...use },
+				],
+			}),
+		]);
+		const [header, row] = csv.split("\r\n");
+		expect(header.endsWith(",tokens_in,tokens_out,tokens_cached,models")).toBe(
+			true,
+		);
+		expect(row.endsWith(",30,6,1800,opus; haiku")).toBe(true);
 	});
 
 	it("escapes fields containing commas or quotes per RFC-4180", () => {
@@ -173,5 +196,32 @@ describe("turnsToCsv", () => {
 		const csv = turnsToCsv([]);
 		expect(csv.split("\r\n")).toHaveLength(1);
 		expect(csv).toContain("files_changed");
+	});
+});
+
+describe("tokens in the chart and the breakdowns", () => {
+	const measured = {
+		...bucket("2026-03-12", 3),
+		agentId: "claude",
+		tokenTurnCount: 2,
+		totalTokensIn: 1500,
+		totalTokensOut: 40,
+		totalTokensCached: 90_000,
+	};
+
+	it("counts in and out, never cached", () => {
+		expect(metricValue(measured, "tokens")).toBe(1540);
+		expect(metricText(measured, "tokens")).toBe("1,500 in, 40 out");
+		const [row] = aggregateBy([measured, measured], "agent");
+		expect([row.tokens, row.tokenTurnCount]).toEqual([3080, 4]);
+	});
+
+	it("never shows unmeasured Turns as 0 tokens", () => {
+		expect(metricText(bucket("2026-03-12", 3), "tokens")).toBe(
+			"tokens not measured",
+		);
+		expect(metricText(bucket("2026-03-12", 0), "tokens")).toBe("0 in, 0 out");
+		expect(formatTokenSum(0, 0)).toBe("not measured");
+		expect(formatTokenSum(3080, 4)).toBe("3,080 tok");
 	});
 });

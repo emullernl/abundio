@@ -20,7 +20,7 @@ export function useOrchestratorBadge(): OrchestratorBadge | null {
 	const key = usePtyActivityStore((s) => {
 		if (!tabs) return "";
 		const badge = orchestratorBadge(
-			badgeAgents(tabs, s.panePtyMap, s.activities),
+			badgeAgents(tabs, s.panePtyMap, s.activities, s.subagentCounts),
 		);
 		return badge ? JSON.stringify(badge) : "";
 	});

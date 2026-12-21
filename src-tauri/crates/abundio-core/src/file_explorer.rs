@@ -95,6 +95,39 @@ pub fn fs_home_dir() -> Result<String, AbundioError> {
 		.ok_or_else(|| AbundioError::NotFound("no home folder".into()))
 }
 
+/// The tops of the folder tree, for the **Folder picker**: every drive on
+/// Windows (`C:\`, `D:\`…), `/` elsewhere. Windows asks the drive bitmask,
+/// which touches no disk, so an empty card reader or a lost network drive
+/// cannot stall it.
+pub fn fs_roots() -> Result<Vec<String>, AbundioError> {
+	#[cfg(windows)]
+	{
+		#[link(name = "kernel32")]
+		extern "system" {
+			fn GetLogicalDrives() -> u32;
+		}
+		// SAFETY: no arguments, no pointers; returns 0 only on failure.
+		let mask = unsafe { GetLogicalDrives() };
+		if mask == 0 {
+			return Err(AbundioError::Io(io::Error::last_os_error()));
+		}
+		Ok(drive_roots(mask))
+	}
+	#[cfg(not(windows))]
+	{
+		Ok(vec!["/".to_string()])
+	}
+}
+
+/// `C:\`-style roots for each bit set in a `GetLogicalDrives` mask (bit 0 = A).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_roots(mask: u32) -> Vec<String> {
+	(0..26u8)
+		.filter(|i| mask & (1 << i) != 0)
+		.map(|i| format!("{}:\\", (b'A' + i) as char))
+		.collect()
+}
+
 pub fn fs_list_dir(path: String) -> Result<Vec<DirEntry>, AbundioError> {
 	let dir = Path::new(&path);
 	let mut entries = Vec::new();
@@ -443,6 +476,19 @@ pub fn fs_delete(path: String) -> Result<(), AbundioError> {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn drive_roots_reads_the_mask() {
+		assert_eq!(super::drive_roots(0b1101), vec!["A:\\", "C:\\", "D:\\"]);
+		assert!(super::drive_roots(0).is_empty());
+		assert_eq!(super::drive_roots(1 << 25), vec!["Z:\\"]);
+	}
+
+	#[cfg(not(windows))]
+	#[test]
+	fn fs_roots_is_slash_off_windows() {
+		assert_eq!(super::fs_roots().unwrap(), vec!["/"]);
+	}
+
 	use super::*;
 
 	#[test]

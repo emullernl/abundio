@@ -9,7 +9,7 @@ export const SESSION_ID_PLACEHOLDER = "{session}";
 // Task-capable forms (see **Task-capable** in GLOSSARY.md). Each keeps the
 // Agent interactive; the one-shot flags (`-p`, `exec`, `run`, `--single`)
 // would print an answer and exit. Kimi Code has no such form, so it carries
-// no `taskArgs`. Note Qwen: a bare positional prompt there is
+// no `taskArgs`. Note Qwen and Antigravity: a bare positional prompt there is
 // one-shot, so it needs `-i` even though Claude/Codex/Grok/Vibe take it bare
 // (Vibe's one-shot form is `-p`).
 
@@ -94,6 +94,28 @@ export const BUILTIN_AGENTS: CodingAgent[] = [
 		builtin: true,
 		enabled: true,
 	},
+	{
+		// Google's Antigravity CLI. Its id is its command, as Rust's built-in
+		// lists assume. `-i` keeps it interactive (`-p` is one-shot).
+		id: "agy",
+		name: "Antigravity",
+		command: "agy",
+		taskArgs: ["-i", "{prompt}"],
+		resumeArgs: ["--conversation", "{session}"],
+		builtin: true,
+		enabled: true,
+	},
+	{
+		// Proton's Lumo Code. A bare prompt keeps it interactive (`-p` is
+		// one-shot).
+		id: "lumo",
+		name: "Lumo Code",
+		command: "lumo",
+		taskArgs: ["{prompt}"],
+		resumeArgs: ["--resume", "{session}"],
+		builtin: true,
+		enabled: true,
+	},
 ];
 
 /**
@@ -130,31 +152,6 @@ export function matchProcessToAgent(
 		if (lower === agent.command.toLowerCase()) return agent;
 	}
 	return null;
-}
-
-/**
- * Number of ESC presses required to cancel an in-flight agent task.
- * Claude, Gemini, Qwen, and Mistral Vibe treat a single ESC as the
- * cancellation key (Vibe's double-ESC is idle-only: clear input / rewind);
- * the others require a deliberate double-ESC. Unknown agents default to
- * double-ESC — the safer choice when we can't identify the CLI.
- * Kimi Code deliberately stays on the double-ESC default: its `Interrupt`
- * hook is the authoritative cancel signal (mapped to "idle" in
- * agentHookMap.ts), so the keystroke heuristic is only a fallback there.
- * Grok Build also stays on the default: ESC never cancels a Grok turn
- * (Ctrl+C does — verified against its bundled keyboard-shortcuts guide), and
- * its `Stop` hook with `reason: "cancelled"` is the authoritative signal.
- */
-export function escPressesToCancelAgent(agentId: string | undefined): number {
-	if (
-		agentId === "claude" ||
-		agentId === "gemini" ||
-		agentId === "qwen" ||
-		agentId === "vibe"
-	) {
-		return 1;
-	}
-	return 2;
 }
 
 /**

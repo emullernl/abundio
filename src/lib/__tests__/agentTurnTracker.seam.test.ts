@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Status-seam integration tests: drive the REAL ptyActivityStore actions through
 // the status reducer and the StatusChange seam into the turn tracker (the
 // noteState-level tests in agentTurnTracker.test.ts bypass this wiring).
@@ -7,7 +8,7 @@
 // first `userPromptSubmitted` then only flips `hookDriven` (Working→Working);
 // the seam still emits it, but the tracker must not drop it on the
 // equal-state guard — otherwise the Turn never opens and nothing records.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProfileStore } from "../../stores/profileStore";
 import {
 	__emitStatusChangeForTests,
@@ -19,6 +20,7 @@ import {
 	__openTurnCountForTests,
 	__resetAgentTurnTrackerForTests,
 	initAgentTurnTracker,
+	noteState,
 } from "../agentTurnTracker";
 import { type AgentTurnRecord, git, telemetry } from "../ipc";
 import type { WorkspaceWithTabs } from "../types";
@@ -448,5 +450,56 @@ describe("only a turn-start hook opens a Turn on a hook-driven pane (ADR-0027)",
 		register("ptyF", "paneF", "copilot", "idle", false);
 		usePtyActivityStore.getState().recordOutput("ptyF");
 		expect(__openTurnCountForTests()).toBe(1);
+	});
+});
+
+describe("which Turn starts a Turn took in, for its tokens (ADR-0093)", () => {
+	const store = () => usePtyActivityStore.getState();
+	const spans = () =>
+		(telemetry.recordTurn as ReturnType<typeof vi.fn>).mock.calls.map(
+			(call) => call[1],
+		);
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		(telemetry.recordTurn as ReturnType<typeof vi.fn>).mockClear();
+		useWorkspaceStore.setState({
+			workspaces: [makeWorkspace("wsT", "paneT", "ptyT")],
+		});
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("sends the start that opened it, and the last one", async () => {
+		register("ptyT", "paneT", "claude", "idle", true);
+		vi.setSystemTime(1000);
+		store().applyHookEvent("ptyT", "active", true);
+		vi.setSystemTime(1500);
+		// A permission answered: not a Turn start.
+		store().applyHookEvent("ptyT", "active");
+		vi.setSystemTime(3000);
+		// The first prompt was cancelled; its end was never seen.
+		store().applyHookEvent("ptyT", "active", true);
+		store().applyHookEvent("ptyT", "ready");
+		await vi.waitFor(() =>
+			expect(spans()).toEqual([{ since: 1000, lastStart: 3000 }]),
+		);
+	});
+
+	it("opens no Turn by this Window's own clock", () => {
+		register("ptyT", "paneT", "claude", "idle", false);
+		// The Window's own callers never say that a Turn started.
+		store().applyHookEvent("ptyT", "active");
+		expect(__openTurnCountForTests()).toBe(0);
+	});
+
+	it("sends none for a Turn no start was announced for", async () => {
+		register("ptyT", "paneT", "claude", "idle", false);
+		noteState("ptyT", "active");
+		vi.setSystemTime(2000);
+		store().applyHookEvent("ptyT", "active", true);
+		store().applyHookEvent("ptyT", "ready");
+		await vi.waitFor(() => expect(spans()).toEqual([undefined]));
 	});
 });

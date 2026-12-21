@@ -37,7 +37,7 @@ pub fn computer_name() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         let run = |cmd: &str, args: &[&str]| {
-            std::process::Command::new(cmd)
+            crate::shell_env::no_window(&mut std::process::Command::new(cmd))
                 .args(args)
                 .output()
                 .ok()
@@ -130,7 +130,7 @@ impl ControlForward for Forwarder {
                 "host_offline",
                 &format!("{host_name} is not connected; its Agents are out of reach until it is"),
             ),
-            Err(CallError::ConnectionLost) => error_answer(
+            Err(CallError::ConnectionLost) | Err(CallError::TimedOut) => error_answer(
                 503,
                 "connection_lost",
                 &format!("the connection to {host_name} dropped during this call, so it may already have happened; check before running it again"),

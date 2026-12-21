@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../lib/themes", () => ({
@@ -32,6 +33,7 @@ registerTerminalSettings({
 	setActivityByteThreshold: mockSetActivityByteThreshold,
 	setWebglEnabled: mockSetWebglEnabled,
 	setMouseReportingBlocked: vi.fn(),
+	setTerminalsSolidBackground: vi.fn(),
 });
 
 beforeEach(() => {

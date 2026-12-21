@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const releaseNotes = vi.fn();
@@ -28,6 +29,7 @@ const NOTE: ReleaseNote = {
 	body: "what changed",
 	publishedAt: null,
 	url: "https://example.test/0.4.0",
+	beta: false,
 };
 
 const PAGE = { releases: [NOTE], hasMore: false };

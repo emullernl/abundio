@@ -9,7 +9,7 @@ import { isAgentPane } from "../lib/firePromptAction";
 import { toggleFleetSpotlight, useTargetPaneId } from "../lib/fleetFocus";
 import { fuzzyMatch } from "../lib/fuzzyMatch";
 import { isDiverged } from "../lib/incomingCommits";
-import { settingsWindow } from "../lib/ipc";
+import { settingsWindow, userGuide } from "../lib/ipc";
 import { type KeyAction, triggerAction } from "../lib/keybindings";
 import { fileWindowTargetForPane } from "../lib/openFileWindow";
 import { isOrchestratorPane } from "../lib/orchestrator";
@@ -347,6 +347,17 @@ export function CommandPalette({
 			category: "Actions",
 			shortcut: "open-settings",
 			action: () => triggerAction("open-settings"),
+		});
+
+		result.push({
+			id: "action-open-docs",
+			label: "Open Abundio Documentation",
+			category: "Actions",
+			action: () => {
+				userGuide.open().catch((e) => {
+					console.error("[docs] could not open the documentation", e);
+				});
+			},
 		});
 
 		result.push({

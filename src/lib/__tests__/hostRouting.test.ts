@@ -1,7 +1,6 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { HOST_API_COMMANDS } from "../hostApiCommands";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	HOST_ROUTES,
+	joinSettledAnswers,
 	mergeAnswers,
 	resetRouting,
 	routeCall,
@@ -34,15 +33,6 @@ const hosts = (command: string, args: Record<string, unknown>) =>
 
 describe("hostRouting", () => {
 	beforeEach(() => resetRouting());
-
-	it("has a route for every host command", () => {
-		const missing = [...HOST_API_COMMANDS].filter((c) => !(c in HOST_ROUTES));
-		expect(missing).toEqual([]);
-		const extra = Object.keys(HOST_ROUTES).filter(
-			(c) => !HOST_API_COMMANDS.has(c),
-		);
-		expect(extra).toEqual([]);
-	});
 
 	it("changes nothing while nothing is joined", () => {
 		const args = { ptyId: "y-theirs", data: "x" };
@@ -78,6 +68,32 @@ describe("hostRouting", () => {
 		expect(hosts("prompt_actions_list", {})).toEqual(["local"]);
 	});
 
+	it("sends a joined Workspace's menu actions to its Host", () => {
+		joinOne();
+		// Rename, Remove Workspace, Workspace settings (worktree setup,
+		// Bundles, its container) and New task's issues and worktree.
+		const theirs = { id: "theirs", workspaceId: "theirs" };
+		for (const command of [
+			"workspace_update",
+			"workspace_delete",
+			"env_list",
+			"env_bundle_create",
+			"container_get",
+			"container_set_enabled",
+			"container_reset",
+			"container_dockerfiles",
+			"container_update_agents",
+		]) {
+			expect(hosts(command, theirs), command).toEqual(["box"]);
+		}
+		expect(hosts("git_list_branches", { cwd: "/home/dev/app" })).toEqual([
+			"box",
+		]);
+		expect(
+			hosts("worktree_add", { primaryCwd: "/home/dev/app", path: "/x" }),
+		).toEqual(["box"]);
+	});
+
 	it("splits a list across backends and joins the answers", () => {
 		joinOne();
 		const calls = routeCall("status_apply", {
@@ -101,6 +117,18 @@ describe("hostRouting", () => {
 		]);
 	});
 
+	it("joins a Workspace summary per backend, dropping a backend that failed", () => {
+		// One offline Host must not reject the other backends' answers.
+		expect(
+			joinSettledAnswers([
+				{ status: "fulfilled", value: [{ workspaceId: "local" }] },
+				{ status: "rejected", reason: new Error("not connected to box") },
+				{ status: "fulfilled", value: [{ workspaceId: "joined" }] },
+			]),
+		).toEqual([{ workspaceId: "local" }, { workspaceId: "joined" }]);
+		expect(joinSettledAnswers([])).toEqual([]);
+	});
+
 	it("cancels a search where it started", () => {
 		joinOne();
 		expect(
@@ -110,6 +138,49 @@ describe("hostRouting", () => {
 		).toEqual(["box"]);
 		expect(hosts("fs_search_cancel", { searchId: "s1" })).toEqual(["box"]);
 		expect(hosts("fs_search_cancel", { searchId: "s1" })).toEqual([null]);
+	});
+});
+
+describe("a call without its routing argument", () => {
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	beforeEach(() => {
+		resetRouting();
+		warn.mockClear();
+	});
+	afterEach(() => resetRouting());
+
+	it("goes to the Window's own backend and warns once per command", () => {
+		joinOne();
+		expect(hosts("git_branch_info", { cwd: "/home/dev/app" })).toEqual(["box"]);
+		expect(warn).not.toHaveBeenCalled();
+		expect(hosts("git_branch_info", {})).toEqual([null]);
+		expect(hosts("git_branch_info", {})).toEqual([null]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0][0]).toContain("git_branch_info has no cwd");
+		expect(hosts("status_apply", {})).toEqual([null]);
+		expect(warn).toHaveBeenCalledTimes(2);
+	});
+
+	it("warns while nothing is joined too", () => {
+		expect(hosts("pty_write", { data: "x" })).toEqual([null]);
+		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
+	it("says nothing when the call is fine", () => {
+		joinOne();
+		// The declared fallback, and an id no Workspace is known for.
+		hosts("pty_spawn", { cwd: "/home/dev/app" });
+		hosts("pty_write", { ptyId: "unknown" });
+		// Commands with no routing argument, and lists with nothing in them.
+		hosts("fs_home_dir", {});
+		hosts("prompt_actions_list", {});
+		hosts("fs_search_cancel", {});
+		hosts("workspace_reorder", { ids: [] });
+		hosts("pty_alive", { ptyIds: [] });
+		expect(warn).not.toHaveBeenCalled();
+		// With neither, there is nothing to go by.
+		hosts("pty_spawn", {});
+		expect(warn).toHaveBeenCalledTimes(1);
 	});
 });
 

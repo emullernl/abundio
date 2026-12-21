@@ -1,13 +1,14 @@
 /**
  * Demo-mode replacement for Tauri's `invoke`. Returns in-memory fixtures for
- * every read command, treats every mutating command as an inert no-op (so the
- * real DB / git / GitHub / filesystem / PTYs are never touched), and on
- * `pty_spawn` schedules the pane's canned transcript and seeds its activity
- * (status-dot) state.
+ * every command the command table (`commands.ts`) marks `answer`, does
+ * nothing for those it marks `inert` (so the real DB / git / GitHub /
+ * filesystem / PTYs are never touched), and on `pty_spawn` schedules the
+ * pane's canned transcript and seeds its activity (status icon) state.
  *
  * Keyed off the stable **paneId** (`pty_spawn`'s `logId` arg), because
  * `workspaceStore.loadWorkspaces` clears layout ptyIds on load.
  */
+import { commandEntry } from "../commands";
 import type { MarkdownView, OrchestratorFileTab } from "../ipc";
 import type { PromptActionRow } from "../types";
 import * as fixtures from "./fixtures";
@@ -17,6 +18,19 @@ import * as telemetry from "./telemetry";
 import { DEMO_FALLBACK, encodeBase64, TRANSCRIPTS } from "./transcripts";
 
 type Args = Record<string, unknown> | undefined;
+
+/** A telemetry command's Statistics filter arguments. */
+function demoFilter(args: Record<string, unknown>): {
+	agentIds?: string[];
+	workspaceIds?: string[];
+} {
+	const list = (v: unknown) =>
+		Array.isArray(v) ? v.map((x) => String(x)) : undefined;
+	return {
+		agentIds: list(args.agentIds),
+		workspaceIds: list(args.workspaceIds),
+	};
+}
 
 const warned = new Set<string>();
 /** Log a dev-facing warning at most once per key, so a contributor poking at a
@@ -142,6 +156,7 @@ export function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
 }
 
 function dispatch(cmd: string, args: Record<string, unknown>): unknown {
+	if (commandEntry(cmd)?.demo === "inert") return undefined;
 	switch (cmd) {
 		// ── Profiles ──
 		case "profile_list":
@@ -152,31 +167,56 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return {};
 		case "profile_create":
 			return fixtures.profiles[0];
-		case "profile_update":
-		case "profile_delete":
-		case "profile_reorder":
-		case "set_active_profile_id":
-			return undefined;
 
 		// ── Workspaces / tabs / notes ──
 		case "workspace_list":
 			return fixtures.workspaces;
-		case "workspace_create":
-			return fixtures.workspaces[0];
-		case "workspace_update":
-		case "workspace_delete":
-		case "workspace_reorder":
-		case "workspace_set_restore_opened":
-		case "workspace_set_restore_active":
-			return undefined;
+		// A new Workspace of its own, so New Workspace and Agent control's
+		// `workspace add` show what they made.
+		case "workspace_create": {
+			const id = `demo-ws-${crypto.randomUUID()}`;
+			return {
+				...fixtures.workspaces[0],
+				id,
+				name: String(args.name ?? "Workspace"),
+				rootFolder: String(args.rootFolder ?? "/Users/demo"),
+				baseBranch: null,
+				lastBranch: null,
+				position: 1000,
+				tabs: [
+					{
+						id: `${id}-tab-0`,
+						workspaceId: id,
+						name: "Main",
+						layoutJson: JSON.stringify({
+							type: "terminal",
+							id: `${id}-pane-0`,
+							ptyId: "",
+						}),
+						position: 0,
+						createdAt: 0,
+						updatedAt: 0,
+					},
+				],
+			};
+		}
 		// The demo picks its own Workspaces (useDemoBootstrap).
 		case "workspace_restore_set":
 			return { opened: [], active: null };
 		case "workspace_missing_folders":
 			return [];
-		// Demo folders never clash.
-		case "workspace_folder_check":
-			return { takenBy: null, orchestrator: false, otherProfiles: [] };
+		// A demo folder clashes only with a demo Workspace already there.
+		case "workspace_folder_check": {
+			const path = String(args.rootFolder ?? "").replace(/\/+$/, "");
+			const taken = fixtures.workspaces.find(
+				(w) => w.rootFolder === path && w.profileId === args.profileId,
+			);
+			return {
+				takenBy: taken ? { id: taken.id, name: taken.name } : null,
+				orchestrator: false,
+				otherProfiles: [],
+			};
+		}
 		// The demo has no Orchestrator Agent until the user picks one.
 		case "orchestrator_ensure":
 			return fixtures.orchestratorWorkspace;
@@ -221,8 +261,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			if (i >= 0) demoOrchestratorTabs.splice(i, 1);
 			return undefined;
 		}
-		case "orchestrator_tab_select":
-			return undefined;
 		case "orchestrator_tab_set_view": {
 			const t = demoOrchestratorTabs.find((x) => x.id === args?.id);
 			if (t) t.view = args?.view as MarkdownView;
@@ -253,13 +291,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				updatedAt: Date.now(),
 			};
 		}
-		case "tab_update":
-		case "tab_delete":
-			return undefined;
 		case "note_get":
 			return "";
-		case "note_set":
-			return undefined;
 
 		// ── Git ──
 		case "git_fetch_bundle":
@@ -320,30 +353,29 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				fixtures.workspaceSummary(r.workspaceId, r.cwd),
 			);
 		}
-		case "git_scheduler_start":
-		case "git_scheduler_stop":
-			return undefined;
 
 		// ── Worktrees (demo treats every repo as a lone main worktree) ──
 		case "list_repo_worktrees":
 			return [];
 		case "worktree_dirty":
 			return false;
-		case "worktree_add":
-		case "worktree_remove":
-		case "worktree_watch_set":
-			return undefined;
+		case "worktree_removals_list":
+			return [];
 
 		// ── GitHub (app-global PR poller, ADR-0019) ──
 		case "pr_poller_snapshot":
 			// One account-wide payload; the panel filters All-vs-Repo client-side
-			// using the repo slug below.
+			// using the repo slug below. Demo mode has no Hosts, so nothing is
+			// hidden and no Host-account PRs exist.
 			return {
 				...fixtures.ghStatus,
 				reviewRequested: fixtures.allReviewPrs,
 				mine: fixtures.allMyPrs,
 				error: null,
 				unreadError: null,
+				notVisible: [],
+				hosts: [],
+				complete: true,
 			};
 		case "gh_list_issues":
 			return [
@@ -364,10 +396,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 					assignedToMe: false,
 				},
 			];
-		case "pr_mark_read":
-		case "pr_poller_refresh":
-		case "pr_poller_set_config":
-			return undefined;
 		case "git_repo_slug":
 			return fixtures.repoForCwd(String(args.cwd ?? ""));
 		case "git_snapshot_worktree":
@@ -378,6 +406,10 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Filesystem (reads) ──
 		case "fs_list_dir":
 			return fixtures.listDir(String(args.path ?? ""));
+		case "fs_home_dir":
+			return fixtures.DEMO_HOME;
+		case "fs_roots":
+			return ["/"];
 		case "fs_list_files":
 			return fixtures.fileEntries(String(args.rootPath ?? ""));
 		case "fs_index_workspace_files":
@@ -391,17 +423,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { files: [], totalMatches: 0, truncated: false };
 
 		// ── Filesystem (mutations / side effects) — inert ──
-		case "fs_write_file":
-		case "fs_create_file":
 		case "fs_create_folder":
-		case "fs_rename":
-		case "fs_delete":
-		case "fs_reveal_in_folder":
-		case "fs_watch_start":
-		case "fs_watch_stop":
-		case "fs_watch_file_start":
-		case "fs_watch_file_stop":
-		case "fs_search_cancel":
+			fixtures.addDemoFolder(String(args.path ?? ""));
 			return undefined;
 
 		// ── PTY ──
@@ -437,13 +460,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return true;
 		case "pty_read_screen":
 			return [];
-		case "pty_set_scrollback":
-		case "pty_resize":
-		case "pty_kill":
-		case "pty_write_snapshot":
-		case "pty_delete_log":
-		case "pty_cleanup_stale_logs":
-			return undefined;
 
 		// ── Agents / system ──
 		case "list_installed_agent_commands": {
@@ -454,14 +470,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// — and the demo has no install to seed anyway. See ADR-0037.
 		case "agents_claim_seeding":
 			return false;
-		case "agents_commit_seeding":
-			return undefined;
 		case "agents_path_is_resolved":
 			return true;
-		case "agent_hooks_provision":
-		case "agent_hooks_provision_startup":
-		case "watch_offer_close":
-			return undefined;
 		case "ensure_agent_hooks":
 			// Demo never touches the filesystem; pretend nothing needed provisioning.
 			return false;
@@ -471,25 +481,15 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Agent control (ADR-0054) — no `abundio` calls arrive in the demo ──
 		case "agent_control_enabled":
 			return true;
-		case "agent_control_set_enabled":
-		case "agent_control_reply":
-			return undefined;
 		case "agent_control_pane_numbers": {
 			const ids = (args.paneIds as string[] | undefined) ?? [];
 			return ids.map((id, i) => [id, i + 1]);
 		}
-		case "agent_control_pane_for_number":
-			return null;
-		case "agent_control_pane_closed":
-			return undefined;
 		// No other Window in the demo: the local check is the whole answer.
 		case "agent_handle_check":
 			return { ok: true };
 		case "agent_handle_default":
 			return `${(args?.prefix as string | undefined) ?? "Agent"} 1`;
-		case "agent_skill_provision":
-		case "agent_skill_provision_startup":
-			return undefined;
 		case "agent_skill_status":
 			// Demo never touches the filesystem: show where the skill would go.
 			return [
@@ -503,6 +503,11 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 					path: "~/.claude/skills/abundio",
 					state: "linked",
 				},
+				{
+					location: "lumo",
+					path: "~/.lumo/skills/abundio",
+					state: "linked",
+				},
 			];
 
 		// ── Agent Turn telemetry — synthesised demo dataset ──
@@ -513,21 +518,35 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 				Number(args.toMs ?? 0),
 				String(args.bucket ?? "day"),
 				String(args.groupBy ?? "none"),
+				demoFilter(args),
 			);
 		case "telemetry_totals":
 			return telemetry.telemetryTotals(
 				String(args.profileId ?? ""),
 				Number(args.fromMs ?? 0),
 				Number(args.toMs ?? 0),
+				demoFilter(args),
+			);
+		case "telemetry_models":
+			return telemetry.telemetryModels(
+				String(args.profileId ?? ""),
+				Number(args.fromMs ?? 0),
+				Number(args.toMs ?? 0),
+				demoFilter(args),
 			);
 		case "telemetry_list_turns":
 			return telemetry.telemetryListTurns(
 				String(args.profileId ?? ""),
 				Number(args.fromMs ?? 0),
 				Number(args.toMs ?? 0),
+				demoFilter(args),
 			);
-		case "telemetry_record_turn":
-			return undefined; // inert — demo never persists
+		case "telemetry_dimensions":
+			return telemetry.telemetryDimensions(
+				String(args.profileId ?? ""),
+				Number(args.fromMs ?? 0),
+				Number(args.toMs ?? 0),
+			);
 
 		// ── Updater — inert in demo (never touches the network) ──
 		case "updater_check":
@@ -536,17 +555,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { staged: null, available: null };
 		case "updater_release_notes":
 			return { releases: [fixtures.appReleaseNote], hasMore: false };
-		case "updater_mark_version_seen":
-			return undefined;
 		case "plugin:app|version":
 			return fixtures.appVersion;
-		case "updater_download":
-		case "updater_install_now":
-		case "updater_set_auto_check":
-			return undefined;
-		// ── Clipboard image (Smart image drop) — inert in demo ──
-		case "set_clipboard_image_from_path":
-			return undefined;
 
 		case "list_system_fonts":
 			return fixtures.systemFonts;
@@ -556,8 +566,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return "/bin/zsh";
 		case "list_dev_environments":
 			return fixtures.devEnvironments;
-		case "launch_dev_environment":
-			return undefined;
 
 		// ── Prompt actions ──
 		// Served from an in-memory list so the Action bar, the parameter dialog
@@ -643,27 +651,11 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			// Matches the `env_list` mock above: the demo bundle IS injected, it
 			// is just empty — so the status pill correctly stays hidden.
 			return { bundle: "default", varCount: 0, inherited: false };
-		case "env_bundle_clear_injected":
-			return undefined;
 
-		// Per-window bookkeeping the Rust side owns; nothing to report in the
-		// demo, and it fires whenever the busy tally changes.
-		case "report_busy_counts":
-		case "report_attention_count":
-			return undefined;
 		case "env_retry_key":
 			return true;
 		case "env_vars_reveal":
 			return "";
-		case "env_bundle_create":
-		case "env_bundle_rename":
-		case "env_bundle_set_injected":
-		case "env_bundle_delete":
-		case "env_vars_upsert":
-		case "env_vars_upsert_many":
-		case "env_vars_delete":
-		case "env_vars_reorder":
-			return undefined;
 		// The demo has no keychain and writes no files, so an export is refused
 		// the same way a locked one would be — never a silent success that
 		// promises a file on disk.
@@ -675,19 +667,143 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "file_windows_dirty":
 		case "file_windows_list":
 			return [];
-		case "report_unsaved_files":
-		case "file_window_open":
-		case "file_windows_save":
-		case "file_windows_close":
-		case "file_windows_restore":
-		case "file_windows_raise":
-		case "file_window_focus":
-			return undefined;
 
 		// No clipboard in the demo: the Paste tray never fills.
 		case "clipboard_image_peek":
 			return null;
 		case "clipboard_is_image_paste":
+			return false;
+		// ── Container workspaces (ABIO-16): one demo Workspace runs in a
+		// container. Nothing is built; turning one on makes it ready at once.
+		case "container_get":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_set_enabled": {
+			const id = String(args?.workspaceId);
+			const on = !!args?.enabled;
+			return {
+				...fixtures.containerInfo(id),
+				enabled: on,
+				phase: on ? "stopped" : "off",
+				container: on ? `abundio-${id.slice(0, 12)}` : null,
+				source: on ? "default" : null,
+			};
+		}
+		case "container_prepare": {
+			const id = String(args?.workspaceId);
+			return {
+				...fixtures.containerInfo(id),
+				enabled: true,
+				phase: "ready",
+				container: `abundio-${id.slice(0, 12)}`,
+				source: "default",
+				image: "abundio/default:demo",
+			};
+		}
+		case "profile_container_get":
+			return {
+				profileId: String(args?.profileId),
+				profileName: "Demo",
+				enabled: false,
+				members: [],
+				phase: null,
+				dockerContext: null,
+			};
+		case "profile_container_list":
+			return [];
+		case "profile_container_plan":
+			return {
+				moves: [
+					{
+						workspaceId: "demo-plan-1",
+						name: "payments-api",
+						oldContainer: false,
+						reason: null,
+						terminals: 2,
+						agents: ["Copilot 1"],
+					},
+					{
+						workspaceId: "demo-plan-2",
+						name: "ml-pipeline",
+						oldContainer: true,
+						reason: null,
+						terminals: 1,
+						agents: [],
+					},
+				],
+				leftOut: [
+					{
+						workspaceId: "demo-plan-3",
+						name: "legacy-monolith",
+						oldContainer: false,
+						reason: "its folder is missing",
+						terminals: 0,
+						agents: [],
+					},
+				],
+			};
+		case "profile_container_enable":
+			return { moves: [], leftOut: [] };
+		case "profile_container_disable":
+			return [];
+		case "container_restart":
+		case "container_set_shared_with":
+		case "container_join_profile":
+			return {
+				...fixtures.containerInfo(String(args?.workspaceId)),
+				enabled: true,
+			};
+		case "container_reset":
+			return {
+				...fixtures.containerInfo(String(args?.workspaceId)),
+				enabled: true,
+				phase: "off",
+				forwards: [],
+			};
+		case "container_log":
+		case "container_dockerfiles":
+			return [];
+		case "container_agent_versions":
+			return [
+				{ agent: "claude", version: "2.1.0 (Claude Code)" },
+				{ agent: "codex", version: "codex-cli 0.9.1" },
+			];
+		case "container_update_agents":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_inherit":
+			return false;
+		case "container_set_copy_skills":
+		case "container_set_copy_mcp":
+		case "container_set_firewall":
+		case "container_set_port":
+		case "container_set_port_policy":
+			return fixtures.containerInfo(String(args?.workspaceId));
+		case "container_default_firewall":
+			return {
+				mode: "open",
+				allow: [],
+				block: [],
+				presets: [],
+				exceptions: [],
+			};
+		case "container_set_default_firewall":
+			return args?.firewall;
+		case "container_blocked_sites":
+			return [];
+		case "docker_contexts":
+			return fixtures.dockerContexts;
+		case "container_context_usage":
+			return { inUse: null, containers: [] };
+		case "docker_check":
+			return { installed: true, running: true, message: null };
+
+		// No remote Hosts in the demo. Unmocked, it answered undefined and
+		// Settings ▸ Agents crashed on `hosts.length`.
+		case "hosts_list":
+		case "joined_profiles_list":
+			return [];
+
+		// The demo's computer never asks to reduce transparency.
+		case "system_reduce_transparency":
 			return false;
 
 		default:

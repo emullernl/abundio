@@ -26,3 +26,10 @@ The cadence is **focus-adaptive**: the user-configured interval (default 5 min, 
 > locked. The single account-wide query and its home-dir cwd are unchanged; scoping stays a purely
 > client-side concern. `pr-changes` notifications remain account-wide precisely because they are
 > emitted to a single Window — see ADR-0028.
+
+> **Update (2026-12-20) — amended by ADR-0095.** There is no longer a single dataset: repositories on a
+> **Host** are tracked too, this computer's account first, and a Host's own account only for
+> repositories this computer's account definitely cannot see (**Host-account PRs**). The poller is
+> still the only one that asks, and a Host never polls by itself; each account is a source with its
+> own errors, repository set and notification baseline, while the one poller, its single-window
+> `pr-changes` and the client-side scope filter stay. ADR-0028's atlas of scopes still applies.

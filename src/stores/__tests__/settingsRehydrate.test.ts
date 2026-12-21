@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * `terminalManager` imports this store, and the app's module graph enters
  * `terminalManager` first — so `persist` hydrates this store *during*
@@ -20,7 +21,10 @@ vi.mock("../../lib/ipc", () => ({
 		status: vi.fn(() => Promise.resolve([])),
 	},
 	agentHooks: { provisionStartup: vi.fn().mockResolvedValue(undefined) },
-	updates: { setAutoCheck: vi.fn().mockResolvedValue(undefined) },
+	updates: {
+		setAutoCheck: vi.fn().mockResolvedValue(undefined),
+		setBeta: vi.fn().mockResolvedValue(undefined),
+	},
 	pr: { setConfig: vi.fn().mockResolvedValue(undefined) },
 	listen: vi.fn().mockResolvedValue(() => {}),
 	invoke: vi.fn(),
@@ -46,6 +50,8 @@ it("applies every rehydrated setting when terminalManager is imported first", as
 	// These sit at the END of the handler, so they only fire if nothing above
 	// them threw.
 	expect(updates.setAutoCheck).toHaveBeenCalled();
+	// Null, not false: Rust decides from the running version (ADR-0092).
+	expect(updates.setBeta).toHaveBeenCalledWith(null);
 	expect(pr.setConfig).toHaveBeenCalledWith(false, 5);
 });
 
@@ -66,6 +72,7 @@ it("hands a stored mouse-reporting answer of false to terminalManager", async ()
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	await import("../settingsStore");
 
@@ -84,6 +91,7 @@ it("leaves mouse reporting unblocked on a fresh install", async () => {
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	const { useSettingsStore } = await import("../settingsStore");
 
@@ -114,6 +122,7 @@ it.each([
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (blocked) => calls.push(blocked),
+		setTerminalsSolidBackground: () => {},
 	});
 	const { useSettingsStore } = await import("../settingsStore");
 
@@ -140,6 +149,7 @@ it("pushes GPU acceleration in both directions, not only when disabled", async (
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: (enabled) => calls.push(enabled),
 		setMouseReportingBlocked: () => {},
+		setTerminalsSolidBackground: () => {},
 	});
 	await import("../settingsStore");
 
@@ -162,6 +172,7 @@ it("queues pushes made before terminalManager registers, in order", async () => 
 		setActivityByteThreshold: () => {},
 		setWebglEnabled: () => {},
 		setMouseReportingBlocked: (b) => seen.push(`mouse:${b}`),
+		setTerminalsSolidBackground: () => {},
 	});
 	expect(seen).toEqual(["size:12", "mouse:false"]);
 
@@ -185,4 +196,18 @@ it("keeps a stored PR list split and defaults a missing one", async () => {
 	);
 	({ useSettingsStore } = await import("../settingsStore"));
 	expect(useSettingsStore.getState().rightSidebarPrReviewShare).toBe(0.5);
+});
+
+it("takes Rust's beta choice over a stale stored copy", async () => {
+	const { updates } = await import("../../lib/ipc");
+	const { useSettingsStore } = await import("../settingsStore");
+	localStorage.setItem(
+		"abundio-settings",
+		JSON.stringify({ state: { betaUpdates: true }, version: 18 }),
+	);
+	vi.mocked(updates.setBeta).mockResolvedValueOnce(false);
+	await useSettingsStore.persist.rehydrate();
+	await vi.waitFor(() =>
+		expect(useSettingsStore.getState().betaUpdates).toBe(false),
+	);
 });

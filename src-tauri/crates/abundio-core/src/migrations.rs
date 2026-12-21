@@ -98,6 +98,31 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "026_pdf_position",
         include_str!("../migrations/026_pdf_position.sql"),
     ),
+    (
+        "027_workspace_containers",
+        include_str!("../migrations/027_workspace_containers.sql"),
+    ),
+    (
+        "028_container_copy_skills",
+        include_str!("../migrations/028_container_copy_skills.sql"),
+    ),
+    (
+        "029_container_copy_mcp",
+        include_str!("../migrations/029_container_copy_mcp.sql"),
+    ),
+    (
+        "030_container_writable_dirs",
+        include_str!("../migrations/030_container_writable_dirs.sql"),
+    ),
+    (
+        "031_container_firewall_and_ports",
+        include_str!("../migrations/031_container_firewall_and_ports.sql"),
+    ),
+    ("032_shared_containers", include_str!("../migrations/032_shared_containers.sql")),
+    ("033_container_context", include_str!("../migrations/033_container_context.sql")),
+    ("034_profile_containers", include_str!("../migrations/034_profile_containers.sql")),
+    ("035_turn_tokens", include_str!("../migrations/035_turn_tokens.sql")),
+    ("036_worktree_origin", include_str!("../migrations/036_worktree_origin.sql")),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {

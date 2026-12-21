@@ -424,6 +424,34 @@ describe("TerminalSlot — a mouse-reporting app owns the mouse", () => {
 		expect(capturedMenuItems.current.length).toBeGreaterThan(0);
 	});
 
+	const forgetItem = () =>
+		capturedMenuItems.current.find(
+			(i) => i.label === "Forget Running Subagents",
+		);
+
+	it("offers Forget Running Subagents, and keeps it while the menu is open", () => {
+		currentMouseTrackingMode = "none";
+		const s = usePtyActivityStore.getState();
+		act(() => {
+			makeWaiting("pty-1");
+			s.applySubagentEvent("pty-1", { kind: "subagentStarted", agentId: "a" });
+		});
+		openMenuAt(10, 20);
+		expect(forgetItem()).toBeDefined();
+		act(() => forgetItem()?.onClick?.());
+		expect(
+			usePtyActivityStore.getState().subagentCounts["pty-1"],
+		).toBeUndefined();
+		expect(forgetItem()).toBeDefined();
+	});
+
+	it("does not offer Forget Running Subagents without any", () => {
+		currentMouseTrackingMode = "none";
+		act(() => makeWaiting("pty-1"));
+		openMenuAt(10, 20);
+		expect(forgetItem()).toBeUndefined();
+	});
+
 	// The escape hatch #170 needed is gone: the right button reaches the program
 	// directly now, so there is nothing left to replay.
 	it("no longer offers Send Right Click to Terminal", () => {

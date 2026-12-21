@@ -5,11 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use abundio_core::app_metrics::{Sampler, SAMPLE_INTERVAL};
 use abundio_core::event_sink::{ClientId, EventSink};
+use abundio_core::events::AppMetrics;
 use abundio_core::host_protocol::{self, Frame, Message};
+use abundio_core::port_forward::{self, LinkStreams, PortStreamTarget};
 use serde_json::Value;
 
 /// Runs one command for one Client: what the server can do (phase 7b fills
@@ -32,6 +35,10 @@ const CATCH_UP_EVERY: std::time::Duration = std::time::Duration::from_millis(100
 struct Conn {
     control: crossbeam_channel::Sender<Frame>,
     pty: crossbeam_channel::Sender<Frame>,
+    /// Port forward streams' frames, in order (their open answer before
+    /// their bytes). Never dropped: each stream may have at most
+    /// `STREAM_WINDOW` bytes unacknowledged, so the queue stays bounded.
+    stream: crossbeam_channel::Sender<Frame>,
     /// The panes this connection fell behind on: their output is dropped for
     /// it until a snapshot is sent.
     behind: Mutex<HashSet<String>>,
@@ -58,13 +65,47 @@ pub struct Connections {
     clients: Mutex<HashMap<String, u64>>,
     next: AtomicU64,
     screens: std::sync::OnceLock<Screens>,
+    /// What opens a Port forward's stream into a container (the server's
+    /// container code sets it; none: every `StreamOpen` is refused).
+    port_streams: std::sync::OnceLock<Arc<dyn PortStreamTarget>>,
+    /// See [`Connections::go_quiet`].
+    quiet: Arc<AtomicBool>,
 }
 
 impl Connections {
+    /// Send no event or output to any Client any more: the server is
+    /// stopping. Programs in its PTYs may end before their shells do (systemd
+    /// sends its SIGTERM to every process of the service), and a Window told
+    /// so takes it for the user quitting the Agent, and forgets to start it
+    /// again after the server is back.
+    pub fn go_quiet(&self) {
+        self.quiet.store(true, Ordering::SeqCst);
+    }
+
+    /// [`Connections::go_quiet`] from inside the handler of `signals`, so it
+    /// does not wait for a thread to wake up while those programs end. Best
+    /// effort: one signalled well before the server could still be told of.
+    #[cfg(unix)]
+    pub fn go_quiet_on(&self, signals: &[i32]) -> std::io::Result<()> {
+        for signal in signals {
+            signal_hook::flag::register(*signal, self.quiet.clone())?;
+        }
+        Ok(())
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.quiet.load(Ordering::SeqCst)
+    }
+
     fn send_control(&self, conn: u64, frame: Frame) {
         if let Some(c) = self.conns.lock().unwrap().get(&conn) {
             let _ = c.control.send(frame);
         }
+    }
+
+    /// Open Port forward streams (`StreamOpen`) with `target`. Once.
+    pub fn use_port_streams(&self, target: Arc<dyn PortStreamTarget>) {
+        let _ = self.port_streams.set(target);
     }
 
     /// Whether `client` speaks on an open connection.
@@ -109,6 +150,9 @@ impl Connections {
 
     /// Every connection behind on a pane with room again gets its screen.
     fn catch_up(&self) {
+        if self.is_quiet() {
+            return;
+        }
         let Some(screens) = self.screens.get() else { return };
         let due: Vec<(u64, String)> = self
             .conns
@@ -158,10 +202,100 @@ impl Connections {
     fn clients_of(&self, conn: u64) -> Vec<String> {
         self.clients.lock().unwrap().iter().filter(|(_, c)| **c == conn).map(|(k, _)| k.clone()).collect()
     }
+
+    /// Whether any app is connected right now.
+    fn has_connections(&self) -> bool {
+        !self.conns.lock().unwrap().is_empty()
+    }
+
+    /// Push a sample of this machine's load to every connection whose control
+    /// queue is empty: an old sample has no value, so a connection that is
+    /// behind skips it (at most one old sample waits). None after `go_quiet`.
+    pub fn send_metrics(&self, metrics: &AppMetrics) {
+        if self.is_quiet() {
+            return;
+        }
+        let payload = match serde_json::to_value(metrics) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("[metrics] could not serialize app-metrics: {e}");
+                return;
+            }
+        };
+        for c in self.conns.lock().unwrap().values() {
+            if !c.control.is_empty() {
+                continue;
+            }
+            let _ = c.control.send(Frame::Message(Message::Event {
+                client: None,
+                name: "app-metrics".to_string(),
+                payload: payload.clone(),
+            }));
+        }
+    }
+}
+
+/// How long the metrics thread waits before looking again while no app is
+/// connected. It measures nothing meanwhile.
+const METRICS_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// What the sampling loop measures: [`Sampler`] in production, a counter in
+/// tests.
+trait Load: Send {
+    fn sample(&mut self) -> AppMetrics;
+}
+
+impl Load for Sampler {
+    fn sample(&mut self) -> AppMetrics {
+        Sampler::sample(self)
+    }
+}
+
+/// Start the server's one metrics thread, for all connections. With no app
+/// connected it does not measure; when the first one comes it takes a fresh
+/// CPU baseline, waits one interval, then pushes the sample to every
+/// connection that is not behind. Ends when the server goes quiet.
+pub fn start_metrics_sampler(connections: Arc<Connections>) {
+    std::thread::Builder::new()
+        .name("metrics".into())
+        .spawn(move || metrics_loop(&connections, SAMPLE_INTERVAL, METRICS_IDLE_WAIT, Sampler::new))
+        .expect("metrics thread");
+}
+
+fn metrics_loop<L: Load>(
+    connections: &Connections,
+    interval: std::time::Duration,
+    idle_wait: std::time::Duration,
+    mut new_load: impl FnMut() -> L,
+) {
+    loop {
+        if connections.is_quiet() {
+            return;
+        }
+        if !connections.has_connections() {
+            std::thread::sleep(idle_wait);
+            continue;
+        }
+        // A fresh CPU baseline: the first reading after a pause is not sent.
+        let mut load = new_load();
+        loop {
+            std::thread::sleep(interval);
+            if connections.is_quiet() {
+                return;
+            }
+            if !connections.has_connections() {
+                break;
+            }
+            connections.send_metrics(&load.sample());
+        }
+    }
 }
 
 impl EventSink for Connections {
     fn broadcast_value(&self, event: &str, payload: Value) {
+        if self.is_quiet() {
+            return;
+        }
         for c in self.conns.lock().unwrap().values() {
             let _ = c.control.send(Frame::Message(Message::Event {
                 client: None,
@@ -172,6 +306,9 @@ impl EventSink for Connections {
     }
 
     fn to_client_value(&self, client: &ClientId, event: &str, payload: Value) {
+        if self.is_quiet() {
+            return;
+        }
         if let Some(conn) = self.conn_of(client.as_str()) {
             self.send_control(
                 conn,
@@ -190,6 +327,9 @@ impl EventSink for Connections {
     /// pane: its output is dropped for it until [`Connections::catch_up`]
     /// sends it the pane's screen. Called with the pane's screen locked.
     fn pty_output(&self, pty_id: &str, data: &[u8]) {
+        if self.is_quiet() {
+            return;
+        }
         for (id, c) in self.conns.lock().unwrap().iter() {
             let mut behind = c.behind.lock().unwrap();
             if behind.contains(pty_id) {
@@ -232,18 +372,28 @@ pub fn serve(
     let id = connections.next.fetch_add(1, Ordering::SeqCst);
     let (control_tx, control_rx) = crossbeam_channel::unbounded::<Frame>();
     let (pty_tx, pty_rx) = crossbeam_channel::bounded::<Frame>(PTY_QUEUE);
+    let (stream_tx, stream_rx) = crossbeam_channel::unbounded::<Frame>();
+    let streams = {
+        let tx = stream_tx.clone();
+        LinkStreams::new(Arc::new(move |f: Frame| tx.send(f).is_ok()))
+    };
     connections
         .conns
         .lock()
         .unwrap()
-        .insert(id, Conn { control: control_tx, pty: pty_tx, behind: Mutex::default() });
+        .insert(id, Conn { control: control_tx, pty: pty_tx, stream: stream_tx, behind: Mutex::default() });
     log::info!("a Client connection opened ({id})");
 
-    // One writer: answers and events first, then PTY output.
+    // One writer: answers and events first, then PTY output and Port forward
+    // streams, taking turns, so neither starves the other.
     let writer_thread = std::thread::spawn(move || loop {
-        let frame = crossbeam_channel::select_biased! {
-            recv(control_rx) -> f => f,
-            recv(pty_rx) -> f => f,
+        let frame = match control_rx.try_recv() {
+            Ok(f) => Ok(f),
+            Err(_) => crossbeam_channel::select! {
+                recv(control_rx) -> f => f,
+                recv(pty_rx) -> f => f,
+                recv(stream_rx) -> f => f,
+            },
         };
         let Ok(frame) = frame else { break };
         if frame.write_to(&mut writer).is_err() {
@@ -268,6 +418,12 @@ pub fn serve(
                 connections.clients.lock().unwrap().remove(&client);
                 gone(&ClientId(client));
             }
+            Ok(Some(Frame::Message(Message::StreamOpen { stream, workspace_id, port }))) => {
+                open_stream(&connections, id, &streams, stream, workspace_id, port);
+            }
+            Ok(Some(Frame::Stream { stream, bytes })) => streams.deliver(stream, bytes),
+            Ok(Some(Frame::Message(Message::StreamCredit { stream, bytes }))) => streams.credit(stream, bytes),
+            Ok(Some(Frame::Message(Message::StreamClose { stream, .. }))) => streams.closed_by_peer(stream),
             Ok(Some(other)) => log::warn!("unexpected frame from a Client: {other:?}"),
             Ok(None) => break,
             Err(e) => {
@@ -283,8 +439,65 @@ pub fn serve(
         gone(&ClientId(client));
     }
     connections.conns.lock().unwrap().remove(&id);
+    // Its Port forward streams end with it (after the removal: a stream
+    // still opening then sees the connection gone).
+    streams.close_all();
     let _ = writer_thread.join();
     log::info!("a Client connection closed ({id})");
+}
+
+/// A desktop asked for a Port forward stream: open it into the container on
+/// a thread of its own (a `docker exec` takes a moment), answer, and carry
+/// its bytes until either end closes.
+fn open_stream(
+    connections: &Arc<Connections>,
+    conn: u64,
+    streams: &Arc<LinkStreams>,
+    stream: u64,
+    workspace_id: String,
+    port: u16,
+) {
+    let send = |frame: Frame| {
+        if let Some(c) = connections.conns.lock().unwrap().get(&conn) {
+            let _ = c.stream.send(frame);
+        }
+    };
+    if streams.contains(stream) {
+        send(Frame::Message(Message::StreamClose { stream, reason: Some("that stream is already open".into()) }));
+        return;
+    }
+    let Some(target) = connections.port_streams.get().cloned() else {
+        send(Frame::Message(Message::StreamClose {
+            stream,
+            reason: Some("this Host does not run containers".into()),
+        }));
+        return;
+    };
+    let (connections, streams) = (connections.clone(), streams.clone());
+    std::thread::spawn(move || {
+        let send = |frame: Frame| {
+            if let Some(c) = connections.conns.lock().unwrap().get(&conn) {
+                let _ = c.stream.send(frame);
+            }
+        };
+        match target.open(&workspace_id, port) {
+            Ok(duplex) => {
+                let link = streams.open(stream);
+                if !connections.conns.lock().unwrap().contains_key(&conn) {
+                    // The connection ended while the stream opened.
+                    (link.abort)();
+                    (duplex.split().abort)();
+                    return;
+                }
+                send(Frame::Message(Message::StreamOpened { stream }));
+                port_forward::pump(link, duplex.split());
+            }
+            Err(reason) => {
+                log::info!("Port forward to {workspace_id}:{port} refused: {reason}");
+                send(Frame::Message(Message::StreamClose { stream, reason: Some(reason) }));
+            }
+        }
+    });
 }
 
 /// The commands every server answers before phase 7b brings the rest.
@@ -444,6 +657,94 @@ mod tests {
     }
 
     #[test]
+    fn a_stopping_server_tells_its_clients_nothing_more() {
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        let ping = || client.request("w1", "server_ping", Value::Null, Some(Duration::from_secs(5))).unwrap();
+        ping();
+        connections.broadcast_value("before", Value::Null);
+        connections.pty_output("p", b"before");
+        wait_until(|| heard.events.lock().unwrap().len() == 1 && heard.ptys.lock().unwrap().len() == 1);
+
+        connections.go_quiet();
+        connections.to_client_value(&ClientId::from("w1"), "status-updates", Value::Null);
+        connections.broadcast_value("tabs-changed", Value::Null);
+        connections.pty_output("p", b"after");
+        // Requests are still answered, after anything queued before them.
+        ping();
+        // Output has a queue of its own, which the answer does not wait for.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(heard.events.lock().unwrap().len(), 1);
+        assert_eq!(heard.ptys.lock().unwrap().len(), 1);
+    }
+
+    /// Opens a TCP connection to `port` on this computer, for every
+    /// Workspace: the container's port, as far as the protocol can tell.
+    struct EchoTarget(u16);
+    impl PortStreamTarget for EchoTarget {
+        fn open(&self, ws: &str, port: u16) -> Result<Box<dyn port_forward::Duplex>, String> {
+            if ws != "ws-1" || port != 5173 {
+                return Err(format!("no container port {ws}:{port}"));
+            }
+            Ok(Box::new(std::net::TcpStream::connect(("127.0.0.1", self.0)).map_err(|e| e.to_string())?))
+        }
+    }
+
+    fn echo_server() -> u16 {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                std::thread::spawn(move || {
+                    let mut r = c.try_clone().unwrap();
+                    let _ = std::io::copy(&mut r, &mut c);
+                    let _ = c.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn port_forward_streams_cross_the_connection_beside_pty_output() {
+        use std::io::{Read, Write};
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        // No target yet: refused, with the reason.
+        let err = client.open_stream("ws-1", 5173, Duration::from_secs(5)).err().unwrap();
+        assert!(err.contains("does not run containers"), "{err}");
+
+        connections.use_port_streams(Arc::new(EchoTarget(echo_server())));
+        let err = client.open_stream("ws-1", 9, Duration::from_secs(5)).err().unwrap();
+        assert!(err.contains("no container port"), "{err}");
+
+        // Two streams at once, with PTY output going on meanwhile.
+        let big: Vec<u8> = (0..2_000_000u32).map(|i| (i % 249) as u8).collect();
+        let mut joins = Vec::new();
+        for _ in 0..2 {
+            let halves = client.open_stream("ws-1", 5173, Duration::from_secs(5)).unwrap().split();
+            let big = big.clone();
+            joins.push(std::thread::spawn(move || {
+                let (mut r, mut w) = (halves.reader, halves.writer);
+                let writer = std::thread::spawn(move || {
+                    w.write_all(&big).unwrap();
+                    // Dropped: the half-close reaches the echo server.
+                });
+                let mut back = Vec::new();
+                r.read_to_end(&mut back).unwrap();
+                writer.join().unwrap();
+                back
+            }));
+        }
+        for _ in 0..20 {
+            connections.pty_output("p", b"tick");
+        }
+        for j in joins {
+            assert!(j.join().unwrap() == big);
+        }
+        wait_until(|| heard.ptys.lock().unwrap().len() == 20);
+    }
+
+    #[test]
     fn a_slow_request_does_not_hold_up_the_others() {
         let handler: Handler = Arc::new(|_c, command, _a| {
             if command == "slow" {
@@ -493,5 +794,107 @@ mod tests {
         wait_until(|| heard.closed.lock().unwrap().is_some());
         wait_until(|| gone_list.lock().unwrap().as_slice() == ["w"]);
         assert_eq!(client.request("w", "x", Value::Null, None), Err(RequestError::ConnectionLost));
+    }
+
+    /// A connection with nobody writing to its queues; its control frames go
+    /// to the returned receiver.
+    fn control_channel(connections: &Connections, id: u64) -> crossbeam_channel::Receiver<Frame> {
+        let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        let (pty_tx, _pty_rx) = crossbeam_channel::unbounded();
+        let (stream_tx, _stream_rx) = crossbeam_channel::unbounded();
+        connections.conns.lock().unwrap().insert(
+            id,
+            Conn { control: control_tx, pty: pty_tx, stream: stream_tx, behind: Mutex::default() },
+        );
+        control_rx
+    }
+
+    fn event_payload(frame: Frame) -> Value {
+        match frame {
+            Frame::Message(Message::Event { client, name, payload }) => {
+                assert_eq!(client, None);
+                assert_eq!(name, "app-metrics");
+                payload
+            }
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sample_skips_a_connection_that_is_behind_and_stops_after_quiet() {
+        let connections = Connections::default();
+        let rx = control_channel(&connections, 1);
+        let m = |cpu: f32| AppMetrics { cpu_percent: cpu, memory_used_bytes: 4, memory_total_bytes: 8 };
+        connections.send_metrics(&m(10.0));
+        // Its queue still holds the first sample: the second is skipped.
+        connections.send_metrics(&m(20.0));
+        assert_eq!(event_payload(rx.try_recv().unwrap())["cpuPercent"], 10.0);
+        assert!(rx.try_recv().is_err());
+        // Drained: it gets the next one.
+        connections.send_metrics(&m(30.0));
+        assert_eq!(event_payload(rx.try_recv().unwrap())["cpuPercent"], 30.0);
+        // A stopping server sends nothing.
+        connections.go_quiet();
+        connections.send_metrics(&m(40.0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_server_measures_only_while_an_app_is_connected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counted(Arc<AtomicUsize>);
+        impl Load for Counted {
+            fn sample(&mut self) -> AppMetrics {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                AppMetrics { cpu_percent: 12.5, memory_used_bytes: 4, memory_total_bytes: 8 }
+            }
+        }
+
+        let connections = Arc::new(Connections::default());
+        let baselines = Arc::new(AtomicUsize::new(0));
+        let samples = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let connections = connections.clone();
+            let baselines = baselines.clone();
+            let counted = samples.clone();
+            std::thread::spawn(move || {
+                metrics_loop(&connections, Duration::from_millis(20), Duration::from_millis(5), || {
+                    baselines.fetch_add(1, Ordering::SeqCst);
+                    Counted(counted.clone())
+                });
+            })
+        };
+
+        // No app connected: nothing is measured, not even a baseline.
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(baselines.load(Ordering::SeqCst), 0);
+        assert_eq!(samples.load(Ordering::SeqCst), 0);
+
+        // An app connects: a baseline, then a sample after an interval.
+        let rx = control_channel(&connections, 1);
+        wait_until(|| samples.load(Ordering::SeqCst) >= 1);
+        assert_eq!(baselines.load(Ordering::SeqCst), 1);
+        let payload = event_payload(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(payload["cpuPercent"], 12.5);
+        assert_eq!(payload["memoryUsedBytes"], 4);
+        assert_eq!(payload["memoryTotalBytes"], 8);
+
+        // It goes away: measuring stops.
+        connections.conns.lock().unwrap().remove(&1);
+        std::thread::sleep(Duration::from_millis(100));
+        let stopped = samples.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(samples.load(Ordering::SeqCst), stopped);
+
+        // It comes back: measuring resumes with a fresh baseline.
+        let rx = control_channel(&connections, 2);
+        wait_until(|| samples.load(Ordering::SeqCst) > stopped);
+        assert_eq!(baselines.load(Ordering::SeqCst), 2);
+        let _ = event_payload(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+
+        // The server goes quiet: the thread ends.
+        connections.go_quiet();
+        handle.join().unwrap();
     }
 }

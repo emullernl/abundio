@@ -1,24 +1,36 @@
 import { useState } from "react";
 import type { AgentTurnBucket, TelemetryBucket } from "../../lib/ipc";
-import { formatCount, formatDuration } from "./statsCompute";
+import {
+	formatCompactCount,
+	formatCount,
+	formatDuration,
+} from "./statsCompute";
 import { formatBucketLabel } from "./statsRange";
 
-type Metric = "working" | "turns" | "lines";
+export type Metric = "working" | "turns" | "lines" | "tokens";
 
 const METRICS: { id: Metric; label: string }[] = [
 	{ id: "working", label: "Working time" },
 	{ id: "turns", label: "Turns" },
 	{ id: "lines", label: "Lines" },
+	{ id: "tokens", label: "Tokens" },
 ];
 
-function metricValue(b: AgentTurnBucket, m: Metric): number {
+export function metricValue(b: AgentTurnBucket, m: Metric): number {
 	if (m === "working") return b.totalWorkingMs;
 	if (m === "turns") return b.turnCount;
+	if (m === "tokens") return b.totalTokensIn + b.totalTokensOut;
 	return b.totalLinesAdded + b.totalLinesDeleted;
 }
 
-function formatMetric(v: number, m: Metric): string {
-	return m === "working" ? formatDuration(v) : formatCount(v);
+/** A bar's value in words. A slot with Turns but none measured says so: its
+ *  bar is empty, which is not the same as no tokens. */
+export function metricText(b: AgentTurnBucket, m: Metric): string {
+	const v = metricValue(b, m);
+	if (m === "working") return formatDuration(v);
+	if (m !== "tokens") return formatCount(v);
+	if (b.turnCount > 0 && b.tokenTurnCount === 0) return "tokens not measured";
+	return `${formatCompactCount(b.totalTokensIn)} in, ${formatCompactCount(b.totalTokensOut)} out`;
 }
 
 const CHART_HEIGHT = 150;
@@ -104,7 +116,7 @@ export function StatsActivityChart({
 						return (
 							<div
 								key={b.bucket}
-								title={`${formatBucketLabel(b.bucket, granularity)} · ${formatMetric(v, metric)} · ${b.turnCount} turn${b.turnCount === 1 ? "" : "s"}`}
+								title={`${formatBucketLabel(b.bucket, granularity)} · ${metricText(b, metric)} · ${b.turnCount} turn${b.turnCount === 1 ? "" : "s"}`}
 								style={{
 									flex: 1,
 									minWidth: 0,

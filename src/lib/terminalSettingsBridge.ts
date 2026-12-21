@@ -35,6 +35,9 @@ export interface TerminalSettings {
 	setActivityByteThreshold(n: number): void;
 	setWebglEnabled(enabled: boolean): void;
 	setMouseReportingBlocked(blocked: boolean): void;
+	/** **Reduce transparency** (ADR-0087): paint the theme's own solid
+	 *  background instead of a see-through one. */
+	setTerminalsSolidBackground(solid: boolean): void;
 }
 
 let terminals: TerminalSettings | null = null;

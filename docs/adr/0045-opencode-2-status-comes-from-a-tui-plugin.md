@@ -11,3 +11,9 @@ OpenCode 2.x runs every `opencode` TUI against one shared background server (`op
 
 - OpenCode 1.x and 2.x need different plugins, so Hook provisioning detects the major version (`opencode --version`, cached per binary path and modification time). On 2.x it deletes Abundio's own 1.x file, because 2.x refuses to load it and shows a "Server plugin error" to the user.
 - The TUI plugin API is beta. Abundio depends on as little of it as possible: `data.on`, `ui.router.current`, `data.session.root` and `data.session.status`. The plugin must import nothing, because bare package imports do not resolve for plugins OpenCode finds by itself on disk.
+
+## Amendment (2026-12-13): a container's plugin follows the container's OpenCode
+
+In a Container workspace the version came from the Host's `opencode --version`, so a container could get the 2.x plugin for a 1.x install, or the other way round, and show a wrong status. Hook provisioning for a container now asks the OpenCode **in that container**, when the container starts and again after every Update Agents, and never looks at the Host's. When the version cannot be read it keeps the plugin already there, as on the Host, and writes the 2.x one when there is none: 1.x ignores the 2.x plugin, 2.x rejects the 1.x one. Abundio's plugin for the other version is deleted inside the container too, also while Agent hooks are switched off.
+
+New containers get OpenCode 2 (`https://opencode.ai/v2/install`). A container that has 1.x keeps it, with the 1.x plugin, until the user chooses Update Agents or Reset container.

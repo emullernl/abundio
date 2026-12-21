@@ -124,6 +124,100 @@ fn starts_alone_on_its_data_folder_and_stops_on_sigterm() {
 }
 
 #[test]
+fn stops_neatly_on_sigint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(server.id() as i32), nix::sys::signal::Signal::SIGINT).unwrap();
+    wait_for(&mut log, "SIGINT: stopping");
+    wait_for(&mut log, "stopped");
+    assert!(server.wait().unwrap().success());
+}
+
+/// A server with one terminal in it, running bash. bash on purpose: it hands
+/// a blocked signal on to the programs it runs, while zsh unblocks it and
+/// would hide the bug the two tests below are for.
+struct BashOnAServer {
+    client: std::sync::Arc<abundio_core::host_client::HostClient>,
+    pty: String,
+    _connection: abundio_core::host_client::HostProcess,
+    _server: Server,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl BashOnAServer {
+    fn start() -> Self {
+        let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut server = server(dir.path());
+        let mut log = log_lines(server.stderr.take().unwrap());
+        wait_for(&mut log, "waiting for a Client");
+        let (client, connection) =
+            abundio_core::host_client::HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet))
+                .unwrap();
+        let mut bash = BashOnAServer {
+            client,
+            pty: String::new(),
+            _connection: connection,
+            _server: server,
+            _dirs: [dir, folder],
+        };
+        let folder = bash._dirs[1].path();
+        let profile = "00000000-0000-0000-0000-000000000001";
+        let ws = bash.call(
+            "workspace_create",
+            serde_json::json!({ "name": "R", "rootFolder": folder, "profileId": profile }),
+        );
+        let pty = bash.call(
+            "pty_spawn",
+            serde_json::json!({
+                "cwd": folder, "cols": 80, "rows": 24, "workspaceId": ws["id"],
+                "command": "bash --norc -i",
+            }),
+        );
+        bash.pty = pty.as_str().unwrap().to_string();
+        bash
+    }
+
+    fn call(&self, command: &str, args: serde_json::Value) -> serde_json::Value {
+        self.client.request("w", command, args, Some(Duration::from_secs(10))).unwrap()
+    }
+
+    fn type_in(&self, data: &str) {
+        self.call("pty_write", serde_json::json!({ "ptyId": self.pty, "data": data }));
+    }
+
+    /// Whether the screen shows `text`. The terminal echoes what is typed, so
+    /// look for something only a command's output has.
+    fn shows(&self, text: &str) -> bool {
+        self.call("pty_read_screen", serde_json::json!({ "ptyId": self.pty, "visible": true }))
+            .to_string()
+            .contains(text)
+    }
+}
+
+// In both, the sleep far outlasts the time allowed.
+
+#[test]
+fn ctrl_c_stops_a_program_in_its_terminal() {
+    let bash = BashOnAServer::start();
+    // The program says so itself, so it runs in the foreground by then.
+    bash.type_in("sh -c 'echo RUNNING$((1+1)); exec sleep 300'\r");
+    until("bash did not start the sleep", 20, || bash.shows("RUNNING2"));
+    bash.type_in("\x03");
+    bash.type_in("echo PROMPT$((1+1))\r");
+    until("Ctrl+C did not stop the sleep", 10, || bash.shows("PROMPT2"));
+}
+
+#[test]
+fn kill_stops_a_program_in_its_terminal() {
+    let bash = BashOnAServer::start();
+    // 143 is 128 + SIGTERM: the sleep ended by it.
+    bash.type_in("sleep 300 & kill $!; wait $!; echo ENDED$?\r");
+    until("kill did not stop the sleep", 10, || bash.shows("ENDED143"));
+}
+
+#[test]
 fn prints_its_version() {
     let out = Command::new(env!("CARGO_BIN_EXE_abundio-server")).arg("version").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("abundio-server "));
@@ -374,6 +468,95 @@ fn routes_windows_to(target: abundio_core::host_router::HostTarget, dir: &std::p
     // The Workspace made before is there again.
     let list = call("w1", "workspace_list", serde_json::json!({ "profileId": profile }));
     assert!(list.to_string().contains(ws["id"].as_str().unwrap()), "{list}");
+}
+
+/// What each Window of a `HostRouter` was told, with the payloads.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<(String, String, serde_json::Value)>>);
+
+impl abundio_core::host_router::WindowSink for Told {
+    fn emit_to(&self, window: &str, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((window.to_string(), event.to_string(), payload));
+    }
+    fn pty_frame(&self, _window: &str, _frame: &[u8]) {}
+}
+
+impl Told {
+    fn of(&self, window: &str, event: &str) -> Vec<serde_json::Value> {
+        let told = self.0.lock().unwrap();
+        told.iter().filter(|(w, e, _)| w == window && e == event).map(|(_, _, p)| p.clone()).collect()
+    }
+}
+
+/// The **Watch offer** on a Host: typing a built-in Agent that is off there
+/// reaches the Window through the app's router, its answer reaches every
+/// Window on the Host, and *Not now* holds further offers back.
+#[test]
+fn typing_an_agent_that_is_off_on_a_host_offers_to_watch_it() {
+    use abundio_core::host_router::{ConnectMode, HostRouter, HostTarget};
+    let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let windows = std::sync::Arc::new(Told::default());
+    let router = HostRouter::new(windows.clone());
+    let target = HostTarget::Direct {
+        server: env!("CARGO_BIN_EXE_abundio-server").into(),
+        data_dir: Some(dir.path().to_string_lossy().into_owned()),
+    };
+    router.connect("box", &target, &ConnectMode::Batch).unwrap();
+    // A remote Window, and one on this computer with a Joined profile.
+    router.bind("remote", Some("box"));
+    router.join("joined", "box");
+    let call = |command: &str, args: serde_json::Value| router.call_on("box", "joined", command, args).unwrap();
+
+    let mut settings = call("host_settings_get", serde_json::json!({}));
+    settings["agentSwitches"]["codex"] = false.into();
+    call("host_settings_set", serde_json::json!({ "settings": settings }));
+
+    // A stand-in, typed by its path, so no real Agent on this machine starts.
+    let codex = folder.path().join("codex");
+    std::fs::write(&codex, "#!/bin/sh\necho RAN$((1+1))-$1\n").unwrap();
+    std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let profile = "00000000-0000-0000-0000-000000000001";
+    let ws = call("workspace_create", serde_json::json!({ "name": "R", "rootFolder": folder.path(), "profileId": profile }));
+    let pty = format!("offer-{}", std::process::id());
+    call("status_apply", serde_json::json!({ "ops": [{ "op": "init", "ptyId": pty, "mode": "shell" }] }));
+    call(
+        "pty_spawn",
+        serde_json::json!({
+            "cwd": folder.path(), "cols": 80, "rows": 24, "ptyId": pty,
+            "shell": "/bin/bash", "workspaceId": ws["id"],
+        }),
+    );
+    let type_in = |data: &str| call("pty_write", serde_json::json!({ "ptyId": pty, "data": data }));
+    let shows = |text: &str| {
+        call("pty_read_screen", serde_json::json!({ "ptyId": pty, "visible": true })).to_string().contains(text)
+    };
+
+    type_in("./codex first\r");
+    until("no Watch offer reached the Window", 30, || !windows.of("joined", "watch-offer").is_empty());
+    assert_eq!(
+        windows.of("joined", "watch-offer"),
+        [serde_json::json!({ "ptyId": pty, "agentId": "codex", "kind": "watch", "fromHost": "box" })]
+    );
+    until("the stand-in never ran", 30, || shows("RAN2-first"));
+
+    call("watch_offer_close", serde_json::json!({ "agentId": "codex", "paneId": "a", "snooze": true, "watched": false }));
+    for window in ["joined", "remote"] {
+        until("the answer did not reach a Window", 10, || !windows.of(window, "watch-offer-closed").is_empty());
+        assert_eq!(
+            windows.of(window, "watch-offer-closed"),
+            [serde_json::json!({ "agentId": "codex", "watched": false, "paneId": "a", "paneOnly": false, "fromHost": "box" })]
+        );
+    }
+
+    // After Not now: typed again, it runs and nothing is offered.
+    type_in("./codex second\r");
+    until("the stand-in did not run again", 30, || shows("RAN2-second"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(windows.of("joined", "watch-offer").len(), 1);
 }
 
 /// What one desktop app heard from the server.
@@ -690,4 +873,252 @@ fn an_app_back_from_away_gets_its_panes_screens() {
     });
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(server.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
     assert!(server.wait().unwrap().success());
+}
+
+/// ADR-0011 amendment: the Host measures its machine and pushes the load to
+/// a connected app on the local cadence.
+#[test]
+fn a_host_pushes_its_machine_load_to_a_connected_app() {
+    use abundio_core::host_client::HostProcess;
+    #[derive(Default)]
+    struct LoadHeard(std::sync::Mutex<Vec<(Instant, serde_json::Value)>>);
+    impl abundio_core::host_client::HostListener for LoadHeard {
+        fn event(&self, client: Option<&str>, name: &str, payload: serde_json::Value) {
+            if client.is_none() && name == "app-metrics" {
+                self.0.lock().unwrap().push((Instant::now(), payload));
+            }
+        }
+        fn pty(&self, _c: &str, _p: &str, _b: &[u8]) {}
+        fn closed(&self, _why: &str) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let heard = std::sync::Arc::new(LoadHeard::default());
+    let (_app, _p) = HostProcess::spawn(connect_command(dir.path()), heard.clone()).unwrap();
+
+    until("no machine load sample arrived", 10, || heard.0.lock().unwrap().len() >= 1);
+    let first = heard.0.lock().unwrap()[0].clone();
+    let p = &first.1;
+    let cpu = p["cpuPercent"].as_f64().unwrap();
+    assert!((0.0..=100.0).contains(&cpu), "{p}");
+    let used = p["memoryUsedBytes"].as_u64().unwrap();
+    let total = p["memoryTotalBytes"].as_u64().unwrap();
+    assert!(total > 0 && used > 0 && used <= total, "{p}");
+
+    // The next one follows at about the local cadence.
+    until("no second machine load sample arrived", 10, || heard.0.lock().unwrap().len() >= 2);
+    let samples = heard.0.lock().unwrap().clone();
+    let gap = samples[1].0.duration_since(samples[0].0);
+    assert!(gap >= Duration::from_millis(1000) && gap <= Duration::from_secs(5), "{gap:?}");
+}
+
+// ── A Host's GitHub account (ADR-0095): a stand-in `gh` first on the
+//    server's login-shell PATH. Never the real GitHub.
+
+/// A home folder the server uses (as `server(dir)` does) whose login shell has
+/// `$HOME/bin/gh` first on its PATH, with a small stand-in `gh` and the
+/// recorded answers in files. `mode` selects the answer:
+/// `account`, `unauth`, `missing`, `slow` or `failure`.
+fn gh_setup(dir: &std::path::Path, mode: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = dir.join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let export = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
+    for name in [".profile", ".bash_profile", ".bashrc", ".zshenv", ".zshrc", ".zprofile"] {
+        std::fs::write(home.join(name), export).unwrap();
+    }
+    std::fs::write(home.join("mode"), mode).unwrap();
+    std::fs::write(home.join("notifications.json"), "[]").unwrap();
+    // acme/lib is the repository asked for; acme/other must be filtered out.
+    std::fs::write(
+        home.join("prs.json"),
+        r#"{"data":{"reviewRequested":{"nodes":[
+            {"number":5,"title":"Host PR","url":"https://github.com/acme/lib/pull/5","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","author":{"login":"buildbot"},"repository":{"nameWithOwner":"acme/lib"}},
+            {"number":6,"title":"Other PR","url":"https://github.com/acme/other/pull/6","author":{"login":"buildbot"},"repository":{"nameWithOwner":"acme/other"}}
+        ]},"mine":{"nodes":[]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("visibility.json"),
+        r#"{"data":{"r0":{"nameWithOwner":"acme/lib"}}}"#,
+    )
+    .unwrap();
+    let script = r#"#!/bin/sh
+mode=$(cat "$HOME/mode")
+case "$1" in
+  --version)
+    if [ "$mode" = missing ]; then exit 127; fi
+    echo "gh version 2.0.0"; exit 0 ;;
+  auth)
+    if [ "$mode" = unauth ]; then exit 1; fi
+    exit 0 ;;
+esac
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  if [ "$mode" = slow ]; then sleep 2; fi
+  echo buildbot; exit 0
+fi
+case "$*" in
+  *"api -X PATCH"*) printf '%s\n' "$*" >> "$HOME/gh-args.log"; exit 0 ;;
+  *notifications*) cat "$HOME/notifications.json"; exit 0 ;;
+  *"review-requested:@me"*)
+    if [ "$mode" = slow ]; then sleep 2; fi
+    if [ "$mode" = failure ]; then
+      echo "gh: Post https://api.github.com/graphql: dial tcp: lookup api.github.com: no such host" >&2
+      exit 1
+    fi
+    cat "$HOME/prs.json"; exit 0 ;;
+  *"repository(owner:"*)
+    if [ "$mode" = slow ]; then sleep 2; fi
+    cat "$HOME/visibility.json"; exit 0 ;;
+esac
+exit 0
+"#;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn gh_server(dir: &std::path::Path, mode: &str) -> Server {
+    gh_setup(dir, mode);
+    server(dir)
+}
+
+/// A connected app talking to a server with the stand-in `gh`.
+fn gh_app(dir: &std::path::Path, mode: &str) -> (Server, LogLines, std::sync::Arc<abundio_core::host_client::HostClient>, abundio_core::host_client::HostProcess) {
+    use abundio_core::host_client::HostProcess;
+    let mut server = gh_server(dir, mode);
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let (app, process) = HostProcess::spawn(connect_command(dir), std::sync::Arc::new(Quiet)).unwrap();
+    (server, log, app, process)
+}
+
+#[test]
+fn a_host_fetches_prs_with_its_own_account_for_the_repositories_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "account");
+    // One unread thread for the asked repository (read by the stand-in `gh`
+    // on each call, so written after the setup).
+    let home = dir.path().join("home");
+    std::fs::write(
+        home.join("notifications.json"),
+        r#"[{"id":"99","subject":{"type":"PullRequest","url":"https://api.github.com/repos/acme/lib/pulls/5"}}]"#,
+    )
+    .unwrap();
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], true);
+    assert_eq!(answer["account"], "buildbot");
+    // Filtered to the repository asked: the account's other PR is not sent.
+    let review = answer["reviewRequested"].as_array().unwrap();
+    assert_eq!(review.len(), 1, "{answer}");
+    assert_eq!(review[0]["number"], 5);
+    assert_eq!(review[0]["repository"], "acme/lib");
+    assert_eq!(review[0]["unreadThreadId"], "99");
+    assert_eq!(answer["visibleRepositories"], serde_json::json!(["acme/lib"]));
+    assert!(answer["error"].is_null());
+
+    // Marking a thread read uses the Host's account.
+    app.request(
+        "w",
+        "pr_host_mark_read",
+        serde_json::json!({ "threadId": "99" }),
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
+    let args = std::fs::read_to_string(home.join("gh-args.log")).unwrap();
+    assert!(args.contains("api -X PATCH notifications/threads/99"), "{args}");
+}
+
+#[test]
+fn a_host_not_signed_in_says_so_and_returns_no_prs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "unauth");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], false);
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 0);
+    assert_eq!(answer["visibleRepositories"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_host_without_gh_says_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "missing");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], false);
+    assert_eq!(answer["ghAuthenticated"], false);
+}
+
+#[test]
+fn a_failed_host_fetch_carries_a_friendly_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "failure");
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["ghAvailable"], true);
+    assert_eq!(answer["ghAuthenticated"], true);
+    assert_eq!(
+        answer["error"],
+        "Can't reach GitHub — check your internet connection."
+    );
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_slow_host_times_out_to_a_caller_with_a_limit_and_answers_again_after() {
+    use abundio_core::host_client::RequestError;
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _log, app, _p) = gh_app(dir.path(), "slow");
+    // The poller's own limit is 30 s; here a short one shows the client's
+    // timeout fires and the connection survives for the next answer.
+    let timed_out = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_millis(100)),
+        )
+        .unwrap_err();
+    assert_eq!(timed_out, RequestError::TimedOut);
+    let answer = app
+        .request(
+            "w",
+            "pr_host_fetch",
+            serde_json::json!({ "repositories": ["acme/lib"] }),
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(answer["account"], "buildbot");
+    assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 1);
 }

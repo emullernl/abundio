@@ -1,5 +1,7 @@
 # Mistral Vibe status comes from its terminal title, plus one hook
 
+> Amended by ADR-0090: Vibe 3 announces its state with an escape sequence (a **Program status**), which Abundio reads instead. What follows is the fallback for an older Vibe. From Vibe 3.1.1 Abundio also registers `session_start` and `session_end`.
+
 Mistral Vibe's hooks (`pre_tool`, `post_tool`, `post_agent`) cannot drive the status icon on their own. There is no hook for "prompt submitted", none for "waiting for approval" (`pre_tool` fires *before* Vibe decides whether to ask), and none for cancel, error or session end. Vibe does announce its state in its own terminal title, though: `>> <title>` while a Turn runs, `? <title>` while an approval prompt or question waits, the bare title otherwise. In a blurred terminal it swaps the prefix for a suffix (`<title> - Action Required` / `<title> - Task Complete`) once it has rung its bell. So Working and Waiting come from the title, a **Title status**, and Abundio registers exactly one hook, `post_agent`, for the one thing the title cannot say: the Turn *finished*, rather than being cancelled or failing.
 
 ## Considered Options
@@ -16,5 +18,5 @@ Mistral Vibe's hooks (`pre_tool`, `post_tool`, `post_agent`) cannot drive the st
 - Vibe Subagents inherit the parent's hooks and fire `post_agent` when they finish, so every event carrying a `parent_session_id` is dropped. Background Subagents that outlive the parent's Turn are therefore not shown (contrast ADR-0022).
 - Only `post_agent` is registered. Vibe awaits every hook before continuing, so tool hooks would add a curl round-trip to each tool call.
 - Hook provisioning merges one named entry (`abundio-post_agent`) into `$VIBE_HOME/hooks.toml` or `~/.vibe/hooks.toml`, never `config.toml`. Vibe ignores unknown keys, unlike Kimi, but a duplicate `name` is dropped (first wins, project file first), hence the prefix.
-- The title rules live in a per-Agent table (`agentTitleMap.ts`), so another Agent with a title protocol is a data change.
+- The title rules live in a per-Agent table (`title_status.rs`), so another Agent with a title protocol is a data change.
 - Coupling: the strings are Vibe internals (`_RUNNING_INDICATOR`, `_WAITING_INDICATOR`, `NOTIFICATION_TITLE_SUFFIXES`). A change there silently drops Vibe back to the byte heuristic. That fails safe, because the turn-finished hook is then ignored too.

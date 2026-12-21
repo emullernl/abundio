@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Pane status, Agent control and layouts move into Rust
@@ -32,3 +32,15 @@ ADR-0054's per-pane token, thin `abundio` client, "nothing asks first" and the C
 - This is the largest step of the remote work and lands first, for local Profiles alone, so it can ship and settle before any Host exists.
 - Text read back by `pane read` / `pane watch` comes from the Rust emulator, not xterm.js; the two must agree on what the screen shows. Every byte is parsed twice on the desktop (Rust and xterm.js), which is cheap next to drawing.
 - A Client that skipped ahead never sees the output it skipped; it is still in the PTY log and the emulator's scrollback.
+
+## What the Window still keeps
+
+The work has shipped. The Agents' hook, title and session id rules, and what a PTY's exit or a command reported by shell integration does to a status, exist only in Rust, with their own tests. What is left in TypeScript is code the Window itself runs:
+
+- its instant prediction (`statusReducer.ts`), which Rust's answer corrects;
+- turning a layout edit into ops (`diffLayout`), which Rust applies;
+- parsing the shell integration markers, to strip them before drawing and to keep the running command, the folder and the typed Agent;
+- the status of shells without shell integration (fish, nu and others): the backend only polls for a child process (`pty.onActivity`), and the Window turns that into Working, Idle and an Agent's exit, so with no Window open such a pane's status does not follow its commands. Not yet moved to Rust;
+- for the browser demo and the tests, which have no Rust: the store's own idle scan and output heuristic, and saving layouts whole.
+
+Where both sides run the same rules, a shared fixture holds them equal (`statusParity`, `statusShadowStore`, `shellIntegration`, `layoutOps`).

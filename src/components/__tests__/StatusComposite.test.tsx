@@ -38,6 +38,24 @@ afterEach(() => {
 });
 
 describe("StatusComposite", () => {
+	it("puts the Subagent count on the upper corner, clear of the badge", () => {
+		const { container } = render(
+			<StatusComposite
+				rollups={{
+					agent: { ...rollup("amber", { working: 2 }), subagents: 4 },
+					terminal: rollup("red", { error: 1 }),
+				}}
+			/>,
+		);
+		const count = container.querySelector<HTMLElement>("[data-subagent-count]");
+		expect(count?.dataset.subagentCount).toBe("4");
+		expect(count?.style.top).not.toBe("");
+		expect(container.querySelector("[data-status-badge]")).not.toBeNull();
+		expect(
+			container.querySelector("[data-status-composite]")?.getAttribute("title"),
+		).toContain("4 subagents running");
+	});
+
 	it("draws the Agent rollup as the primary with a terminal badge", () => {
 		const { container } = render(
 			<StatusComposite

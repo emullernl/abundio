@@ -1,7 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+	budgetInputsChanged,
+	createTabPaneIdsCache,
 	MAX_WEBGL_CONTEXTS,
+	mayRetryWebgl,
+	noteContextLoss,
+	noteViewedTab,
+	panesToFreeFor,
+	pickWebglBudget,
 	pickWebglPanes,
+	sameBudgetTabs,
 	type WebglBudgetInput,
 	webglLoadStep,
 	webglReconcilePlan,
@@ -31,12 +39,13 @@ function pick(overrides: Partial<WebglBudgetInput> = {}) {
 	});
 }
 
-// Only what is on screen, plus the Tab just left — see ADR-0041.
+// The visible Tab, then recently viewed Tabs up to the cap — see ADR-0080.
 describe("pickWebglPanes", () => {
 	const two = [workspace("ws1", 3, 2), workspace("ws2", 2, 2)];
 	const opened = new Set(["ws1", "ws2"]);
+	const ref = (workspaceId: string, tabId: string) => ({ workspaceId, tabId });
 
-	it("gives contexts to the visible Tab only", () => {
+	it("gives contexts to the visible Tab", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
@@ -46,61 +55,64 @@ describe("pickWebglPanes", () => {
 		expect([...picked]).toEqual(["ws1-t1-p0", "ws1-t1-p1"]);
 	});
 
-	it("keeps the Tab just left warm, after the visible one", () => {
+	it("then recent Tabs in recency order, across Workspaces", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws2",
 			activeTabByWorkspace: { ws1: "ws1-t1", ws2: "ws2-t0" },
-			previousTab: { workspaceId: "ws1", tabId: "ws1-t1" },
+			recentTabs: [
+				ref("ws2", "ws2-t0"), // the visible one: not repeated
+				ref("ws1", "ws1-t2"),
+				ref("ws1", "ws1-t0"),
+			],
 		});
 		expect([...picked]).toEqual([
 			"ws2-t0-p0",
 			"ws2-t0-p1",
-			"ws1-t1-p0",
-			"ws1-t1-p1",
+			"ws1-t2-p0",
+			"ws1-t2-p1",
+			"ws1-t0-p0",
+			"ws1-t0-p1",
 		]);
 	});
 
-	it("drops every other Tab and Workspace", () => {
+	it("cuts at the cap, dropping the least recently viewed", () => {
 		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-			previousTab: { workspaceId: "ws1", tabId: "ws1-t2" },
+			recentTabs: [ref("ws2", "ws2-t1"), ref("ws1", "ws1-t2")],
+			cap: 5,
 		});
-		expect(picked.has("ws1-t1-p0")).toBe(false);
-		expect([...picked].some((id) => id.startsWith("ws2"))).toBe(false);
+		expect([...picked]).toEqual([
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws2-t1-p0",
+			"ws2-t1-p1",
+			"ws1-t2-p0",
+		]);
 	});
 
-	it("ignores a previous Tab that is the visible one, closed, or gone", () => {
-		const base = {
+	it("skips recent Tabs of closed Workspaces and Tabs that are gone", () => {
+		const picked = pick({
 			workspaces: two,
+			openedWorkspaceIds: new Set(["ws1"]),
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-		};
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: opened,
-				previousTab: { workspaceId: "ws1", tabId: "ws1-t0" },
-			}).size,
-		).toBe(2);
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: new Set(["ws1"]),
-				previousTab: { workspaceId: "ws2", tabId: "ws2-t0" },
-			}).size,
-		).toBe(2);
-		expect(
-			pick({
-				...base,
-				openedWorkspaceIds: opened,
-				previousTab: { workspaceId: "ws1", tabId: "ws1-t9-gone" },
-			}).size,
-		).toBe(2);
+			recentTabs: [
+				ref("ws2", "ws2-t0"),
+				ref("ws1", "ws1-t9-gone"),
+				ref("ws1", "ws1-t1"),
+			],
+		});
+		expect([...picked]).toEqual([
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws1-t1-p0",
+			"ws1-t1-p1",
+		]);
 	});
 
 	it("falls back to the first Tab when the active tab id is stale", () => {
@@ -113,7 +125,7 @@ describe("pickWebglPanes", () => {
 		expect([...picked]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
 	});
 
-	it("gives nothing when no opened Workspace is on screen", () => {
+	it("gives nothing when no opened Workspace is on screen and none was viewed", () => {
 		expect(
 			pick({
 				workspaces: two,
@@ -139,20 +151,50 @@ describe("pickWebglPanes", () => {
 		expect(picked.size).toBe(MAX_WEBGL_CONTEXTS);
 	});
 
-	it("in the Fleet Console, only the spotlighted tile", () => {
-		const base = {
+	it("in the Fleet Console: the spotlight, then the Tab behind it, then recent Tabs, without tiles", () => {
+		const picked = pick({
 			workspaces: two,
 			openedWorkspaceIds: opened,
 			activeWorkspaceId: "ws1",
 			activeTabByWorkspace: { ws1: "ws1-t0" },
-			previousTab: { workspaceId: "ws2", tabId: "ws2-t0" },
-		};
-		expect([
-			...pick({ ...base, fleetConsole: { spotlightPaneId: "ws2-t1-p1" } }),
-		]).toEqual(["ws2-t1-p1"]);
-		expect(
-			pick({ ...base, fleetConsole: { spotlightPaneId: null } }).size,
-		).toBe(0);
+			recentTabs: [ref("ws2", "ws2-t0")],
+			fleetConsole: {
+				spotlightPaneId: "ws2-t1-p1",
+				tilePaneIds: new Set(["ws2-t1-p1", "ws1-t0-p1", "ws2-t0-p0"]),
+			},
+		});
+		expect([...picked]).toEqual(["ws2-t1-p1", "ws1-t0-p0", "ws2-t0-p1"]);
+	});
+
+	it("in the Fleet Console with no spotlight, no tile at all", () => {
+		const picked = pick({
+			workspaces: two,
+			openedWorkspaceIds: opened,
+			activeWorkspaceId: "ws1",
+			activeTabByWorkspace: { ws1: "ws1-t0" },
+			fleetConsole: {
+				spotlightPaneId: null,
+				tilePaneIds: new Set(["ws1-t0-p0"]),
+			},
+		});
+		expect([...picked]).toEqual(["ws1-t0-p1"]);
+	});
+
+	it("in the Orchestrator view, the Peek first", () => {
+		const picked = pick({
+			workspaces: two,
+			openedWorkspaceIds: opened,
+			activeWorkspaceId: "ws1",
+			activeTabByWorkspace: { ws1: "ws1-t0" },
+			recentTabs: [ref("ws2", "ws2-t1")],
+			peekPaneId: "ws2-t1-p1",
+		});
+		expect([...picked]).toEqual([
+			"ws2-t1-p1",
+			"ws1-t0-p0",
+			"ws1-t0-p1",
+			"ws2-t1-p0",
+		]);
 	});
 
 	it("tolerates a tab with no panes", () => {
@@ -162,6 +204,90 @@ describe("pickWebglPanes", () => {
 			activeWorkspaceId: "ws1",
 		});
 		expect(picked.size).toBe(0);
+	});
+});
+
+describe("pickWebglBudget onScreen", () => {
+	const two = [workspace("ws1", 2, 2), workspace("ws2", 1, 2)];
+	const opened = new Set(["ws1", "ws2"]);
+	const base = {
+		workspaces: two,
+		openedWorkspaceIds: opened,
+		activeWorkspaceId: "ws1",
+		activeTabByWorkspace: { ws1: "ws1-t0" },
+		recentTabs: [{ workspaceId: "ws2", tabId: "ws2-t0" }],
+	};
+
+	it("is the visible Tab, not the Warm Tabs", () => {
+		const { panes, onScreen } = pickWebglBudget(base);
+		expect([...onScreen]).toEqual(["ws1-t0-p0", "ws1-t0-p1"]);
+		expect(panes.size).toBe(4);
+	});
+
+	it("is the Peek and the visible Tab in the Orchestrator view", () => {
+		const { onScreen } = pickWebglBudget({ ...base, peekPaneId: "ws2-t0-p1" });
+		expect([...onScreen]).toEqual(["ws2-t0-p1", "ws1-t0-p0", "ws1-t0-p1"]);
+	});
+
+	it("is only the spotlight in the Fleet Console", () => {
+		const { onScreen } = pickWebglBudget({
+			...base,
+			fleetConsole: { spotlightPaneId: "ws2-t0-p0", tilePaneIds: new Set() },
+		});
+		expect([...onScreen]).toEqual(["ws2-t0-p0"]);
+	});
+
+	it("is empty when no Workspace is on screen", () => {
+		const { onScreen } = pickWebglBudget({ ...base, activeWorkspaceId: null });
+		expect(onScreen.size).toBe(0);
+	});
+});
+
+describe("noteViewedTab", () => {
+	const a = { workspaceId: "w", tabId: "a" };
+	const b = { workspaceId: "w", tabId: "b" };
+	const c = { workspaceId: "v", tabId: "c" };
+
+	it("moves the viewed Tab to the front", () => {
+		expect(noteViewedTab([a, b, c], c)).toEqual([c, a, b]);
+		expect(noteViewedTab([], a)).toEqual([a]);
+	});
+
+	it("returns the same list when the Tab is already first", () => {
+		const list = [a, b];
+		expect(noteViewedTab(list, { ...a })).toBe(list);
+	});
+
+	it("keeps a bounded list", () => {
+		expect(noteViewedTab([a, b], c, 2)).toEqual([c, a]);
+	});
+});
+
+describe("panesToFreeFor", () => {
+	it("frees the panes outside the budget when the cap is full", () => {
+		const loaded = new Set(["old1", "old2", "keep"]);
+		const budget = new Set(["new", "keep"]);
+		expect(panesToFreeFor("new", loaded, budget, 3)).toEqual(["old1", "old2"]);
+	});
+
+	it("frees nothing while there is room", () => {
+		expect(
+			panesToFreeFor("new", new Set(["old"]), new Set(["new"]), 3),
+		).toEqual([]);
+	});
+
+	it("frees nothing for a pane outside the budget, or already loaded", () => {
+		const loaded = new Set(["a", "b"]);
+		expect(panesToFreeFor("x", loaded, new Set(["a"]), 2)).toEqual([]);
+		expect(panesToFreeFor("a", loaded, new Set(["a"]), 2)).toEqual([]);
+	});
+
+	// The budget puts visible panes first, so at a full cap the panes it no
+	// longer covers are always ones nobody is looking at.
+	it("never frees a pane the budget covers", () => {
+		const loaded = new Set(["visible", "recent", "stale"]);
+		const budget = new Set(["visible", "new", "recent"]);
+		expect(panesToFreeFor("new", loaded, budget, 3)).toEqual(["stale"]);
 	});
 });
 
@@ -258,9 +384,136 @@ describe("webglLoadStep", () => {
 		});
 	});
 
+	it("loads every pane on screen at once, and limits only the rest", () => {
+		expect(
+			webglLoadStep(["t1", "t2", "t3"], canLoad, 1, new Set(["t1", "t2"])),
+		).toEqual({ now: ["t1", "t2", "t3"], more: false });
+		expect(
+			webglLoadStep(["t1", "t2", "t3"], canLoad, 0, new Set(["t3"])),
+		).toEqual({ now: ["t3"], more: true });
+	});
+
 	it("loads everything loadable with no limit", () => {
 		expect(
 			webglLoadStep(["t1", "file", "t2"], canLoad, Number.POSITIVE_INFINITY),
 		).toEqual({ now: ["t1", "t2"], more: false });
+	});
+});
+
+describe("createTabPaneIdsCache", () => {
+	it("parses a Tab's layout once while its text is unchanged", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		expect(cache.get("t1", '["a","b"]')).toEqual(["a", "b"]);
+		expect(cache.get("t1", '["a","b"]')).toEqual(["a", "b"]);
+		expect(parse).toHaveBeenCalledTimes(1);
+	});
+
+	it("parses again when the layout text changes", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		cache.get("t1", '["a"]');
+		expect(cache.get("t1", '["a","c"]')).toEqual(["a", "c"]);
+		expect(parse).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps Tabs apart and forgets those not retained", () => {
+		const parse = vi.fn((json: string) => JSON.parse(json) as string[]);
+		const cache = createTabPaneIdsCache(parse);
+		cache.get("t1", '["a"]');
+		cache.get("t2", '["b"]');
+		cache.retain(new Set(["t2"]));
+		cache.get("t2", '["b"]');
+		expect(parse).toHaveBeenCalledTimes(2);
+		cache.get("t1", '["a"]');
+		expect(parse).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("budgetInputsChanged", () => {
+	const base = {
+		workspaces: [],
+		activeWorkspaceId: "w1",
+		activeTabByWorkspace: {},
+	};
+
+	it("ignores changes to anything the budget does not read", () => {
+		expect(budgetInputsChanged({ ...base }, base)).toBe(false);
+	});
+
+	it("sees a new Workspace list, Active workspace or active Tab map", () => {
+		expect(budgetInputsChanged({ ...base, workspaces: [] }, base)).toBe(true);
+		expect(
+			budgetInputsChanged({ ...base, activeWorkspaceId: "w2" }, base),
+		).toBe(true);
+		expect(
+			budgetInputsChanged({ ...base, activeTabByWorkspace: {} }, base),
+		).toBe(true);
+	});
+});
+
+describe("noteContextLoss", () => {
+	it("gives up on the third loss within the window", () => {
+		let losses: number[] = [];
+		const steps = [0, 10_000, 20_000].map((t) => {
+			const r = noteContextLoss(losses, t);
+			losses = r.losses;
+			return r.giveUp;
+		});
+		expect(steps).toEqual([false, false, true]);
+	});
+
+	it("forgets losses older than the window", () => {
+		const r = noteContextLoss([0, 10_000], 70_001);
+		expect(r.losses).toEqual([70_001]);
+		expect(r.giveUp).toBe(false);
+	});
+});
+
+describe("createTabPaneIdsCache keeps arrays stable", () => {
+	it("returns the same array when only a ratio changed", () => {
+		const cache = createTabPaneIdsCache(() => ["a", "b"]);
+		const first = cache.get("t1", '{"ratio":0.5}');
+		expect(cache.get("t1", '{"ratio":0.6}')).toBe(first);
+	});
+
+	it("returns a new array when the pane ids changed", () => {
+		let ids = ["a"];
+		const cache = createTabPaneIdsCache(() => ids);
+		const first = cache.get("t1", "1");
+		ids = ["a", "b"];
+		expect(cache.get("t1", "2")).not.toBe(first);
+	});
+});
+
+describe("sameBudgetTabs", () => {
+	const ids = ["a", "b"];
+	const ws = [{ id: "w1", tabs: [{ id: "t1", paneIds: ids }] }];
+
+	it("is true for a new list with the same Tabs and pane-id arrays", () => {
+		expect(
+			sameBudgetTabs([{ id: "w1", tabs: [{ id: "t1", paneIds: ids }] }], ws),
+		).toBe(true);
+	});
+
+	it("is false when a Tab, a Workspace or a pane-id array differs", () => {
+		expect(
+			sameBudgetTabs(
+				[{ id: "w1", tabs: [{ id: "t1", paneIds: ["a", "b"] }] }],
+				ws,
+			),
+		).toBe(false);
+		expect(
+			sameBudgetTabs([{ id: "w1", tabs: [{ id: "t2", paneIds: ids }] }], ws),
+		).toBe(false);
+		expect(sameBudgetTabs([...ws, { id: "w2", tabs: [] }], ws)).toBe(false);
+	});
+});
+
+describe("mayRetryWebgl", () => {
+	it("waits a full loss window after the last loss", () => {
+		expect(mayRetryWebgl([0, 10_000], 69_999)).toBe(false);
+		expect(mayRetryWebgl([0, 10_000], 70_000)).toBe(true);
+		expect(mayRetryWebgl([], 0)).toBe(true);
 	});
 });

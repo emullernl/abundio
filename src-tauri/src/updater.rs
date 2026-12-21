@@ -53,6 +53,11 @@ const RATE_LIMIT_FALLBACK_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60 * 60);
 /// `settings` key holding the newest version whose notes the user has seen.
 const LAST_SEEN_VERSION_KEY: &str = "last_seen_version";
+/// `settings` key holding the *Get beta versions* choice: `on` or `off`, absent
+/// until the user makes one. See `adopt_choice`.
+const BETA_CHOICE_KEY: &str = "beta_updates";
+/// How often a check starts over because the channel was switched meanwhile.
+const MAX_CHECK_ATTEMPTS: usize = 3;
 
 /// Update metadata surfaced to the frontend. Mirrors the relevant fields of
 /// `tauri_plugin_updater::Update`.
@@ -63,6 +68,8 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub body: Option<String>,
     pub date: Option<String>,
+    /// A **Beta**, also one that only GitHub's mark makes so. See `offers_beta`.
+    pub beta: bool,
 }
 
 /// A snapshot of the app-global updater state, for a Window to hydrate from.
@@ -99,13 +106,16 @@ pub struct ReleaseNote {
     pub body: String,
     pub published_at: Option<String>,
     pub url: String,
+    /// A **Beta**: GitHub's pre-release mark, or a `-beta.N` version. The
+    /// frontend hides these off the Beta channel (ADR-0092).
+    pub beta: bool,
 }
 
 /// One page of release notes, plus whether GitHub had more to give.
 ///
 /// `has_more` is computed **before** filtering, because `parse_releases` drops
-/// prereleases, drafts and non-semver tags — so a full page of 30 can arrive at
-/// the frontend as a handful of entries. Without this the frontend cannot tell
+/// drafts and tags it cannot read, and the frontend hides betas off the Beta
+/// channel — so a full page of 30 can end up as a handful of entries. Without this the frontend cannot tell
 /// "your version fell off the page" from "your version was never published",
 /// and the anchoring rule would claim older releases exist that do not.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -154,6 +164,11 @@ pub struct UpdaterState {
     /// could fire before the disabled flag arrived. Do not flip this to `true`
     /// without also dropping the frontend's explicit push.
     auto_check: AtomicBool,
+    /// Whether checks follow the **Beta channel** (ADR-0092). The effective
+    /// value, worked out by `updater_set_beta` from the user's choice and the
+    /// running version. Pushed by the frontend before `auto_check`, so no
+    /// background check runs on the wrong channel.
+    beta: AtomicBool,
 }
 
 #[derive(Default)]
@@ -162,6 +177,9 @@ struct UpdaterInner {
     pending: Option<Update>,
     /// Downloaded installer bytes + the matching `Update`, ready to install.
     staged: Option<(Update, Vec<u8>)>,
+    /// The user's *Get beta versions* choice, once read from the `settings`
+    /// table or heard from a Window. See `adopt_choice`.
+    beta_choice: Option<bool>,
     /// A `download` is in flight. Between taking `pending` and setting `staged`
     /// the state holds neither, so without this a second caller would be told
     /// "no pending update" — true, but misleading. Deliberately NOT surfaced by
@@ -188,26 +206,115 @@ impl UpdaterState {
             inner: Mutex::new(UpdaterInner::default()),
             // Off until the frontend pushes the persisted setting — see field doc.
             auto_check: AtomicBool::new(false),
+            beta: AtomicBool::new(false),
         }
     }
 }
 
 // ── Release notes (ADR-0036) ──
 
-/// Splits a `major.minor.patch` string into its three numbers.
+/// A version this app can be, ordered as semver orders it: `2.3.0-beta.1` <
+/// `2.3.0-beta.2` < `2.3.0`. The derived order compares the fields in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AppVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    stage: Stage,
+}
+
+/// The variant order matters: a Beta comes before its normal release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Beta(u64),
+    Normal,
+}
+
+/// Reads `major.minor.patch`, with an optional `-beta.N` (N from 1).
 ///
 /// Deliberately strict rather than a full semver implementation:
-/// `scripts/release.sh` refuses to tag anything that is not exactly three
-/// numbers, so a tag with a suffix is not a release this app can be running.
-fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.split('.');
+/// `scripts/release.sh` refuses to tag anything else, so a tag with another
+/// suffix is not a release this app can be running. `parseVersion` in
+/// `releaseNotes.ts` is its twin.
+fn parse_version(version: &str) -> Option<AppVersion> {
+    let (numbers, stage) = match version.split_once("-beta.") {
+        Some((numbers, n)) => {
+            if !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
+                return None;
+            }
+            (numbers, Stage::Beta(n.parse().ok()?))
+        }
+        None => (version, Stage::Normal),
+    };
+    let mut parts = numbers.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(AppVersion {
+        major,
+        minor,
+        patch,
+        stage,
+    })
+}
+
+/// Whether this version is a **Beta** (`x.y.z-beta.N`).
+fn is_beta(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| matches!(v.stage, Stage::Beta(_)))
+}
+
+/// Which choice to follow when a Window sends one. Only the switch itself
+/// (`toggled`) may change a known choice: every Window also sends its stored
+/// copy when its settings load, and a new Window's storage can be empty or
+/// stale, which must not move the user to the other channel. The known choice
+/// is kept in the database, so this holds across restarts too.
+fn adopt_choice(known: Option<bool>, sent: Option<bool>, toggled: bool) -> Option<bool> {
+    if toggled {
+        sent
+    } else {
+        known.or(sent)
+    }
+}
+
+fn choice_from_setting(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the release on offer is a Beta: by its version, or because the
+/// releases list says GitHub marks it as a pre-release.
+fn offers_beta(version: &str, releases: &[ReleaseNote]) -> bool {
+    is_beta(version) || releases.iter().any(|r| r.beta && r.version == version)
+}
+
+impl UpdaterInner {
+    fn is_beta_update(&self, update: &Update) -> bool {
+        let releases = self.notes.as_ref().map_or(&[][..], |(_, page)| &page.releases);
+        offers_beta(&update.version, releases)
+    }
+
+    fn info(&self, update: &Update) -> UpdateInfo {
+        UpdateInfo {
+            version: update.version.clone(),
+            current_version: update.current_version.clone(),
+            body: update.body.clone(),
+            date: update.date.map(|d| d.to_string()),
+            beta: self.is_beta_update(update),
+        }
+    }
+}
+
+/// Whether the user is on the **Beta channel**: their own choice, and without
+/// one only while a Beta is running. `betaUpdatesOn` in `releaseNotes.ts` is
+/// its twin.
+fn beta_channel(choice: Option<bool>, running: &str) -> bool {
+    choice.unwrap_or_else(|| is_beta(running))
 }
 
 /// True when `a` is strictly newer than `b`. Unparseable versions are never
@@ -221,12 +328,12 @@ fn is_newer(a: &str, b: &str) -> bool {
 
 /// Turns GitHub's releases JSON into the list the frontend renders.
 ///
-/// Drops prereleases (CI publishes with `prerelease: false` and the updater
-/// resolves `releases/latest`, which skips them — listing one would advertise a
-/// version the updater will never offer) and drafts (belt and braces: the
-/// unauthenticated API does not return them, which is ADR-0014's publish-is-the-gate
-/// rule enforced by GitHub). Tags that are not `vMAJOR.MINOR.PATCH` are skipped
-/// rather than guessed at. Order is preserved: GitHub returns newest first.
+/// Keeps prereleases, marked as `beta`: the Beta channel picks its Update from
+/// this list and the frontend hides them from everyone else (ADR-0092). Drops
+/// drafts (belt and braces: the unauthenticated API does not return them, which
+/// is ADR-0014's publish-is-the-gate rule enforced by GitHub). Tags that are not
+/// `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` are skipped rather than
+/// guessed at. Order is preserved: GitHub returns newest first.
 fn parse_releases(json: &str) -> Result<ReleaseNotesPage, AbundioError> {
     let raw: Vec<GithubRelease> = serde_json::from_str(json).map_err(|e| {
         AbundioError::InvalidOperation(format!("could not read GitHub releases: {e}"))
@@ -236,12 +343,13 @@ fn parse_releases(json: &str) -> Result<ReleaseNotesPage, AbundioError> {
     let has_more = raw.len() >= RELEASES_PAGE_SIZE;
     let releases = raw
         .into_iter()
-        .filter(|r| !r.prerelease && !r.draft)
+        .filter(|r| !r.draft)
         .filter_map(|r| {
             let version = r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name);
             parse_version(version)?;
             Some(ReleaseNote {
                 version: version.to_string(),
+                beta: r.prerelease || is_beta(version),
                 body: r.body.unwrap_or_default().trim().to_string(),
                 published_at: r.published_at,
                 url: r.html_url.unwrap_or_else(|| {
@@ -462,10 +570,26 @@ fn settle_check<T>(
     }
 }
 
-/// `settle_check` on the real state. Returns the found release's info when it
-/// was stored.
-fn settle_found(inner: &mut UpdaterInner, found: Option<Update>) -> (Option<UpdateInfo>, bool) {
-    let info = found.as_ref().map(to_info);
+/// Whether the held release must survive a check that could not see Betas (see
+/// `Found::complete`): unless that check found something newer, it says nothing
+/// about the one on offer.
+fn keeps_held(complete: bool, held: Option<&str>, found: Option<&str>) -> bool {
+    !complete
+        && held.is_some_and(|held| found.is_none_or(|found| !is_newer(found, held)))
+}
+
+/// `settle_check` on the real state. Returns the info of the release now on
+/// offer, if this check stored or confirmed one.
+fn settle_found(inner: &mut UpdaterInner, found: Found) -> (Option<UpdateInfo>, bool) {
+    let Found { update: found, complete } = found;
+    if keeps_held(
+        complete,
+        inner.pending.as_ref().map(|u| u.version.as_str()),
+        found.as_ref().map(|u| u.version.as_str()),
+    ) {
+        return (inner.pending.as_ref().map(|u| inner.info(u)), false);
+    }
+    let info = found.as_ref().map(|u| inner.info(u));
     let version = found.as_ref().map(|u| u.version.clone());
     let staged_version = inner.staged.as_ref().map(|(u, _)| u.version.clone());
     let held_version = inner.pending.as_ref().map(|u| u.version.clone());
@@ -478,12 +602,93 @@ fn settle_found(inner: &mut UpdaterInner, found: Option<Update>) -> (Option<Upda
     (info.filter(|_| settled.stored), settled.changed)
 }
 
-fn to_info(update: &Update) -> UpdateInfo {
-    UpdateInfo {
-        version: update.version.clone(),
-        current_version: update.current_version.clone(),
-        body: update.body.clone(),
-        date: update.date.map(|d| d.to_string()),
+/// The result of asking GitHub for an Update.
+struct Found {
+    update: Option<Update>,
+    /// False when the Beta channel had to fall back to the normal address, so
+    /// the answer does not cover Betas.
+    complete: bool,
+}
+
+/// The newest release by version, not by publish date: a `2.2.1` published
+/// after `2.3.0-beta.1` is still the older one.
+fn newest_release(releases: &[ReleaseNote]) -> Option<&ReleaseNote> {
+    releases.iter().max_by_key(|r| parse_version(&r.version))
+}
+
+/// The version the Beta channel offers to someone running `running`, if any.
+fn beta_target<'a>(releases: &'a [ReleaseNote], running: &str) -> Option<&'a str> {
+    newest_release(releases)
+        .map(|r| r.version.as_str())
+        .filter(|version| is_newer(version, running))
+}
+
+/// The updater manifest of one release. CI attaches it to every release.
+fn manifest_url(version: &str) -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/download/v{version}/latest.json")
+}
+
+/// Checks the normal address, `releases/latest`, which skips prereleases.
+async fn check_stable(app: &AppHandle) -> Result<Option<Update>, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| e.to_string())
+}
+
+/// Checks for the Beta channel: the newest release in the (cached) list, read
+/// from that release's own manifest.
+async fn check_beta(app: &AppHandle, refresh: bool) -> Result<Option<Update>, String> {
+    let page = releases_cached(app, refresh).await.map_err(|e| e.to_string())?;
+    let running = app.package_info().version.to_string();
+    let Some(version) = beta_target(&page.releases, &running) else {
+        return Ok(None);
+    };
+    let url = manifest_url(version)
+        .parse()
+        .map_err(|e| format!("bad manifest address: {e}"))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .and_then(|builder| builder.build())
+        .map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| e.to_string())
+}
+
+/// Asks GitHub for an Update on the user's channel. `refresh` bypasses the
+/// hourly cache of the releases list, which only the Beta channel reads.
+///
+/// Starts over when the channel was switched while it was on the network, or
+/// the answer for the old channel would be held as if it were the new one's.
+async fn find_update(app: &AppHandle, refresh: bool) -> Result<Found, String> {
+    let on_beta = || {
+        app.try_state::<UpdaterState>()
+            .is_some_and(|s| s.beta.load(Ordering::Relaxed))
+    };
+    let mut attempt = 1;
+    loop {
+        let beta = on_beta();
+        let result = if beta {
+            match check_beta(app, refresh).await {
+                Ok(update) => Ok(Found { update, complete: true }),
+                // No list (offline, rate-limited) or no usable manifest. The
+                // normal address still serves normal releases.
+                Err(e) => {
+                    eprintln!("[abundio] beta check failed, using the normal address: {e}");
+                    check_stable(app)
+                        .await
+                        .map(|update| Found { update, complete: false })
+                }
+            }
+        } else {
+            check_stable(app).await.map(|update| Found {
+                // A Beta published without GitHub's pre-release mark.
+                update: update.filter(|u| !is_beta(&u.version)),
+                complete: true,
+            })
+        };
+        if on_beta() == beta || attempt == MAX_CHECK_ATTEMPTS {
+            return result;
+        }
+        attempt += 1;
     }
 }
 
@@ -506,8 +711,7 @@ async fn check_and_emit(app: &AppHandle) -> Result<(), String> {
     {
         return Ok(());
     }
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    let found = updater.check().await.map_err(|e| e.to_string())?;
+    let found = find_update(app, false).await?;
     let Some(state) = app.try_state::<UpdaterState>() else {
         return Ok(());
     };
@@ -669,11 +873,13 @@ fn check_blocked(inner: &UpdaterInner) -> bool {
 /// Manual check (the Settings "Check for updates" button, and opening the
 /// Updates section). Settles the result into `pending` (see `settle_check`)
 /// and returns the stored release's info. `None` means nothing newer than what
-/// is installed or already downloaded.
+/// is installed or already downloaded. `refresh` (the button) makes the Beta
+/// channel read a fresh releases list, which the release notes then share.
 #[tauri::command]
 pub async fn updater_check(
     app: AppHandle,
     state: State<'_, UpdaterState>,
+    refresh: Option<bool>,
 ) -> Result<Option<UpdateInfo>, AbundioError> {
     // Scoped so the lock is released before the network await.
     {
@@ -682,13 +888,10 @@ pub async fn updater_check(
             return Err(AbundioError::UpdateDownloading);
         }
     }
-    let updater = app
-        .updater()
-        .map_err(|e| AbundioError::InvalidOperation(format!("updater unavailable: {e}")))?;
-    let found = updater
-        .check()
+    let found = find_update(&app, refresh.unwrap_or(false))
         .await
         .map_err(|e| AbundioError::InvalidOperation(format!("update check failed: {e}")))?;
+    let complete = found.complete;
     let (stored, changed) = {
         // A download may have started while we were on the network.
         let mut inner = state.inner.lock().unwrap();
@@ -699,6 +902,12 @@ pub async fn updater_check(
     };
     if changed {
         let _ = app.emit(STATE_CHANGED_EVENT, ());
+    }
+    // "Up to date" would be a guess: the fallback cannot see Betas.
+    if stored.is_none() && !complete {
+        return Err(AbundioError::InvalidOperation(
+            "beta versions could not be checked, try again later".into(),
+        ));
     }
     Ok(stored)
 }
@@ -779,7 +988,10 @@ pub async fn updater_download(
                 Ok(())
             }
             Err(e) => {
-                inner.pending = Some(update);
+                // Unless the user left the Beta channel meanwhile.
+                if state.beta.load(Ordering::Relaxed) || !inner.is_beta_update(&update) {
+                    inner.pending = Some(update);
+                }
                 Err(AbundioError::InvalidOperation(format!(
                     "update download failed: {e}"
                 )))
@@ -832,8 +1044,8 @@ pub async fn updater_status(
 ) -> Result<UpdaterStatus, AbundioError> {
     let inner = state.inner.lock().unwrap();
     Ok(UpdaterStatus {
-        staged: inner.staged.as_ref().map(|(update, _)| to_info(update)),
-        available: inner.pending.as_ref().map(to_info),
+        staged: inner.staged.as_ref().map(|(update, _)| inner.info(update)),
+        available: inner.pending.as_ref().map(|u| inner.info(u)),
     })
 }
 
@@ -849,8 +1061,49 @@ pub async fn updater_set_auto_check(
     Ok(())
 }
 
-/// Returns the published release notes, newest first — one page, prereleases
-/// dropped. `refresh` bypasses the hourly cache (the Settings "Check for
+/// Follows the user's *Get beta versions* choice; `None` means they never made
+/// one (see `beta_channel`). Sent when a Window's settings load, and with
+/// `toggled` when the user flips the switch (see `adopt_choice`). Returns the
+/// choice now followed, so a Window with a stale copy can correct itself.
+///
+/// Leaving the channel drops a Beta that is on offer at once, without waiting
+/// for a check that may fail. A downloaded one is kept and still installs on
+/// quit, as the user already accepted it (ADR-0014 addendum).
+#[tauri::command]
+pub async fn updater_set_beta(
+    app: AppHandle,
+    state: State<'_, UpdaterState>,
+    store: State<'_, WorkspaceStore>,
+    choice: Option<bool>,
+    toggled: Option<bool>,
+) -> Result<Option<bool>, AbundioError> {
+    let (followed, dropped) = {
+        // Held while reading and writing the setting, so two Windows cannot
+        // save their choices in another order than they were followed.
+        let mut inner = state.inner.lock().unwrap();
+        let stored = choice_from_setting(store.get_setting(BETA_CHOICE_KEY)?.as_deref());
+        let known = inner.beta_choice.or(stored);
+        let followed = adopt_choice(known, choice, toggled.unwrap_or(false));
+        if let Some(on) = followed.filter(|_| followed != stored) {
+            store.set_setting(BETA_CHOICE_KEY, if on { "on" } else { "off" })?;
+        }
+        inner.beta_choice = followed;
+        let beta = beta_channel(inner.beta_choice, &app.package_info().version.to_string());
+        state.beta.store(beta, Ordering::Relaxed);
+        let drop = !beta && inner.pending.as_ref().is_some_and(|u| inner.is_beta_update(u));
+        if drop {
+            inner.pending = None;
+        }
+        (followed, drop)
+    };
+    if dropped {
+        let _ = app.emit(STATE_CHANGED_EVENT, ());
+    }
+    Ok(followed)
+}
+
+/// Returns the published release notes, newest first — one page, with betas
+/// marked. `refresh` bypasses the hourly cache (the Settings "Check for
 /// updates" button). Which of these entries the user actually sees is decided
 /// frontend-side by `selectReleaseNotes`. See ADR-0036.
 #[tauri::command]
@@ -1039,21 +1292,84 @@ mod tests {
 
     #[test]
     fn parses_three_part_versions() {
-        assert_eq!(parse_version("1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("0.0.0"), Some((0, 0, 0)));
-        assert_eq!(parse_version("10.20.30"), Some((10, 20, 30)));
+        let normal = |major, minor, patch| AppVersion {
+            major,
+            minor,
+            patch,
+            stage: Stage::Normal,
+        };
+        assert_eq!(parse_version("1.2.3"), Some(normal(1, 2, 3)));
+        assert_eq!(parse_version("0.0.0"), Some(normal(0, 0, 0)));
+        assert_eq!(parse_version("10.20.30"), Some(normal(10, 20, 30)));
     }
 
-    /// `scripts/release.sh` tags nothing but bare three-part versions, so
-    /// anything else is not a release this app can be running.
     #[test]
-    fn rejects_everything_that_is_not_three_numbers() {
+    fn parses_beta_versions() {
+        assert_eq!(parse_version("1.2.3-beta.4").unwrap().stage, Stage::Beta(4));
+        assert!(is_beta("1.2.3-beta.10"));
+        assert!(!is_beta("1.2.3"));
+        assert!(!is_beta("nightly"));
+    }
+
+    /// `scripts/release.sh` tags nothing else, so anything else is not a
+    /// release this app can be running.
+    #[test]
+    fn rejects_every_other_version() {
         for bad in [
             "1.2", "1.2.3.4", "v1.2.3", "1.2.3-beta", "", "abc", "1.2.x", "-1.2.3",
+            "1.2.3-beta.", "1.2.3-beta.0", "1.2.3-beta.01", "1.2.3-beta.+1", "1.2.3-beta.x",
+            "1.2.3-beta.1.2", "1.2.3-beta1", "1.2.3-alpha.1", "1.2.3-rc.1", "1.2-beta.1",
         ] {
             assert_eq!(parse_version(bad), None, "{bad} should not parse");
         }
         assert!(parse_version("1.2.3").is_some());
+    }
+
+    #[test]
+    fn orders_betas_before_their_normal_release() {
+        assert!(is_newer("2.3.0-beta.2", "2.3.0-beta.1"));
+        assert!(is_newer("2.3.0-beta.10", "2.3.0-beta.9"));
+        assert!(is_newer("2.3.0", "2.3.0-beta.10"));
+        assert!(!is_newer("2.3.0-beta.1", "2.3.0"));
+        assert!(is_newer("2.3.0-beta.1", "2.2.9"));
+        assert!(is_newer("2.3.1-beta.1", "2.3.0"));
+        assert!(!is_newer("2.3.0-beta.1", "2.3.0-beta.1"));
+    }
+
+    /// A new Window's empty or stale storage must not undo the user's choice.
+    #[test]
+    fn only_the_switch_changes_a_known_choice() {
+        assert_eq!(adopt_choice(None, Some(true), false), Some(true));
+        assert_eq!(adopt_choice(Some(true), None, false), Some(true));
+        assert_eq!(adopt_choice(Some(true), Some(false), false), Some(true));
+        assert_eq!(adopt_choice(Some(true), Some(false), true), Some(false));
+    }
+
+    #[test]
+    fn reads_the_stored_choice() {
+        assert_eq!(choice_from_setting(Some("on")), Some(true));
+        assert_eq!(choice_from_setting(Some("off")), Some(false));
+        assert_eq!(choice_from_setting(None), None);
+        assert_eq!(choice_from_setting(Some("?")), None);
+    }
+
+    /// A plain version that only GitHub's mark makes a Beta counts too.
+    #[test]
+    fn a_marked_plain_version_is_offered_as_a_beta() {
+        let releases = parsed(
+            r#"[{"tag_name":"v0.4.1","prerelease":true},{"tag_name":"v0.4.0"}]"#,
+        );
+        assert!(offers_beta("0.4.1", &releases));
+        assert!(!offers_beta("0.4.0", &releases));
+        assert!(offers_beta("0.5.0-beta.1", &[]));
+    }
+
+    #[test]
+    fn the_beta_channel_is_the_choice_or_a_running_beta() {
+        assert!(!beta_channel(None, "2.3.0"));
+        assert!(beta_channel(None, "2.3.0-beta.1"));
+        assert!(!beta_channel(Some(false), "2.3.0-beta.1"));
+        assert!(beta_channel(Some(true), "2.3.0"));
     }
 
     #[test]
@@ -1092,30 +1408,89 @@ mod tests {
         assert_eq!(releases[1].version, "0.3.0");
     }
 
-    /// The updater resolves `releases/latest`, which skips prereleases — listing
-    /// one would advertise a version it will never offer.
     #[test]
-    fn drops_prereleases_and_drafts() {
+    fn drops_drafts_and_marks_betas() {
         let json = r#"[
-            {"tag_name":"v0.5.0","body":"beta","prerelease":true},
+            {"tag_name":"v0.5.0-beta.1","body":"beta","prerelease":true},
+            {"tag_name":"v0.5.0-beta.2","body":"mark forgotten"},
+            {"tag_name":"v0.4.1","body":"held back","prerelease":true},
             {"tag_name":"v0.4.0","body":"draft","draft":true},
             {"tag_name":"v0.3.0","body":"real"}
         ]"#;
-        let releases = parsed(json);
-        assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].version, "0.3.0");
+        let releases: Vec<(String, bool)> =
+            parsed(json).into_iter().map(|r| (r.version, r.beta)).collect();
+        assert_eq!(
+            releases,
+            [
+                ("0.5.0-beta.1".to_string(), true),
+                ("0.5.0-beta.2".to_string(), true),
+                ("0.4.1".to_string(), true),
+                ("0.3.0".to_string(), false),
+            ]
+        );
     }
 
     #[test]
     fn skips_tags_that_are_not_versions() {
         let json = r#"[
             {"tag_name":"nightly","body":"x"},
-            {"tag_name":"v1.0.0-rc1","body":"y"},
+            {"tag_name":"v1.0.0-rc1","body":"y","prerelease":true},
             {"tag_name":"v1.0.0","body":"z"}
         ]"#;
         let releases = parsed(json);
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].version, "1.0.0");
+    }
+
+    // ── Beta channel (ADR-0092) ──
+
+    /// By version, not by place in the list: a patch of the previous release
+    /// can be published after a Beta of the next.
+    #[test]
+    fn the_beta_target_is_the_highest_published_version() {
+        let releases = parsed(
+            r#"[
+            {"tag_name":"v2.4.0","draft":true},
+            {"tag_name":"v2.2.1"},
+            {"tag_name":"v2.3.0-beta.2","prerelease":true},
+            {"tag_name":"v2.3.0-beta.1","prerelease":true},
+            {"tag_name":"v2.2.0"}
+        ]"#,
+        );
+        assert_eq!(beta_target(&releases, "2.2.0"), Some("2.3.0-beta.2"));
+        assert_eq!(beta_target(&releases, "2.3.0-beta.1"), Some("2.3.0-beta.2"));
+        assert_eq!(beta_target(&releases, "2.3.0-beta.2"), None);
+        assert_eq!(beta_target(&releases, "2.3.0"), None);
+        assert_eq!(beta_target(&[], "2.2.0"), None);
+    }
+
+    #[test]
+    fn a_normal_release_overtakes_its_betas() {
+        let releases = parsed(
+            r#"[{"tag_name":"v2.3.0"},{"tag_name":"v2.3.0-beta.2","prerelease":true}]"#,
+        );
+        assert_eq!(beta_target(&releases, "2.3.0-beta.2"), Some("2.3.0"));
+    }
+
+    #[test]
+    fn reads_the_manifest_of_the_release_itself() {
+        assert_eq!(
+            manifest_url("2.3.0-beta.1"),
+            "https://github.com/emullernl/abundio/releases/download/v2.3.0-beta.1/latest.json"
+        );
+    }
+
+    /// The fallback address cannot see Betas, so only something newer may
+    /// replace the one on offer.
+    #[test]
+    fn a_fallback_check_keeps_the_beta_on_offer() {
+        let held = Some("2.3.0-beta.1");
+        assert!(keeps_held(false, held, None));
+        assert!(keeps_held(false, held, Some("2.2.1")));
+        assert!(!keeps_held(false, held, Some("2.3.0")));
+        assert!(!keeps_held(false, None, None));
+        // A complete check decides, as before.
+        assert!(!keeps_held(true, held, None));
     }
 
     /// A release with no body is still a release — it is kept so the anchoring
@@ -1170,9 +1545,9 @@ mod tests {
     /// The case that makes counting-before-filtering load-bearing: a full page
     /// that filters down to almost nothing still means more exist.
     #[test]
-    fn a_full_page_of_prereleases_still_reports_more() {
+    fn a_full_page_of_unreadable_tags_still_reports_more() {
         let items: Vec<String> = (0..RELEASES_PAGE_SIZE)
-            .map(|i| format!(r#"{{"tag_name":"v1.0.{i}","body":"x","prerelease":true}}"#))
+            .map(|i| format!(r#"{{"tag_name":"nightly-{i}","body":"x"}}"#))
             .collect();
         let json = format!("[{}]", items.join(","));
         let page = parse_releases(&json).unwrap();
@@ -1330,6 +1705,13 @@ mod tests {
     #[test]
     fn same_version_shows_nothing() {
         assert!(!should_show_whats_new("0.4.0", Some("0.4.0")));
+    }
+
+    #[test]
+    fn betas_count_as_upgrades() {
+        assert!(should_show_whats_new("2.3.0-beta.1", Some("2.2.0")));
+        assert!(should_show_whats_new("2.3.0-beta.2", Some("2.3.0-beta.1")));
+        assert!(should_show_whats_new("2.3.0", Some("2.3.0-beta.2")));
     }
 
     /// Going back down must stay quiet — and must not rewrite the flag, or

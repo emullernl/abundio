@@ -6,9 +6,11 @@ import {
 	listenToThisWindow,
 } from "../lib/ipc";
 import { parseTabLayout } from "../lib/paneTree";
+import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
 import type { WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
 import { useHostAgentsStore } from "./hostAgentsStore";
+import { useMachineLoadStore } from "./machineLoadStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
 import { usePtyActivityStore } from "./ptyActivityStore";
 import { useSettingsStore } from "./settingsStore";
@@ -216,6 +218,8 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			);
 			await refresh(entry);
 			setLink(entry.hostId, { state: "online" });
+			// Worktrees removed there while this Window was away.
+			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
 			await restoreOpened(entry);
 			// Its Workspaces open here missed the time it was away.
 			await recoverOpened(entry.hostId);
@@ -278,6 +282,8 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			restored.clear();
 			// Joining is a local Profile's (a remote Window shows one Host).
 			if (useProfileStore.getState().remote) return;
+			// The old Profile's joined Hosts' samples go with their sections.
+			useMachineLoadStore.getState().clearHosts();
 			let rows: JoinedProfileRow[];
 			try {
 				rows = await joinedApi.list(fallbackProfileId());
@@ -349,6 +355,7 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			await joinedApi.callOn(hostId, "control_owner_gone", {}).catch(() => {});
 			await joinedApi.remove(fallbackProfileId(), hostId);
 			setJoinedWorkspaces(hostId, null);
+			useMachineLoadStore.getState().clear(hostId);
 			set((s) => {
 				const { [hostId]: _, ...links } = s.links;
 				return { entries: s.entries.filter((e) => e.hostId !== hostId), links };

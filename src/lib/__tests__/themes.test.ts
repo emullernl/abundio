@@ -1,7 +1,9 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import {
 	applyTheme,
 	getTheme,
+	subagentCountColor,
 	sunkenCardBg,
 	themeList,
 	themes,
@@ -145,5 +147,15 @@ describe("sunkenCardBg", () => {
 	it("darkens a light sidebar much less than a dark one", () => {
 		expect(sunkenCardBg("light")).toBe("rgba(0, 0, 0, 0.06)");
 		expect(sunkenCardBg("dark")).toBe("rgba(0, 0, 0, 0.25)");
+	});
+});
+
+describe("subagentCountColor", () => {
+	it("is white, or the text colour on a light theme", () => {
+		for (const theme of Object.values(themes)) {
+			expect(subagentCountColor(theme)).toBe(
+				theme.variant === "light" ? theme.ui.fgPrimary : "#ffffff",
+			);
+		}
 	});
 });

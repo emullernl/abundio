@@ -40,4 +40,6 @@ export const PTY_ACTIVITY_STATE_SCOPE = {
 	openedWorkspaceIds: "shared",
 	agentPtyIds: "shared",
 	detectedAgentIds: "shared",
+	/** Each Agent's running Subagents, part of its status. */
+	subagentCounts: "shared",
 } as const satisfies Record<string, StateScope>;

@@ -130,13 +130,21 @@ export function NavGroupLabel({ children }: { children: ReactNode }) {
 export function Toggle({
 	checked,
 	onChange,
+	ariaLabel,
+	disabled,
 }: {
 	checked: boolean;
 	onChange: (v: boolean) => void;
+	ariaLabel?: string;
+	disabled?: boolean;
 }) {
 	return (
 		<button
 			type="button"
+			role="switch"
+			aria-checked={checked}
+			aria-label={ariaLabel}
+			disabled={disabled}
 			onClick={() => onChange(!checked)}
 			className="relative flex-shrink-0 rounded-full transition-colors"
 			style={{
@@ -144,6 +152,8 @@ export function Toggle({
 				height: 18,
 				backgroundColor: checked ? "var(--accent)" : "var(--bg-tertiary)",
 				border: `1px solid ${checked ? "transparent" : "var(--border)"}`,
+				opacity: disabled ? 0.5 : 1,
+				cursor: disabled ? "default" : "pointer",
 			}}
 		>
 			<span

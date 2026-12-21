@@ -16,6 +16,8 @@ interface ConfirmDialogProps {
 	hideCancel?: boolean;
 	/** Shown under the message, e.g. a list of files. */
 	details?: ReactNode;
+	/** The second button's text; "Cancel" by default. */
+	cancelLabel?: string;
 }
 
 function ConfirmDialogBody({
@@ -27,6 +29,7 @@ function ConfirmDialogBody({
 	onCancel,
 	hideCancel = false,
 	details,
+	cancelLabel = "Cancel",
 }: ConfirmDialogProps) {
 	const confirmRef = useRef<HTMLButtonElement>(null);
 
@@ -72,11 +75,15 @@ function ConfirmDialogBody({
 					onKeyDown={(e) => e.stopPropagation()}
 				>
 					{/* Icon + Content */}
-					<div className="flex flex-col items-center text-center px-8 pt-8 pb-6">
+					<div
+						className="flex flex-col items-center text-center"
+						style={{ padding: "28px 28px 24px" }}
+					>
 						{isDanger && (
 							<div
-								className="w-12 h-12 rounded-full flex items-center justify-center mb-5"
+								className="w-12 h-12 rounded-full flex items-center justify-center"
 								style={{
+									marginBottom: 18,
 									backgroundColor:
 										"color-mix(in srgb, var(--error) 15%, transparent)",
 									color: "var(--error)",
@@ -86,8 +93,13 @@ function ConfirmDialogBody({
 							</div>
 						)}
 						<h2
-							className="font-semibold mb-2"
-							style={{ color: "var(--fg-primary)", fontSize: 16 }}
+							className="font-semibold"
+							style={{
+								color: "var(--fg-primary)",
+								fontSize: 16,
+								lineHeight: 1.35,
+								marginBottom: 10,
+							}}
 						>
 							{title}
 						</h2>
@@ -106,7 +118,7 @@ function ConfirmDialogBody({
 
 					{/* Actions */}
 					<div
-						className="flex flex-col gap-2 px-6 pb-6 pt-2"
+						className="flex flex-col gap-2"
 						style={{
 							borderTop: "1px solid var(--border)",
 							backgroundColor:
@@ -118,8 +130,9 @@ function ConfirmDialogBody({
 							ref={confirmRef}
 							type="button"
 							onClick={onConfirm}
-							className="w-full py-2.5 rounded-lg transition-all cursor-pointer font-medium"
+							className="w-full rounded-lg transition-all cursor-pointer font-medium"
 							style={{
+								padding: "10px 0",
 								fontSize: 13,
 								color: "white",
 								backgroundColor: isDanger ? "var(--error)" : "var(--accent)",
@@ -137,8 +150,9 @@ function ConfirmDialogBody({
 							<button
 								type="button"
 								onClick={onCancel}
-								className="w-full py-2.5 rounded-lg transition-all cursor-pointer"
+								className="w-full rounded-lg transition-all cursor-pointer"
 								style={{
+									padding: "10px 0",
 									fontSize: 13,
 									color: "var(--fg-secondary)",
 									backgroundColor: "var(--bg-tertiary)",
@@ -150,7 +164,7 @@ function ConfirmDialogBody({
 									e.currentTarget.style.color = "var(--fg-secondary)";
 								}}
 							>
-								Cancel
+								{cancelLabel}
 							</button>
 						)}
 					</div>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	clearAgentSessions,
 	collectAgentPanes,
 	collectFilePaneIds,
 	collectPaneIds,
@@ -652,5 +653,36 @@ describe("setFileNodePdfPosition", () => {
 		expect(setFileNodePdfPosition(tree, "zzz", { page: 2, zoom: 1 })).toBe(
 			tree,
 		);
+	});
+});
+
+describe("clearAgentSessions", () => {
+	it("drops every pane's session and keeps its Agent", () => {
+		const tree: PaneNode = {
+			type: "split",
+			id: "s",
+			direction: "horizontal",
+			ratio: 0.5,
+			first: {
+				type: "terminal",
+				id: "a",
+				ptyId: "",
+				agentId: "claude",
+				agentSessionId: "s1",
+			},
+			second: {
+				type: "terminal",
+				id: "b",
+				ptyId: "",
+				agentId: "codex",
+				agentSessionId: "s2",
+			},
+		};
+		const cleared = clearAgentSessions(tree);
+		expect(JSON.stringify(cleared)).not.toContain("agentSessionId");
+		expect(cleared.type === "split" && cleared.first).toMatchObject({
+			agentId: "claude",
+		});
+		expect(clearAgentSessions(cleared)).toBe(cleared);
 	});
 });

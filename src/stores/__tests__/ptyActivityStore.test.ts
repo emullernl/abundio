@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { sendNotification } from "@tauri-apps/plugin-notification";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaneNode, Tab, WorkspaceWithTabs } from "../../lib/types";
 import {
 	backstopRule,
@@ -8,11 +9,13 @@ import {
 	computeTabRollups,
 	computeWorkspaceRollups,
 	decodeRollups,
+	decodeSubagentsByState,
 	dotStatusLabel,
 	encodeRollups,
 	getLastOutputAt,
 	mergeRollups,
 	mostUrgentStatus,
+	noteCancelCheckOutput,
 	type PtyActivityEntry,
 	peekPreErrorState,
 	rollupDotStatus,
@@ -23,6 +26,7 @@ import {
 	selectIdleAgentCount,
 	selectIdleShellCount,
 	selectReadyAgentCount,
+	selectSubagentsByState,
 	selectWaitingAgentCount,
 	selectWorkingAgentCount,
 	selectWorkingShellCount,
@@ -86,6 +90,43 @@ beforeEach(() => {
 });
 
 describe("store actions", () => {
+	describe("Cancel check without Rust (ADR-0069)", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+		const start = (state: "active" | "waiting") => {
+			vi.setSystemTime(10_000);
+			const st = usePtyActivityStore.getState();
+			st.initPty("pty-c", "agent");
+			st.applyHookEvent("pty-c", state);
+			st.cancelKey("pty-c");
+		};
+		const stateOf = () =>
+			usePtyActivityStore.getState().activities["pty-c"].state;
+
+		it("a Cancel key keeps the pane as it was", () => {
+			start("active");
+			expect(stateOf()).toBe("active");
+		});
+
+		it("output 3 s+ after the key lifts a Waiting pane to Working", () => {
+			start("waiting");
+			noteCancelCheckOutput("pty-c", 10_500);
+			expect(stateOf()).toBe("waiting");
+			noteCancelCheckOutput("pty-c", 13_500);
+			expect(stateOf()).toBe("active");
+		});
+
+		it("does nothing without a running check", () => {
+			vi.setSystemTime(10_000);
+			const st = usePtyActivityStore.getState();
+			st.initPty("pty-c", "agent");
+			st.applyHookEvent("pty-c", "waiting");
+			noteCancelCheckOutput("pty-c", 20_000);
+			expect(stateOf()).toBe("waiting");
+		});
+	});
+
 	it("initPty creates an idle entry", () => {
 		usePtyActivityStore.getState().initPty("pty-1");
 		const entry = usePtyActivityStore.getState().activities["pty-1"];
@@ -568,6 +609,31 @@ describe("computeTabRollups", () => {
 		});
 		expect(r.agent?.status).toBe("purple");
 		expect(r.terminal?.status).toBe("red");
+	});
+
+	it("sums its Agents' Subagents into the Agent rollup", () => {
+		const layout = splitOf(splitOf(pane("a"), pane("b")), pane("c"));
+		const r = computeTabRollups(
+			makeTab(JSON.stringify(layout)),
+			{
+				a: rollupEntry("active", "agent"),
+				b: rollupEntry("waiting", "agent"),
+				c: rollupEntry("active", "shell"),
+			},
+			undefined,
+			{
+				a: { count: 2, held: false },
+				b: { count: 3, held: true },
+				other: { count: 9, held: false },
+			},
+		);
+		expect(r.agent?.subagents).toBe(5);
+		expect(r.terminal?.subagents).toBeUndefined();
+		expect(decodeRollups(encodeRollups(r)).agent).toEqual(r.agent);
+		expect(mergeRollups([r, r]).agent?.subagents).toBe(10);
+		expect(rollupTooltip("agent", r.agent?.counts as StatusCounts, 5)).toBe(
+			"Agents: 1 Waiting · 1 Working · 5 subagents running",
+		);
 	});
 
 	it("has only a Terminal rollup when no Agent runs in the tab", () => {
@@ -1558,7 +1624,17 @@ describe("backstopRule (ADR-0027)", () => {
 		// There a turn-finished hook WAS observed and merely held (ADR-0022), so
 		// the boundary is not presumed — only its timing is fuzzy.
 		expect(
-			backstopRule({ activeSubagents: [{ id: "sa-1", startedAt: 0 }] }),
+			backstopRule({
+				activeSubagents: [
+					{
+						id: "sa-1",
+						startedAt: 0,
+						lastSeenAt: 0,
+						list: "none",
+						failing: false,
+					},
+				],
+			}),
 		).toBe("subagent_drain");
 	});
 });
@@ -1686,5 +1762,31 @@ describe("dotStatusLabel", () => {
 		expect(dotStatusLabel("cyan")).toBe("Shell running");
 		expect(dotStatusLabel("green")).toBe("Idle");
 		expect(dotStatusLabel("grey")).toBe("Not opened");
+	});
+});
+
+describe("selectSubagentsByState", () => {
+	it("sums Subagents by their Agent's state", () => {
+		const key = selectSubagentsByState({
+			agentPtyIds: new Set(["a", "b", "c"]),
+			activities: {
+				a: rollupEntry("active", "agent"),
+				b: rollupEntry("active", "agent"),
+				c: rollupEntry("waiting", "agent"),
+			},
+			subagentCounts: {
+				a: { count: 2, held: false },
+				b: { count: 1, held: true },
+				c: { count: 4, held: false },
+				gone: { count: 7, held: false },
+			},
+		});
+		expect(decodeSubagentsByState(key)).toEqual({
+			error: 0,
+			waiting: 4,
+			ready: 0,
+			working: 3,
+			idle: 0,
+		});
 	});
 });

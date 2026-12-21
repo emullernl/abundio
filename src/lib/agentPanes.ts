@@ -8,6 +8,7 @@ import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { isRemovingWorkspace } from "../stores/worktreeRemovalStore";
 import { handleForPane } from "./agentHandle";
 import {
 	type FleetTile,
@@ -103,7 +104,8 @@ export function agentsInListOrderNow(): FleetTile[] {
 		hostOrder: joinedHostOrder(),
 	});
 	return inListOrder(
-		tiles,
+		// The Agent cycle never lands in a Removing worktree (ADR-0068).
+		tiles.filter((t) => !isRemovingWorkspace(t.workspaceId)),
 		workspaces,
 		useSettingsStore.getState().agentsListGrouped,
 	);

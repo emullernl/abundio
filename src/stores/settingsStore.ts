@@ -16,6 +16,15 @@ import { SYSTEM_UI_FONT } from "../lib/nerdFonts";
 import type { PreviewColorMode } from "../lib/previewColorMode";
 import { nextPreviewColorMode } from "../lib/previewColorMode";
 import {
+	applyReduceTransparencyAttribute,
+	effectiveReduceTransparency,
+	isReduceTransparencyChoice,
+	type ReduceTransparencyChoice,
+	readRememberedSystemValue,
+	rememberSystemValue,
+} from "../lib/reduceTransparency";
+import { RECENT_FOLDERS_MAX, withRecentFolder } from "../lib/remoteFolders";
+import {
 	DEFAULT_ISSUE_TEMPLATE,
 	DEFAULT_TASK_TEMPLATE,
 } from "../lib/taskPrompt";
@@ -66,6 +75,9 @@ interface SettingsState {
 	activityByteThreshold: number;
 	terminalScrollback: number;
 	shellPath: string | null;
+	/** This computer's **Docker context** for Container workspaces (a Host
+	 *  setting, ADR-0064); `null`: the **Automatic context**. */
+	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;
 	editorWordWrap: boolean;
@@ -100,6 +112,12 @@ interface SettingsState {
 	declinedWatchOffers: string[];
 	/** *Never* for one Agent's **Watch offer**. */
 	declineWatchOffer: (agentId: string) => void;
+	/** **Recent folders** (ADR-0081): per machine (`local` or a Host id),
+	 *  the parent folders of the last Workspaces New Workspace made there,
+	 *  newest first. This computer's view state. */
+	recentFolders: Record<string, string[]>;
+	/** Note a Workspace made in `folder` on `machine`. */
+	noteRecentFolder: (machine: string, folder: string) => void;
 	/** **Workspace restore** (ADR-0052): a Profile reopens the Workspaces it
 	 *  had Opened, and its Active one, whenever it opens in a Window. */
 	reopenWorkspacesOnOpen: boolean;
@@ -118,8 +136,19 @@ interface SettingsState {
 	/** Whether a Pane plays the **Focus sweep** when it becomes the Focused
 	 *  pane. A look-and-feel preference, set in Settings ▸ Theme. */
 	focusSweep: boolean;
+	/** **Reduce transparency** (ADR-0087): System (follow the computer), On
+	 *  or Off. Set in Settings ▸ Theme. */
+	reduceTransparency: ReduceTransparencyChoice;
+	/** What the computer asks for, for the System choice: `null` until it
+	 *  has answered. Not persisted with the settings and never synced: each
+	 *  Window asks Rust itself. */
+	systemReduceTransparency: boolean | null;
 	/** Whether the app checks for updates on launch + periodically. */
 	autoCheckUpdatesEnabled: boolean;
+	/** The user's *Get beta versions* choice. Null until they make one, which
+	 *  counts as on only while a Beta is running: read it through
+	 *  `betaUpdatesOn`. See ADR-0092. */
+	betaUpdates: boolean | null;
 	/** Update version the user chose to skip; suppresses its prompt until a
 	 *  newer release ships. Null when nothing is skipped. */
 	skippedUpdateVersion: string | null;
@@ -148,6 +177,7 @@ interface SettingsState {
 	keybindingOverrides: KeybindingOverrides;
 
 	setShellPath: (path: string | null) => void;
+	setDockerContext: (name: string | null) => void;
 	setTerminalFontFamily: (font: string) => void;
 	setUiFontFamily: (font: string) => void;
 	setFontSize: (size: number) => void;
@@ -211,10 +241,14 @@ interface SettingsState {
 	setResumeAgentSessions: (enabled: boolean) => void;
 	setReopenWorkspacesOnOpen: (enabled: boolean) => void;
 	setFocusSweep: (enabled: boolean) => void;
+	setReduceTransparency: (choice: ReduceTransparencyChoice) => void;
+	setSystemReduceTransparency: (reduce: boolean) => void;
 	setShowActionBar: (enabled: boolean) => void;
 	setAgentsListGrouped: (grouped: boolean) => void;
 	setGitChangesTreeView: (enabled: boolean) => void;
 	setAutoCheckUpdatesEnabled: (enabled: boolean) => void;
+	/** Resolves once Rust follows the choice, so a check can come right after. */
+	setBetaUpdates: (enabled: boolean) => Promise<void>;
 	setSkippedUpdateVersion: (version: string | null) => void;
 	setUpdateSnoozedUntil: (until: number | null) => void;
 	setPrPollEnabled: (enabled: boolean) => void;
@@ -240,6 +274,19 @@ interface SettingsState {
 /** The **Task destination** New task opens on; the last one explicitly
  *  picked. Defaults to New worktree. */
 export type TaskDestinationPreference = "restart" | "newTab" | "worktree";
+
+/** A stored Recent folders map, with anything malformed dropped. */
+function sanitizeRecentFolders(value: unknown): Record<string, string[]> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const out: Record<string, string[]> = {};
+	for (const [machine, list] of Object.entries(value)) {
+		if (!Array.isArray(list)) continue;
+		out[machine] = list
+			.filter((p): p is string => typeof p === "string" && p.length > 0)
+			.slice(0, RECENT_FOLDERS_MAX);
+	}
+	return out;
+}
 
 /**
  * Every key `persist` writes to localStorage — the single source of truth for
@@ -268,6 +315,7 @@ export const PERSISTED_KEYS = [
 	"activityByteThreshold",
 	"terminalScrollback",
 	"shellPath",
+	"dockerContext",
 	"agents",
 	"lastOpenedDevEnvId",
 	"editorWordWrap",
@@ -287,7 +335,9 @@ export const PERSISTED_KEYS = [
 	"agentsListGrouped",
 	"gitChangesTreeView",
 	"focusSweep",
+	"reduceTransparency",
 	"autoCheckUpdatesEnabled",
+	"betaUpdates",
 	"skippedUpdateVersion",
 	"updateSnoozedUntil",
 	"prPollEnabled",
@@ -297,6 +347,7 @@ export const PERSISTED_KEYS = [
 	"issueTemplate",
 	"taskDestination",
 	"keybindingOverrides",
+	"recentFolders",
 ] as const satisfies readonly (keyof SettingsState)[];
 
 export type PersistedSettingKey = (typeof PERSISTED_KEYS)[number];
@@ -329,6 +380,9 @@ const PERSISTED_DEFAULTS: {
 	activityByteThreshold: number;
 	terminalScrollback: number;
 	shellPath: string | null;
+	/** This computer's **Docker context** for Container workspaces (a Host
+	 *  setting, ADR-0064); `null`: the **Automatic context**. */
+	dockerContext: string | null;
 	agents: CodingAgent[];
 	lastOpenedDevEnvId: string | null;
 	editorWordWrap: boolean;
@@ -347,12 +401,15 @@ const PERSISTED_DEFAULTS: {
 	appIconBadgeEnabled: boolean;
 	resumeAgentSessions: boolean;
 	declinedWatchOffers: string[];
+	recentFolders: Record<string, string[]>;
 	reopenWorkspacesOnOpen: boolean;
 	showActionBar: boolean;
 	agentsListGrouped: boolean;
 	gitChangesTreeView: boolean;
 	focusSweep: boolean;
+	reduceTransparency: ReduceTransparencyChoice;
 	autoCheckUpdatesEnabled: boolean;
+	betaUpdates: boolean | null;
 	skippedUpdateVersion: string | null;
 	updateSnoozedUntil: number | null;
 	prPollEnabled: boolean;
@@ -379,6 +436,7 @@ const PERSISTED_DEFAULTS: {
 		activityByteThreshold: 1024,
 		terminalScrollback: 50000,
 		shellPath: null as string | null,
+		dockerContext: null as string | null,
 		agents: BUILTIN_AGENTS as CodingAgent[],
 		lastOpenedDevEnvId: null as string | null,
 		editorWordWrap: true,
@@ -393,12 +451,15 @@ const PERSISTED_DEFAULTS: {
 		appIconBadgeEnabled: true,
 		resumeAgentSessions: true,
 		declinedWatchOffers: [],
+		recentFolders: {} as Record<string, string[]>,
 		reopenWorkspacesOnOpen: true,
 		showActionBar: true,
 		agentsListGrouped: true,
 		gitChangesTreeView: true,
 		focusSweep: true,
+		reduceTransparency: "system" as ReduceTransparencyChoice,
 		autoCheckUpdatesEnabled: true,
+		betaUpdates: null as boolean | null,
 		skippedUpdateVersion: null as string | null,
 		updateSnoozedUntil: null as number | null,
 		prPollEnabled: true,
@@ -486,6 +547,10 @@ const PERSISTED_DEFAULTS: {
 				typeof s.shellPath === "string" || s.shellPath === null
 					? s.shellPath
 					: defaults.shellPath,
+			dockerContext:
+				typeof s.dockerContext === "string" || s.dockerContext === null
+					? s.dockerContext
+					: defaults.dockerContext,
 			agents: Array.isArray(s.agents)
 				? mergeAgentsWithBuiltins(s.agents)
 				: defaults.agents,
@@ -545,6 +610,7 @@ const PERSISTED_DEFAULTS: {
 						(id: unknown): id is string => typeof id === "string",
 					)
 				: defaults.declinedWatchOffers,
+			recentFolders: sanitizeRecentFolders(s.recentFolders),
 			reopenWorkspacesOnOpen:
 				typeof s.reopenWorkspacesOnOpen === "boolean"
 					? s.reopenWorkspacesOnOpen
@@ -563,10 +629,17 @@ const PERSISTED_DEFAULTS: {
 					: defaults.gitChangesTreeView,
 			focusSweep:
 				typeof s.focusSweep === "boolean" ? s.focusSweep : defaults.focusSweep,
+			reduceTransparency: isReduceTransparencyChoice(s.reduceTransparency)
+				? s.reduceTransparency
+				: defaults.reduceTransparency,
 			autoCheckUpdatesEnabled:
 				typeof s.autoCheckUpdatesEnabled === "boolean"
 					? s.autoCheckUpdatesEnabled
 					: defaults.autoCheckUpdatesEnabled,
+			betaUpdates:
+				typeof s.betaUpdates === "boolean"
+					? s.betaUpdates
+					: defaults.betaUpdates,
 			skippedUpdateVersion:
 				typeof s.skippedUpdateVersion === "string"
 					? s.skippedUpdateVersion
@@ -708,6 +781,19 @@ function applyRehydratedSettings(state: SettingsState | undefined): void {
 			state?.blockMouseReporting ?? PERSISTED_DEFAULTS.blockMouseReporting,
 		),
 	);
+	// The update channel, before the auto-check flag below lets a background
+	// check run (ADR-0092).
+	// Rust keeps the choice; this Window's copy may be stale, so take Rust's,
+	// unless the user flipped the switch while we asked.
+	const sentBeta = state?.betaUpdates ?? null;
+	updates
+		.setBeta(sentBeta)
+		.then((followed) => {
+			if (typeof followed !== "boolean" || followed === sentBeta) return;
+			if (useSettingsStore.getState().betaUpdates !== sentBeta) return;
+			useSettingsStore.setState({ betaUpdates: followed });
+		})
+		.catch(() => {});
 	// Sync the Rust-side auto-check flag with the persisted setting on
 	// startup. Rust defaults this OFF and waits for this explicit push
 	// (see updater.rs), so always send the value — not only when
@@ -740,6 +826,7 @@ export const useSettingsStore = create<SettingsState>()(
 			activityByteThreshold: PERSISTED_DEFAULTS.activityByteThreshold,
 			terminalScrollback: PERSISTED_DEFAULTS.terminalScrollback,
 			shellPath: PERSISTED_DEFAULTS.shellPath,
+			dockerContext: PERSISTED_DEFAULTS.dockerContext,
 			agents: PERSISTED_DEFAULTS.agents,
 			lastOpenedDevEnvId: PERSISTED_DEFAULTS.lastOpenedDevEnvId,
 			editorWordWrap: PERSISTED_DEFAULTS.editorWordWrap,
@@ -754,12 +841,16 @@ export const useSettingsStore = create<SettingsState>()(
 			appIconBadgeEnabled: PERSISTED_DEFAULTS.appIconBadgeEnabled,
 			resumeAgentSessions: PERSISTED_DEFAULTS.resumeAgentSessions,
 			declinedWatchOffers: PERSISTED_DEFAULTS.declinedWatchOffers,
+			recentFolders: PERSISTED_DEFAULTS.recentFolders,
 			reopenWorkspacesOnOpen: PERSISTED_DEFAULTS.reopenWorkspacesOnOpen,
 			showActionBar: PERSISTED_DEFAULTS.showActionBar,
 			agentsListGrouped: PERSISTED_DEFAULTS.agentsListGrouped,
 			gitChangesTreeView: PERSISTED_DEFAULTS.gitChangesTreeView,
 			focusSweep: PERSISTED_DEFAULTS.focusSweep,
+			reduceTransparency: PERSISTED_DEFAULTS.reduceTransparency,
+			systemReduceTransparency: readRememberedSystemValue(),
 			autoCheckUpdatesEnabled: PERSISTED_DEFAULTS.autoCheckUpdatesEnabled,
+			betaUpdates: PERSISTED_DEFAULTS.betaUpdates,
 			skippedUpdateVersion: PERSISTED_DEFAULTS.skippedUpdateVersion,
 			updateSnoozedUntil: PERSISTED_DEFAULTS.updateSnoozedUntil,
 			prPollEnabled: PERSISTED_DEFAULTS.prPollEnabled,
@@ -771,6 +862,7 @@ export const useSettingsStore = create<SettingsState>()(
 			keybindingOverrides: PERSISTED_DEFAULTS.keybindingOverrides,
 
 			setShellPath: (shellPath) => set({ shellPath }),
+			setDockerContext: (dockerContext) => set({ dockerContext }),
 			setTerminalFontFamily: (terminalFontFamily) => {
 				document.documentElement.style.setProperty(
 					"--font-mono",
@@ -971,6 +1063,10 @@ export const useSettingsStore = create<SettingsState>()(
 						? s
 						: { declinedWatchOffers: [...s.declinedWatchOffers, agentId] },
 				),
+			noteRecentFolder: (machine, folder) =>
+				set((s) => ({
+					recentFolders: withRecentFolder(s.recentFolders, machine, folder),
+				})),
 			setReopenWorkspacesOnOpen: (reopenWorkspacesOnOpen) =>
 				set({ reopenWorkspacesOnOpen }),
 			setShowActionBar: (showActionBar) => set({ showActionBar }),
@@ -978,6 +1074,12 @@ export const useSettingsStore = create<SettingsState>()(
 			setGitChangesTreeView: (gitChangesTreeView) =>
 				set({ gitChangesTreeView }),
 			setFocusSweep: (focusSweep) => set({ focusSweep }),
+			setReduceTransparency: (reduceTransparency) =>
+				set({ reduceTransparency }),
+			setSystemReduceTransparency: (systemReduceTransparency) => {
+				rememberSystemValue(systemReduceTransparency);
+				set({ systemReduceTransparency });
+			},
 			setAutoCheckUpdatesEnabled: (autoCheckUpdatesEnabled) => {
 				// Rust holds the app-wide auto-check flag (the background loop
 				// reads it). Push the change immediately so any Window's toggle
@@ -986,6 +1088,15 @@ export const useSettingsStore = create<SettingsState>()(
 					console.error("[updates] setAutoCheck failed:", err);
 				});
 				set({ autoCheckUpdatesEnabled });
+			},
+			setBetaUpdates: (betaUpdates) => {
+				set({ betaUpdates });
+				return updates.setBeta(betaUpdates, true).then(
+					() => {},
+					(err) => {
+						console.error("[updates] setBeta failed:", err);
+					},
+				);
 			},
 			setSkippedUpdateVersion: (skippedUpdateVersion) =>
 				set({ skippedUpdateVersion }),
@@ -1207,6 +1318,13 @@ export const useSettingsStore = create<SettingsState>()(
 					persistedState?.keybindingOverrides ??
 						currentState.keybindingOverrides,
 				),
+				reduceTransparency: isReduceTransparencyChoice(
+					persistedState?.reduceTransparency,
+				)
+					? persistedState.reduceTransparency
+					: currentState.reduceTransparency,
+				// Each Window's own answer from Rust, never another Window's.
+				systemReduceTransparency: currentState.systemReduceTransparency,
 			}),
 			onRehydrateStorage: () => (state, error) => {
 				if (error) {
@@ -1247,3 +1365,21 @@ document.documentElement.style.setProperty(
 	"--ui-font-size",
 	`${PERSISTED_DEFAULTS.uiFontSize}px`,
 );
+
+// **Reduce transparency** (ADR-0087): the one place its effect is applied.
+// A subscription rather than a push in each setter, because the effective
+// value changes from three directions — the user's choice, the computer's
+// answer, and another Window's choice arriving by rehydrate.
+let appliedReduceTransparency: boolean | null = null;
+function applyReduceTransparency(state: SettingsState): void {
+	const reduce = effectiveReduceTransparency(
+		state.reduceTransparency,
+		state.systemReduceTransparency,
+	);
+	if (reduce === appliedReduceTransparency) return;
+	appliedReduceTransparency = reduce;
+	applyReduceTransparencyAttribute(reduce);
+	withTerminalSettings((t) => t.setTerminalsSolidBackground(reduce));
+}
+applyReduceTransparency(useSettingsStore.getState());
+useSettingsStore.subscribe(applyReduceTransparency);

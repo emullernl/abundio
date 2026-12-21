@@ -260,6 +260,17 @@ describe("terminalThemeFor", () => {
 		expect(derived.theme.background).toBe("rgba(0, 43, 54, 0)");
 	});
 
+	it("keeps the theme's solid background under Reduce transparency", () => {
+		const solid = terminalThemeFor(themes.solarizedDark.terminal, true);
+		expect(solid.theme.background).toBe(
+			themes.solarizedDark.terminal.background,
+		);
+		// Same contrast floor either way: it is measured against the theme's RGB.
+		expect(solid.minimumContrastRatio).toBe(
+			terminalThemeFor(themes.solarizedDark.terminal).minimumContrastRatio,
+		);
+	});
+
 	it("applies the Dim slot override to the palette it hands out", () => {
 		expect(
 			terminalThemeFor(themes.solarizedLight.terminal).theme.brightBlack,

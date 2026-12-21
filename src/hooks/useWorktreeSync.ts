@@ -1,7 +1,14 @@
 import { useEffect } from "react";
 import { worktrees } from "../lib/ipc";
+import {
+	dropRemovedWorktrees,
+	dropRemovedWorktreesOn,
+} from "../lib/removedWorktrees";
 import { addWindowFocusListener } from "../lib/windowFocus";
 import { distinctGroupKeys } from "../lib/worktreeGrouping";
+import { useHostLinkStore } from "../stores/hostLinkStore";
+import { useJoinedStore } from "../stores/joinedStore";
+import { useProfileStore } from "../stores/profileStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 
@@ -14,18 +21,40 @@ function basename(path: string): string {
 	return path.split(/[\\/]/).filter(Boolean).pop() || path;
 }
 
+/** Ask again for the Workspaces on a Host `matchHost` picks whose summary
+ *  never answered. */
+function retryUnknownSummaries(matchHost: (hostId: string) => boolean): void {
+	const remoteHostId = useProfileStore.getState().remote?.hostId ?? null;
+	const unknown = useWorkspaceGitStore.getState().repoSlugsUnknown;
+	const list = useWorkspaceStore
+		.getState()
+		.workspaces.filter((w) => {
+			const hostId = w.joined?.hostId ?? remoteHostId;
+			return unknown.has(w.id) && hostId !== null && matchHost(hostId);
+		})
+		.map((w) => ({
+			id: w.id,
+			rootFolder: w.rootFolder,
+			baseBranch: w.baseBranch ?? null,
+		}));
+	if (list.length > 0) {
+		void useWorkspaceGitStore.getState().syncWorktreeFacts(list);
+	}
+}
+
 /**
- * Reconcile this Window's Workspace list for one repository against disk after
- * a CLI `git worktree add/remove`. Eager add (incl. standalone bootstrap) for
- * real on-disk worktrees; git-confirmed auto-remove (the worktree is no longer
- * tracked by git at all) — a folder that's merely missing but still tracked is
- * left as a stale entry. See ADR-0017.
+ * Add this Window's missing Workspaces for one repository after a CLI `git
+ * worktree add` (incl. standalone bootstrap): every worktree that exists on
+ * disk. Only for the Window's own backend: a Joined profile's repository is
+ * on another machine, and its worktrees must not become Workspaces here.
+ * Removals are the Host's to decide (`lib/removedWorktrees.ts`). See
+ * ADR-0017. Exported for tests.
  */
-async function reconcileRepo(commonDir: string): Promise<void> {
+export async function reconcileRepo(commonDir: string): Promise<void> {
 	const store = useWorkspaceStore.getState();
 	const facts = useWorkspaceGitStore.getState().worktreeFacts;
 	const members = store.workspaces.filter(
-		(w) => facts[w.id]?.worktreeGroupKey === commonDir,
+		(w) => !w.joined && facts[w.id]?.worktreeGroupKey === commonDir,
 	);
 	// Empty here means this repo belongs to another Window's Profile — ignore.
 	if (members.length === 0) return;
@@ -46,27 +75,34 @@ async function reconcileRepo(commonDir: string): Promise<void> {
 			// Try the next member.
 		}
 	}
-	// Can't enumerate from any member (whole repo vanished) — leave stale.
 	if (!onDisk) return;
 
-	// Eager add: every real worktree becomes a Workspace (addDiscoveredWorktree
-	// dedups by folder, so existing ones and our own in-app adds are no-ops).
+	// addDiscoveredWorktree dedups by folder, so existing ones and our own
+	// in-app adds are no-ops. A new one takes its container setting from the
+	// repository's main worktree (ABIO-16).
+	const primary = probeOrder[0];
 	for (const entry of onDisk) {
-		if (entry.exists) {
-			await store.addDiscoveredWorktree(basename(entry.path), entry.path);
+		if (!entry.exists) continue;
+		try {
+			await store.addDiscoveredWorktree(
+				basename(entry.path),
+				entry.path,
+				primary?.id,
+			);
+		} catch (e) {
+			console.warn("[worktree] cannot add", entry.path, e);
 		}
 	}
+}
 
-	// Git-confirmed remove: a member whose folder git no longer tracks at all.
-	// Compare against the member's *canonical* root (from the summary) so a
-	// symlinked path — e.g. /tmp vs /private/tmp — never mismatches and deletes
-	// a live workspace (the data-loss footgun ADR-0017 guards against).
-	const trackedPaths = new Set(onDisk.map((e) => e.path));
-	for (const m of members) {
-		const canonical = facts[m.id]?.worktreeRoot ?? m.rootFolder;
-		if (!trackedPaths.has(canonical) && !trackedPaths.has(m.rootFolder)) {
-			await store.deleteWorkspace(m.id);
-		}
+/** Ask every backend this Window shows Workspaces of to drop the ones whose
+ *  worktree was removed. */
+function dropRemovedEverywhere(): void {
+	void dropRemovedWorktrees();
+	const { entries, links } = useJoinedStore.getState();
+	for (const e of entries) {
+		if (links[e.hostId]?.state !== "online") continue;
+		void dropRemovedWorktreesOn(e.hostId, e.remoteProfileId);
 	}
 }
 
@@ -74,8 +110,9 @@ async function reconcileRepo(commonDir: string): Promise<void> {
  * Keeps Worktree set grouping in sync with the workspace list and the
  * filesystem. (1) Refreshes per-workspace grouping facts via one batched
  * summary and registers this Window's watched repo common dirs whenever the
- * workspace id/folder set changes; (2) reconciles on the Rust watcher's
- * `worktrees-changed` event for live CLI add/remove. See ADR-0017.
+ * workspace id/folder set changes; (2) on the Rust watcher's
+ * `worktrees-changed` event, adds new worktrees and asks the Host to drop
+ * removed ones; (3) asks that again when the Window gets focus. See ADR-0017.
  */
 export function useWorktreeSync(): void {
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
@@ -152,10 +189,70 @@ export function useWorktreeSync(): void {
 		});
 	}, []);
 
-	// Live reconcile on CLI worktree add/remove. Registered once.
+	// Worktrees removed while no event reached us. Apart from the refresh
+	// above, which is skipped when every workspace is live.
 	useEffect(() => {
-		const unlistenP = worktrees.onChanged((commonDir) => {
-			reconcileRepo(commonDir).catch(() => {});
+		let lastCheckAt = 0;
+		return addWindowFocusListener((focused) => {
+			if (!focused) return;
+			if (Date.now() - lastCheckAt < FOCUS_REFRESH_MIN_INTERVAL_MS) return;
+			lastCheckAt = Date.now();
+			dropRemovedEverywhere();
+		});
+	}, []);
+
+	// A Host whose summary failed while it was offline: ask again when it
+	// connects (ADR-0095). Joined Hosts report their link here; a Remote Window
+	// reloads on reconnect when it can, and its link covers the case where
+	// unsaved edits hold the reload back. Workspaces with known names keep them
+	// meanwhile. (A local Workspace whose summary thread panicked stays unknown
+	// and is tried again by the focus refresh above.)
+	useEffect(() => {
+		let previous = useJoinedStore.getState().links;
+		return useJoinedStore.subscribe((s) => {
+			const cameOnline = Object.entries(s.links)
+				.filter(
+					([hostId, link]) =>
+						link.state === "online" && previous[hostId]?.state !== "online",
+				)
+				.map(([hostId]) => hostId);
+			previous = s.links;
+			if (cameOnline.length > 0) {
+				retryUnknownSummaries((hostId) => cameOnline.includes(hostId));
+			}
+		});
+	}, []);
+	useEffect(() => {
+		let previous = useHostLinkStore.getState().link.state;
+		const online = (state: string) => state === "online" || state === "back";
+		return useHostLinkStore.subscribe((s) => {
+			const now = s.link.state;
+			const backOnline = online(now) && !online(previous);
+			previous = now;
+			if (backOnline) {
+				const remoteHostId = useProfileStore.getState().remote?.hostId;
+				if (remoteHostId) {
+					retryUnknownSummaries((hostId) => hostId === remoteHostId);
+				}
+			}
+		});
+	}, []);
+
+	// Live sync on CLI worktree add/remove. Registered once.
+	useEffect(() => {
+		const unlistenP = worktrees.onChanged((commonDir, fromHost, known) => {
+			const own = useProfileStore.getState().remote?.hostId ?? null;
+			if (fromHost === own) {
+				void dropRemovedWorktrees();
+				if (known) reconcileRepo(commonDir).catch(() => {});
+				return;
+			}
+			const joined = useJoinedStore
+				.getState()
+				.entries.find((e) => e.hostId === fromHost);
+			if (joined) {
+				void dropRemovedWorktreesOn(joined.hostId, joined.remoteProfileId);
+			}
 		});
 		return () => {
 			unlistenP.then((fn) => fn()).catch(() => {});

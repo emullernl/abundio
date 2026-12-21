@@ -44,14 +44,10 @@ export function cpuColor(pct: number): string {
 	return "var(--fg-secondary)";
 }
 
-/** Precise tooltip text for the CPU metric. */
-export function cpuTooltip(pct: number): string {
-	const v = Number.isFinite(pct) && pct > 0 ? pct : 0;
-	return `CPU ${v.toFixed(1)}% — system-wide (all processes)`;
-}
-
-/** Precise tooltip text for the memory metric: used / total GB and percent. */
-export function memoryTooltip(usedBytes: number, totalBytes: number): string {
-	const pct = Math.round(memoryPercent(usedBytes, totalBytes));
-	return `Memory ${formatBytes(usedBytes)} / ${formatBytes(totalBytes)} used (${pct}%) — system-wide`;
+/** Memory as a percentage and as used / total, e.g. `33% (10.5 GB / 32.0 GB)`. */
+export function formatMemoryUsage(
+	usedBytes: number,
+	totalBytes: number,
+): string {
+	return `${formatPercent(memoryPercent(usedBytes, totalBytes))} (${formatBytes(usedBytes)} / ${formatBytes(totalBytes)})`;
 }

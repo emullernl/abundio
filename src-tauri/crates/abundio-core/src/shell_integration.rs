@@ -180,7 +180,7 @@ fn has_word(text: &str, word: &str) -> bool {
 /// The built-in Agents (`BUILTIN_AGENTS` in `src/lib/agents.ts`), what a
 /// Host knows before any Window has said otherwise.
 pub fn builtin_agents() -> Vec<AgentCommand> {
-    ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe"]
+    ["claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy", "lumo"]
         .iter()
         .map(|id| AgentCommand { id: id.to_string(), command: id.to_string(), enabled: true })
         .collect()
@@ -285,8 +285,12 @@ impl AgentCommands {
     }
 
     /// `agent_id`'s hooks are known to be written: its next typed start
-    /// needs no check.
+    /// needs no check. Except Vibe's: its hooks follow its version, which an
+    /// upgrade changes while Abundio runs, and looking is cheap.
     pub fn mark_provisioned(&self, agent_id: &str) {
+        if agent_id == "vibe" {
+            return;
+        }
         if let Ok(mut o) = self.offers.write() {
             o.provisioned.insert(agent_id.to_string());
         }
@@ -509,6 +513,13 @@ mod tests {
         a.mark_provisioned("claude");
         a.set(builtin_agents());
         assert_eq!(a.offer_for("claude"), Some(Offer::Provision("claude".into())));
+    }
+
+    #[test]
+    fn vibe_is_checked_on_every_typed_start() {
+        let a = commands(&["vibe"]);
+        a.mark_provisioned("vibe");
+        assert_eq!(a.offer_for("vibe"), Some(Offer::Provision("vibe".into())));
     }
 
     #[test]

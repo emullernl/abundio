@@ -19,7 +19,8 @@ import {
 } from "react";
 import { useOrchestratorBadge } from "../hooks/useOrchestratorBadge";
 import { useShortcutLabel, withShortcut } from "../hooks/useShortcutLabel";
-import type { DotStatus } from "../stores/ptyActivityStore";
+import { subagentsRunning } from "../lib/subagentCount";
+import type { DotStatus, StatusCounts } from "../stores/ptyActivityStore";
 import { AgentStatusIcon, ShellChevronGlyph } from "./AgentStatusIcon";
 
 // Matches the sidebar's WORKSPACES header height so the bar's bottom border
@@ -41,6 +42,9 @@ export interface OverviewBarProps {
 	readyAgents: number;
 	/** Agents whose last turn failed. */
 	errorAgents: number;
+	/** How many Subagents the Agents in each state run together: the number on
+	 *  that state's icon. */
+	subagentsByState: StatusCounts;
 	/** Shell-mode PTYs at rest. */
 	idleShells: number;
 	/** Shell-mode PTYs running a command. */
@@ -167,6 +171,7 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 		waitingAgents,
 		readyAgents,
 		errorAgents,
+		subagentsByState,
 		idleShells,
 		workingShells,
 		errorShells,
@@ -204,11 +209,33 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 			</Section>
 
 			<Section title="Agents">
-				<AgentTile kind="idle" count={idleAgents} />
-				<AgentTile kind="working" count={workingAgents} />
-				{showAgentWaiting && <AgentTile kind="waiting" count={waitingAgents} />}
-				<AgentTile kind="ready" count={readyAgents} />
-				<AgentTile kind="error" count={errorAgents} />
+				<AgentTile
+					kind="idle"
+					count={idleAgents}
+					subagents={subagentsByState.idle}
+				/>
+				<AgentTile
+					kind="working"
+					count={workingAgents}
+					subagents={subagentsByState.working}
+				/>
+				{showAgentWaiting && (
+					<AgentTile
+						kind="waiting"
+						count={waitingAgents}
+						subagents={subagentsByState.waiting}
+					/>
+				)}
+				<AgentTile
+					kind="ready"
+					count={readyAgents}
+					subagents={subagentsByState.ready}
+				/>
+				<AgentTile
+					kind="error"
+					count={errorAgents}
+					subagents={subagentsByState.error}
+				/>
 			</Section>
 
 			<Section title="Terminals">
@@ -250,6 +277,7 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 					)}
 					icon={Network}
 					badge={orchestratorBadge?.status}
+					badgeSubagents={orchestratorBadge?.subagents}
 				/>
 				<ViewToggle
 					open={fleetConsoleOpen}
@@ -280,6 +308,7 @@ function ViewToggle({
 	title,
 	icon: Icon,
 	badge,
+	badgeSubagents = 0,
 }: {
 	open: boolean;
 	onClick: () => void;
@@ -287,6 +316,7 @@ function ViewToggle({
 	icon: LucideIcon;
 	/** A status icon over the button's corner (the **Orchestrator badge**). */
 	badge?: DotStatus;
+	badgeSubagents?: number;
 }) {
 	return (
 		<button
@@ -323,7 +353,11 @@ function ViewToggle({
 						pointerEvents: "none",
 					}}
 				>
-					<AgentStatusIcon status={badge} size={11} />
+					<AgentStatusIcon
+						status={badge}
+						size={11}
+						subagents={badgeSubagents}
+					/>
 				</span>
 			)}
 		</button>
@@ -491,17 +525,23 @@ const AGENT_DEFINITIONS: Record<AgentKind, AgentDef> = {
 function StateTile({
 	agentKind,
 	count,
+	subagents = 0,
 	title,
 }: {
 	agentKind: AgentKind;
 	count: number;
+	subagents?: number;
 	title: string;
 }) {
 	const def = AGENT_DEFINITIONS[agentKind];
 	const active = count > 0;
 	const glyph =
 		active && def.animatedStatus !== null ? (
-			<AgentStatusIcon status={def.animatedStatus} size={GLYPH_SIZE} />
+			<AgentStatusIcon
+				status={def.animatedStatus}
+				size={GLYPH_SIZE}
+				subagents={subagents}
+			/>
 		) : (
 			staticGlyph(def.StaticGlyph, active ? def.color : "var(--fg-secondary)")
 		);
@@ -510,13 +550,23 @@ function StateTile({
 	);
 }
 
-function AgentTile({ kind, count }: { kind: AgentKind; count: number }) {
+function AgentTile({
+	kind,
+	count,
+	subagents,
+}: {
+	kind: AgentKind;
+	count: number;
+	subagents: number;
+}) {
 	const def = AGENT_DEFINITIONS[kind];
+	const extra = subagents > 0 ? ` · ${subagentsRunning(subagents)}` : "";
 	return (
 		<StateTile
 			agentKind={kind}
 			count={count}
-			title={`${def.label} agents — ${def.description} (${count})`}
+			subagents={subagents}
+			title={`${def.label} agents — ${def.description} (${count})${extra}`}
 		/>
 	);
 }

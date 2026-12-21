@@ -29,7 +29,12 @@ import {
 	usePtyActivityStore,
 } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
-import { type AgentTurnRecord, git, telemetry } from "./ipc";
+import {
+	type AgentTurnRecord,
+	git,
+	type TurnTokenSpan,
+	telemetry,
+} from "./ipc";
 import { findPaneLocation } from "./notificationRouter";
 import { eventStartsTurn } from "./statusReducer";
 import type { PtyActivityState } from "./types";
@@ -66,6 +71,9 @@ interface OpenTurn {
 	/** Set when another Turn was open in the same Workspace at any point during
 	 *  this Turn's life — line counts become NULL (unattributed). */
 	contaminated: boolean;
+	/** The Turn starts this Turn took in, in the Host's time (ADR-0093). Null
+	 *  when none was announced: then its tokens cannot be measured. */
+	tokenSpan: TurnTokenSpan | null;
 }
 
 const openTurns = new Map<string, OpenTurn>();
@@ -219,6 +227,7 @@ export function noteState(
 			startTreeOid: null,
 			startTreePromise: null,
 			contaminated: false,
+			tokenSpan: null,
 		};
 		// Capture the start-of-Turn worktree snapshot, fire-and-forget so the
 		// begin path stays non-blocking. There's a small documented race: edits
@@ -254,6 +263,20 @@ export function noteState(
 	}
 	// "waiting" or "idle": pause/resume timers, keep the Turn open.
 	transitionTimers(open, state, now);
+}
+
+/** `noteState` to Working, by a Turn start the Agent announced at `at` (the
+ *  Host's clock). Usually it opens the Turn. It finds one open when the end in
+ *  between was never seen (a cancelled prompt): that Turn goes on with the next
+ *  prompt. One opened without a Turn start keeps no span: what it did before
+ *  this one could not be counted. */
+export function noteTurnStart(ptyId: string, at: number): void {
+	const before = openTurns.get(ptyId);
+	void noteState(ptyId, "active");
+	const open = openTurns.get(ptyId);
+	if (!open) return;
+	if (open !== before) open.tokenSpan = { since: at, lastStart: at };
+	else if (open.tokenSpan) open.tokenSpan.lastStart = at;
 }
 
 /** A Session end hook ("sessionReset") — finalize an open Turn and end the
@@ -375,7 +398,7 @@ async function writeRecord(
 	};
 
 	try {
-		await telemetry.recordTurn(record);
+		await telemetry.recordTurn(record, t.tokenSpan ?? undefined);
 	} catch {
 		// Telemetry is best-effort; never disrupt the session on a write error.
 	}
@@ -408,8 +431,8 @@ export function initAgentTurnTracker(): void {
 			// also fire on a shell `command_end`/`commandFinished`; there the PTY is in
 			// shell mode, so the detectionMode gate routes it to noteState below —
 			// keeping a lingering Turn open (as on `main`) rather than finalizing it as a
-			// pty_exit. Session end stays an explicit trackSessionEnd in terminalManager's
-			// sessionReset path; clearAgentPty, fired by a shell command_end that drops
+			// pty_exit. Session end stays an explicit trackSessionEnd
+			// (agentModeEvents' noteSessionEnd); clearAgentPty, fired by a shell command_end that drops
 			// agent mode, must NOT finalize a Turn.
 			if (
 				next.detectionMode === "agent" &&
@@ -496,6 +519,10 @@ export function initAgentTurnTracker(): void {
 				!startsWork &&
 				!openTurns.has(ptyId)
 			) {
+				return;
+			}
+			if (startsWork && next.state === "active" && "now" in cause) {
+				noteTurnStart(ptyId, cause.now);
 				return;
 			}
 			void noteState(ptyId, next.state);

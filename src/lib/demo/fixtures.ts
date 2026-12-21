@@ -24,8 +24,10 @@ import type {
 	BranchInfo,
 	CommitFile,
 	CommitHistory,
+	ContainerInfo,
 	DetectedDevEnvironment,
 	DirEntry,
+	DockerContext,
 	FileContent,
 	FileEntry,
 	GhStatus,
@@ -71,14 +73,27 @@ export const appReleaseNote = {
 	body: "## ✨ New\n- **Fleet Console** — every agent in the Window on one grid.\n- **New task** — start an agent on a described task or a GitHub issue.\n\n## 🐛 Fixed\n- Full-screen TUIs keep their layout when a pane is moved.",
 	publishedAt: "2026-01-01T00:00:00Z",
 	url: `https://github.com/emullernl/abundio/releases/tag/v${appVersion}`,
+	beta: false,
 };
 
 // ── Declarative workspace model ──
 
 type AgentState = "active" | "ready" | "waiting" | "error" | "idle";
 
+/** The Subagents a demo Agent runs; `held`: its own Turn is over. */
+interface DemoSubagents {
+	count: number;
+	held?: boolean;
+}
+
 type PaneDef =
-	| { t: "agent"; agent: string; st: AgentState; tx: string }
+	| {
+			t: "agent";
+			agent: string;
+			st: AgentState;
+			tx: string;
+			sub?: DemoSubagents;
+	  }
 	| { t: "shell"; st: Exclude<AgentState, "ready">; tx: string }
 	| { t: "file"; path: string }
 	| { t: "h" | "v"; r: number; a: PaneDef; b: PaneDef };
@@ -107,11 +122,17 @@ interface WsDef {
 	root?: string;
 }
 
-const a = (agent: string, st: AgentState, tx: string): PaneDef => ({
+const a = (
+	agent: string,
+	st: AgentState,
+	tx: string,
+	sub?: DemoSubagents,
+): PaneDef => ({
 	t: "agent",
 	agent,
 	st,
 	tx,
+	sub,
 });
 const sh = (st: Exclude<AgentState, "ready">, tx: string): PaneDef => ({
 	t: "shell",
@@ -134,7 +155,7 @@ const v = (r: number, x: PaneDef, y: PaneDef): PaneDef => ({
 const one = (name: string, pane: PaneDef): TabDef[] => [{ name, pane }];
 
 // Pane DSL legend — the terse helpers above keep each `WS_DEFS` row to one line:
-//   a(agent, state, transcript)  — agent pane
+//   a(agent, state, transcript, subagents?) — agent pane
 //   sh(state, transcript)        — shell pane
 //   fl(path)                     — file pane
 //   h(ratio, left, right)        — horizontal split
@@ -149,7 +170,10 @@ const WS_DEFS: WsDef[] = [
 		base: "main",
 		branch: "feature/checkout-redesign",
 		tabs: [
-			{ name: "Agent", pane: a("claude", "active", "claudeSession") },
+			{
+				name: "Agent",
+				pane: a("claude", "active", "claudeSession", { count: 2 }),
+			},
 			{
 				name: "Dev",
 				pane: h(0.55, sh("active", "devServer"), sh("idle", "idleShell")),
@@ -175,7 +199,7 @@ const WS_DEFS: WsDef[] = [
 		name: "payments-api",
 		base: "develop",
 		branch: "main",
-		tabs: one("Agent", a("copilot", "waiting", "copilotSession")),
+		tabs: one("Agent", a("copilot", "waiting", "copilotSession", { count: 1 })),
 		git: [["src/webhooks/stripe.ts", "M", 34, 6, "against_base"]],
 		branches: ["feature/webhook-retries"],
 	},
@@ -281,7 +305,7 @@ const WS_DEFS: WsDef[] = [
 			"Refactor",
 			h(
 				0.5,
-				a("claude", "active", "claudeSession"),
+				a("claude", "active", "claudeSession", { count: 12 }),
 				v(
 					0.6,
 					a("copilot", "waiting", "copilotSession"),
@@ -368,7 +392,10 @@ const WS_DEFS: WsDef[] = [
 		base: "main",
 		branch: "feature/charts-revamp",
 		tabs: [
-			{ name: "Agent", pane: a("claude", "active", "claudeSession") },
+			{
+				name: "Agent",
+				pane: a("claude", "active", "claudeSession", { count: 3, held: true }),
+			},
 			{
 				name: "Dev",
 				pane: h(0.5, sh("active", "devServer"), sh("idle", "scratchShell")),
@@ -508,7 +535,7 @@ const WS_DEFS: WsDef[] = [
 		name: "blog-engine",
 		base: "main",
 		branch: "feature/mdx-shortcodes",
-		tabs: one("Agent", a("grok", "active", "grokSession")),
+		tabs: one("Agent", a("lumo", "active", "lumoSession")),
 		git: [
 			["lib/mdx/shortcodes.ts", "A", 57, 0, "against_base"],
 			["content/posts/launch.mdx", "M", 14, 6, "unstaged"],
@@ -621,6 +648,7 @@ export interface DemoPaneSpec {
 	agentId?: string;
 	state: AgentState;
 	transcript: string;
+	subagents?: DemoSubagents;
 }
 
 export const agentPanes: Record<string, DemoPaneSpec> = {};
@@ -647,6 +675,7 @@ function buildPane(
 				agentId: def.agent,
 				state: def.st,
 				transcript: def.tx,
+				subagents: def.sub,
 			};
 			recordPane();
 			return { type: "terminal", id, ptyId: "", agentId: def.agent, cwd: root };
@@ -1334,9 +1363,48 @@ const dirEntries: Record<string, DirEntry[]> = {
 	[`${ACME_ROOT}/src/lib`]: [file("money.ts", `${ACME_ROOT}/src/lib`, 512)],
 };
 
+/** The demo's home folder, for the **Folder picker**. */
+export const DEMO_HOME = "/Users/demo";
+
+/** Folders made with the Folder picker's New folder, this session only. */
+const demoNewFolders: string[] = [];
+export function addDemoFolder(path: string): void {
+	if (!demoNewFolders.includes(path)) demoNewFolders.push(path);
+}
+
+/** Folders above and beside the Workspaces, so the picker has a tree. */
+function pickerTree(path: string): DirEntry[] | null {
+	const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/"));
+	const kids: Record<string, string[]> = {
+		"/": ["Users"],
+		"/Users": ["demo"],
+		[DEMO_HOME]: ["code", "Documents", "Downloads", ".config"],
+		[CODE]: [
+			...new Set(
+				allRoots
+					.filter((r) => parentOf(r) === CODE)
+					.map((r) => r.slice(CODE.length + 1)),
+			),
+			"sandbox",
+		],
+	};
+	const names = kids[path];
+	if (!names) return null;
+	const base = path === "/" ? "" : path;
+	return names.map((n) => dir(n, base));
+}
+
+/** The folders New folder made directly inside `path`. */
+function madeIn(path: string): DirEntry[] {
+	const base = path === "/" ? "" : path;
+	return demoNewFolders
+		.filter((p) => p.slice(0, p.lastIndexOf("/")) === base)
+		.map((p) => dir(p.slice(p.lastIndexOf("/") + 1), base));
+}
+
 /** Explicit tree where defined, otherwise a small generated one so the
  *  explorer is never empty for any workspace the user opens. */
-export function listDir(path: string): DirEntry[] {
+function baseListing(path: string): DirEntry[] {
 	const explicit = dirEntries[path];
 	if (explicit) return explicit;
 	if (allRoots.includes(path)) {
@@ -1350,6 +1418,16 @@ export function listDir(path: string): DirEntry[] {
 		return [file("index.ts", path, 640), file("utils.ts", path, 420)];
 	}
 	return [];
+}
+
+export function listDir(path: string): DirEntry[] {
+	const base = pickerTree(path) ?? baseListing(path);
+	const made = madeIn(path);
+	if (made.length === 0) return base;
+	// Folders first, then by name, like the real listing.
+	return [...base, ...made].sort(
+		(a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name),
+	);
 }
 
 /** Flat file list for quick-open (relative to each workspace root). */
@@ -1532,6 +1610,8 @@ export const installedAgentCommands = new Set([
 	"kimi",
 	"grok",
 	"vibe",
+	"agy",
+	"lumo",
 ]);
 
 /** Per-agent hook footprint shown in Settings → Agents (demo, no real files). */
@@ -1580,6 +1660,8 @@ export const agentHookStatuses: AgentHookStatus[] = [
 		events: [
 			"UserPromptSubmit",
 			"PermissionRequest",
+			"PreToolUse",
+			"PostToolUse",
 			"Stop",
 			"SubagentStart",
 			"SubagentStop",
@@ -1620,8 +1702,9 @@ export const agentHookStatuses: AgentHookStatus[] = [
 			"Stop",
 			"StopFailure",
 			"Interrupt",
-			"SubagentStart",
-			"SubagentStop",
+			"PreToolUse",
+			"PostToolUse",
+			"PostToolUseFailure",
 			"SessionEnd",
 		],
 		state: "registered",
@@ -1650,5 +1733,81 @@ export const agentHookStatuses: AgentHookStatus[] = [
 		ownership: "merged",
 		events: ["post_agent"],
 		state: "registered",
+	},
+	{
+		agentId: "agy",
+		configPath: "~/.gemini/config/hooks.json",
+		ownership: "merged",
+		events: [
+			"SessionStart",
+			"PreInvocation",
+			"PreToolUse (ask_question)",
+			"PostToolUse (ask_question)",
+			"Stop",
+		],
+		state: "registered",
+	},
+	{
+		agentId: "lumo",
+		configPath: "~/.lumo/hooks.json",
+		ownership: "merged",
+		events: ["session_start", "user_prompt", "turn_end", "session_end"],
+		state: "registered",
+	},
+];
+
+// ── Container workspaces (ABIO-16) ──
+/** One demo Workspace runs in a container, with a dev server forwarded. */
+export const DEMO_CONTAINER_WORKSPACE = "ws-acme";
+
+export function containerInfo(workspaceId: string): ContainerInfo {
+	if (workspaceId === DEMO_CONTAINER_WORKSPACE) {
+		return {
+			workspaceId,
+			enabled: true,
+			phase: "ready",
+			container: "abundio-wsacme000000",
+			source: "project",
+			image: "abundio/acme-web-dev:latest",
+			newerImage: false,
+			message: null,
+			copySkills: true,
+			copyMcp: true,
+			forwards: [{ containerPort: 5173, localPort: 5173 }],
+		};
+	}
+	return {
+		workspaceId,
+		enabled: false,
+		phase: "off",
+		container: null,
+		source: null,
+		image: null,
+		newerImage: false,
+		message: null,
+		copySkills: true,
+		copyMcp: true,
+		forwards: [],
+	};
+}
+
+export const dockerContexts: DockerContext[] = [
+	{
+		name: "colima",
+		endpoint: "unix:///Users/demo/.colima/default/docker.sock",
+		local: true,
+		current: true,
+	},
+	{
+		name: "default",
+		endpoint: "unix:///var/run/docker.sock",
+		local: true,
+		current: false,
+	},
+	{
+		name: "build-box",
+		endpoint: "ssh://ci@build-box",
+		local: false,
+		current: false,
 	},
 ];

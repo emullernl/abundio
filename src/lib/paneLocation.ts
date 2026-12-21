@@ -1,5 +1,6 @@
 import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { isRemovingWorkspace } from "../stores/worktreeRemovalStore";
 import { containsPane, parseTabLayout } from "./paneTree";
 
 /**
@@ -31,6 +32,8 @@ export function revealPane(
 	workspaceId: string,
 	tabId: string,
 ): void {
+	// A Removing worktree is never entered, not even its panes (ADR-0068).
+	if (isRemovingWorkspace(workspaceId)) return;
 	const ws = useWorkspaceStore.getState();
 	ws.beginWorkspaceSwitch(workspaceId);
 	ws.setActiveTab(workspaceId, tabId);
@@ -43,7 +46,7 @@ export function revealPane(
  */
 export function switchToPane(paneId: string): void {
 	const loc = findPaneLocation(paneId);
-	if (!loc) return;
+	if (!loc || isRemovingWorkspace(loc.workspaceId)) return;
 	useWindowUiStore.getState().showWorkspaceView();
 	revealPane(paneId, loc.workspaceId, loc.tabId);
 }

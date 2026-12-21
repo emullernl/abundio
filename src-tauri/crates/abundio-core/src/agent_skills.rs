@@ -1,16 +1,17 @@
 //! **Skill provisioning** (ADR-0054): put the Abundio skill where Watched
 //! Agents look for skills, the way `agent_hooks` puts in their status hooks.
 //!
-//! Every built-in Agent reads skills in the shared `SKILL.md` format. All but
-//! Claude Code read the shared folder `~/.agents/skills/`, so the one real
-//! copy lives at `~/.agents/skills/abundio/`. Claude Code reads only its own
-//! `skills/` folder (`$CLAUDE_CONFIG_DIR`, else `~/.claude`), which gets a
-//! link to that copy, or a copy of its own where a link cannot be made or
-//! there is no shared copy. See `docs/plans/agent-control.md` step 1.
+//! Every built-in Agent reads skills in the shared `SKILL.md` format. Most
+//! read the shared folder `~/.agents/skills/`, so the one real copy lives at
+//! `~/.agents/skills/abundio/`. Claude Code and Lumo Code read only the
+//! `skills/` folder in their own (`$CLAUDE_CONFIG_DIR`, else `~/.claude`;
+//! `$LUMO_HOME`, else `~/.lumo`), which gets a link to that copy, or a copy
+//! of its own where a link cannot be made or there is no shared copy. See
+//! `docs/plans/agent-control.md` step 1.
 //!
 //! A folder is Abundio's only when it carries the marker file (or, for the
-//! Claude entry, is a link to the shared copy). One that does not is the
-//! user's, and is left alone and reported as a conflict.
+//! entry of an Agent's own folder, is a link to the shared copy). One that
+//! does not is the user's, and is left alone and reported as a conflict.
 
 use std::fs;
 use std::io;
@@ -29,7 +30,7 @@ Turn it off in Settings > Agents instead of editing it.\n";
 
 /// Agents that read the shared `~/.agents/skills/` folder.
 const SHARED_READERS: &[&str] = &[
-    "codex", "copilot", "gemini", "opencode", "qwen", "kimi", "grok", "vibe",
+    "codex", "copilot", "gemini", "opencode", "qwen", "kimi", "grok", "vibe", "agy",
 ];
 
 /// Once per process, like hook provisioning's startup guard.
@@ -49,7 +50,13 @@ pub struct SkillPaths {
     pub shared: PathBuf,
     /// Claude Code's config folder (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
     pub claude_home: PathBuf,
+    /// Lumo Code's folder (`$LUMO_HOME` or `~/.lumo`).
+    pub lumo_home: PathBuf,
 }
+
+/// An Agent that reads skills only in its own folder; its id is also its
+/// `SkillEntryStatus::location`.
+const OWN_FOLDER_AGENTS: [&str; 2] = ["claude", "lumo"];
 
 impl SkillPaths {
     pub fn for_user() -> Result<Self, AbundioError> {
@@ -62,11 +69,21 @@ impl SkillPaths {
         Ok(Self {
             shared: home.join(".agents").join("skills").join(SKILL_NAME),
             claude_home,
+            lumo_home: home.join(crate::agent_hooks::lumo_home_rel()),
         })
     }
 
-    pub fn claude(&self) -> PathBuf {
-        self.claude_home.join("skills").join(SKILL_NAME)
+    /// The own folder of one of the `OWN_FOLDER_AGENTS`.
+    fn own_home(&self, agent: &str) -> &Path {
+        match agent {
+            "lumo" => &self.lumo_home,
+            _ => &self.claude_home,
+        }
+    }
+
+    /// Where that Agent's entry goes.
+    fn own(&self, agent: &str) -> PathBuf {
+        self.own_home(agent).join("skills").join(SKILL_NAME)
     }
 }
 
@@ -80,7 +97,7 @@ pub enum EntryState {
     Installed,
     /// Abundio's copy, but older than this build's skill text.
     Outdated,
-    /// A link to the shared copy (Claude Code only).
+    /// A link to the shared copy (an Agent's own folder only).
     Linked,
     /// Something Abundio did not write: left alone.
     Conflict,
@@ -89,7 +106,7 @@ pub enum EntryState {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillEntryStatus {
-    /// `shared` or `claude`.
+    /// `shared`, or the Agent whose own folder it is: `claude`, `lumo`.
     pub location: &'static str,
     pub path: String,
     pub state: EntryState,
@@ -133,17 +150,24 @@ fn entry_state(paths: &SkillPaths, location: &str) -> EntryState {
     if location == "shared" {
         return copy_state(&paths.shared);
     }
-    let claude = paths.claude();
-    if links_to(&claude, &paths.shared) {
+    let own = paths.own(location);
+    if links_to(&own, &paths.shared) {
         return EntryState::Linked;
     }
-    if is_link(&claude) {
+    if is_link(&own) {
         return EntryState::Conflict;
     }
-    copy_state(&claude)
+    copy_state(&own)
 }
 
 /// Write Abundio's copy into `dir`, only touching files whose text differs.
+/// Write the Abundio skill as a plain copy (with its marker) into `dir`: a
+/// **Container workspace**'s staging home, copied into the container, where
+/// a link to a Host path would point nowhere.
+pub fn write_skill_copy(dir: &Path) -> io::Result<()> {
+    write_copy(dir)
+}
+
 fn write_copy(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (name, text) in [("SKILL.md", SKILL_MD), (MARKER, MARKER_TEXT)] {
@@ -177,10 +201,9 @@ fn make_dir_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::windows::fs::symlink_dir(target, link)
 }
 
-/// Bring both locations in line with the settings. `enabled` is the skill
+/// Bring every location in line with the settings. `enabled` is the skill
 /// setting; `watched` are the Agents switched on. Per-location failures are
-/// collected, not fatal, so a read-only Claude folder cannot stop the shared
-/// copy.
+/// collected, not fatal, so a read-only Claude folder cannot stop the others.
 pub fn provision_at(
     paths: &SkillPaths,
     enabled: bool,
@@ -188,11 +211,9 @@ pub fn provision_at(
 ) -> Result<(), AbundioError> {
     let is_watched = |id: &str| watched.iter().any(|w| w == id);
     let want_shared = enabled && SHARED_READERS.iter().any(|a| is_watched(a));
-    // No litter: Claude Code's folder is used only if it exists already.
-    let want_claude = enabled && is_watched("claude") && paths.claude_home.is_dir();
     let mut errors: Vec<String> = Vec::new();
 
-    // The shared copy first: the Claude link points at it.
+    // The shared copy first: the links point at it.
     match copy_state(&paths.shared) {
         EntryState::Conflict => {
             if want_shared {
@@ -216,40 +237,15 @@ pub fn provision_at(
     }
     let shared_ours = copy_state(&paths.shared) == EntryState::Installed;
 
-    let claude = paths.claude();
-    let claude_state = entry_state(paths, "claude");
-    if claude_state == EntryState::Conflict {
-        if want_claude {
-            errors.push(format!(
-                "{} exists and was not written by Abundio; left alone",
-                claude.display()
-            ));
-        }
-    } else if want_claude {
-        let result = (|| -> io::Result<()> {
-            if shared_ours {
-                if claude_state == EntryState::Linked {
-                    return Ok(());
-                }
-                if claude_state != EntryState::Absent {
-                    remove_owned(&claude)?;
-                }
-                fs::create_dir_all(claude.parent().expect("has a parent"))?;
-                if make_dir_link(&paths.shared, &claude).is_ok() {
-                    return Ok(());
-                }
-            } else if claude_state == EntryState::Linked {
-                // Its target is gone: become a copy of its own.
-                remove_owned(&claude)?;
-            }
-            write_copy(&claude)
-        })();
-        if let Err(e) = result {
-            errors.push(format!("{}: {e}", claude.display()));
-        }
-    } else if claude_state != EntryState::Absent {
-        if let Err(e) = remove_owned(&claude) {
-            errors.push(format!("{}: {e}", claude.display()));
+    // No litter: an Agent's own folder is used only if it exists already.
+    let mut own = OWN_FOLDER_AGENTS
+        .map(|agent| (agent, enabled && is_watched(agent) && paths.own_home(agent).is_dir()));
+    // The unwanted first: two of these folders can be one (a link between
+    // them), and clearing it must not take what the other just got.
+    own.sort_by_key(|(_, want)| *want);
+    for (agent, want) in own {
+        if let Err(e) = provision_own(paths, agent, want, shared_ours) {
+            errors.push(e);
         }
     }
 
@@ -260,15 +256,60 @@ pub fn provision_at(
     }
 }
 
+/// Whether two paths name one existing folder, through any links.
+fn same_folder(a: Option<&Path>, b: Option<&Path>) -> bool {
+    let real = |p: Option<&Path>| p.and_then(|p| fs::canonicalize(p).ok());
+    real(a).is_some_and(|a| Some(a) == real(b))
+}
+
+/// The entry in one Agent's own folder: a link to the shared copy, else a
+/// copy, or nothing (`want` false).
+fn provision_own(paths: &SkillPaths, agent: &str, want: bool, shared_ours: bool) -> Result<(), String> {
+    let own = paths.own(agent);
+    // The user linked this Agent's skills folder to the shared one: the
+    // shared copy is already its entry, and clearing it would delete that.
+    if shared_ours && same_folder(own.parent(), paths.shared.parent()) {
+        return Ok(());
+    }
+    let failed = |e: io::Error| format!("{}: {e}", own.display());
+    let state = entry_state(paths, agent);
+    if state == EntryState::Conflict {
+        return if want {
+            Err(format!("{} exists and was not written by Abundio; left alone", own.display()))
+        } else {
+            Ok(())
+        };
+    }
+    if !want {
+        return if state == EntryState::Absent { Ok(()) } else { remove_owned(&own).map_err(failed) };
+    }
+    if shared_ours {
+        if state == EntryState::Linked {
+            return Ok(());
+        }
+        if state != EntryState::Absent {
+            remove_owned(&own).map_err(failed)?;
+        }
+        fs::create_dir_all(own.parent().expect("has a parent")).map_err(failed)?;
+        if make_dir_link(&paths.shared, &own).is_ok() {
+            return Ok(());
+        }
+    } else if state == EntryState::Linked {
+        // Its target is gone: become a copy of its own.
+        remove_owned(&own).map_err(failed)?;
+    }
+    write_copy(&own).map_err(failed)
+}
+
 pub fn status_at(paths: &SkillPaths) -> Vec<SkillEntryStatus> {
-    ["shared", "claude"]
-        .into_iter()
+    std::iter::once("shared")
+        .chain(OWN_FOLDER_AGENTS)
         .map(|location| SkillEntryStatus {
             location,
             path: if location == "shared" {
                 paths.shared.display().to_string()
             } else {
-                paths.claude().display().to_string()
+                paths.own(location).display().to_string()
             },
             state: entry_state(paths, location),
         })
@@ -284,6 +325,7 @@ mod tests {
         let paths = SkillPaths {
             shared: dir.path().join(".agents/skills/abundio"),
             claude_home: dir.path().join(".claude"),
+            lumo_home: dir.path().join(".lumo"),
         };
         (dir, paths)
     }
@@ -386,14 +428,14 @@ mod tests {
         let (_d, p) = setup();
         fs::create_dir_all(&p.claude_home).unwrap();
         provision_at(&p, true, &ids(&["claude", "codex"])).unwrap();
-        assert!(links_to(&p.claude(), &p.shared));
+        assert!(links_to(&p.own("claude"), &p.shared));
         assert_eq!(status_at(&p)[1].state, EntryState::Linked);
         // Reading through the link gives the skill.
-        assert_eq!(fs::read_to_string(p.claude().join("SKILL.md")).unwrap(), SKILL_MD);
+        assert_eq!(fs::read_to_string(p.own("claude").join("SKILL.md")).unwrap(), SKILL_MD);
 
         // Claude un-Watched: only its link goes.
         provision_at(&p, true, &ids(&["codex"])).unwrap();
-        assert!(!exists_at_all(&p.claude()));
+        assert!(!exists_at_all(&p.own("claude")));
         assert!(p.shared.exists());
     }
 
@@ -415,7 +457,7 @@ mod tests {
         assert_eq!(status_at(&p)[1].state, EntryState::Installed);
 
         provision_at(&p, false, &ids(&["claude"])).unwrap();
-        assert!(!exists_at_all(&p.claude()));
+        assert!(!exists_at_all(&p.own("claude")));
         assert!(p.claude_home.is_dir(), "Claude's own folder stays");
     }
 
@@ -426,9 +468,77 @@ mod tests {
         fs::create_dir_all(p.claude_home.join("skills")).unwrap();
         let elsewhere = d.path().join("mine");
         fs::create_dir_all(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, p.claude()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, p.own("claude")).unwrap();
         assert!(provision_at(&p, true, &ids(&["claude"])).is_err());
         assert!(provision_at(&p, false, &ids(&[])).is_ok());
-        assert!(links_to(&p.claude(), &elsewhere));
+        assert!(links_to(&p.own("claude"), &elsewhere));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lumo_has_an_entry_of_its_own_beside_claudes() {
+        let (_d, p) = setup();
+        // Watched, but never installed: nothing is made for it.
+        provision_at(&p, true, &ids(&["lumo", "codex"])).unwrap();
+        assert!(!p.lumo_home.exists());
+
+        fs::create_dir_all(&p.lumo_home).unwrap();
+        fs::create_dir_all(&p.claude_home).unwrap();
+        provision_at(&p, true, &ids(&["lumo", "codex"])).unwrap();
+        let states = |p: &SkillPaths| status_at(p).iter().map(|s| (s.location, s.state)).collect::<Vec<_>>();
+        assert_eq!(
+            states(&p),
+            [("shared", EntryState::Installed), ("claude", EntryState::Absent), ("lumo", EntryState::Linked)]
+        );
+        // It does not read the shared folder: alone, it gets a copy.
+        provision_at(&p, true, &ids(&["lumo"])).unwrap();
+        assert!(!p.shared.exists());
+        assert_eq!(states(&p)[2].1, EntryState::Installed);
+        provision_at(&p, true, &ids(&["claude"])).unwrap();
+        assert!(!exists_at_all(&p.own("lumo")));
+        assert_eq!(states(&p)[1].1, EntryState::Installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skills_folders_the_user_linked_together_keep_the_skill() {
+        use std::os::unix::fs::symlink;
+        // Lumo's folder is the shared one.
+        let (_d, p) = setup();
+        fs::create_dir_all(p.shared.parent().unwrap()).unwrap();
+        fs::create_dir_all(&p.lumo_home).unwrap();
+        symlink(p.shared.parent().unwrap(), p.lumo_home.join("skills")).unwrap();
+        for watched in [&["codex", "lumo"][..], &["codex"]] {
+            for _ in 0..2 {
+                provision_at(&p, true, &ids(watched)).unwrap();
+                assert!(owned_copy(&p.shared) && !is_link(&p.shared), "{watched:?}");
+            }
+        }
+        // Lumo alone: a copy, which every later start keeps.
+        for _ in 0..2 {
+            provision_at(&p, true, &ids(&["lumo"])).unwrap();
+            assert!(owned_copy(&p.own("lumo")));
+        }
+
+        // Lumo's folder is Claude's, and only Claude is on.
+        let (_d, p) = setup();
+        fs::create_dir_all(p.claude_home.join("skills")).unwrap();
+        fs::create_dir_all(&p.lumo_home).unwrap();
+        symlink(p.claude_home.join("skills"), p.lumo_home.join("skills")).unwrap();
+        for _ in 0..2 {
+            provision_at(&p, true, &ids(&["claude", "codex"])).unwrap();
+            assert!(links_to(&p.own("claude"), &p.shared));
+        }
+    }
+
+    #[test]
+    fn a_foreign_lumo_entry_does_not_stop_claudes() {
+        let (_d, p) = setup();
+        fs::create_dir_all(&p.claude_home).unwrap();
+        fs::create_dir_all(p.own("lumo")).unwrap();
+        fs::write(p.own("lumo").join("SKILL.md"), "mine").unwrap();
+        assert!(provision_at(&p, true, &ids(&["claude", "lumo"])).is_err());
+        assert_eq!(fs::read_to_string(p.own("lumo").join("SKILL.md")).unwrap(), "mine");
+        assert_eq!(status_at(&p)[1].state, EntryState::Installed);
     }
 }

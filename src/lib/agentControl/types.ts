@@ -43,8 +43,36 @@ export type ControlRequest =
 			agent: AgentSpec | null;
 			focus: boolean;
 	  }
+	/** Delete a Workspace's Linked worktree. Rust found it and made the git
+	 *  checks; `branch` is the one that stays. */
+	| {
+			op: "worktree.remove";
+			name: string;
+			force: boolean;
+			workspaceId: string;
+			primaryCwd: string;
+			folder: string;
+			branch: string | null;
+	  }
 	/** Another Workspace of the Profile; Rust routed it here as `target`. */
 	| { op: "workspace.close"; name: string; force: boolean }
+	/** Add a Workspace in the background (ADR-0079). Rust has made `folder`
+	 *  absolute and checked it; `name: null` means the folder's name. */
+	| {
+			op: "workspace.add";
+			folder: string;
+			name: string | null;
+			otherProfiles: string[];
+	  }
+	/** Remove Workspaces (ADR-0079): Rust found the set, the named one first,
+	 *  and which of them are Container workspaces. */
+	| {
+			op: "workspace.remove";
+			name: string;
+			force: boolean;
+			ids: string[];
+			containerIds: string[];
+	  }
 	| {
 			/** Show the user a file (ADR-0058). Rust has resolved `path`
 			 *  (absolute) and `rel` (Workspace-relative) and checked both lie
@@ -91,6 +119,9 @@ export interface ControlCaller {
 
 /** The error codes an Agent sees (`docs/plans/agent-control.md`). */
 export type ControlErrorCode =
+	| "workspace_removing"
+	| "connection_lost"
+	| "remove_failed"
 	| "not_found"
 	| "out_of_reach"
 	| "not_an_agent"
@@ -113,10 +144,17 @@ export type ControlErrorCode =
 	| "exists"
 	| "cancelled"
 	| "exited"
-	/** `workspace close` named the caller's own Workspace. */
+	/** `workspace close` / `remove` named the caller's own Workspace. */
 	| "own_workspace"
-	/** `workspace close` over unsaved edits; `--force` never overrides it. */
+	/** `workspace close` / `remove` over unsaved edits; `--force` never
+	 *  overrides it. */
 	| "unsaved"
+	/** `workspace add`: another Workspace of the Profile has the folder. */
+	| "folder_taken"
+	/** `workspace add`: another Workspace of the Profile has the name. */
+	| "name_taken"
+	/** `workspace add`: the Orchestrator's folder. */
+	| "orchestrator_folder"
 	/** `file open`: a folder, or a file no File window can show. */
 	| "not_a_file"
 	| "internal";

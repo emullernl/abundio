@@ -60,8 +60,9 @@ interface UpdateStoreState {
 	 *  obey "Later"/"Skip") and false for the Settings section (a status display,
 	 *  which must never hide the truth). */
 	hydrate: (opts?: { respectSuppression?: boolean }) => Promise<void>;
-	/** Run a check. `manual` surfaces an "up to date" result and ignores skip. */
-	check: (opts?: { manual?: boolean }) => Promise<void>;
+	/** Run a check. `manual` surfaces an "up to date" result and ignores skip.
+	 *  `refresh` has the Beta channel read a fresh releases list. */
+	check: (opts?: { manual?: boolean; refresh?: boolean }) => Promise<void>;
 	/** When a `check` in this Window last settled (success or error), or null.
 	 *  Per-Window by design — the Settings window has its own store. */
 	lastCheckedAt: number | null;
@@ -70,6 +71,9 @@ interface UpdateStoreState {
 	 *  "Automatically check for updates" toggle, which governs *background*
 	 *  checks only. Throttled by `OPEN_CHECK_THROTTLE_MS`. Issue #200. */
 	checkOnOpen: () => Promise<void>;
+	/** *Get beta versions* in Settings: switch the channel, then check at once,
+	 *  so the newest Beta appears, or one on offer disappears. ADR-0092. */
+	setBetaUpdates: (enabled: boolean) => Promise<void>;
 	/** Download + stage the available update (applied on quit). */
 	download: () => Promise<void>;
 	/** Install the staged update now and restart (caller must confirm first). */
@@ -160,6 +164,44 @@ export function isDownloadingElsewhere(error: string | null): boolean {
  *  `status` as its in-flight guard. */
 let quietCheckInFlight: Promise<void> | null = null;
 
+/** A check with manual semantics that leaves a held update on screen while it
+ *  runs. The caller has ruled out a check or download in flight. */
+async function checkKeepingHeld(
+	get: () => UpdateStoreState,
+	set: (partial: Partial<UpdateStoreState>) => void,
+	refresh = false,
+): Promise<void> {
+	const { status } = get();
+	if (status === "available" || status === "ready") {
+		// Something is held, but a newer release may be out (the Update is
+		// the newest release — ADR-0014 addendum). Check without blanking
+		// the held update to "Checking…", then adopt whatever Rust now holds.
+		const run = async () => {
+			try {
+				await updates.check(refresh);
+				set({ lastCheckedAt: Date.now() });
+			} catch (err) {
+				// The held update is still the best answer. As in `check`, the
+				// download refusal is not a check and leaves the throttle clear.
+				if (!isDownloadingElsewhere(String(err))) {
+					set({ lastCheckedAt: Date.now() });
+				}
+				return;
+			}
+			await get().hydrate({ respectSuppression: false });
+			// Rust dropped what was held (the release was pulled): say so.
+			if (get().status === "idle") set({ status: "uptodate" });
+		};
+		quietCheckInFlight = run().finally(() => {
+			quietCheckInFlight = null;
+		});
+		return quietCheckInFlight;
+	}
+	// Manual semantics: a status display reports skipped and snoozed
+	// versions too, and says so when there is nothing new.
+	await get().check({ manual: true, refresh });
+}
+
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 	status: "idle",
 	info: null,
@@ -222,14 +264,14 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 		}
 	},
 
-	check: async ({ manual = false } = {}) => {
+	check: async ({ manual = false, refresh = false } = {}) => {
 		// Guard against concurrent invokes (rapid clicks, a re-emit, a second
 		// caller) racing on the Rust-side `pending` slot.
 		const current = get().status;
 		if (current === "checking" || current === "downloading") return;
 		set({ status: "checking", error: null });
 		try {
-			const info = await updates.check();
+			const info = await updates.check(refresh);
 			if (!info) {
 				// Nothing newer than what is installed or already downloaded. A
 				// downloaded release is still the one to offer — ask Rust which,
@@ -286,34 +328,20 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 		) {
 			return;
 		}
-		if (status === "available" || status === "ready") {
-			// Something is held, but a newer release may be out (the Update is
-			// the newest release — ADR-0014 addendum). Check without blanking
-			// the held update to "Checking…", then adopt whatever Rust now holds.
-			const run = async () => {
-				try {
-					await updates.check();
-					set({ lastCheckedAt: Date.now() });
-				} catch (err) {
-					// The held update is still the best answer. As in `check`, the
-					// download refusal is not a check and leaves the throttle clear.
-					if (!isDownloadingElsewhere(String(err))) {
-						set({ lastCheckedAt: Date.now() });
-					}
-					return;
-				}
-				await get().hydrate({ respectSuppression: false });
-				// Rust dropped what was held (the release was pulled): say so.
-				if (get().status === "idle") set({ status: "uptodate" });
-			};
-			quietCheckInFlight = run().finally(() => {
-				quietCheckInFlight = null;
-			});
-			return quietCheckInFlight;
-		}
-		// Manual semantics: a status display reports skipped and snoozed
-		// versions too, and says so when there is nothing new.
-		await get().check({ manual: true });
+		await checkKeepingHeld(get, set);
+	},
+
+	setBetaUpdates: async (enabled) => {
+		await useSettingsStore.getState().setBetaUpdates(enabled);
+		// Rust drops a Beta on offer when the channel is left; adopt that first.
+		await get().hydrate({ respectSuppression: false });
+		const { status } = get();
+		// A check already running notices the switch in Rust and starts over.
+		if (status === "checking" || status === "downloading") return;
+		if (quietCheckInFlight) return quietCheckInFlight;
+		// Joining reads a fresh list: people turn this on because a Beta was
+		// just announced, and the cached list can be an hour old.
+		await checkKeepingHeld(get, set, enabled);
 	},
 
 	download: async () => {

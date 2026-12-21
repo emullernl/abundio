@@ -26,7 +26,7 @@ pub const CHANGED_EVENT: &str = "host-settings-changed";
 /// The built-in Agents, by id, which is also each one's command
 /// (`BUILTIN_AGENTS` in `agents.ts`; a test holds the two equal).
 pub const BUILTIN_AGENT_IDS: &[&str] = &[
-    "claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe",
+    "claude", "copilot", "gemini", "codex", "opencode", "qwen", "kimi", "grok", "vibe", "agy", "lumo",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +52,10 @@ pub struct HostSettings {
     /// Built-in Agents the user answered *Never* for in a **Watch offer**.
     #[serde(default)]
     pub declined_agents: Vec<String>,
+    /// The **Docker context** this Host's Container workspaces use; `None`:
+    /// the **Automatic context** (a local one, kept once picked).
+    #[serde(default)]
+    pub docker_context: Option<String>,
 }
 
 fn yes() -> bool {
@@ -69,6 +73,7 @@ impl HostSettings {
             shell_path: None,
             scrollback: None,
             declined_agents: Vec::new(),
+            docker_context: None,
         }
     }
 

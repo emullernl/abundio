@@ -18,6 +18,11 @@ import {
 	type SetRow,
 	type WorkspaceRow,
 } from "../../lib/worktreeGrouping";
+import {
+	guardRemovingRow,
+	isRemoving,
+	removalErrorText,
+} from "../../lib/worktreeRemoval";
 import { confirmFileWindowsClean } from "../../stores/fileWindowCloseConfirmStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
@@ -26,6 +31,7 @@ import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceRemoveRequestStore } from "../../stores/workspaceRemoveRequestStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
+import { useWorktreeRemovalStore } from "../../stores/worktreeRemovalStore";
 import {
 	AddWorktreeDialog,
 	type AddWorktreePayload,
@@ -102,7 +108,41 @@ export function WorkspaceList({
 	const { requestClose, dialogProps: closeDialogProps } =
 		useConfirmCloseWorkspace();
 
-	// Waiting modal for the (potentially slow) create/remove worktree ops.
+	// Removing worktrees ignore clicks; a failed one started in this Window
+	// waits for the user (ADR-0068).
+	const removalView = useWorktreeRemovalStore((s) => s.view);
+	const removalFailure = useWorktreeRemovalStore((s) => s.failure);
+	const setRemovalFailure = useWorktreeRemovalStore((s) => s.setFailure);
+	const startRemoval = useCallback(
+		(t: {
+			workspaceId: string;
+			name: string;
+			primaryCwd: string;
+			worktreePath: string;
+		}) => {
+			// Its File windows close as it starts (their files are going):
+			// unsaved edits there are asked about first.
+			confirmFileWindowsClean([t.workspaceId])
+				.then((clean) =>
+					clean
+						? removeWorktreeWorkspace(
+								t.workspaceId,
+								t.primaryCwd,
+								t.worktreePath,
+							)
+						: null,
+				)
+				.then((r) => {
+					if (r && !r.ok) {
+						setRemovalFailure({ ...t, error: r.error ?? "" });
+					}
+				})
+				.catch((e) => setRemovalFailure({ ...t, error: removalErrorText(e) }));
+		},
+		[removeWorktreeWorkspace, setRemovalFailure],
+	);
+
+	// Waiting modal for the (potentially slow) create worktree op.
 	const {
 		display: worktreeProgress,
 		run: runWorktreeProgress,
@@ -126,10 +166,24 @@ export function WorkspaceList({
 		[ownWorkspaces, worktreeFacts],
 	);
 
-	// workspaceId → worktree role, for the context menu.
+	// Joined profiles' rows, grouped per Host as their sections draw them.
+	const joinedRows = useMemo(() => {
+		const byHost = new Map<string, WorkspaceWithTabs[]>();
+		for (const w of workspaces) {
+			if (!w.joined) continue;
+			const list = byHost.get(w.joined.hostId) ?? [];
+			list.push(w);
+			byHost.set(w.joined.hostId, list);
+		}
+		return [...byHost.values()].flatMap((list) =>
+			buildWorkspaceRows(list, worktreeFacts),
+		);
+	}, [workspaces, worktreeFacts]);
+
+	// workspaceId → worktree role, for the context menu: own and joined.
 	const roleById = useMemo(() => {
 		const map = new Map<string, WorkspaceRole>();
-		for (const row of rows) {
+		for (const row of [...rows, ...joinedRows]) {
 			if (row.kind === "set") {
 				map.set(row.primary.id, {
 					isMainWorktree: true,
@@ -150,7 +204,7 @@ export function WorkspaceList({
 			}
 		}
 		return map;
-	}, [rows, worktreeFacts]);
+	}, [rows, joinedRows, worktreeFacts]);
 
 	/** Whether this set's Active workspace is one of the Linked worktrees — i.e.
 	 *  folding would hide it. The fold affordance is withheld in that state
@@ -222,12 +276,16 @@ export function WorkspaceList({
 	const [addWorktreeTarget, setAddWorktreeTarget] = useState<{
 		primaryCwd: string;
 		primaryName: string;
+		/** The primary's Workspace: a Joined profile's makes its worktree on
+		 *  its own Host. */
+		primaryId?: string;
 		initial?: { branch: string; folder: string; selectedIndex: number };
 		/** Open the new Workspace without activating it (Fleet Console). */
 		background?: boolean;
 	} | null>(null);
 	// Carried beside the payload so "Edit & retry" after a failure keeps it.
 	const lastCreateBackgroundRef = useRef(false);
+	const lastCreatePrimaryIdRef = useRef<string | undefined>(undefined);
 
 	// Remove worktree confirmation target.
 	const [removeWorktreeTarget, setRemoveWorktreeTarget] = useState<{
@@ -360,7 +418,9 @@ export function WorkspaceList({
 	const requestRemoveWorktree = useCallback(
 		async (ws: WorkspaceWithTabs, primaryCwd: string) => {
 			// Probe dirtiness before showing the (escalated) confirm.
-			const dirty = await worktrees.dirty(ws.rootFolder).catch(() => false);
+			const dirty = await worktrees
+				.dirty(ws.rootFolder, ws.joined?.hostId ?? null)
+				.catch(() => false);
 			setRemoveWorktreeTarget({
 				workspaceId: ws.id,
 				name: ws.name,
@@ -389,9 +449,7 @@ export function WorkspaceList({
 							onClick: () => beginWorkspaceSwitch(workspaceId),
 						},
 			];
-			// A Joined profile's Workspace is only shown here (phase 10).
-			if (ws?.joined) return items;
-			const setRow = rows.find(
+			const setRow = [...rows, ...joinedRows].find(
 				(r): r is SetRow => r.kind === "set" && r.primary.id === workspaceId,
 			);
 			if (setRow) {
@@ -423,6 +481,7 @@ export function WorkspaceList({
 						setAddWorktreeTarget({
 							primaryCwd: ws.rootFolder,
 							primaryName: ws.name,
+							primaryId: ws.id,
 						}),
 				});
 			}
@@ -458,6 +517,7 @@ export function WorkspaceList({
 			roleById,
 			workspaces,
 			rows,
+			joinedRows,
 			foldedKeys,
 			holdsActiveLinked,
 			toggleSetFolded,
@@ -476,7 +536,9 @@ export function WorkspaceList({
 	const handleAddWorktreeSubmit = useCallback(
 		(payload: AddWorktreePayload) => {
 			const background = addWorktreeTarget?.background ?? false;
+			const primaryId = addWorktreeTarget?.primaryId;
 			lastCreateBackgroundRef.current = background;
+			lastCreatePrimaryIdRef.current = primaryId;
 			setAddWorktreeTarget(null);
 			setLastCreatePayload(payload);
 			runWorktreeProgress({ verb: "Creating", target: payload.branch }, () =>
@@ -486,7 +548,7 @@ export function WorkspaceList({
 					payload.absolutePath,
 					payload.setupCommands,
 					payload.agent,
-					{ background },
+					{ background, primaryId },
 				),
 			);
 		},
@@ -507,6 +569,7 @@ export function WorkspaceList({
 					selectedIndex: p.selectedIndex,
 				},
 				background: lastCreateBackgroundRef.current,
+				primaryId: lastCreatePrimaryIdRef.current,
 			});
 		}
 	}, [lastCreatePayload, dismissWorktreeProgress]);
@@ -529,6 +592,7 @@ export function WorkspaceList({
 		setAddWorktreeTarget({
 			primaryCwd: ws.rootFolder,
 			primaryName: ws.name,
+			primaryId: ws.id,
 			initial:
 				agentIndex >= 0
 					? { branch: "", folder: "", selectedIndex: agentIndex + 1 }
@@ -538,37 +602,42 @@ export function WorkspaceList({
 	}, [addWorktreeRequest, workspaces]);
 
 	// Per-item callbacks shared by standalone + set rendering.
-	const itemHandlers = (workspace: WorkspaceWithTabs, blockRowId: string) => ({
-		isActive: workspace.id === (switchingWorkspaceId ?? activeWorkspaceId),
-		isRenaming: workspace.id === renamingId,
-		onClick: () => {
-			if (draggedRowId) return;
-			beginWorkspaceSwitch(workspace.id);
-		},
-		deleteLabel: roleById.get(workspace.id)?.linkedPrimaryCwd
-			? "Remove worktree…"
-			: "Remove Workspace…",
-		onDelete: () => {
-			// On a linked worktree the X removes the worktree (deletes the folder),
-			// matching the context menu; everywhere else it removes the workspace.
-			const role = roleById.get(workspace.id);
-			if (role?.linkedPrimaryCwd) {
-				requestRemoveWorktree(workspace, role.linkedPrimaryCwd);
-			} else {
-				setPendingDeleteId(workspace.id);
-			}
-		},
-		onContextMenu: (e: React.MouseEvent) => {
-			e.preventDefault();
-			setContextMenu({ x: e.clientX, y: e.clientY, workspaceId: workspace.id });
-		},
-		onRename: (name: string) => {
-			renameWorkspace(workspace.id, name);
-			setRenamingId(null);
-		},
-		onRenameCancel: () => setRenamingId(null),
-		onMouseDown: (e: React.MouseEvent) => handleMouseDown(e, blockRowId),
-	});
+	const itemHandlers = (workspace: WorkspaceWithTabs, blockRowId: string) =>
+		guardRemovingRow(isRemoving(removalView, workspace.id), {
+			isActive: workspace.id === (switchingWorkspaceId ?? activeWorkspaceId),
+			isRenaming: workspace.id === renamingId,
+			onClick: () => {
+				if (draggedRowId) return;
+				beginWorkspaceSwitch(workspace.id);
+			},
+			deleteLabel: roleById.get(workspace.id)?.linkedPrimaryCwd
+				? "Remove worktree…"
+				: "Remove Workspace…",
+			onDelete: () => {
+				// On a linked worktree the X removes the worktree (deletes the folder),
+				// matching the context menu; everywhere else it removes the workspace.
+				const role = roleById.get(workspace.id);
+				if (role?.linkedPrimaryCwd) {
+					requestRemoveWorktree(workspace, role.linkedPrimaryCwd);
+				} else {
+					setPendingDeleteId(workspace.id);
+				}
+			},
+			onContextMenu: (e: React.MouseEvent) => {
+				e.preventDefault();
+				setContextMenu({
+					x: e.clientX,
+					y: e.clientY,
+					workspaceId: workspace.id,
+				});
+			},
+			onRename: (name: string) => {
+				renameWorkspace(workspace.id, name);
+				setRenamingId(null);
+			},
+			onRenameCancel: () => setRenamingId(null),
+			onMouseDown: (e: React.MouseEvent) => handleMouseDown(e, blockRowId),
+		});
 
 	const renderCollapsedStrip = (
 		workspace: WorkspaceWithTabs,
@@ -787,6 +856,21 @@ export function WorkspaceList({
 				/>
 			)}
 
+			{removalFailure && (
+				<WorktreeProgressDialog
+					verb="Removing"
+					target={`'${removalFailure.name}'`}
+					status="error"
+					error={removalFailure.error}
+					onClose={() => setRemovalFailure(null)}
+					onRetry={() => {
+						const f = removalFailure;
+						setRemovalFailure(null);
+						startRemoval(f);
+					}}
+				/>
+			)}
+
 			{removeWorktreeTarget && (
 				<ConfirmDialog
 					title="Remove worktree"
@@ -800,15 +884,8 @@ export function WorkspaceList({
 					onConfirm={() => {
 						const t = removeWorktreeTarget;
 						setRemoveWorktreeTarget(null);
-						runWorktreeProgress(
-							{ verb: "Removing", target: `'${t.name}'` },
-							() =>
-								removeWorktreeWorkspace(
-									t.workspaceId,
-									t.primaryCwd,
-									t.worktreePath,
-								),
-						);
+						// In the background: the row shows "Removing…" (ADR-0068).
+						startRemoval(t);
 					}}
 					onCancel={() => setRemoveWorktreeTarget(null)}
 				/>

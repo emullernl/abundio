@@ -17,6 +17,7 @@ import {
 	AgentStatusIcon,
 	DOT_STATUS_ANIMATED,
 	DOT_STATUS_COLOR,
+	SubagentCount,
 } from "./AgentStatusIcon";
 
 interface StatusCompositeProps {
@@ -117,6 +118,9 @@ export const StatusComposite = memo(function StatusComposite({
 					primary && (
 						<AgentStatusIcon status={primary.rollup.status} size={size} />
 					)
+				)}
+				{!notOpened && primary && (
+					<SubagentCount count={primary.rollup.subagents ?? 0} size={size} />
 				)}
 				{badge && (
 					<span

@@ -138,6 +138,11 @@ export function publishFleetGrid(paneIds: string[], columns: number): void {
 	drawn = { paneIds, columns };
 }
 
+/** The Fleet tiles as last drawn, in grid order. */
+export function fleetGridPaneIds(): readonly string[] {
+	return drawn.paneIds;
+}
+
 /** How many tiles the console is drawing. */
 export function fleetTileCount(): number {
 	return drawn.paneIds.length;

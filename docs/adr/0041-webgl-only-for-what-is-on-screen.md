@@ -1,5 +1,5 @@
 ---
-status: accepted (narrows the context-holding part of ADR-0002)
+status: accepted (narrows the context-holding part of ADR-0002; partly superseded by ADR-0080)
 ---
 
 # WebGL contexts go to what is on screen, plus the Tab just left

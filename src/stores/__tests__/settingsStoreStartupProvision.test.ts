@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock the IPC surface the store touches so we can observe provisioning calls.
@@ -16,6 +17,7 @@ vi.mock("../../lib/ipc", () => ({
 	},
 	updates: {
 		setAutoCheck: vi.fn(() => Promise.resolve()),
+		setBeta: vi.fn(() => Promise.resolve()),
 	},
 	pr: {
 		setConfig: vi.fn(() => Promise.resolve()),
