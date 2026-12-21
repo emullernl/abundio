@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
+import { WebLoginGate } from "./components/WebLoginGate";
 import { FileWindowApp } from "./FileWindowApp";
 import { currentWindowLabel } from "./lib/appWindow";
 import { isDemoMode } from "./lib/demo";
@@ -10,6 +11,7 @@ import { initNotificationListener } from "./lib/notificationRouter";
 import { primaryFontFamily } from "./lib/terminalManager";
 import { SettingsApp, setupCrossWindowSync } from "./SettingsApp";
 import "./lib/windowFocus";
+import { isWebMode } from "./lib/webMode";
 import "./styles/globals.css";
 
 // A development console helper: put this Window on an Abundio server by
@@ -36,7 +38,7 @@ disableNativeTextAssist();
 // query string must never be able to reroute a real window.
 const IS_SETTINGS_WINDOW =
 	currentWindowLabel() === "settings" ||
-	(isDemoMode() &&
+	((isDemoMode() || isWebMode()) &&
 		new URLSearchParams(window.location.search).get("window") === "settings");
 
 // A File window (ADR-0046). Same reasoning as Settings: no Workspaces,
@@ -46,7 +48,7 @@ const IS_FILE_WINDOW = currentWindowLabel().startsWith("md-");
 
 // The settings window doesn't need the workspace notification router — it
 // has no workspaces / PTYs / notification routing of its own.
-if (!IS_SETTINGS_WINDOW && !IS_FILE_WINDOW) {
+if (!isWebMode() && !IS_SETTINGS_WINDOW && !IS_FILE_WINDOW) {
 	initNotificationListener();
 }
 
@@ -55,7 +57,7 @@ if (!IS_SETTINGS_WINDOW && !IS_FILE_WINDOW) {
 // per restored window on a multi-window launch (windows.json restoration).
 // Skipped in the browser demo: there is no WKWebView TCC prompt to trigger,
 // and the denial would just be console noise.
-if (currentWindowLabel() === "main" && !isDemoMode()) {
+if (currentWindowLabel() === "main" && !isDemoMode() && !isWebMode()) {
 	probeMicrophoneAccess();
 }
 
@@ -135,15 +137,16 @@ function renderRoot() {
 	const root = ReactDOM.createRoot(
 		document.getElementById("root") as HTMLElement,
 	);
+	const app = IS_SETTINGS_WINDOW ? (
+		<SettingsApp />
+	) : IS_FILE_WINDOW ? (
+		<FileWindowApp />
+	) : (
+		<App />
+	);
 	root.render(
 		<React.StrictMode>
-			{IS_SETTINGS_WINDOW ? (
-				<SettingsApp />
-			) : IS_FILE_WINDOW ? (
-				<FileWindowApp />
-			) : (
-				<App />
-			)}
+			{isWebMode() ? <WebLoginGate>{app}</WebLoginGate> : app}
 		</React.StrictMode>,
 	);
 }

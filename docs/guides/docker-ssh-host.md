@@ -66,6 +66,12 @@ of `abundio_docker.pub`. On Windows, use forward slashes, for example
 `C:/Users/name/.ssh/abundio_docker.pub`; quote paths that contain spaces. Git
 ignores this `.env` file.
 
+To also host the Abundio browser UI in the container, set `ABUNDIO_WEB_PASSWORD`
+to a strong password of at least 16 characters. Generate one with
+`openssl rand -base64 32`. Leave it blank to keep the Web UI disabled. The
+optional `ABUNDIO_WEB_PORT` defaults to `8080`; Compose publishes it on
+`127.0.0.1` only.
+
 To authenticate Copilot CLI with a token instead of `/login`, set
 `COPILOT_GITHUB_TOKEN` in the same `.env` file. Use a fine-grained personal
 access token owned by your personal GitHub account with the **Copilot
@@ -149,6 +155,34 @@ should detect the `copilot` command; enable GitHub Copilot CLI in the Host's
 Agent settings if it is not already enabled. Workspaces and Agent sessions
 stay in the container's persistent home volume, not on your computer's local
 disk.
+
+### Open Abundio in a browser
+
+After setting `ABUNDIO_WEB_PASSWORD`, recreating the container and installing
+or updating the Abundio server from the desktop app, open
+`http://127.0.0.1:8080` on the Docker host and sign in with that password. The
+browser UI connects to the same Host Profiles, Workspaces, PTYs and Agents as
+the desktop app. The web gateway starts with the Abundio server; it is not
+available until that server has been installed and started.
+
+The browser UI does not provide desktop-only features such as native file
+dialogs, launching local IDEs, OS notifications, native File windows or app
+updates. Use the desktop app for those actions.
+
+The port is deliberately bound to loopback. Do not publish it on a public
+interface: the Web UI can control terminals and run commands on the Host. To
+use it from another computer, create an SSH tunnel to the machine running
+Docker (use that machine's SSH destination, not the container's
+`abundio-docker` alias):
+
+```sh
+ssh -N -L 8080:127.0.0.1:8080 <docker-host>
+```
+
+Then open `http://127.0.0.1:8080` on that computer. If you changed
+`ABUNDIO_WEB_PORT`, use that value as the remote port in the tunnel command.
+Changing `ABUNDIO_WEB_PASSWORD` or `ABUNDIO_WEB_PORT` requires recreating the
+container. The Web UI is disabled when the password is blank.
 
 ## Manage the container and its data
 

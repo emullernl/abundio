@@ -5,6 +5,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { open as tauriShellOpen } from "@tauri-apps/plugin-shell";
 import { isDemoMode } from "./demo";
+import { isWebMode } from "./webMode";
 
 /**
  * The **desktop** side of the IPC seam: things that always happen on the
@@ -14,12 +15,12 @@ import { isDemoMode } from "./demo";
  *
  * Every Tauri plugin call outside `ipc.ts`, `appWindow.ts`, `clipboard.ts` and
  * `platform.ts` goes through here (`seamImports.test.ts` enforces it). Each
- * degrades in the browser demo, where there is no Tauri runtime.
+ * degrades in the browser demo and Web UI, where there is no Tauri runtime.
  */
 
 /** Open a URL (or path) with the desktop's default handler. */
 export function openExternal(target: string): Promise<void> {
-	if (isDemoMode()) {
+	if (isDemoMode() || isWebMode()) {
 		try {
 			window.open(target, "_blank", "noopener");
 		} catch {
@@ -32,9 +33,9 @@ export function openExternal(target: string): Promise<void> {
 
 type NotificationOptions = Parameters<typeof tauriSendNotification>[0];
 
-/** Show a desktop notification. A no-op in the browser demo. */
+/** Show a desktop notification. A no-op in browser modes. */
 export function sendNotification(options: NotificationOptions): void {
-	if (isDemoMode()) return;
+	if (isDemoMode() || isWebMode()) return;
 	tauriSendNotification(options);
 }
 
@@ -52,28 +53,28 @@ type SaveDialogOptions = Parameters<
 	typeof import("@tauri-apps/plugin-dialog").save
 >[0];
 
-/** The native Open dialog. Loaded on demand; `null` when cancelled or in the
- *  browser demo. */
+/** The native Open dialog. Loaded on demand; `null` when cancelled or in
+ *  browser modes. */
 export async function openDialog(
 	options?: OpenDialogOptions,
 ): Promise<string | string[] | null> {
-	if (isDemoMode()) return null;
+	if (isDemoMode() || isWebMode()) return null;
 	const { open } = await import("@tauri-apps/plugin-dialog");
 	return open(options);
 }
 
-/** The native Save dialog. `null` when cancelled or in the browser demo. */
+/** The native Save dialog. `null` when cancelled or in browser modes. */
 export async function saveDialog(
 	options?: SaveDialogOptions,
 ): Promise<string | null> {
-	if (isDemoMode()) return null;
+	if (isDemoMode() || isWebMode()) return null;
 	const { save } = await import("@tauri-apps/plugin-dialog");
 	return save(options);
 }
 
-/** The desktop user's home folder. Never a Host's: a remote Workspace's home
- *  comes from its Host. */
+/** The desktop user's home folder, or the Docker Host user's home in Web mode. */
 export function homeDir(): Promise<string> {
+	if (isWebMode()) return Promise.resolve("/home/abundio");
 	if (isDemoMode()) return Promise.resolve("/Users/demo");
 	return tauriHomeDir();
 }

@@ -1,8 +1,19 @@
+FROM node:22-bookworm-slim AS web-build
+
+WORKDIR /workspace
+RUN corepack enable
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY . .
+ENV VITE_ABUNDIO_WEB=true
+RUN pnpm build
+
 FROM node:22-bookworm-slim
 
 ENV container=docker
 
 STOPSIGNAL SIGRTMIN+3
+EXPOSE 22 8080
 
 RUN apt-get update \
 	&& DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -54,9 +65,10 @@ RUN apt-get update \
 RUN npm_config_ignore_scripts=false npm install --global @github/copilot \
 	&& copilot --version
 
-COPY ensure-host-key.sh /usr/local/sbin/ensure-host-key
-COPY container-entrypoint.sh /usr/local/sbin/container-entrypoint
-COPY abundio-profile.sh /etc/profile.d/abundio-local-bin.sh
+COPY --from=web-build /workspace/dist /opt/abundio/web
+COPY docker/ssh-host/ensure-host-key.sh /usr/local/sbin/ensure-host-key
+COPY docker/ssh-host/container-entrypoint.sh /usr/local/sbin/container-entrypoint
+COPY docker/ssh-host/abundio-profile.sh /etc/profile.d/abundio-local-bin.sh
 
 RUN chmod 0755 \
 	/usr/local/sbin/ensure-host-key \

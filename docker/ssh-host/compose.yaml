@@ -2,8 +2,8 @@ services:
   host:
     image: abundio-ssh-host:local
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: docker/ssh-host/Dockerfile
     container_name: abundio-ssh-host
     hostname: abundio-host
     privileged: true
@@ -12,8 +12,10 @@ services:
     stop_grace_period: 30s
     environment:
       COPILOT_GITHUB_TOKEN: "${COPILOT_GITHUB_TOKEN:-}"
+      ABUNDIO_WEB_PASSWORD: "${ABUNDIO_WEB_PASSWORD:-}"
     ports:
       - "127.0.0.1:2222:22"
+      - "127.0.0.1:${ABUNDIO_WEB_PORT:-8080}:8080"
     volumes:
       - abundio-home:/home/abundio
       - abundio-ssh-host-keys:/var/lib/ssh

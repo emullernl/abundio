@@ -948,6 +948,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             host.events.broadcast("profiles-changed", ());
             Value::Null
         }
+        "server_profile_reorder" => {
+            let ids = a!(c, raw, { ids: Vec<String> }).ids;
+            host.profiles.reorder(&ids)?;
+            host.events.broadcast("profiles-changed", ());
+            Value::Null
+        }
         // Settings ▸ Profiles for a Host (phase 10d-3): never while a Window
         // shows it; its panes stop (here they outlive every Window), its
         // Workspaces go with it, never their folders.
@@ -2078,13 +2084,22 @@ mod tests {
         assert_eq!(call(&w, "w1", "default_shell", Value::Null).unwrap().as_str().map(|s| !s.is_empty()), Some(true));
     }
 
-    /// Settings ▸ Profiles for a Host (phase 10d-3): rename, and delete
-    /// refused while a Window shows it.
+    /// Settings ▸ Profiles for a Host: reorder and rename, and delete refused
+    /// while a Window shows it.
     #[test]
     fn a_hosts_profiles_are_renamed_and_deleted_but_never_one_a_window_shows() {
         let w = world();
         let other = call(&w, "w1", "server_profile_create", serde_json::json!({ "name": "Other" })).unwrap();
         let other_id = other["id"].as_str().unwrap().to_string();
+        call(
+            &w,
+            "w1",
+            "server_profile_reorder",
+            serde_json::json!({ "ids": [other_id.clone(), PID] }),
+        )
+        .unwrap();
+        let ordered = call(&w, "w1", "server_profile_list", Value::Null).unwrap();
+        assert_eq!(ordered[0]["id"], other_id);
         call(&w, "w1", "server_profile_rename", serde_json::json!({ "id": other_id, "name": " Lab " })).unwrap();
         let names: Vec<String> = call(&w, "w1", "server_profile_list", Value::Null)
             .unwrap()
