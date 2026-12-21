@@ -7,6 +7,7 @@ import { appWindow, currentWindowLabel } from "./lib/appWindow";
 import { startHostSettingsMirror } from "./lib/hostSettingsMirror";
 import { emit, listen, profiles as profilesApi, updates } from "./lib/ipc";
 import { broadcastSliceOf } from "./lib/settingsBroadcast";
+import { isWebMode } from "./lib/webMode";
 import { useProfileStore } from "./stores/profileStore";
 import {
 	usePromptActionStore,
@@ -28,8 +29,8 @@ import { useUpdateStore } from "./stores/updateStore";
  * native traffic lights float over a `bg-secondary` strip.
  *
  * Cross-window settings sync is handled by `setupCrossWindowSync` at the bottom
- * of this file — see its comment for why it rides Tauri events rather than the
- * browser `storage` event.
+ * of this file — it uses Tauri events in the desktop app and browser storage
+ * events in Web mode.
  */
 export function SettingsApp() {
 	useSystemReduceTransparency();
@@ -182,12 +183,21 @@ export function SettingsApp() {
  * Exposed as an explicit, idempotent setup function (called once per window
  * from main.tsx) rather than a module-eval side effect, so the registration is
  * observable and repeated imports (HMR / tests importing this module) don't
- * fan out duplicate subscribers and listeners. No-op outside a webview.
+ * fan out duplicate subscribers and listeners. Web mode uses the browser
+ * storage event; desktop windows use Tauri events.
  */
 let crossWindowSyncInstalled = false;
 export function setupCrossWindowSync(): void {
 	if (typeof window === "undefined" || crossWindowSyncInstalled) return;
 	crossWindowSyncInstalled = true;
+	if (isWebMode()) {
+		window.addEventListener("storage", (event) => {
+			if (event.key === "abundio-settings") {
+				useSettingsStore.persist.rehydrate();
+			}
+		});
+		return;
+	}
 	// The slice is DERIVED from the store's persisted keys minus an explicit
 	// denylist (see lib/settingsBroadcast.ts) rather than hand-listed here. A
 	// hand-list fails closed — three settings silently stopped propagating

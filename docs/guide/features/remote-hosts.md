@@ -32,6 +32,25 @@ The program that runs on the Host is the **Abundio server**. It has no windows. 
 
 When everything is in order, the Host shows **Ready**.
 
+## Open a Docker Host in a browser
+
+The Docker SSH Host example in the Abundio repository can also host Abundio's
+browser UI. Set `ABUNDIO_WEB_PASSWORD` in its `.env` file to a strong password
+of at least 16 characters, rebuild and recreate the container, then use
+**Settings ▸ Hosts** in the desktop app to install or update and start the
+Abundio server. The Web UI becomes available at `http://127.0.0.1:8080` on the
+Docker host; sign in with the password you set.
+
+The browser UI shows that Host's Profiles, Workspaces, terminals and Agents.
+It is a separate browser session from the desktop app. The port is published
+on loopback only; do not expose it directly to the internet. To connect from
+another computer, use an SSH tunnel to the machine running Docker (not the
+container's SSH alias): `ssh -N -L 8080:127.0.0.1:8080 <docker-host>`.
+
+The browser UI does not provide desktop-only features such as native file
+dialogs, launching local IDEs, OS notifications, native File windows or app
+updates. Use the desktop app for those actions.
+
 ### Keep the server running after a reboot
 
 The server keeps running when you log out of the Host. To have it come back after the Host restarts, click **Set up as a service** in the checklist:

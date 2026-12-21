@@ -9,6 +9,7 @@ import { appWebview } from "./appWindow";
 import { decodeBase64 } from "./base64";
 import {
 	type Call,
+	commandEntry,
 	type HandlerCall,
 	type HostCall,
 	isHandlerCommand,
@@ -78,6 +79,13 @@ import type {
 	WorktreeEntry,
 	WorktreeRemoval,
 } from "./types";
+import { isWebMode } from "./webMode";
+import {
+	connectWebSocket,
+	listenPtyOutput as listenWebPtyOutput,
+	listen as webListen,
+	request as webRequest,
+} from "./webTransport";
 
 // Demo-mode chokepoint. In normal builds these are zero-overhead pass-throughs
 // to Tauri; when `VITE_ABUNDIO_DEMO=true` they route every command/event to
@@ -93,13 +101,20 @@ function invoke<T>(...[cmd, args]: Call): Promise<T> {
 		// To the backend of the Workspace it concerns: a Joined profile's
 		// Host, or the Window's own (phase 10, `hostRouting.ts`).
 		const calls = routeCall(cmd, args ?? {});
-		const run = (c: RoutedCall) =>
-			realInvoke<T>(
-				"host_call",
-				c.host
-					? { command: cmd, args: c.args, host: c.host }
-					: { command: cmd, args: c.args },
-			);
+		const run = (c: RoutedCall) => {
+			if (isWebMode()) {
+				if (c.host) {
+					return Promise.reject(
+						new Error("Joined profiles are not available in the Web UI."),
+					);
+				}
+				return webRequest<T>(cmd, c.args);
+			}
+			const hostArgs = c.host
+				? { command: cmd, args: c.args, host: c.host }
+				: { command: cmd, args: c.args };
+			return realInvoke<T>("host_call", hostArgs);
+		};
 		if (calls.length === 1) return run(calls[0]);
 		// A Workspace summary split across backends: each backend answers by
 		// itself, so one offline Host never fails the others. The Workspaces of
@@ -113,7 +128,159 @@ function invoke<T>(...[cmd, args]: Call): Promise<T> {
 		}
 		return Promise.all(calls.map(run)).then((a) => mergeAnswers(a) as T);
 	}
+	if (isWebMode()) return invokeWeb<T>(cmd, args);
 	return realInvoke<T>(cmd, args);
+}
+
+const WEB_ACTIVE_PROFILE_KEY = "abundio-web-active-profile";
+
+function localWebProfile(): string | null {
+	try {
+		return window.localStorage.getItem(WEB_ACTIVE_PROFILE_KEY);
+	} catch {
+		return null;
+	}
+}
+
+function invokeWeb<T>(command: string, args: unknown): Promise<T> {
+	const values =
+		typeof args === "object" && args !== null
+			? (args as Record<string, unknown>)
+			: {};
+	switch (command) {
+		case "profile_list":
+			return webRequest<T>("server_profile_list");
+		case "profile_create":
+			return webRequest<T>("server_profile_create", values);
+		case "profile_update": {
+			const updates =
+				typeof values.updates === "object" && values.updates !== null
+					? (values.updates as Record<string, unknown>)
+					: {};
+			if (typeof updates.name !== "string") {
+				return Promise.reject(
+					new Error("The Web UI can only rename Profiles."),
+				);
+			}
+			return webRequest<T>("server_profile_rename", {
+				id: values.id,
+				name: updates.name,
+			});
+		}
+		case "profile_delete":
+			return webRequest<T>("server_profile_delete", values);
+		case "profile_reorder":
+			return webRequest<T>("server_profile_reorder", values);
+		case "get_active_profile_for_window":
+			return Promise.resolve(localWebProfile() as T);
+		case "get_profile_ownership_map":
+			return Promise.resolve({} as T);
+		case "set_active_profile_id": {
+			const profileId = values.profileId;
+			try {
+				if (typeof profileId === "string") {
+					window.localStorage.setItem(WEB_ACTIVE_PROFILE_KEY, profileId);
+				} else {
+					window.localStorage.removeItem(WEB_ACTIVE_PROFILE_KEY);
+				}
+			} catch {
+				// The active Profile is also held in the Window's in-memory store.
+			}
+			return typeof profileId === "string"
+				? webRequest<T>("client_profile_set", { profileId })
+				: Promise.resolve(undefined as T);
+		}
+		case "remote_profile_for_window":
+			return Promise.resolve(null as T);
+		case "open_settings_window": {
+			const target = new URL(window.location.href);
+			target.searchParams.set("window", "settings");
+			if (typeof values.section === "string") {
+				target.searchParams.set("section", values.section);
+			} else {
+				target.searchParams.delete("section");
+			}
+			window.open(target.toString(), "_blank", "noopener");
+			return Promise.resolve(undefined as T);
+		}
+		case "open_docs":
+			window.open(
+				"https://emullernl.github.io/abundio/docs/",
+				"_blank",
+				"noopener",
+			);
+			return Promise.resolve(undefined as T);
+		case "system_reduce_transparency":
+			return Promise.resolve(false as T);
+		case "hosts_list":
+		case "joined_profiles_list":
+		case "list_dev_environments":
+		case "list_system_fonts":
+		case "gh_list_issues":
+			return Promise.resolve([] as T);
+		case "file_windows_list":
+		case "file_windows_dirty":
+			return Promise.resolve([] as T);
+		case "updater_status":
+			return Promise.resolve({ staged: null, available: null } as T);
+		case "updater_check":
+		case "updater_release_notes":
+			return Promise.resolve(null as T);
+		case "pr_poller_snapshot":
+			return Promise.resolve(null as T);
+		case "open_window_with_profile":
+		case "create_untitled_profile_in_new_window":
+		case "launch_dev_environment":
+		case "fs_reveal_in_folder":
+		case "file_window_open":
+			return Promise.reject(
+				new Error(`${command} is not available in the Web UI.`),
+			);
+		case "host_call": {
+			if (typeof values.command !== "string") {
+				return Promise.reject(new Error("Missing Host command."));
+			}
+			return webRequest<T>(values.command, values.args);
+		}
+		case "updater_download":
+		case "updater_install_now":
+		case "updater_mark_version_seen":
+		case "updater_set_auto_check":
+		case "updater_set_beta":
+		case "pr_mark_read":
+		case "pr_poller_refresh":
+		case "pr_poller_set_config":
+		case "pr_set_repositories":
+		case "file_window_focus":
+		case "file_window_forget":
+		case "file_window_set_dirty":
+		case "file_window_set_view":
+		case "file_window_set_pdf_position":
+		case "file_windows_close":
+		case "file_windows_raise":
+		case "file_windows_restore":
+		case "file_windows_save":
+		case "report_attention_count":
+		case "report_busy_counts":
+		case "report_unsaved_files":
+		case "set_settings_accelerator":
+		case "window_background_set":
+		case "focus_window":
+		case "open_remote_profile_window":
+		case "host_bind":
+		case "pty_output_subscribe":
+			return Promise.resolve(undefined as T);
+		default:
+			if (
+				commandEntry(command)?.section === "handler" ||
+				commandEntry(command)?.section === "namedHost"
+			) {
+				return webRequest<T>(command, args);
+			}
+			return Promise.reject(
+				new Error(`${command} is not available in the Web UI.`),
+			);
+	}
 }
 /** Subscribe to a Tauri event — demo-aware, like `invoke` above. Exported for
  *  the few app-level listeners that live outside this file (App/Settings
@@ -124,15 +291,17 @@ export function listen<T>(
 	event: string,
 	cb: (e: { payload: T }) => void,
 ): Promise<UnlistenFn> {
-	return isDemoMode()
-		? mockListen<T>(event, cb)
-		: (realListen<T>(event, cb) as Promise<UnlistenFn>);
+	if (isDemoMode()) return mockListen<T>(event, cb);
+	if (isWebMode()) return webListen<T>(event, cb);
+	return realListen<T>(event, cb) as Promise<UnlistenFn>;
 }
 
 /** Broadcast an app event to every Window (the Settings window's store
  *  sync). A no-op in the browser demo, which has one window only. */
 export function emit(event: string, payload?: unknown): Promise<void> {
-	return isDemoMode() ? Promise.resolve() : realEmit(event, payload);
+	return isDemoMode() || isWebMode()
+		? Promise.resolve()
+		: realEmit(event, payload);
 }
 
 /** The **User guide** on the website (ADR-0083). Rust holds the URL and opens
@@ -181,6 +350,7 @@ export function listenToThisWindow<T>(
 	cb: (e: { payload: T }) => void,
 ): Promise<UnlistenFn> {
 	if (isDemoMode()) return mockListen<T>(event, cb);
+	if (isWebMode()) return webListen<T>(event, cb);
 	const webview = appWebview();
 	return webview
 		? webview.listen<T>(event, cb)
@@ -235,6 +405,15 @@ const ptyOutputHub = (() => {
 	let opened: Promise<void> | null = null;
 	const open = () => {
 		if (!opened) {
+			if (isWebMode()) {
+				opened = connectWebSocket()
+					.then(() => undefined)
+					.catch((e) => {
+						opened = null;
+						throw e;
+					});
+				return opened;
+			}
 			const channel = new Channel<ArrayBuffer>();
 			channel.onmessage = (message) => {
 				const frame = parsePtyOutputFrame(message);
@@ -261,10 +440,24 @@ const ptyOutputHub = (() => {
 				listeners.set(ptyId, set);
 			}
 			set.add(cb);
+			let webUnlisten: UnlistenFn | undefined;
 			try {
+				webUnlisten = isWebMode()
+					? listenWebPtyOutput(ptyId, (data) => cb(data))
+					: undefined;
 				await open();
+				if (webUnlisten) {
+					const unsubscribe = webUnlisten;
+					return () => {
+						set.delete(cb);
+						if (set.size === 0) listeners.delete(ptyId);
+						unsubscribe();
+					};
+				}
 			} catch (e) {
+				webUnlisten?.();
 				set.delete(cb);
+				if (set.size === 0) listeners.delete(ptyId);
 				throw e;
 			}
 			return () => {
@@ -428,7 +621,11 @@ export const joinedApi = {
 	callOn: <T>(hostId: string, ...[command, args = {}]: HostCall) =>
 		isDemoMode()
 			? Promise.reject(new Error("no Hosts in the demo"))
-			: realInvoke<T>("host_call", { command, args, host: hostId }),
+			: isWebMode()
+				? Promise.reject(
+						new Error("Joined profiles are not available in the Web UI."),
+					)
+				: realInvoke<T>("host_call", { command, args, host: hostId }),
 };
 
 export const hostsApi = {
@@ -1731,6 +1928,7 @@ function onMachine<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
 	if (hostId) return joinedApi.callOn<T>(hostId, ...call);
 	const [command, args = {}] = call;
 	if (isDemoMode()) return mockInvoke<T>(command, args);
+	if (isWebMode()) return webRequest<T>(command, args);
 	return realInvoke<T>("host_call", { command, args });
 }
 

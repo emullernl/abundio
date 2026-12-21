@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod serve;
+#[cfg(unix)]
+mod web;
 
 use abundio_core::event_sink::{ClientId, Events};
 use abundio_core::events::AgentHookEvent;
@@ -591,6 +593,12 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         });
         serve::listen(&socket_path(&data_dir), connections.clone(), host.clone().handler(), gone)?;
         log::info!("listening on {}", socket_path(&data_dir).display());
+        #[cfg(unix)]
+        match web::start_from_environment(socket_path(&data_dir)) {
+            Ok(true) => {}
+            Ok(false) => {}
+            Err(error) => log::error!("Web UI could not start: {error}"),
+        }
     }
     log::info!(
         "{} Workspace(s) in this data folder; waiting for a Client",

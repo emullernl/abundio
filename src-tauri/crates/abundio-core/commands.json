@@ -242,6 +242,7 @@
 		"server_profile_create": { "args": { "name": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"server_profile_rename": { "args": { "id": true, "name": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"server_profile_delete": { "args": { "id": true }, "route": { "by": "own" }, "blocks": true, "demo": "inert", "note": "Blocks: removes its Workspaces' containers through Docker." },
+		"server_profile_reorder": { "args": { "ids": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"client_profile_set": { "args": { "profileId": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert", "note": "A remote Window tells its Host which of the Host's Profiles it shows." },
 		"orchestrator_agent_get": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
 		"orchestrator_agent_set": { "args": { "profileId": true, "agentId?": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
