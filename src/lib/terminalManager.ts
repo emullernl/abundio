@@ -2023,6 +2023,10 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	// The PTY `pty_spawn` answered with: another than `currentPtyId` when the
 	// pane already runs one (another Window started it, ADR-0096).
 	let spawnedPtyId: string | null = null;
+	// The PTY this Window killed for the pane, which may not be gone yet (a
+	// restart, a quick reopen): the spawn names it, to replace it.
+	const replacesPtyId =
+		isNewPty && !containerBlock ? takeReplacedPty(paneId) : undefined;
 	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
 		pty.onOutput(currentPtyId, (data) => {
 			// A remote pane's screen after this Window fell behind (phase 9
@@ -2289,9 +2293,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 							// workspace happens to be in front.
 							...ownerSpawnContext(paneId),
 							windowLabel: currentWindowLabel(),
-							// The PTY this Window killed for the pane, which may
-							// not be gone yet (a restart, a quick reopen).
-							replacesPtyId: takeReplacedPty(paneId),
+							replacesPtyId,
 						},
 						pendingTask,
 						managed,
@@ -2318,7 +2320,10 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		unlistenStatus();
 		hookNoticeHandlers.delete(currentPtyId);
 		onDataSub.dispose();
-		await attachToRunningPty(paneId, managed, cwd, currentPtyId, spawnedPtyId);
+		await attachToRunningPty(paneId, managed, cwd, currentPtyId, spawnedPtyId, {
+			restart: replacesPtyId !== undefined,
+			task: pendingTask !== undefined,
+		});
 		return;
 	}
 
@@ -2445,6 +2450,10 @@ async function attachToRunningPty(
 	cwd: string,
 	unusedPtyId: string,
 	runningPtyId: string,
+	/** What this spawn meant to do and did not: a deliberate restart (it
+	 *  named the PTY it replaces), a **New task**. A plain attach (after a
+	 *  server restart) says nothing. */
+	dropped: { restart: boolean; task: boolean },
 ): Promise<void> {
 	console.info(
 		`[pty] ${paneId}: already runs ${runningPtyId}; attaching instead of starting ${unusedPtyId}`,
@@ -2465,6 +2474,21 @@ async function attachToRunningPty(
 	managed.restoreIsLive = true;
 	await initPty(paneId, managed, cwd);
 	writePtyIdToLayout(paneId, runningPtyId);
+	const notice = attachNotice(dropped);
+	if (notice) managed.term.write(`\x1b[2m${notice}\x1b[0m\r\n`);
+}
+
+/** The line a pane shows when its restart or Task ended in an attach,
+ *  because another window had already restarted it (ADR-0096); `null` for
+ *  a plain attach. Exported for tests. */
+export function attachNotice(dropped: {
+	restart: boolean;
+	task: boolean;
+}): string | null {
+	if (!dropped.restart && !dropped.task) return null;
+	const line =
+		"Another window already restarted this pane; it now shows that terminal.";
+	return dropped.task ? `${line} The task prompt was not sent.` : line;
 }
 
 /** Try to flush the startup buffer. Only flushes once BOTH the terminal is

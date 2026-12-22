@@ -44,8 +44,9 @@ vi.mock("../ipc", async (orig) => {
 });
 
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { setPendingAgent } from "../pendingAgentRegistry";
+import { setPendingAgent, setPendingTask } from "../pendingAgentRegistry";
 import {
+	attachNotice,
 	createTerminal,
 	ensurePtySpawned,
 	getTerminal,
@@ -154,5 +155,63 @@ describe("one PTY per pane, the Window's side (ADR-0096)", () => {
 		await vi.waitFor(() => expect(d.ready).toBe(true));
 		expect(spawnArgs(2).replacesPtyId).toBe("pty-d");
 		teardownTerminal("pane-d");
+	});
+
+	const written = (paneId: string) =>
+		vi
+			.mocked(getTerminal(paneId)?.term.write as (d: unknown) => void)
+			.mock.calls.map((c) => String(c[0]))
+			.join("");
+
+	it("a plain attach (after a server restart) says nothing", async () => {
+		spawn.mockImplementation(() => Promise.resolve("running-elsewhere"));
+		const managed = await mount("pane-e");
+		vi.spyOn(managed.term, "write");
+		await vi.waitFor(() => expect(managed.ptyId).toBe("running-elsewhere"));
+		await vi.waitFor(() => expect(managed.ready).toBe(true));
+		expect(written("pane-e")).not.toContain("Another window");
+		teardownTerminal("pane-e");
+	});
+
+	it("a restart that ends in an attach says another window restarted the pane", async () => {
+		spawn.mockImplementation((o: { ptyId: string }) =>
+			Promise.resolve(o.ptyId),
+		);
+		const managed = await mount("pane-f");
+		await vi.waitFor(() => expect(managed.ready).toBe(true));
+		spawn.mockImplementation(() => Promise.resolve("restarted-elsewhere"));
+		vi.spyOn(managed.term, "write");
+		await restartPanePty("pane-f", {
+			cwd: "/w",
+			agentCommand: "claude --resume s1",
+			preserveScrollback: true,
+		});
+		await vi.waitFor(() =>
+			expect(written("pane-f")).toContain(
+				"Another window already restarted this pane",
+			),
+		);
+		expect(getTerminal("pane-f")?.ptyId).toBe("restarted-elsewhere");
+		expect(write).not.toHaveBeenCalled();
+		teardownTerminal("pane-f");
+	});
+
+	it("a Task that ends in an attach says its prompt was not sent", async () => {
+		spawn.mockImplementation(() => Promise.resolve("running-elsewhere"));
+		setPendingTask("pane-g", { agentId: "claude", argv: ["claude", "do it"] });
+		const managed = await mount("pane-g");
+		vi.spyOn(managed.term, "write");
+		await vi.waitFor(() =>
+			expect(written("pane-g")).toContain("The task prompt was not sent."),
+		);
+		teardownTerminal("pane-g");
+	});
+
+	it("words the notice", () => {
+		expect(attachNotice({ restart: false, task: false })).toBeNull();
+		expect(attachNotice({ restart: true, task: false })).toBe(
+			"Another window already restarted this pane; it now shows that terminal.",
+		);
+		expect(attachNotice({ restart: true, task: true })).toMatch(/not sent\.$/);
 	});
 });
