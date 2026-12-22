@@ -150,6 +150,22 @@ pub type BytesListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 /// Told that a PTY's program was asked to draw its screen again.
 pub type RedrawListener = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// What a PTY's own output says of its pane, read where it runs, so Agent
+/// control can describe the pane with no app connected (ADR-0100).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PtyFacts {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    /// The command running at the shell's prompt; empty when it has no text.
+    pub command: Option<String>,
+    /// The shell integration has reported in.
+    pub shell_integration_seen: bool,
+}
+
+/// Told of each read of a PTY's output (`feed` gets the bytes; `None` once the
+/// PTY has ended). Returns whether to keep listening.
+pub type OutputTap = Box<dyn FnMut(Option<&[u8]>) -> bool + Send>;
+
 /// What hears a PTY's output and input besides its Windows (see
 /// `on_title`, `on_shell`, `on_program_status`, `on_progress`, `on_output`, `on_input`). Set once, at startup.
 #[derive(Default)]
@@ -161,6 +177,42 @@ struct OutputListeners {
     output: std::sync::OnceLock<BytesListener>,
     input: std::sync::OnceLock<BytesListener>,
     redraw: std::sync::OnceLock<RedrawListener>,
+    /// See [`PtyManager::pty_facts`].
+    facts: DashMap<String, PtyFacts>,
+    /// See [`PtyManager::tap_output`].
+    taps: DashMap<String, Mutex<Vec<OutputTap>>>,
+}
+
+impl OutputListeners {
+    fn note_shell(&self, pty_id: &str, commands: &[crate::shell_integration::ShellCommand]) {
+        use crate::shell_integration::ShellCommand;
+        let Some(mut f) = self.facts.get_mut(pty_id) else { return };
+        f.shell_integration_seen = true;
+        for c in commands {
+            match c {
+                ShellCommand::Cwd { path } if !path.is_empty() => f.cwd = Some(path.clone()),
+                ShellCommand::Cwd { .. } => {}
+                ShellCommand::CommandStart { command_text } => {
+                    f.command = Some(command_text.clone().unwrap_or_default());
+                }
+                ShellCommand::CommandEnd { .. } => f.command = None,
+            }
+        }
+    }
+
+    fn feed_taps(&self, pty_id: &str, bytes: Option<&[u8]>) {
+        let empty = match self.taps.get(pty_id) {
+            Some(taps) => {
+                let mut taps = taps.lock().unwrap_or_else(|e| e.into_inner());
+                taps.retain_mut(|tap| tap(bytes) && bytes.is_some());
+                taps.is_empty()
+            }
+            None => return,
+        };
+        if empty {
+            self.taps.remove_if(pty_id, |_, taps| taps.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        }
+    }
 }
 
 pub struct PtyManager {
@@ -400,6 +452,34 @@ impl PtyManager {
     }
 
     /// The input modes the program in a PTY has turned on.
+    /// What the PTY's output has said of its pane so far; `None` for a PTY
+    /// not started here.
+    pub fn pty_facts(&self, pty_id: &str) -> Option<PtyFacts> {
+        self.output_listeners.facts.get(pty_id).map(|f| f.clone())
+    }
+
+    /// Hear the PTY's output from now on, with no Window in between. `false`
+    /// when it is not running.
+    pub fn tap_output(&self, pty_id: &str, tap: OutputTap) -> bool {
+        self.output_listeners
+            .taps
+            .entry(pty_id.to_string())
+            .or_default()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tap);
+        if self.is_live(pty_id) {
+            return true;
+        }
+        self.output_listeners.feed_taps(pty_id, None);
+        false
+    }
+
+    /// The PTY's size now, as (columns, rows).
+    pub fn size_of(&self, pty_id: &str) -> Option<(u16, u16)> {
+        Some(self.entries.get(pty_id)?.sizer.size())
+    }
+
     pub fn input_modes(&self, pty_id: &str) -> Option<crate::screen::InputModes> {
         let entry = self.entries.get(pty_id)?;
         let screen = entry.screen.lock().ok()?;
@@ -774,6 +854,10 @@ impl PtyManager {
         );
         self.owner_windows
             .insert(pty_id.clone(), owner_window.to_string());
+        // Before its thread starts, or its first output finds nothing to fill.
+        self.output_listeners
+            .facts
+            .insert(pty_id.clone(), PtyFacts { cwd: Some(cwd.to_string()), ..Default::default() });
 
         let id_clone = pty_id.clone();
         let master = pair.master;
@@ -842,6 +926,8 @@ impl PtyManager {
             let _ = entry.tx.send(PtyCommand::Kill);
         }
         self.entries.remove(pty_id);
+        self.output_listeners.facts.remove(pty_id);
+        self.output_listeners.feed_taps(pty_id, None);
         self.sizes.forget_pty(pty_id);
         self.spawn_contexts.remove(pty_id);
         self.owner_windows.remove(pty_id);
@@ -2155,9 +2241,10 @@ fn tell_listeners(
     if let Some(listener) = listeners.output.get() {
         listener(pty_id, bytes);
     }
-    if let Some(listener) = listeners.shell.get() {
-        let commands = shell.parse(bytes);
-        if !commands.is_empty() {
+    let commands = shell.parse(bytes);
+    if !commands.is_empty() {
+        listeners.note_shell(pty_id, &commands);
+        if let Some(listener) = listeners.shell.get() {
             listener(pty_id, commands);
         }
     }
@@ -2171,10 +2258,24 @@ fn tell_listeners(
             listener(pty_id, said);
         }
     }
+    if let (Some(title), Some(mut f)) = (titles.last(), listeners.facts.get_mut(pty_id)) {
+        f.title = Some(shown_title(title).to_string()).filter(|t| !t.is_empty());
+    }
     if let Some(listener) = listeners.title.get() {
         for title in titles {
             listener(pty_id, &title);
         }
+    }
+    listeners.feed_taps(pty_id, Some(bytes));
+}
+
+/// A terminal title as Abundio shows it (`shownTitle.ts`): without the star
+/// Lumo Code animates before it.
+fn shown_title(title: &str) -> &str {
+    let mut chars = title.chars();
+    match (chars.next(), chars.as_str().strip_prefix(' ')) {
+        (Some(star), Some(rest)) if !star.is_alphanumeric() && !star.is_whitespace() && rest.starts_with("Lumo · ") => rest,
+        _ => title,
     }
 }
 
@@ -2227,6 +2328,8 @@ fn pty_thread(
     let stop = Arc::new(AtomicBool::new(false));
     let read_stop = stop.clone();
     let read_events = events.clone();
+
+    let tapped = on_output.clone();
 
     // Output coalescing: a dedicated reader thread sends raw chunks through a
     // bounded channel.  The coalescing loop drains all immediately-available
@@ -2332,6 +2435,7 @@ fn pty_thread(
             }
             alive.store(false, Ordering::Relaxed);
             let code = Some(status.exit_code());
+            tapped.feed_taps(&pty_id, None);
             exited(code);
             let event_name = format!("pty-status-{}", pty_id);
             events.broadcast(&event_name, PtyStatus::Exited { code });

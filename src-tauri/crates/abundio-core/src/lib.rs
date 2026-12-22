@@ -5,6 +5,7 @@
 //! reach the app around them through traits (`event_sink::EventSink`,
 //! `hook_server::HookHost`, `control_local::Live`).
 
+pub mod agent_defs;
 pub mod agent_hooks;
 pub mod agent_names;
 pub mod agent_registry;

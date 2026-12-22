@@ -3,25 +3,15 @@
 // and falls back to "Agent" the same way.
 
 import { handleKey } from "./agentHandle";
+import { BUILTIN_AGENT_ENTRIES } from "./agents";
 import type { CodingAgent } from "./types";
 
 /** The prefix when the Agent is not known, or its name gives none. */
 export const FALLBACK_PREFIX = "Agent";
 
 /** One fixed word per built-in Agent. */
-export const BUILTIN_HANDLE_PREFIXES: Readonly<Record<string, string>> = {
-	claude: "Claude",
-	copilot: "Copilot",
-	gemini: "Gemini",
-	codex: "Codex",
-	opencode: "OpenCode",
-	qwen: "Qwen",
-	kimi: "Kimi",
-	grok: "Grok",
-	vibe: "Mistral",
-	agy: "Antigravity",
-	lumo: "Lumo",
-};
+export const BUILTIN_HANDLE_PREFIXES: Readonly<Record<string, string>> =
+	Object.fromEntries(BUILTIN_AGENT_ENTRIES.map((a) => [a.id, a.handlePrefix]));
 
 /** Room left in a 32-character handle for " " and a number up to 99999. */
 const PREFIX_MAX_LENGTH = 26;

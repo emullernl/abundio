@@ -1,0 +1,89 @@
+[
+	{
+		"id": "claude",
+		"name": "Claude Code",
+		"command": "claude",
+		"handlePrefix": "Claude",
+		"taskArgs": ["{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	},
+	{
+		"id": "copilot",
+		"name": "GitHub Copilot CLI",
+		"command": "copilot",
+		"handlePrefix": "Copilot",
+		"taskArgs": ["-i", "{prompt}"],
+		"resumeArgs": ["--resume={session}"]
+	},
+	{
+		"id": "gemini",
+		"name": "Gemini CLI",
+		"command": "gemini",
+		"handlePrefix": "Gemini",
+		"taskArgs": ["-i", "{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	},
+	{
+		"id": "codex",
+		"name": "Codex",
+		"command": "codex",
+		"handlePrefix": "Codex",
+		"taskArgs": ["{prompt}"],
+		"resumeArgs": ["resume", "{session}"]
+	},
+	{
+		"id": "opencode",
+		"name": "OpenCode",
+		"command": "opencode",
+		"handlePrefix": "OpenCode",
+		"taskArgs": ["--prompt", "{prompt}"],
+		"resumeArgs": ["--session", "{session}"]
+	},
+	{
+		"id": "qwen",
+		"name": "Qwen Code",
+		"command": "qwen",
+		"handlePrefix": "Qwen",
+		"taskArgs": ["-i", "{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	},
+	{
+		"id": "kimi",
+		"name": "Kimi Code",
+		"command": "kimi",
+		"handlePrefix": "Kimi",
+		"resumeArgs": ["--session", "{session}"]
+	},
+	{
+		"id": "grok",
+		"name": "Grok Build",
+		"command": "grok",
+		"handlePrefix": "Grok",
+		"taskArgs": ["{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	},
+	{
+		"id": "vibe",
+		"name": "Mistral Vibe",
+		"command": "vibe",
+		"handlePrefix": "Mistral",
+		"taskArgs": ["{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	},
+	{
+		"id": "agy",
+		"name": "Antigravity",
+		"command": "agy",
+		"handlePrefix": "Antigravity",
+		"taskArgs": ["-i", "{prompt}"],
+		"resumeArgs": ["--conversation", "{session}"]
+	},
+	{
+		"id": "lumo",
+		"name": "Lumo Code",
+		"command": "lumo",
+		"handlePrefix": "Lumo",
+		"taskArgs": ["{prompt}"],
+		"resumeArgs": ["--resume", "{session}"]
+	}
+]
