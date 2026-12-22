@@ -207,6 +207,10 @@ impl PtyManager {
         let lock = self.pane_locks.entry(pane.to_string()).or_default().clone();
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let running = self.pane_ptys.get(pane).map(|id| id.clone()).filter(|id| self.is_live(id));
+        // An exited PTY is forgotten here; a killed one already was (`kill`).
+        if running.is_none() {
+            self.pane_ptys.remove(pane);
+        }
         if let Some(running) = running {
             if replaces != Some(running.as_str()) {
                 return Ok(PaneSpawn::Attached(running));
@@ -747,7 +751,22 @@ impl PtyManager {
         self.spawn_contexts.remove(pty_id);
         self.owner_windows.remove(pty_id);
         self.control_tokens.revoke_pty(pty_id);
+        self.forget_pane_of(pty_id);
         Ok(())
+    }
+
+    /// Forget the pane a killed PTY ran for, and that pane's lock when no
+    /// spawn holds it, so a long-running server does not keep an entry for
+    /// every pane it ever started. A spawn holds a clone of the lock while it
+    /// runs, and `remove_if` checks the count under the map's own lock, so a
+    /// lock in use is never dropped.
+    fn forget_pane_of(&self, pty_id: &str) {
+        let panes: Vec<String> =
+            self.pane_ptys.iter().filter(|e| e.value() == pty_id).map(|e| e.key().clone()).collect();
+        for pane in panes {
+            self.pane_ptys.remove_if(&pane, |_, v| v == pty_id);
+            self.pane_locks.remove_if(&pane, |_, lock| Arc::strong_count(lock) == 1);
+        }
     }
 
     /// Be told whenever a PTY ends (exits or is killed), with its exit code,
@@ -2591,6 +2610,25 @@ mod tests {
         assert!(err.is_err());
         let next = m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
         assert_eq!(next, PaneSpawn::Spawned("a".into()));
+    }
+
+    /// A server that runs for weeks keeps no entry for panes long gone.
+    #[test]
+    fn killed_and_exited_ptys_leave_no_pane_entries_behind() {
+        let m = PtyManager::new();
+        m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        m.kill("a").unwrap();
+        assert!(m.pane_ptys.is_empty());
+        assert!(m.pane_locks.is_empty());
+        let alive = live_pty(&m, "b");
+        m.spawn_once(Some("pane-2"), None, || Ok("b".into())).unwrap();
+        alive.store(false, Ordering::Relaxed);
+        // Its next spawn forgets the exited one and records the new one.
+        m.spawn_once(Some("pane-2"), None, || { live_pty(&m, "c"); Ok("c".into()) }).unwrap();
+        assert_eq!(m.pane_ptys.get("pane-2").map(|v| v.clone()), Some("c".to_string()));
+        // A restart's kill happens under the pane's lock: the lock stays.
+        m.spawn_once(Some("pane-2"), Some("c"), || { live_pty(&m, "d"); Ok("d".into()) }).unwrap();
+        assert_eq!(m.pane_ptys.get("pane-2").map(|v| v.clone()), Some("d".to_string()));
     }
 
     /// What `pty_spawn` does after a start (killing the PTY again for a

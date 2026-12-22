@@ -2025,8 +2025,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	let spawnedPtyId: string | null = null;
 	// The PTY this Window killed for the pane, which may not be gone yet (a
 	// restart, a quick reopen): the spawn names it, to replace it.
-	const replacesPtyId =
+	const replaced =
 		isNewPty && !containerBlock ? takeReplacedPty(paneId) : undefined;
+	const replacesPtyId = replaced?.ptyId;
 	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
 		pty.onOutput(currentPtyId, (data) => {
 			// A remote pane's screen after this Window fell behind (phase 9
@@ -2321,7 +2322,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		hookNoticeHandlers.delete(currentPtyId);
 		onDataSub.dispose();
 		await attachToRunningPty(paneId, managed, cwd, currentPtyId, spawnedPtyId, {
-			restart: replacesPtyId !== undefined,
+			// Only a deliberate restart: a pane closed and opened again
+			// named its old PTY too, but restarted nothing.
+			restart: replaced?.restart ?? false,
 			task: pendingTask !== undefined,
 		});
 		return;
@@ -2903,7 +2906,7 @@ export async function restartPanePty(
 		stopBackgroundTracking(oldPtyId);
 		pty.kill(oldPtyId).catch(() => {});
 		// The new spawn names it, so it replaces it even if not gone yet.
-		noteKilledPty(paneId, oldPtyId);
+		noteKilledPty(paneId, oldPtyId, { restart: true });
 		// Must precede initPty. ADR-0020's invariant is "a live tracker has a
 		// matching panePtyMap entry"; initPty re-registers with the new ptyId.
 		usePtyActivityStore.getState().removePty(oldPtyId);
@@ -3065,7 +3068,8 @@ export function livePtyIdByPane(): Record<string, string> {
 export function killUnmountedPanePty(paneId: string, ptyId: string): void {
 	stopBackgroundTracking(ptyId);
 	pty.kill(ptyId).catch(() => {});
-	noteKilledPty(paneId, ptyId);
+	// Its only caller is a restart (`restartUnmountedPane`).
+	noteKilledPty(paneId, ptyId, { restart: true });
 	const act = usePtyActivityStore.getState();
 	act.removePty(ptyId);
 	act.removePane(paneId);

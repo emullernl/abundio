@@ -196,6 +196,24 @@ describe("one PTY per pane, the Window's side (ADR-0096)", () => {
 		teardownTerminal("pane-f");
 	});
 
+	it("a pane closed and opened again that ends in an attach says nothing", async () => {
+		spawn.mockImplementation((o: { ptyId: string }) =>
+			Promise.resolve(o.ptyId),
+		);
+		const first = await mount("pane-h");
+		await vi.waitFor(() => expect(first.ready).toBe(true));
+		const old = first.ptyId;
+		teardownTerminal("pane-h");
+		spawn.mockImplementation(() => Promise.resolve("started-elsewhere"));
+		const again = await mount("pane-h");
+		vi.spyOn(again.term, "write");
+		await vi.waitFor(() => expect(again.ptyId).toBe("started-elsewhere"));
+		await vi.waitFor(() => expect(again.ready).toBe(true));
+		expect(spawnArgs(1).replacesPtyId).toBe(old);
+		expect(written("pane-h")).not.toContain("Another window");
+		teardownTerminal("pane-h");
+	});
+
 	it("a Task that ends in an attach says its prompt was not sent", async () => {
 		spawn.mockImplementation(() => Promise.resolve("running-elsewhere"));
 		setPendingTask("pane-g", { agentId: "claude", argv: ["claude", "do it"] });

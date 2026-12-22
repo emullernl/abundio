@@ -69,7 +69,7 @@ import {
 	takePendingAgent,
 } from "../../lib/pendingAgentRegistry";
 import { STAND_IN_REREAD_MS, useHostAgentsStore } from "../hostAgentsStore";
-import { needsSignIn, useJoinedStore } from "../joinedStore";
+import { needsSignIn, refreshesOnChange, useJoinedStore } from "../joinedStore";
 import { useMachineLoadStore } from "../machineLoadStore";
 import { usePtyActivityStore } from "../ptyActivityStore";
 import { useSettingsStore } from "../settingsStore";
@@ -368,6 +368,14 @@ describe("joinedStore (phase 10)", () => {
 			warn.mockRestore();
 			vi.useRealTimers();
 		}
+	});
+
+	it("reads a Host's Workspace changes again, except while connecting", () => {
+		expect(refreshesOnChange({ state: "connecting" })).toBe(false);
+		expect(refreshesOnChange({ state: "online" })).toBe(true);
+		expect(
+			refreshesOnChange({ state: "offline", reason: "x", signIn: false }),
+		).toBe(true);
 	});
 
 	it("knows which failures need the user", () => {

@@ -66,6 +66,14 @@ interface JoinedState {
 	signIn: (hostId: string) => Promise<void>;
 }
 
+/** Whether a Host's change to its Workspace list is read at once. Not
+ *  while connecting: the connect reads the Host's Agent list first, then the
+ *  Workspaces as they are by then, and a read meanwhile would prepare them
+ *  without that list (ABUNDIO-53). */
+export function refreshesOnChange(link: JoinedLink | undefined): boolean {
+	return link?.state !== "connecting";
+}
+
 /** Whether a failed connect needs the user (`needs_sign_in` in Rust). */
 export function needsSignIn(reason: string): boolean {
 	const r = reason.toLowerCase();
@@ -295,7 +303,9 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			const entry = get().entries.find(
 				(e) => e.hostId === hostId && e.remoteProfileId === profileId,
 			);
-			if (entry) void refresh(entry).catch(() => {});
+			if (entry && refreshesOnChange(get().links[entry.hostId])) {
+				void refresh(entry).catch(() => {});
+			}
 		});
 	};
 
