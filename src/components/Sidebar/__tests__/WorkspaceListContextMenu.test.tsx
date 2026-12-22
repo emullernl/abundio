@@ -141,7 +141,9 @@ describe("WorkspaceList — context menu Open / Close", () => {
 		clickMenu("Close Workspace");
 		// The close first asks Rust about unsaved File windows (ADR-0046).
 		await vi.waitFor(() =>
-			expect(closeWorkspace).toHaveBeenCalledWith(OPENED.id),
+			expect(closeWorkspace).toHaveBeenCalledWith(OPENED.id, {
+				onlyIfKept: false,
+			}),
 		);
 		expect(beginWorkspaceSwitch).not.toHaveBeenCalled();
 	});

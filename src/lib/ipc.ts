@@ -821,9 +821,15 @@ export const workspaces = {
 	/** **Close workspace** on its backend (ADR-0097): `ended` when its
 	 *  terminals ended, `kept` when another connected Window has it open.
 	 *  `forget`: take it off the Profile's restore list (not on a Profile
-	 *  switch). */
-	close: (id: string, forget: boolean) =>
-		invoke<WorkspaceCloseAnswer>("workspace_close", { id, forget }),
+	 *  switch). `onlyIfKept`: the caller skipped its warning because the
+	 *  check said another Window has it open; if none does any more, nothing
+	 *  changes and the answer is `wouldEnd`. */
+	close: (id: string, forget: boolean, onlyIfKept = false) =>
+		invoke<WorkspaceCloseAnswer>("workspace_close", {
+			id,
+			forget,
+			...(onlyIfKept ? { onlyIfKept } : {}),
+		}),
 
 	setRestoreActive: (profileId: string, id: string | null) =>
 		invoke<void>("workspace_set_restore_active", { profileId, id }),
@@ -888,8 +894,6 @@ export const containersApi = {
 	 *  `container-changed` and `container-log`. */
 	prepare: (workspaceId: string) =>
 		invoke<ContainerInfo>("container_prepare", { workspaceId }),
-	stop: (workspaceId: string) =>
-		invoke<void>("container_stop", { workspaceId }),
 	/** A new worktree's Workspace becomes a Container workspace when the one
 	 *  it was added from is; `true` when it did. `madeBy`: the Workspace whose
 	 *  Agent made it (`worktree new`). */
@@ -1030,7 +1034,7 @@ export interface WorkspaceCloseCheck {
 }
 
 /** See `workspaces.close`. */
-export type WorkspaceCloseAnswer = "ended" | "kept";
+export type WorkspaceCloseAnswer = "ended" | "kept" | "wouldEnd";
 
 /** See `workspaces.restoreSet`. `opened` is in sidebar order. */
 export interface WorkspaceRestoreSet {

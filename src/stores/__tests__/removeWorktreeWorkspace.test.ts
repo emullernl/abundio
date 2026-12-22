@@ -94,8 +94,10 @@ describe("removeWorktreeWorkspace (ADR-0068)", () => {
 		expect(deleteWorkspace).not.toHaveBeenCalled();
 		d.resolve();
 		await expect(result).resolves.toEqual({ ok: true });
-		expect(closeWorkspace).toHaveBeenCalledWith("wt");
-		expect(deleteWorkspace).toHaveBeenCalledWith("wt");
+		// The Host deleted it already: no reach check (a link that just
+		// dropped must not keep it in the list).
+		expect(closeWorkspace).toHaveBeenCalledWith("wt", { afterRemoval: true });
+		expect(deleteWorkspace).toHaveBeenCalledWith("wt", { afterRemoval: true });
 		// Greyed until the Workspace leaves the list.
 		expect(isRemovingWorkspace("wt")).toBe(true);
 	});

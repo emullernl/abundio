@@ -242,6 +242,8 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		case "workspace_close_check":
 			return demoCloseCheck(String(args.id ?? ""));
 		case "workspace_close": {
+			// The demo has no other Window: one counted on has gone.
+			if (args.onlyIfKept) return "wouldEnd";
 			for (const paneId of fixtures.panesByWorkspace[String(args.id ?? "")] ??
 				[]) {
 				demoPtyByPane.delete(paneId);

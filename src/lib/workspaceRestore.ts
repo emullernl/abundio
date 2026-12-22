@@ -59,9 +59,10 @@ function queued<T>(key: string, write: () => Promise<T>): Promise<T> {
 export function closeOnHost(
 	workspaceId: string,
 	forget: boolean,
+	onlyIfKept = false,
 ): Promise<WorkspaceCloseAnswer> {
 	return queued(`opened:${workspaceId}`, () =>
-		workspaces.close(workspaceId, forget),
+		workspaces.close(workspaceId, forget, onlyIfKept),
 	);
 }
 

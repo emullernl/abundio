@@ -330,7 +330,13 @@ interface WorkspaceState {
 		primaryCwd: string,
 		worktreePath: string,
 	) => Promise<{ ok: boolean; error?: string } | null>;
-	deleteWorkspace: (id: string) => Promise<void>;
+	/** `afterRemoval`: the follow-up to a worktree removal, whose backend
+	 *  already deleted it: no reach check, and a failed delete there is only
+	 *  logged, so this Window drops it either way. */
+	deleteWorkspace: (
+		id: string,
+		opts?: { afterRemoval?: boolean },
+	) => Promise<void>;
 	/** **Close workspace** (ADR-0097): its backend ends every PTY of it,
 	 *  also those in Tabs this Window never showed, then this Window tears
 	 *  its panes down and closes its File windows. By default it is also
@@ -341,10 +347,17 @@ interface WorkspaceState {
 	 *  On a Host another connected Window may have it open: then nothing
 	 *  stops (`kept`), this Window only stops showing it, and a notice says
 	 *  so. Refused while the backend is not connected; a failed close leaves
-	 *  the Workspace open and throws. `null`: no such Workspace here. */
+	 *  the Workspace open and throws. `null`: no such Workspace here.
+	 *
+	 *  `onlyIfKept`: the caller skipped its busy warning because the check
+	 *  said another Window has it open. If that is no longer so the backend
+	 *  changes nothing and the answer is `wouldEnd`: the caller warns again
+	 *  (or refuses). `afterRemoval`: the follow-up to a worktree removal,
+	 *  whose backend already deleted the Workspace and ended its PTYs, so
+	 *  this Window only drops what it holds of it, reachable or not. */
 	closeWorkspace: (
 		id: string,
-		opts?: { forget?: boolean },
+		opts?: { forget?: boolean; onlyIfKept?: boolean; afterRemoval?: boolean },
 	) => Promise<WorkspaceCloseAnswer | null>;
 	renameWorkspace: (id: string, name: string) => Promise<void>;
 	setWorktreeSetupCommands: (id: string, commands: string) => Promise<void>;
@@ -662,8 +675,23 @@ function layoutPtyIds(layout: PaneNode): Record<string, string> {
 	return out;
 }
 
-/** Workspaces whose close is on its way to their backend (ADR-0097). */
-const closingWorkspaces = new Set<string>();
+/** Workspaces whose close is on its way to their backend (ADR-0097), with
+ *  how many closes of each are: two quick closes of one Workspace must not
+ *  clear each other's mark. */
+const closingWorkspaces = new Map<string, number>();
+
+function beginClosing(workspaceId: string): void {
+	closingWorkspaces.set(
+		workspaceId,
+		(closingWorkspaces.get(workspaceId) ?? 0) + 1,
+	);
+}
+
+function endClosing(workspaceId: string): void {
+	const left = (closingWorkspaces.get(workspaceId) ?? 1) - 1;
+	if (left > 0) closingWorkspaces.set(workspaceId, left);
+	else closingWorkspaces.delete(workspaceId);
+}
 
 /** Whether `workspaceId`'s close is in flight (tests). */
 export function isClosingWorkspace(workspaceId: string): boolean {
@@ -1409,21 +1437,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		removals.endPending(workspaceId, true);
 		// Drop what this Window holds of it. The record is gone already, so
 		// the delete is a no-op there; without Rust (tests, the demo) these do
-		// the whole teardown.
+		// the whole teardown. Nothing is left to ask the backend, so a link
+		// that dropped since never keeps it in this Window's list.
 		await get()
-			.closeWorkspace(workspaceId)
+			.closeWorkspace(workspaceId, { afterRemoval: true })
 			.catch((e) => console.warn("[worktree] close after removal", e));
 		await get()
-			.deleteWorkspace(workspaceId)
+			.deleteWorkspace(workspaceId, { afterRemoval: true })
 			.catch((e) => console.warn("[worktree] delete after removal", e));
 		return { ok: true };
 	},
 
-	deleteWorkspace: async (id) => {
+	deleteWorkspace: async (id, opts) => {
 		const workspace = get().workspaces.find((s) => s.id === id);
 		// Its backend ends its PTYs with the delete (ADR-0097): never while it
-		// cannot be reached.
-		if (workspace) assertWorkspaceReachable(id);
+		// cannot be reached. After a worktree removal the backend deleted it
+		// already, so nothing waits on it.
+		if (workspace && !opts?.afterRemoval) assertWorkspaceReachable(id);
 		if (workspace) {
 			// Permanently tear down every pane across all tabs — kills PTYs, stops
 			// background trackers, and purges activity entries so the Overview bar
@@ -1445,7 +1475,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Close its File windows while their rows still name them; the
 		// delete then cascades the rows away (ADR-0046).
 		await fileWindows.close([id]).catch(() => {});
-		await workspacesApi.delete(id);
+		if (opts?.afterRemoval) {
+			await workspacesApi
+				.delete(id)
+				.catch((e) => console.warn("[worktree] delete after removal", e));
+		} else {
+			await workspacesApi.delete(id);
+		}
 		usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
 		useWorkspaceGitStore.getState().remove(id);
 		set((state) => ({
@@ -1457,24 +1493,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 	closeWorkspace: async (id, opts) => {
 		if (!get().workspaces.some((s) => s.id === id)) return null;
+		// After a worktree removal its backend deleted it and ended its PTYs
+		// already: only this Window's share is left to drop.
+		if (opts?.afterRemoval) {
+			tearDownClosedWorkspace(id);
+			return "ended";
+		}
 		// Closing changes what runs on its backend: never while it cannot be
 		// reached, so nothing is said to stop that did not (ADR-0097).
 		assertWorkspaceReachable(id);
 		// The backend decides and ends its PTYs, every Tab's, shown or not.
 		// Meanwhile their exits are no news here (`setPtyStatus`).
-		closingWorkspaces.add(id);
+		beginClosing(id);
 		let answer: WorkspaceCloseAnswer;
 		try {
-			answer = await closeOnHost(id, opts?.forget ?? true);
+			answer = await closeOnHost(
+				id,
+				opts?.forget ?? true,
+				opts?.onlyIfKept ?? false,
+			);
 		} catch (e) {
-			closingWorkspaces.delete(id);
+			endClosing(id);
 			throw e;
 		}
 		try {
 			if (answer === "kept") detachKeptWorkspace(id);
-			else tearDownClosedWorkspace(id);
+			else if (answer === "ended") tearDownClosedWorkspace(id);
+			// `wouldEnd`: nothing changed, the caller decides again.
 		} finally {
-			closingWorkspaces.delete(id);
+			endClosing(id);
 		}
 		return answer;
 	},

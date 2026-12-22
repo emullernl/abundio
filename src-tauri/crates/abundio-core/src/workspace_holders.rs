@@ -81,19 +81,19 @@ impl WorkspaceHolders {
         CloseOutcome::Ended
     }
 
-    /// `client` closed `workspace_id` without the Host closing it (a
-    /// container stopped from its panel): whether no other connected Client
-    /// still has it open.
-    pub fn release(&self, client: &str, workspace_id: &str, alive: impl Fn(&str) -> bool) -> bool {
+    /// `client` closes `workspace_id` only if another connected Client
+    /// still has it open: then it leaves the list and the answer is `true`.
+    /// Otherwise nothing changes (`false`): the caller skipped a warning
+    /// because the Workspace was open elsewhere, and that is no longer so.
+    pub fn leave_if_kept(&self, client: &str, workspace_id: &str, alive: impl Fn(&str) -> bool) -> bool {
         let mut map = self.by_workspace.lock().unwrap();
-        let Some(set) = map.get_mut(workspace_id) else { return true };
+        let Some(set) = map.get_mut(workspace_id) else { return false };
+        if !set.iter().any(|c| c != client && alive(c)) {
+            return false;
+        }
         set.remove(client);
         set.retain(|c| alive(c));
-        let last = set.is_empty();
-        if last {
-            map.remove(workspace_id);
-        }
-        last
+        true
     }
 
     /// `client` went away: it leaves every list. The Workspaces only it had
@@ -188,20 +188,19 @@ mod tests {
         assert!(h.holders_of("b").is_empty());
     }
 
-    /// Containers follow the same list (ADR-0097): a container stop from
-    /// one Window waits for the other, and a Client never recorded stops it.
+    /// A close that counted on another Client keeping it open changes
+    /// nothing once that Client has gone: the caller warns again.
     #[test]
-    fn containers_follow_the_same_list() {
+    fn leaving_only_if_kept_changes_nothing_when_the_other_client_left() {
         let h = WorkspaceHolders::new();
-        h.hold("w1", "a");
-        h.hold("w2", "a");
-        assert!(!h.release("w1", "a", ALL));
-        assert!(h.release("w2", "a", ALL));
-        assert!(h.release("w3", "b", ALL));
-        // A Workspace closed by its last Client leaves nothing to release.
-        h.hold("w1", "c");
-        h.close("w1", "c", ALL, || {});
-        assert!(h.release("w2", "c", ALL));
+        h.hold("laptop", "ws");
+        h.hold("desk", "ws");
+        let desk_gone = |c: &str| c != "desk";
+        assert!(!h.leave_if_kept("laptop", "ws", desk_gone));
+        assert_eq!(h.holders_of("ws"), vec!["desk".to_string(), "laptop".to_string()]);
+        assert!(!h.leave_if_kept("laptop", "never", ALL));
+        assert!(h.leave_if_kept("laptop", "ws", ALL));
+        assert_eq!(h.holders_of("ws"), vec!["desk".to_string()]);
     }
 
     #[test]

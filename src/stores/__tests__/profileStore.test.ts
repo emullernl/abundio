@@ -299,6 +299,16 @@ describe("switchProfile", () => {
 		expect(useProfileStore.getState().activeProfileId).toBe("p-work");
 	});
 
+	it("forgets what was kept running elsewhere in the old Profile (ADR-0097)", async () => {
+		const { noteKept, takeKept } = await import("../../lib/keptWorkspaces");
+		closeWorkspace.mockImplementationOnce(async () => {
+			noteKept("ws-1");
+			return "ended" as const;
+		});
+		await useProfileStore.getState().switchProfile("p-work");
+		expect(takeKept("ws-1")).toBe(false);
+	});
+
 	// Another Window got there first (e.g. while this one's confirm dialog was
 	// up): Rust refuses, and this Window must keep its workspaces and profile.
 	it("changes nothing when Rust refuses the claim", async () => {

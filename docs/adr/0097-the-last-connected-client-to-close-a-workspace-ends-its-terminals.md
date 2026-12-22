@@ -24,4 +24,5 @@ Three parts are deliberate and may look surprising:
 - A Workspace's container follows the same list: it stops when the last connected Client closes the Workspace, and never because a Client of a Host disconnected.
 - The Workspace stays on its Profile's restore list (ADR-0052) until the last Client closes it, so it also reopens at the next start in a Window that closed it earlier.
 - Whether a terminal is busy is asked of the Host before closing, since a Window has no status for panes it never showed.
+- When that check says another Client has it open, the busy warning (or Agent control's refusal without `--force`) is skipped, and the close is sent `onlyIfKept`: if that Client went before the close arrived, the Host changes nothing and answers `wouldEnd`, decided under the same lock as the close, so the Window warns again and Agent control refuses. Terminals are never ended unwarned because of that gap.
 - Closing a Tab or pane, or removing a Workspace, ends its terminals at once whoever else has it open: it disappears from every Client.

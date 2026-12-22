@@ -45,7 +45,6 @@ Everything that runs Docker lives in the core crate (no Tauri), so the desktop a
 | `container_get` | `workspaceId` | `ContainerInfo` |
 | `container_set_enabled` | `workspaceId, enabled` | `ContainerInfo` |
 | `container_prepare` | `workspaceId` | `ContainerInfo` (work continues in the background) |
-| `container_stop` | `workspaceId` | `()` |
 | `container_reset` | `workspaceId` | `ContainerInfo` |
 | `container_copy_now` | `workspaceId` | `()` (skills, and MCP servers while `copy_mcp`) |
 | `container_set_copy_skills` | `workspaceId, copy` | `ContainerInfo` |

@@ -381,8 +381,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         // know first, then the close itself, decided again under the lock.
         "workspace_close_check" => json(close_check(host, client, &a!(c, raw, { id: String }).id))?,
         "workspace_close" => {
-            let a = a!(c, raw, { id: String, forget: bool });
-            json(close_workspace(host, client, &a.id, a.forget))?
+            let a = a!(c, raw, { id: String, forget: bool, only_if_kept: Option<bool> });
+            json(if a.only_if_kept.unwrap_or(false) {
+                close_workspace_if_kept(host, client, &a.id)
+            } else {
+                close_workspace(host, client, &a.id, a.forget)
+            })?
         }
         // ── Container workspaces (ADR-0071) ──
         "container_get" => json(host.containers.info(&a!(c, raw, { workspace_id: String }).workspace_id))?,
@@ -395,14 +399,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let info = host.containers.prepare(&ws)?;
             host.holders.hold(&host.clients.holder_key(client), &ws);
             json(info)?
-        }
-        // Stops only once no other Window has it open.
-        "container_stop" => {
-            let ws = a!(c, raw, { workspace_id: String }).workspace_id;
-            if host.holders.release(&host.clients.holder_key(client), &ws, alive_test(host)) {
-                host.containers.stop(&ws);
-            }
-            Value::Null
         }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
         "container_restart" => json(host.containers.restart(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
@@ -1107,13 +1103,30 @@ fn end_ptys_of(host: &Host, workspace_id: &str) {
     }
 }
 
-/// What a close did: `ended` (the caller was the last connected Client) or
-/// `kept` (another still has it open, so nothing stopped).
+/// What a close did: `ended` (the caller was the last connected Client),
+/// `kept` (another still has it open, so nothing stopped) or, for a close
+/// asked `onlyIfKept`, `wouldEnd` (no other connected Client has it open any
+/// more, so nothing changed and the caller must decide again).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CloseAnswer {
     Ended,
     Kept,
+    WouldEnd,
+}
+
+/// **Close workspace** for a caller that skipped its warning because the
+/// check said another Client has it open (ADR-0097): the caller leaves the
+/// list only while that is still so, decided under the holders' lock.
+/// Otherwise nothing changes and the answer is `wouldEnd`, so a Window warns
+/// again and Agent control refuses without `--force`: terminals the check
+/// said would be kept never end unasked.
+pub fn close_workspace_if_kept(host: &Host, client: &ClientId, workspace_id: &str) -> CloseAnswer {
+    if host.holders.leave_if_kept(&host.clients.holder_key(client), workspace_id, alive_test(host)) {
+        CloseAnswer::Kept
+    } else {
+        CloseAnswer::WouldEnd
+    }
 }
 
 /// **Close workspace** for `client` (ADR-0097), in one step under the

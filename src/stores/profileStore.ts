@@ -7,6 +7,7 @@ import {
 	type RemoteBinding,
 	windowSession,
 } from "../lib/ipc";
+import { clearKept } from "../lib/keptWorkspaces";
 import type { Profile } from "../lib/types";
 import { DEFAULT_PROFILE_ID } from "../lib/types";
 // Static cycle with workspaceStore / ptyActivityStore: both import
@@ -261,6 +262,9 @@ export const useProfileStore = create<ProfileState>((set, get) => ({
 			// Profile is opened again (ADR-0052).
 			await wsStore.closeWorkspace(wid, { forget: false }).catch(() => {});
 		}
+		// What this Window closed while another kept it running belonged to
+		// the old Profile; its next load reads whether those still run.
+		clearKept();
 
 		set({ activeProfileId: id });
 		await useWorkspaceStore.getState().loadWorkspaces();

@@ -1432,6 +1432,42 @@ fn an_app_that_went_away_neither_ends_nor_keeps_terminals() {
     t.stop();
 }
 
+/// ABUNDIO-55 review: the check said the desk had it open, so the laptop
+/// skipped its warning; the desk went before the close arrived. A close
+/// asked `onlyIfKept` then changes nothing (`wouldEnd`): no terminal ends
+/// unwarned, and the laptop still holds it.
+#[test]
+fn a_close_that_counted_on_another_app_changes_nothing_once_that_app_is_gone() {
+    let mut t = CloseSetup::new();
+    let (a, _pa) = t.app("laptop");
+    let (b, pb) = t.app("desk");
+    let ws = t.workspace(&a, "laptop");
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        close_call(app, w, "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&a, "laptop", &ws, "pane-1");
+
+    let check = close_call(&a, "laptop", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true);
+    drop(pb);
+    drop(b);
+    wait_for(&mut t.log, "a Client connection closed");
+
+    let args = serde_json::json!({ "id": ws, "forget": true, "onlyIfKept": true });
+    assert_eq!(close_call(&a, "laptop", "workspace_close", args), "wouldEnd");
+    assert_eq!(running(&a, "laptop", &[&pty]), vec![pty.clone()], "a terminal ended without a warning");
+    let check = close_call(&a, "laptop", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], false);
+    let restore = close_call(&a, "laptop", "workspace_restore_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+    assert!(restore["opened"].to_string().contains(ws.as_str().unwrap()), "{restore}");
+
+    // Warned again and confirmed, the plain close ends it.
+    assert_eq!(close_call(&a, "laptop", "workspace_close", serde_json::json!({ "id": ws, "forget": true })), "ended");
+    assert!(running(&a, "laptop", &[&pty]).is_empty());
+
+    t.stop();
+}
+
 /// ADR-0097: removing a Workspace ends its terminals at once, whoever else
 /// has it open.
 #[test]

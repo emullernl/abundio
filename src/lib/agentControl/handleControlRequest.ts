@@ -510,12 +510,27 @@ async function closeWorkspaceFor(
 		force,
 	);
 	if (refusal) throw refusal;
+	// Live work let through only because another Window keeps it: the close
+	// must not end it if that Window went before the close lands. Then the
+	// backend changes nothing (`wouldEnd`), and the call is decided again.
+	const onlyIfKept =
+		!!check?.openElsewhere && !!closeWorkspaceRefusal(ws.name, blockers, force);
 	let answer: Awaited<
 		ReturnType<ReturnType<typeof useWorkspaceStore.getState>["closeWorkspace"]>
 	>;
 	try {
-		answer = await useWorkspaceStore.getState().closeWorkspace(ws.id);
+		answer = await useWorkspaceStore
+			.getState()
+			.closeWorkspace(ws.id, { onlyIfKept });
+		if (answer === "wouldEnd") {
+			const again = await checkClose(ws.id);
+			const now = await workspaceBlockers([ws], new Map([[ws.id, again]]));
+			const refused = closeWorkspaceRefusal(ws.name, now, force);
+			if (refused) throw refused;
+			answer = await useWorkspaceStore.getState().closeWorkspace(ws.id);
+		}
 	} catch (e) {
+		if (e instanceof ControlError) throw e;
 		if (e instanceof UnreachableError) throw hostOfflineRefusal(e.message);
 		throw new ControlError(
 			"internal",

@@ -1164,7 +1164,7 @@ describe("workspaceStore", () => {
 				useWorkspaceStore.getState().closeWorkspace("workspace-1"),
 			).resolves.toBe("ended");
 
-			expect(workspaces.close).toHaveBeenCalledWith("workspace-1", true);
+			expect(workspaces.close).toHaveBeenCalledWith("workspace-1", true, false);
 			expect(teardownTerminal).toHaveBeenCalledWith("pane-b", "pty-b");
 			expect(detachTerminal).not.toHaveBeenCalled();
 		});
@@ -1222,6 +1222,53 @@ describe("workspaceStore", () => {
 			await closing;
 		});
 
+		it("changes nothing here when a close counting on another window answers wouldEnd", async () => {
+			vi.mocked(workspaces.close).mockClear();
+			vi.mocked(workspaces.close).mockResolvedValueOnce("wouldEnd");
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				activeWorkspaceId: "workspace-1",
+			});
+
+			await expect(
+				useWorkspaceStore
+					.getState()
+					.closeWorkspace("workspace-1", { onlyIfKept: true }),
+			).resolves.toBe("wouldEnd");
+
+			expect(workspaces.close).toHaveBeenCalledWith("workspace-1", true, true);
+			expect(teardownTerminal).not.toHaveBeenCalled();
+			expect(detachTerminal).not.toHaveBeenCalled();
+			expect(unmarkWorkspaceOpened).not.toHaveBeenCalled();
+			const { isClosingWorkspace } = await import("../workspaceStore");
+			expect(isClosingWorkspace("workspace-1")).toBe(false);
+		});
+
+		it("keeps a Workspace closing until the last of two quick closes is answered", async () => {
+			const { isClosingWorkspace } = await import("../workspaceStore");
+			const answers: ((v: "ended") => void)[] = [];
+			const pending = () =>
+				new Promise<"ended">((r) => {
+					answers.push(r);
+				});
+			vi.mocked(workspaces.close)
+				.mockReturnValueOnce(pending())
+				.mockReturnValueOnce(pending());
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				ptyStatuses: {},
+			});
+			const first = useWorkspaceStore.getState().closeWorkspace("workspace-1");
+			const second = useWorkspaceStore.getState().closeWorkspace("workspace-1");
+			await vi.waitFor(() => expect(answers).toHaveLength(2));
+			answers[0]("ended");
+			await first;
+			expect(isClosingWorkspace("workspace-1")).toBe(true);
+			answers[1]("ended");
+			await second;
+			expect(isClosingWorkspace("workspace-1")).toBe(false);
+		});
+
 		it("stays open when its backend refuses the close", async () => {
 			vi.mocked(workspaces.close).mockRejectedValueOnce(new Error("lost"));
 			useWorkspaceStore.setState({
@@ -1268,6 +1315,43 @@ describe("workspaceStore", () => {
 				expect(workspaces.close).not.toHaveBeenCalled();
 				expect(teardownTerminal).not.toHaveBeenCalled();
 				expect(useWorkspaceStore.getState().workspaces).toHaveLength(1);
+			} finally {
+				useProfileStore.setState({ remote: remoteBefore });
+				useHostLinkStore.setState({ link: linkBefore });
+			}
+		});
+
+		it("after a worktree removal, drops the Workspace here even when its Host has just gone out of reach", async () => {
+			const { useProfileStore } = await import("../profileStore");
+			const { useHostLinkStore } = await import("../hostLinkStore");
+			const remoteBefore = useProfileStore.getState().remote;
+			const linkBefore = useHostLinkStore.getState().link;
+			vi.mocked(workspaces.close).mockClear();
+			vi.mocked(workspaces.delete).mockRejectedValueOnce(
+				new Error("connection lost"),
+			);
+			useProfileStore.setState({
+				remote: { hostId: "box", hostName: "box" } as never,
+			});
+			useHostLinkStore.setState({
+				link: { state: "offline", reason: "", signIn: false, retryAt: null },
+			} as never);
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+			});
+			try {
+				await expect(
+					useWorkspaceStore
+						.getState()
+						.closeWorkspace("workspace-1", { afterRemoval: true }),
+				).resolves.toBe("ended");
+				await useWorkspaceStore
+					.getState()
+					.deleteWorkspace("workspace-1", { afterRemoval: true });
+				// The Host already deleted it and ended its PTYs.
+				expect(workspaces.close).not.toHaveBeenCalled();
+				expect(teardownTerminal).toHaveBeenCalledWith("pane-b", "pty-b");
+				expect(useWorkspaceStore.getState().workspaces).toHaveLength(0);
 			} finally {
 				useProfileStore.setState({ remote: remoteBefore });
 				useHostLinkStore.setState({ link: linkBefore });
@@ -1406,9 +1490,9 @@ describe("workspaceStore", () => {
 			vi.mocked(workspaces.close).mockClear();
 			await useWorkspaceStore.getState().closeWorkspace("a");
 			// One call does both, on its backend (ADR-0097).
-			expect(workspaces.close).toHaveBeenCalledWith("a", true);
+			expect(workspaces.close).toHaveBeenCalledWith("a", true, false);
 			await useWorkspaceStore.getState().closeWorkspace("b", { forget: false });
-			expect(workspaces.close).toHaveBeenCalledWith("b", false);
+			expect(workspaces.close).toHaveBeenCalledWith("b", false, false);
 			await new Promise((r) => setTimeout(r, 0));
 			expect(workspaces.setRestoreOpened).not.toHaveBeenCalled();
 		});

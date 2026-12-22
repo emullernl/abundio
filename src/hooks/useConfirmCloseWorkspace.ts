@@ -123,6 +123,39 @@ export function closeFailedMessage(name: string, error: unknown): string {
 	return `${name} is still open: ${why}.`;
 }
 
+function nameOf(workspaceId: string): string {
+	return (
+		useWorkspaceStore.getState().workspaces.find((w) => w.id === workspaceId)
+			?.name ?? "The workspace"
+	);
+}
+
+/** Close `workspaceId` unless its terminals are busy, and hand back what to
+ *  warn about instead (`null`: it closed). `check` is its backend's answer
+ *  to `workspace_close_check`. Open in another Window, nothing stops, so a
+ *  busy terminal is no reason to warn, as long as that is still so when the
+ *  close lands: the close is then sent `onlyIfKept`, and if the other Window
+ *  went meanwhile nothing happened, so it checks again and warns as for any
+ *  close (ADR-0097). A failed close throws. */
+export async function closeUnlessBusy(
+	workspaceId: string,
+	check: WorkspaceCloseCheck | null,
+): Promise<WorkSignals | null> {
+	const signals = detectWorkForWorkspace(workspaceId, check);
+	const busy = signals.hasWorkingAgent || signals.hasRunningCommand;
+	if (busy && !check?.openElsewhere) return signals;
+	const store = useWorkspaceStore.getState();
+	const answer = await store.closeWorkspace(workspaceId, { onlyIfKept: busy });
+	if (answer !== "wouldEnd") return null;
+	const again = detectWorkForWorkspace(
+		workspaceId,
+		await checkClose(workspaceId),
+	);
+	if (again.hasWorkingAgent || again.hasRunningCommand) return again;
+	await useWorkspaceStore.getState().closeWorkspace(workspaceId);
+	return null;
+}
+
 /** Closing a Workspace (`closeWorkspace`) ends every PTY in it, so a
  *  Working agent or in-progress command is lost. Confirm first when there's
  *  live work; otherwise close straight away. Its folder, files, Tabs and
@@ -139,43 +172,25 @@ export function useConfirmCloseWorkspace() {
 	} | null>(null);
 	const [failure, setFailure] = useState<string | null>(null);
 
-	const close = useCallback((workspaceId: string) => {
-		const name =
-			useWorkspaceStore.getState().workspaces.find((w) => w.id === workspaceId)
-				?.name ?? "The workspace";
-		useWorkspaceStore
-			.getState()
-			.closeWorkspace(workspaceId)
-			.catch((e) => setFailure(closeFailedMessage(name, e)));
+	const requestClose = useCallback(async (workspaceId: string) => {
+		const unreachable = workspaceUnreachable(workspaceId);
+		if (unreachable) {
+			setFailure(closeFailedMessage(nameOf(workspaceId), unreachable));
+			return;
+		}
+		// Unsaved edits in its File windows are asked about first: they live
+		// in other webviews, so the busy check below cannot see them (ADR-0046).
+		if (!(await confirmFileWindowsClean([workspaceId]))) return;
+		try {
+			const warn = await closeUnlessBusy(
+				workspaceId,
+				await checkClose(workspaceId),
+			);
+			if (warn) setPending({ workspaceId, signals: warn });
+		} catch (e) {
+			setFailure(closeFailedMessage(nameOf(workspaceId), e));
+		}
 	}, []);
-
-	const requestClose = useCallback(
-		async (workspaceId: string) => {
-			const unreachable = workspaceUnreachable(workspaceId);
-			if (unreachable) {
-				const name =
-					useWorkspaceStore
-						.getState()
-						.workspaces.find((w) => w.id === workspaceId)?.name ??
-					"The workspace";
-				setFailure(closeFailedMessage(name, unreachable));
-				return;
-			}
-			// Unsaved edits in its File windows are asked about first: they live
-			// in other webviews, so the busy check below cannot see them (ADR-0046).
-			if (!(await confirmFileWindowsClean([workspaceId]))) return;
-			const check = await checkClose(workspaceId);
-			const signals = check?.openElsewhere
-				? { hasWorkingAgent: false, hasRunningCommand: false }
-				: detectWorkForWorkspace(workspaceId, check);
-			if (!signals.hasWorkingAgent && !signals.hasRunningCommand) {
-				close(workspaceId);
-				return;
-			}
-			setPending({ workspaceId, signals });
-		},
-		[close],
-	);
 
 	const dialogProps = failure
 		? {
@@ -195,7 +210,10 @@ export function useConfirmCloseWorkspace() {
 					onConfirm: () => {
 						const id = pending.workspaceId;
 						setPending(null);
-						close(id);
+						useWorkspaceStore
+							.getState()
+							.closeWorkspace(id)
+							.catch((e) => setFailure(closeFailedMessage(nameOf(id), e)));
 					},
 					onCancel: () => {
 						setPending(null);
