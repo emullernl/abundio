@@ -4,6 +4,8 @@ status: accepted
 
 # The last connected Client to close a Workspace ends its terminals
 
+> **Update: amended by ADR-0100.** These rules are for a close by the user. An Agent that closes a Workspace closes it in every Client. A Workspace an Agent opens while no Client is attached has no Client on its list, and its terminals run on.
+
 On a Host, terminals outlive the app, and several Clients may have one Workspace open. Closing used to end only the terminals the closing Window had attached to: one in a Tab not shown since the Window opened ran on with nothing showing it, while one that was shown ended even under another Client still using it. Now the Host does the closing. It keeps which connected Clients have each Workspace open, and when the last of them closes it, the Host ends every terminal started in it. While another has it open, a close only stops showing it in the Window that asked, which says so.
 
 Three parts are deliberate and may look surprising:

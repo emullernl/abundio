@@ -4,6 +4,8 @@ status: accepted
 
 # Pane status, Agent control and layouts move into Rust
 
+> **Update: completed by ADR-0100.** The calls first left in the Window are now carried out in Rust, except `file open`, which needs a screen.
+
 ADR-0054 kept the status machine (`statusReducer.ts`), the pane tree and Agent control in the Window, and rejected moving them to Rust because "a call only matters while its Workspace is Opened, and then its Window exists". Remote profiles (ADR-0062) break that premise: the point of an Abundio server is that Agents keep working, and the Orchestrator keeps prompting helpers, while no Window exists. Several Clients may also show one Remote profile, so no single Window can own its layout.
 
 We decided:
