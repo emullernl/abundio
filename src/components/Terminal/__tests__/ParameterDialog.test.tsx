@@ -9,7 +9,7 @@ vi.mock("../../../lib/ipc", () => ({
 import { promptAttachments } from "../../../lib/ipc";
 
 import type { ParamMetaMap, PromptAction } from "../../../lib/promptActions";
-import { ParameterDialog } from "../ParameterDialog";
+import { attachedPreviews, ParameterDialog } from "../ParameterDialog";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -124,7 +124,7 @@ describe("ParameterDialog text field", () => {
 		);
 		const event = pressEnter(field("topic"));
 		expect(event.defaultPrevented).toBe(true);
-		expect(onSubmit).toHaveBeenCalledWith({ topic: "foo" }, false);
+		expect(onSubmit).toHaveBeenCalledWith({ topic: "foo" }, false, {});
 	});
 
 	it("does not submit on the Enter that commits an IME candidate", () => {
@@ -204,7 +204,7 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 
 		const event = pressEnter(trigger);
 		expect(event.defaultPrevented).toBe(true);
-		expect(onSubmit).toHaveBeenCalledWith({ mode: "quick" }, false);
+		expect(onSubmit).toHaveBeenCalledWith({ mode: "quick" }, false, {});
 		expect(document.querySelector('[role="listbox"]')).toBeNull();
 	});
 
@@ -220,7 +220,7 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 		expect(document.querySelector('[role="listbox"]')).toBeNull();
 
 		pressEnter(field("mode"));
-		expect(onSubmit).toHaveBeenCalledWith({ mode: "deep" }, false);
+		expect(onSubmit).toHaveBeenCalledWith({ mode: "deep" }, false, {});
 	});
 
 	it("focuses a toggle on open and submits on Enter without flipping it", () => {
@@ -237,7 +237,7 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 
 		const event = pressEnter(toggle as HTMLElement);
 		expect(event.defaultPrevented).toBe(true);
-		expect(onSubmit).toHaveBeenCalledWith({ strict: false }, false);
+		expect(onSubmit).toHaveBeenCalledWith({ strict: false }, false, {});
 	});
 
 	it("focuses the card for an attachment-first dialog; Enter points at Choose file", () => {
@@ -269,7 +269,7 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 		paste.focus();
 		const event = pressEnter(paste);
 		expect(event.defaultPrevented).toBe(true);
-		expect(onSubmit).toHaveBeenCalledWith({ shot: ["/tmp/a.png"] }, false);
+		expect(onSubmit).toHaveBeenCalledWith({ shot: ["/tmp/a.png"] }, false, {});
 	});
 
 	it("focuses the first non-attachment field on open", () => {
@@ -285,7 +285,7 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 	it("stages on Alt+Enter", () => {
 		const onSubmit = render(choiceAction());
 		pressEnter(field("mode"), { altKey: true });
-		expect(onSubmit).toHaveBeenCalledWith({ mode: "quick" }, true);
+		expect(onSubmit).toHaveBeenCalledWith({ mode: "quick" }, true, {});
 	});
 
 	it("moves focus to the first empty required field instead of submitting", () => {
@@ -338,5 +338,49 @@ describe("ParameterDialog Enter from every field (#201)", () => {
 		}
 		// React's synthetic stopPropagation stops the native event at the root.
 		expect(seen).not.toHaveBeenCalled();
+	});
+});
+
+describe("attachedPreviews", () => {
+	const P = { thumb: "t", full: "f", width: 1, height: 1 };
+	it("keeps only the previews of paths still attached", () => {
+		expect(
+			attachedPreviews(
+				{ shot: ["/h/a.png"], note: "x" },
+				{ "/h/a.png": P, "/h/removed.png": P },
+			),
+		).toEqual({ "/h/a.png": P });
+		expect(attachedPreviews({}, { "/h/a.png": P })).toEqual({});
+	});
+});
+
+describe("ParameterDialog — a handed-off image", () => {
+	it("passes the attached image's preview on submit", async () => {
+		const P = { thumb: "t", full: "f", width: 1, height: 1 };
+		const handoff = vi.fn().mockResolvedValue({ path: "/h/a.png", preview: P });
+		const onSubmit = vi.fn((): string | null => null);
+		act(() => {
+			root.render(
+				<ParameterDialog
+					action={makeAction("Look at {{shot}}", {
+						shot: { type: "attachment" },
+					})}
+					onSubmit={onSubmit}
+					onCancel={vi.fn()}
+					handoff={handoff}
+				/>,
+			);
+		});
+		const paste = [...document.querySelectorAll("button")].find((b) =>
+			b.textContent?.includes("Paste from clipboard"),
+		) as HTMLButtonElement;
+		await act(async () => {
+			paste.click();
+		});
+		paste.focus();
+		pressEnter(paste);
+		expect(onSubmit).toHaveBeenCalledWith({ shot: ["/h/a.png"] }, false, {
+			"/h/a.png": P,
+		});
 	});
 });

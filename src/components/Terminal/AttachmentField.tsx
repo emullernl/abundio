@@ -17,12 +17,30 @@
  *
  * The value is always **paths**, never bytes — see ADR-0038. The clipboard is
  * only ever read, never written, and no `Ctrl+V` is synthesised.
+ *
+ * For a Workspace on a remote **Host** or in a container (`handoff` given),
+ * Paste from clipboard and Choose file… hand the image to that Host instead
+ * and attach the path it was saved at there; copied files and picked files
+ * that are not images are refused, since their local paths are no use to the
+ * Agent. Its preview goes to the dialog
+ * (`onHandedOff`), which adds it to the Paste tray only if the action fires.
  */
 
 import { ClipboardPaste, ImagePlus, Paperclip, X } from "lucide-react";
 import { useState } from "react";
 import { openDialog } from "../../lib/desktop";
-import { promptAttachments } from "../../lib/ipc";
+import { IMAGE_EXTENSIONS, isImagePath } from "../../lib/fileDrop";
+import {
+	type HandoffSource,
+	type ImageHandoff,
+	type PastedImage,
+	promptAttachments,
+} from "../../lib/ipc";
+import {
+	attachmentHandoffMessage,
+	NO_CLIPBOARD_CONTENT_MESSAGE,
+	NOT_AN_IMAGE_MESSAGE,
+} from "../../lib/pastedImageErrors";
 import type { ParamValue } from "../../lib/promptActions";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
 
@@ -33,6 +51,12 @@ interface AttachmentFieldProps {
 	/** The "Choose file…" button, which the dialog focuses when Enter is pressed
 	 *  while this field is still empty. */
 	chooseRef?: React.Ref<HTMLButtonElement>;
+	/** The remote and container image hand-off of the clipboard's image or a
+	 *  picked image file, for a Workspace whose Agent cannot reach this
+	 *  computer. */
+	handoff?: (from: HandoffSource) => Promise<ImageHandoff>;
+	/** A handed-off image was attached at `path`. */
+	onHandedOff?: (path: string, preview: PastedImage) => void;
 }
 
 const buttonStyle: React.CSSProperties = {
@@ -53,6 +77,8 @@ export function AttachmentField({
 	paths,
 	onChange,
 	chooseRef,
+	handoff,
+	onHandedOff,
 }: AttachmentFieldProps) {
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
@@ -74,11 +100,43 @@ export function AttachmentField({
 			// Dynamic import, matching NewWorkspaceDialog and EnvImportDialog: the
 			// plugin has no Tauri to reach in `pnpm demo:web`, so it must not be
 			// pulled in until a click actually asks for a picker.
-			const picked = await openDialog({ multiple, directory: false });
+			const picked = await openDialog({
+				multiple,
+				directory: false,
+				// A hand-off Workspace's Agent can only be given images.
+				...(handoff
+					? { filters: [{ name: "Images", extensions: IMAGE_EXTENSIONS }] }
+					: {}),
+			});
 			if (!picked) return;
-			add(Array.isArray(picked) ? picked : [picked]);
+			const list = Array.isArray(picked) ? picked : [picked];
+			if (handoff) await handOffPicked(handoff, list);
+			else add(list);
 		} catch (e) {
-			setError(String(e));
+			setError(handoff ? attachmentHandoffMessage(e) : String(e));
+		}
+	}
+
+	/** Send each picked image to the Host and attach where it was saved. */
+	async function handOffPicked(
+		send: (from: HandoffSource) => Promise<ImageHandoff>,
+		list: string[],
+	) {
+		if (list.some((p) => !isImagePath(p))) {
+			setError(NOT_AN_IMAGE_MESSAGE);
+			return;
+		}
+		setBusy(true);
+		try {
+			const sent: string[] = [];
+			for (const path of list) {
+				const done = await send({ source: "path", path });
+				sent.push(done.path);
+				onHandedOff?.(done.path, done.preview);
+			}
+			add(sent);
+		} finally {
+			setBusy(false);
 		}
 	}
 
@@ -86,11 +144,17 @@ export function AttachmentField({
 		setBusy(true);
 		setError(null);
 		try {
+			if (handoff) {
+				const sent = await handoff({ source: "clipboard" });
+				add([sent.path]);
+				onHandedOff?.(sent.path, sent.preview);
+				return;
+			}
 			const pasted = await promptAttachments.fromClipboard();
 			if (pasted.length > 0) add(pasted);
-			else setError("There is no image or file on the clipboard");
+			else setError(NO_CLIPBOARD_CONTENT_MESSAGE);
 		} catch (err) {
-			setError(String(err));
+			setError(handoff ? attachmentHandoffMessage(err) : String(err));
 		} finally {
 			setBusy(false);
 		}
@@ -160,7 +224,11 @@ export function AttachmentField({
 						data-enter-submits={enterSubmits}
 					>
 						<ClipboardPaste size={11} />
-						{busy ? "Pasting…" : "Paste from clipboard"}
+						{busy
+							? handoff
+								? "Sending image…"
+								: "Pasting…"
+							: "Paste from clipboard"}
 					</button>
 				</div>
 			</div>

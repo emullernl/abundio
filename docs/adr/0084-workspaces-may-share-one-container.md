@@ -15,3 +15,7 @@ ADR-0071 gave each **Container workspace** a container of its own, so every Work
 - On a join, the owner's firewall wins; the confirm says so when they differ.
 - The Host counts the open members; the container starts with the first and stops with the last.
 - The owner's dev container setup decides the image; a member's own setup is not used while it shares. On a hand-over the running image is kept until the next build.
+
+## Update: the shared pasted image cache
+
+Members of a **Shared container** share its home folder, so they also share one **Pasted image cache** at `<container user's home>/.abundio/pasted-images/`. An image handed to any member's Agent is saved once there by content hash and its path is visible to every member; **Reset container**, which resets for every member, removes that cache with the home.

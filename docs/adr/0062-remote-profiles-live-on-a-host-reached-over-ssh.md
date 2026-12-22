@@ -43,3 +43,7 @@ We decided:
 - On a headless Host the OS keyring is usually missing or locked, so the Environment Bundle master key falls back to a `0600` key file in the server's data folder.
 - A macOS Host's privacy protection (TCC) silently blocks a headless Agent from Documents, Desktop and Downloads unless the server is granted Full Disk Access. The setup checklist warns.
 - Each release must build the server programs for every Host platform before the app, which bundles them (phase 15; before that they were signed with the updater key and attached to the release).
+
+## Update: pasted image hand-off carries no protocol change
+
+Images handed to a remote Host or a container are sent by the new Host command `pasted_image_save` as a base64 PNG argument in the ordinary Host request. At the 25 MB cap the argument stays under the existing 64 MiB frame limit, so no new message type and no protocol version bump are needed; the app and server still update together under the exact-version handshake. A streaming upload, if image sizes later approach the frame limit, would be a protocol change.

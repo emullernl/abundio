@@ -15,3 +15,7 @@ This refines ADR-0062. The Profile stays the boundary of "which machine": the co
 - Panes never fall back to running on the Host: Docker missing or stopped refuses the spawn, as a **Missing folder** does (ADR-0053).
 - A pane's running command is known from shell integration only; the `docker` process on the Host always has children.
 - The default image holds tools only. Built-in Agents come in an **Agent layer** on top, also on a project's own dev container image, holding only the built-ins turned on in Settings.
+
+## Update: pasted image cache in the container home
+
+Images handed to a container Workspace's Agent are saved through the container file writer at `<container user's home>/.abundio/pasted-images/`, outside the mounted Workspace folders. That folder is on the container's home volume, is shared by every Workspace of a **Shared container** or **Profile container**, and disappears with **Reset container** along with the rest of the home. The Host keeps its own **Pasted image cache** under its versioned data root for non-container Workspaces and prunes it at Host startup and on save; a container prunes its copy best-effort on each successful save and never at Host startup.

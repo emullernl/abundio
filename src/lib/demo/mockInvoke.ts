@@ -184,6 +184,10 @@ const demoOrchestratorTabs: OrchestratorFileTab[] = [];
 /** The Orchestrator Agent picked in this demo session (ADR-0057). */
 let demoOrchestratorAgent: string | null = null;
 
+/** A 1x1 PNG, base64: the demo image hand-off preview. */
+const DEMO_PASTED_PNG =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
 export function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
 	const result = dispatch(cmd, args ?? {});
 	return Promise.resolve(result as T);
@@ -718,6 +722,18 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return null;
 		case "clipboard_is_image_paste":
 			return false;
+		// The remote and container image hand-off: a canned path in the
+		// container's Pasted image cache and a tiny preview, for any source.
+		case "pasted_image_handoff":
+			return {
+				path: "/home/abundio/.abundio/pasted-images/0demo.png",
+				preview: {
+					thumb: DEMO_PASTED_PNG,
+					full: DEMO_PASTED_PNG,
+					width: 1,
+					height: 1,
+				},
+			};
 		// ── Container workspaces (ABIO-16): one demo Workspace runs in a
 		// container. Nothing is built; turning one on makes it ready at once.
 		case "container_get":

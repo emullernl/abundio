@@ -22,6 +22,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
+import type { HandoffSource, ImageHandoff, PastedImage } from "../../lib/ipc";
 import { isMac } from "../../lib/platform";
 import {
 	allFilled,
@@ -49,14 +50,34 @@ interface ParameterDialogProps {
 	onSubmit: (
 		values: Record<string, ParamValue>,
 		stageOnly: boolean,
+		/** Previews of the handed-off images still attached, by path: the
+		 *  caller adds them to the Paste tray when the action goes out. */
+		handedOff: Record<string, PastedImage>,
 	) => string | null;
 	onCancel: () => void;
+	/** For a Workspace on a remote Host or in a container: how an
+	 *  attachment's Paste from clipboard hands the image over. */
+	handoff?: (from: HandoffSource) => Promise<ImageHandoff>;
+}
+
+/** The previews of `handedOff` whose paths are still attached. Pure. */
+export function attachedPreviews(
+	values: Record<string, ParamValue>,
+	handedOff: Record<string, PastedImage>,
+): Record<string, PastedImage> {
+	const attached = new Set(
+		Object.values(values).flatMap((v) => (Array.isArray(v) ? v : [])),
+	);
+	return Object.fromEntries(
+		Object.entries(handedOff).filter(([path]) => attached.has(path)),
+	);
 }
 
 function ParameterDialogBody({
 	action,
 	onSubmit,
 	onCancel,
+	handoff,
 }: ParameterDialogProps) {
 	const params = useMemo(
 		() => deriveParams(action.body, action.params),
@@ -65,6 +86,9 @@ function ParameterDialogBody({
 	const [values, setValues] = useState<Record<string, ParamValue>>(() =>
 		initialValues(action.body, action.params),
 	);
+	// Handed-off images' previews, kept beside the values and dropped with the
+	// dialog on Cancel: the tray gets one only when the action fires.
+	const [handedOff, setHandedOff] = useState<Record<string, PastedImage>>({});
 	// One element per parameter: the control that takes focus for it. For an
 	// attachment that is its "Choose file…" button.
 	const fieldRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -111,7 +135,9 @@ function ParameterDialogBody({
 			if (el && document.activeElement !== el) cardRef.current?.focus();
 			return;
 		}
-		setRefusal(onSubmit(values, stageOnly));
+		setRefusal(
+			onSubmit(values, stageOnly, attachedPreviews(values, handedOff)),
+		);
 	}
 
 	/**
@@ -214,6 +240,10 @@ function ParameterDialogBody({
 									fieldRefs.current[p.name] = el;
 								}}
 								onChange={(v) => setValue(p.name, v)}
+								handoff={handoff}
+								onHandedOff={(path, preview) =>
+									setHandedOff((h) => ({ ...h, [path]: preview }))
+								}
 							/>
 						))}
 
@@ -298,9 +328,19 @@ interface FieldProps {
 	value: ParamValue;
 	inputRef: (el: HTMLElement | null) => void;
 	onChange: (v: ParamValue) => void;
+	handoff?: (from: HandoffSource) => Promise<ImageHandoff>;
+	onHandedOff?: (path: string, preview: PastedImage) => void;
 }
 
-function Field({ name, meta, value, inputRef, onChange }: FieldProps) {
+function Field({
+	name,
+	meta,
+	value,
+	inputRef,
+	onChange,
+	handoff,
+	onHandedOff,
+}: FieldProps) {
 	const required = isRequired(meta);
 	const filled = isFilled(meta, value);
 
@@ -364,6 +404,8 @@ function Field({ name, meta, value, inputRef, onChange }: FieldProps) {
 					paths={Array.isArray(value) ? value : []}
 					onChange={onChange}
 					chooseRef={inputRef}
+					handoff={handoff}
+					onHandedOff={onHandedOff}
 				/>
 			) : (
 				<GrowingTextField

@@ -1767,6 +1767,38 @@ impl Containers {
         if out.ok { Ok(Some(out.stdout)) } else { Err(first_line(&out.stderr)) }
     }
 
+    /// Save a handed-off image in the container's **Pasted image cache**
+    /// (`<home>/.abundio/pasted-images/`), as the container user, and answer
+    /// with the path inside. `Ok(None)` for an ordinary Workspace. A
+    /// container that is not ready refuses with
+    /// `E_PASTED_IMAGE_CONTAINER_NOT_READY` and writes nothing. Runs
+    /// `docker exec`: never on a command's thread.
+    pub fn save_pasted_image(&self, workspace_id: &str, png: &[u8]) -> Result<Option<String>, AbundioError> {
+        use crate::pasted_images::{coded, container_dir, container_home, file_name, CONTAINER_SCRIPT, E_CONTAINER_NOT_READY, E_SAVE_FAILED};
+        let target = match self.exec_target(workspace_id) {
+            Ok(None) => return Ok(None),
+            Ok(Some(t)) => t,
+            Err(AbundioError::ContainerUnavailable(why)) => return Err(coded(E_CONTAINER_NOT_READY, why)),
+            Err(e) => return Err(coded(E_SAVE_FAILED, e)),
+        };
+        let docker = self.docker_for(workspace_id).map_err(|e| coded(E_CONTAINER_NOT_READY, e))?;
+        let probe = docker.run(&s(&["exec", "-u", &target.user, &target.container, "sh", "-c", "printf %s \"$HOME\""]), &[], None);
+        if !probe.ok {
+            return Err(coded(E_CONTAINER_NOT_READY, first_line(&probe.stderr)));
+        }
+        let home = container_home(&probe.stdout)?;
+        let path = format!("{}/{}", container_dir(&home), file_name(png));
+        let out = docker.run(
+            &s(&["exec", "-i", "-u", &target.user, &target.container, "sh", "-c", CONTAINER_SCRIPT, "sh", &path]),
+            &[],
+            Some(png),
+        );
+        if !out.ok {
+            return Err(coded(E_SAVE_FAILED, first_line(&out.stderr)));
+        }
+        Ok(Some(path))
+    }
+
     // ── Prepare ──
 
     /// Make and start a Workspace's container, in the background. Answers at
@@ -4487,6 +4519,54 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pasted_image_is_saved_in_the_container_home_as_its_user() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", "printf %s \"$HOME\""], true, "/home/dev");
+        let (c, ws) = manager(d.clone());
+        // An ordinary Workspace: not the container's business.
+        assert_eq!(c.save_pasted_image(&ws, b"png").unwrap(), None);
+        c.set_enabled(&ws, true).unwrap();
+        // Not ready: refused, and nothing is written.
+        let e = c.save_pasted_image(&ws, b"png").unwrap_err().to_string();
+        assert!(e.contains(crate::pasted_images::E_CONTAINER_NOT_READY), "{e}");
+        assert!(!d.called(&["exec", "-i"]));
+        ready(&c, &ws);
+        let name = crate::pasted_images::file_name(b"png");
+        let path = c.save_pasted_image(&ws, b"png").unwrap().unwrap();
+        assert_eq!(path, format!("/home/dev/.abundio/pasted-images/{name}"));
+        let write = d.calls().into_iter().find(|a| a.first().is_some_and(|x| x == "exec") && a.get(1).is_some_and(|x| x == "-i")).unwrap();
+        assert_eq!(
+            write,
+            s(&["exec", "-i", "-u", "abundio", "abundio-w", "sh", "-c", crate::pasted_images::CONTAINER_SCRIPT, "sh", &path])
+        );
+    }
+
+    #[test]
+    fn a_failed_container_write_is_a_save_failure() {
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-i"], false, "disk full");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        ready(&c, &ws);
+        let e = c.save_pasted_image(&ws, b"png").unwrap_err().to_string();
+        assert!(e.contains(crate::pasted_images::E_SAVE_FAILED), "{e}");
+        // An empty home falls back to the image's default.
+        let d = Arc::new(FakeDocker::default());
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        ready(&c, &ws);
+        assert!(c.save_pasted_image(&ws, b"png").unwrap().unwrap().starts_with("/home/abundio/.abundio/pasted-images/"));
+        // A relative home writes nothing.
+        let d = Arc::new(FakeDocker::default());
+        d.answer(&["exec", "-u", "abundio", "abundio-w", "sh", "-c", "printf %s \"$HOME\""], true, "home");
+        let (c, ws) = manager(d.clone());
+        c.set_enabled(&ws, true).unwrap();
+        ready(&c, &ws);
+        assert!(c.save_pasted_image(&ws, b"png").unwrap_err().to_string().contains(crate::pasted_images::E_SAVE_FAILED));
+        assert!(!d.called(&["exec", "-i"]));
     }
 
     #[test]

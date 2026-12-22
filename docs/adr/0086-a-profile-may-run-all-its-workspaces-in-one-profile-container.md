@@ -14,3 +14,7 @@ Turning containers on Workspace by Workspace, then joining each to the same Shar
 - A new Workspace (New Workspace, Agent control, a worktree of a member) joins without a restart and waits for **Restart the shared container**; a move through **Run in** restarts at once after its confirmation. A worktree follows its parent: a Workspace taken out of the Profile container keeps its worktrees out.
 - Switching off asks: keep it as an ordinary Shared container (nothing restarts; an empty one is deleted), or take every member out and delete it with its home.
 - The orphan sweep keeps any container whose key is a Profile container's.
+
+## Update: the Profile container's pasted image cache
+
+A **Profile container** keeps its home folder with no members, so its **Pasted image cache** at `<container user's home>/.abundio/pasted-images/` is kept too and is shared by every Workspace moved into it. It is removed with the home when the switch is turned off with removal, with the Profile, or by **Reset container**.

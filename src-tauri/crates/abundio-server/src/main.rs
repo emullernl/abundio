@@ -515,6 +515,8 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     let _lock = take_lock(&data_dir)?;
     log::info!("abundio-server {} with data in {}", env!("CARGO_PKG_VERSION"), data_dir.display());
     prepare_data_folder(&data_dir);
+    // The Pasted image cache is a cache, swept by age at every start.
+    abundio_core::pasted_images::sweep();
 
     let workspaces = Arc::new(workspace_store::WorkspaceStore::new(open_db()?));
     let env = Arc::new(env_vars::EnvVarStore::new(open_db()?));

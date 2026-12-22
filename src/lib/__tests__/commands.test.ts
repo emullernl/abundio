@@ -88,11 +88,13 @@ describe("the command table", () => {
 		const unused = entries
 			.filter((e) => !text.includes(`"${e.name}"`))
 			.map((e) => e.name);
-		// Rust sends these to a Host itself: Agent control (`control_forward.rs`)
-		// and the PR poller (ADR-0095).
-		expect(unused).toEqual([
+		// Rust sends these to a Host itself: Agent control (`control_forward.rs`),
+		// the PR poller (ADR-0095) and the image hand-off
+		// (`pasted_image_handoff.rs`).
+		expect(unused.sort()).toEqual([
 			"control_call",
 			"control_cancel",
+			"pasted_image_save",
 			"pr_host_fetch",
 			"pr_host_mark_read",
 		]);
