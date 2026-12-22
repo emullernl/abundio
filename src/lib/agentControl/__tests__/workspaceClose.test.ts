@@ -5,6 +5,17 @@ const dirtyFileWindows = vi.fn(
 	async (_ids: string[]): Promise<{ filePath: string; label: string }[]> => [],
 );
 const restoreOpened = vi.fn(async () => {});
+type Check = import("../../ipc").WorkspaceCloseCheck;
+const closeCheck = vi.fn(
+	async (_id: string): Promise<Check> => ({ openElsewhere: false, ptys: [] }),
+);
+const closeOnHost = vi.fn(
+	async (
+		_id: string,
+		_forget: boolean,
+		_onlyIfKept?: boolean,
+	): Promise<"ended" | "kept" | "wouldEnd"> => "ended",
+);
 vi.mock("../../ipc", () => ({
 	agentControl: {
 		paneNumbers: async (_ws: string, ids: string[]) =>
@@ -19,6 +30,9 @@ vi.mock("../../ipc", () => ({
 	},
 	workspaces: {
 		setRestoreOpened: (...a: unknown[]) => restoreOpened(...(a as [])),
+		closeCheck: (id: string) => closeCheck(id),
+		close: (id: string, forget: boolean, onlyIfKept?: boolean) =>
+			closeOnHost(id, forget, onlyIfKept),
 	},
 	tabs: { update: async () => {} },
 	pty: { write: async () => {} },
@@ -29,8 +43,19 @@ vi.mock("../../terminalManager", () => ({
 	getTerminal: () => undefined,
 	startPtyUnlessShown: () => () => {},
 	teardownTerminal: () => {},
+	detachTerminal: () => {},
 }));
 vi.mock("../../paneLocation", () => ({ revealPane: () => {} }));
+/** Why the Workspace's Host is out of reach, or null (ADR-0097). */
+let offline: string | null = null;
+vi.mock("../../workspaceReach", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../workspaceReach")>();
+	return {
+		...real,
+		workspaceUnreachable: () => offline,
+		paneUnreachable: () => offline,
+	};
+});
 
 import { useExplorerStore } from "../../../stores/explorerStore";
 import type { PtyActivityEntry } from "../../../stores/ptyActivityStore";
@@ -88,6 +113,11 @@ function setActivity(ptyId: string, e: Partial<PtyActivityEntry>) {
 }
 
 beforeEach(() => {
+	offline = null;
+	closeCheck.mockReset();
+	closeCheck.mockResolvedValue({ openElsewhere: false, ptys: [] });
+	closeOnHost.mockReset();
+	closeOnHost.mockResolvedValue("ended");
 	dirtyFileWindows.mockReset();
 	dirtyFileWindows.mockResolvedValue([]);
 	useWorkspaceStore.setState({
@@ -252,6 +282,126 @@ describe("workspace close", () => {
 		await expect(
 			runRequest(caller, close(), undefined, api),
 		).rejects.toMatchObject({ code: "busy" });
+	});
+
+	it("ends its terminals on its backend, and forgets it there", async () => {
+		await runRequest(caller, close(), undefined, api);
+		expect(closeOnHost).toHaveBeenCalledWith("api", true, false);
+	});
+
+	it("refuses a busy terminal in a Tab this Window never showed (ADR-0097)", async () => {
+		// The Window has no status for it; its backend says it works.
+		usePtyActivityStore.setState((s) => {
+			const { "pty-sh": _, ...rest } = s.activities;
+			return { activities: rest };
+		});
+		closeCheck.mockResolvedValue({
+			openElsewhere: false,
+			ptys: [
+				{
+					ptyId: "pty-sh",
+					state: "idle",
+					mode: "shell",
+					shellCommandRunning: true,
+				},
+			],
+		});
+		await expect(
+			runRequest(caller, close(), undefined, api),
+		).rejects.toMatchObject({ code: "busy" });
+		expect(closeOnHost).not.toHaveBeenCalled();
+	});
+
+	it("is not refused as busy when another window has it open, and says its terminals keep running", async () => {
+		setActivity("pty-r", { state: "active" });
+		closeCheck.mockResolvedValue({ openElsewhere: true, ptys: [] });
+		closeOnHost.mockResolvedValue("kept");
+		await expect(runRequest(caller, close(), undefined, api)).resolves.toEqual({
+			workspace: "api",
+			closed: true,
+			terminalsKept: true,
+		});
+		expect(usePtyActivityStore.getState().openedWorkspaceIds.has("api")).toBe(
+			false,
+		);
+		// The busy Agent was let through only because the other window keeps
+		// it: the backend must answer under its lock whether that still holds.
+		expect(closeOnHost).toHaveBeenCalledWith("api", true, true);
+	});
+
+	it("refuses as busy when the other window went before the close landed, ending nothing", async () => {
+		setActivity("pty-r", { state: "active" });
+		closeCheck.mockResolvedValueOnce({ openElsewhere: true, ptys: [] });
+		closeCheck.mockResolvedValue({ openElsewhere: false, ptys: [] });
+		closeOnHost.mockResolvedValue("wouldEnd");
+		await expect(
+			runRequest(caller, close(), undefined, api),
+		).rejects.toMatchObject({ code: "busy" });
+		expect(closeOnHost).toHaveBeenCalledTimes(1);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds.has("api")).toBe(
+			true,
+		);
+	});
+
+	it("closes after all when the other window went and nothing is busy any more", async () => {
+		setActivity("pty-r", { state: "active" });
+		closeCheck.mockResolvedValueOnce({ openElsewhere: true, ptys: [] });
+		closeCheck.mockImplementation(async () => {
+			setActivity("pty-r", {});
+			return { openElsewhere: false, ptys: [] };
+		});
+		closeOnHost.mockResolvedValueOnce("wouldEnd");
+		closeOnHost.mockResolvedValueOnce("ended");
+		await expect(runRequest(caller, close(), undefined, api)).resolves.toEqual({
+			workspace: "api",
+			closed: true,
+		});
+		expect(closeOnHost).toHaveBeenLastCalledWith("api", true, false);
+	});
+
+	it("with --force, closes busy terminals another window keeps without asking the backend to keep them", async () => {
+		setActivity("pty-r", { state: "active" });
+		closeCheck.mockResolvedValue({ openElsewhere: true, ptys: [] });
+		closeOnHost.mockResolvedValue("ended");
+		await runRequest(caller, close(true), undefined, api);
+		expect(closeOnHost).toHaveBeenCalledWith("api", true, false);
+	});
+
+	it("still refuses unsaved edits when another window has it open", async () => {
+		closeCheck.mockResolvedValue({ openElsewhere: true, ptys: [] });
+		dirtyFileWindows.mockResolvedValue([
+			{ filePath: "/src/api/README.md", label: "md-1" },
+		]);
+		await expect(
+			runRequest(caller, close(true), undefined, api),
+		).rejects.toMatchObject({ code: "unsaved" });
+	});
+
+	it("refuses while its Host is not connected, closing nothing", async () => {
+		offline = "Not connected to box";
+		await expect(
+			runRequest(caller, close(true), undefined, api),
+		).rejects.toMatchObject({
+			code: "host_offline",
+			message: expect.stringContaining("Not connected to box"),
+		});
+		expect(closeOnHost).not.toHaveBeenCalled();
+		expect(usePtyActivityStore.getState().openedWorkspaceIds.has("api")).toBe(
+			true,
+		);
+	});
+
+	it("keeps the Workspace open when its backend refuses the close", async () => {
+		closeOnHost.mockRejectedValue(new Error("connection lost"));
+		await expect(
+			runRequest(caller, close(), undefined, api),
+		).rejects.toMatchObject({
+			code: "internal",
+			message: expect.stringContaining("still open"),
+		});
+		expect(usePtyActivityStore.getState().openedWorkspaceIds.has("api")).toBe(
+			true,
+		);
 	});
 
 	it("refuses when File windows cannot be checked", async () => {

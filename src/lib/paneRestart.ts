@@ -9,6 +9,7 @@ import { useAgentSignalsStore } from "../stores/agentSignalsStore";
 import type { PtyActivityEntry } from "../stores/ptyActivityStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import { pty } from "./ipc";
 import { containsPane, parseTabLayout } from "./paneTree";
 import {
 	type PendingTask,
@@ -231,6 +232,60 @@ export async function recoverJoinedWorkspace(
 		await api.resync(live).catch(() => {});
 	}
 	return { restarted, resynced: live.length };
+}
+
+/**
+ * A Workspace this Window closed while another connected Window kept its
+ * terminals running (ADR-0097), opened here again: its panes kept their
+ * ptyIds and reattach. A terminal that ended meanwhile (the other Window
+ * closed it too) starts again as a closed Workspace's panes do, its Agent
+ * relaunched. When its backend cannot say which run, nothing is touched.
+ */
+export async function recoverKeptWorkspace(
+	workspaceId: string,
+	api: { alive: (ptyIds: string[]) => Promise<string[]> } = {
+		alive: (ptyIds) => pty.alive(ptyIds),
+	},
+): Promise<{ restarted: number }> {
+	const workspace = useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.id === workspaceId);
+	if (!workspace) return { restarted: 0 };
+	const nodes = workspace.tabs.flatMap((tab) => {
+		const layout = parseTabLayout(tab.layoutJson);
+		return layout
+			? terminalNodes(layout)
+					.filter((n) => n.ptyId)
+					.map((node) => ({ tabId: tab.id, node }))
+			: [];
+	});
+	if (nodes.length === 0) return { restarted: 0 };
+	let alive: Set<string>;
+	try {
+		alive = new Set(await api.alive(nodes.map((n) => n.node.ptyId)));
+	} catch (e) {
+		console.warn(`[close] cannot check ${workspaceId}'s terminals`, e);
+		return { restarted: 0 };
+	}
+	let restarted = 0;
+	for (const { tabId, node } of nodes) {
+		if (alive.has(node.ptyId)) continue;
+		try {
+			const live = collectLivePanes(workspaceId).find(
+				(p) => p.paneId === node.id,
+			);
+			if (live) await restartLivePane(live);
+			else
+				restartUnmountedPane(
+					{ paneId: node.id, ptyId: node.ptyId, tabId },
+					relaunchCommandForPane(node),
+				);
+			restarted++;
+		} catch (e) {
+			console.warn(`[close] cannot restart ${node.id}`, e);
+		}
+	}
+	return { restarted };
 }
 
 export type RestartAgentResult = "restarted" | "no-pty" | "failed";

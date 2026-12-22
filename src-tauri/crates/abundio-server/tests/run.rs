@@ -1210,3 +1210,277 @@ fn two_apps_starting_one_pane_after_a_server_restart_get_one_pty() {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(second.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
     assert!(second.wait().unwrap().success());
 }
+
+/// ABUNDIO-55 (ADR-0097): a test Host with a script that runs until it is
+/// ended, and a way to start it in a Workspace's pane.
+struct CloseSetup {
+    _dir: tempfile::TempDir,
+    folder: tempfile::TempDir,
+    server: Server,
+    log: LogLines,
+    script: std::path::PathBuf,
+}
+
+const CLOSE_PROFILE: &str = "00000000-0000-0000-0000-000000000001";
+
+impl CloseSetup {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("pane.sh");
+        std::fs::write(&script, "echo pane-up\nsleep 60\n").unwrap();
+        let mut server = server(dir.path());
+        let mut log = log_lines(server.stderr.take().unwrap());
+        wait_for(&mut log, "waiting for a Client");
+        CloseSetup { _dir: dir, folder, server, log, script }
+    }
+
+    /// A desktop app connected to the Host, its Window `w` showing the Profile.
+    fn app(&self, w: &str) -> (std::sync::Arc<abundio_core::host_client::HostClient>, abundio_core::host_client::HostProcess) {
+        let (app, process) =
+            abundio_core::host_client::HostProcess::spawn(connect_command(self._dir.path()), std::sync::Arc::new(Quiet)).unwrap();
+        close_call(&app, w, "client_profile_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+        (app, process)
+    }
+
+    fn workspace(&self, app: &abundio_core::host_client::HostClient, w: &str) -> serde_json::Value {
+        let ws = close_call(
+            app,
+            w,
+            "workspace_create",
+            serde_json::json!({ "name": "R", "rootFolder": self.folder.path(), "profileId": CLOSE_PROFILE }),
+        );
+        ws["id"].clone()
+    }
+
+    fn spawn(&self, app: &abundio_core::host_client::HostClient, w: &str, ws: &serde_json::Value, pane: &str) -> String {
+        close_call(
+            app,
+            w,
+            "pty_spawn",
+            serde_json::json!({
+                "cwd": self.folder.path(), "cols": 80, "rows": 24, "workspaceId": ws,
+                "command": format!("/bin/sh {}", self.script.display()), "logId": pane,
+            }),
+        )
+        .as_str()
+        .unwrap()
+        .to_string()
+    }
+
+    fn stop(mut self) {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.server.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(self.server.wait().unwrap().success());
+    }
+}
+
+fn close_call(app: &abundio_core::host_client::HostClient, w: &str, command: &str, args: serde_json::Value) -> serde_json::Value {
+    app.request(w, command, args, Some(Duration::from_secs(10))).unwrap()
+}
+
+/// Which of `ids` still run on the Host.
+fn running(app: &abundio_core::host_client::HostClient, w: &str, ids: &[&String]) -> Vec<String> {
+    let alive = close_call(app, w, "pty_alive", serde_json::json!({ "ptyIds": ids }));
+    alive.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+}
+
+/// ABUNDIO-55: closing a Workspace on a Host ends all its terminals, also
+/// those in a Tab the closing app never showed (never attached to). Before
+/// the fix the app closed with one `pty_kill` per terminal it had attached
+/// to, and the other Tab's terminal ran on.
+#[test]
+fn closing_a_workspace_ends_every_terminal_of_it_on_the_host() {
+    let mut t = CloseSetup::new();
+
+    // An app starts a terminal in each of two Tabs, then goes away.
+    let (a, pa) = t.app("laptop");
+    let ws = t.workspace(&a, "laptop");
+    close_call(&a, "laptop", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    close_call(&a, "laptop", "tab_create", serde_json::json!({ "workspaceId": ws, "name": "Two" }));
+    let shown = t.spawn(&a, "laptop", &ws, "pane-1");
+    let hidden = t.spawn(&a, "laptop", &ws, "pane-2");
+    drop(pa);
+    drop(a);
+    wait_for(&mut t.log, "a Client connection closed");
+
+    // An app connects again and shows only the first Tab: it attaches to
+    // that pane's terminal, never to the other one.
+    let (b, _pb) = t.app("desk");
+    assert_eq!(running(&b, "desk", &[&shown, &hidden]), vec![shown.clone(), hidden.clone()], "both ran on with no app");
+    close_call(&b, "desk", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    close_call(&b, "desk", "status_apply", serde_json::json!({ "ops": [{ "op": "init", "ptyId": shown, "mode": null }] }));
+
+    // The warning's check sees both, and nobody else has it open.
+    let check = close_call(&b, "desk", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], false);
+    let checked: Vec<&str> = check["ptys"].as_array().unwrap().iter().map(|p| p["ptyId"].as_str().unwrap()).collect();
+    assert!(checked.contains(&shown.as_str()) && checked.contains(&hidden.as_str()), "{check}");
+
+    // It closes the Workspace: both end, and it leaves the restore list.
+    let answer = close_call(&b, "desk", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "ended");
+    assert!(running(&b, "desk", &[&shown, &hidden]).is_empty(), "terminals still run after the close");
+    let restore = close_call(&b, "desk", "workspace_restore_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+    assert!(!restore["opened"].to_string().contains(ws.as_str().unwrap()), "{restore}");
+
+    t.stop();
+}
+
+/// ADR-0097: with a second app's Window connected and holding the
+/// Workspace, the first close keeps its terminals; the second ends them.
+#[test]
+fn a_workspace_open_in_another_connected_app_keeps_its_terminals_until_it_closes_there_too() {
+    let t = CloseSetup::new();
+    let (a, _pa) = t.app("laptop");
+    let (b, _pb) = t.app("desk");
+    let ws = t.workspace(&a, "laptop");
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        close_call(app, w, "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let one = t.spawn(&a, "laptop", &ws, "pane-1");
+    let two = t.spawn(&b, "desk", &ws, "pane-2");
+
+    let check = close_call(&a, "laptop", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true, "the desk has it open");
+    let answer = close_call(&a, "laptop", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "kept");
+    assert_eq!(running(&a, "laptop", &[&one, &two]).len(), 2, "terminals ended under the desk");
+    // It stays on the restore list while the desk has it open.
+    let restore = close_call(&a, "laptop", "workspace_restore_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+    assert!(restore["opened"].to_string().contains(ws.as_str().unwrap()), "{restore}");
+
+    // The laptop opens it again: the same terminals run (no second set).
+    close_call(&a, "laptop", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    assert_eq!(running(&a, "laptop", &[&one, &two]).len(), 2);
+    close_call(&a, "laptop", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+
+    // The last connected Window closes it: they end.
+    let check = close_call(&b, "desk", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], false);
+    let answer = close_call(&b, "desk", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "ended");
+    assert!(running(&b, "desk", &[&one, &two]).is_empty());
+
+    t.stop();
+}
+
+/// ADR-0097: two apps on one Host both have a `main` Window. Each is its
+/// own Client: one's close keeps the other's terminals, and one's going
+/// drops only its own hold.
+#[test]
+fn two_apps_each_with_a_main_window_are_two_clients() {
+    let t = CloseSetup::new();
+    let (a, pa) = t.app("main");
+    let (b, _pb) = t.app("main");
+    let ws = t.workspace(&a, "main");
+    for app in [&a, &b] {
+        close_call(app, "main", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&b, "main", &ws, "pane-1");
+
+    let check = close_call(&a, "main", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true, "the other app's main has it open");
+    let answer = close_call(&a, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "kept", "the other app's terminals must keep running");
+    assert_eq!(running(&b, "main", &[&pty]).len(), 1);
+
+    // The first app opens it again, then goes away: the second app's hold
+    // stays, so the first app's return and close still keeps them.
+    close_call(&a, "main", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    drop(pa);
+    drop(a);
+    let (c, _pc) = t.app("main");
+    let check = close_call(&c, "main", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true, "a going app dropped another app's hold");
+    let answer = close_call(&c, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "kept");
+    assert_eq!(running(&b, "main", &[&pty]).len(), 1);
+
+    // The last app closes it: they end.
+    let answer = close_call(&b, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "ended");
+    assert!(running(&b, "main", &[&pty]).is_empty());
+
+    t.stop();
+}
+
+/// ADR-0097: an app that went away (asleep, quit, connection lost) does not
+/// keep terminals alive, and its going ends nothing.
+#[test]
+fn an_app_that_went_away_neither_ends_nor_keeps_terminals() {
+    let mut t = CloseSetup::new();
+    let (a, pa) = t.app("laptop");
+    let (b, _pb) = t.app("desk");
+    let ws = t.workspace(&a, "laptop");
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        close_call(app, w, "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&a, "laptop", &ws, "pane-1");
+
+    // The laptop app goes, though it was the one that started the terminal.
+    drop(pa);
+    drop(a);
+    wait_for(&mut t.log, "a Client connection closed");
+    assert_eq!(running(&b, "desk", &[&pty]), vec![pty.clone()], "going away ended a terminal");
+
+    // The desk closes it: the laptop no longer counts.
+    let check = close_call(&b, "desk", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], false);
+    assert_eq!(close_call(&b, "desk", "workspace_close", serde_json::json!({ "id": ws, "forget": true })), "ended");
+    assert!(running(&b, "desk", &[&pty]).is_empty());
+
+    t.stop();
+}
+
+/// ABUNDIO-55 review: the check said the desk had it open, so the laptop
+/// skipped its warning; the desk went before the close arrived. A close
+/// asked `onlyIfKept` then changes nothing (`wouldEnd`): no terminal ends
+/// unwarned, and the laptop still holds it.
+#[test]
+fn a_close_that_counted_on_another_app_changes_nothing_once_that_app_is_gone() {
+    let mut t = CloseSetup::new();
+    let (a, _pa) = t.app("laptop");
+    let (b, pb) = t.app("desk");
+    let ws = t.workspace(&a, "laptop");
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        close_call(app, w, "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&a, "laptop", &ws, "pane-1");
+
+    let check = close_call(&a, "laptop", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true);
+    drop(pb);
+    drop(b);
+    wait_for(&mut t.log, "a Client connection closed");
+
+    let args = serde_json::json!({ "id": ws, "forget": true, "onlyIfKept": true });
+    assert_eq!(close_call(&a, "laptop", "workspace_close", args), "wouldEnd");
+    assert_eq!(running(&a, "laptop", &[&pty]), vec![pty.clone()], "a terminal ended without a warning");
+    let check = close_call(&a, "laptop", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], false);
+    let restore = close_call(&a, "laptop", "workspace_restore_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+    assert!(restore["opened"].to_string().contains(ws.as_str().unwrap()), "{restore}");
+
+    // Warned again and confirmed, the plain close ends it.
+    assert_eq!(close_call(&a, "laptop", "workspace_close", serde_json::json!({ "id": ws, "forget": true })), "ended");
+    assert!(running(&a, "laptop", &[&pty]).is_empty());
+
+    t.stop();
+}
+
+/// ADR-0097: removing a Workspace ends its terminals at once, whoever else
+/// has it open.
+#[test]
+fn removing_a_workspace_ends_its_terminals() {
+    let t = CloseSetup::new();
+    let (a, _pa) = t.app("laptop");
+    let (b, _pb) = t.app("desk");
+    let ws = t.workspace(&a, "laptop");
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        close_call(app, w, "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&b, "desk", &ws, "pane-1");
+    close_call(&a, "laptop", "workspace_delete", serde_json::json!({ "id": ws }));
+    until("the removed Workspace's terminal still runs", 10, || running(&b, "desk", &[&pty]).is_empty());
+    t.stop();
+}

@@ -14,7 +14,7 @@ export type AgentMenuId =
 	| "close";
 
 export type AgentMenuEntry =
-	| { id: AgentMenuId; label: string }
+	| { id: AgentMenuId; label: string; disabled?: boolean }
 	| { separator: true };
 
 /** Drops a Subagent count a lost stop left stuck; also in the pane menu. */
@@ -26,6 +26,9 @@ export function agentMenuEntries(opts: {
 	flagged: boolean;
 	/** The Agent has tracked Subagents. */
 	subagents: boolean;
+	/** Why closing its pane is off (its backend is not connected,
+	 *  ADR-0097), or null/undefined when it works. */
+	closeOff?: string | null;
 }): AgentMenuEntry[] {
 	const entries: AgentMenuEntry[] = [
 		{ id: "switch-to", label: "Switch To" },
@@ -43,7 +46,9 @@ export function agentMenuEntries(opts: {
 	entries.push(
 		{ separator: true },
 		{ id: "restart", label: "Restart Agent…" },
-		{ id: "close", label: "Close Pane" },
+		opts.closeOff
+			? { id: "close", label: `Close Pane (${opts.closeOff})`, disabled: true }
+			: { id: "close", label: "Close Pane" },
 	);
 	return entries;
 }

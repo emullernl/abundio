@@ -852,10 +852,8 @@ struct Inner {
     /// Per **Container owner**, the Workspaces of its container open now
     /// (ADR-0084): it stops when the last one closes.
     open: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Per Workspace, the Clients (Windows) that have it open, so one that
-    /// goes away without closing it (a crash, a reloaded webview) does not
-    /// keep its container running for ever.
-    holders: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    // Which Clients have each Workspace open is the Host's one list
+    // (`workspace_holders.rs`, ADR-0097), shared with its terminals.
 }
 
 /// Every Container workspace of this Host. Cheap to clone.
@@ -887,7 +885,6 @@ impl Containers {
                 home_files: DashMap::new(),
                 refence: Mutex::new(()),
                 open: Mutex::new(HashMap::new()),
-                holders: Mutex::new(HashMap::new()),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -3254,50 +3251,16 @@ impl Containers {
         self.stop_now(&owner);
     }
 
-    /// `client` has `workspace_id` open (it prepared its container).
-    pub fn held_by(&self, client: &str, workspace_id: &str) {
-        self.inner.holders.lock().unwrap().entry(workspace_id.to_string()).or_default().insert(client.to_string());
-    }
-
-    /// `client` closed `workspace_id`: whether no other Client still has it
-    /// open, so its container may stop.
-    pub fn released_by(&self, client: &str, workspace_id: &str) -> bool {
-        let mut holders = self.inner.holders.lock().unwrap();
-        let Some(set) = holders.get_mut(workspace_id) else { return true };
-        set.remove(client);
-        let last = set.is_empty();
-        if last {
-            holders.remove(workspace_id);
-        }
-        last
-    }
-
-    /// The Workspaces `client` alone had open: what a Client that went away
-    /// without closing them leaves behind.
-    fn take_client(&self, client: &str) -> Vec<String> {
-        let mut holders = self.inner.holders.lock().unwrap();
-        let mut left = Vec::new();
-        holders.retain(|ws, set| {
-            if set.remove(client) && set.is_empty() {
-                left.push(ws.clone());
-                return false;
-            }
-            !set.is_empty()
-        });
-        left
-    }
-
-    /// A Client went away (its Window destroyed, its connection gone):
-    /// the Workspaces only it had open are closed, as `stop` would have,
-    /// off the caller's thread since stopping waits on Docker.
-    pub fn release_client(&self, client: &str) {
-        let left = self.take_client(client);
-        if left.is_empty() {
+    /// Stop these Workspaces' containers (the Workspaces only a closed
+    /// desktop Window had open), off the caller's thread since stopping
+    /// waits on Docker.
+    pub fn stop_in_background(&self, workspace_ids: Vec<String>) {
+        if workspace_ids.is_empty() {
             return;
         }
         let me = self.clone();
         std::thread::spawn(move || {
-            for ws in left {
+            for ws in workspace_ids {
                 me.stop(&ws);
             }
         });
@@ -3339,7 +3302,6 @@ impl Containers {
                 .collect()
         };
         self.inner.open.lock().unwrap().clear();
-        self.inner.holders.lock().unwrap().clear();
         let (tx, rx) = std::sync::mpsc::channel();
         for ws in &running {
             let me = self.clone();
@@ -6299,31 +6261,6 @@ mod tests {
         c.reset(&b).unwrap();
         c.set_shared_with(&b, Some(&a)).unwrap();
         assert_eq!(c.info(&b).owner_id, a);
-    }
-
-    #[test]
-    fn a_client_that_goes_away_closes_what_only_it_had_open() {
-        let d = Arc::new(FakeDocker::default());
-        let (c, a) = manager(d.clone());
-        let b = another(&c, "b");
-        c.set_enabled(&a, true).unwrap();
-        c.set_enabled(&b, true).unwrap();
-        c.set_shared_with(&b, Some(&a)).unwrap();
-        c.inner.open.lock().unwrap().entry(a.clone()).or_default().extend([a.clone(), b.clone()]);
-        c.held_by("w1", &a);
-        c.held_by("w1", &b);
-        c.held_by("w2", &b);
-        // w1 goes: B is still open in w2, A only in w1.
-        assert_eq!(c.take_client("w1"), vec![a.clone()]);
-        // w2 closes B itself: the last one, so it may stop.
-        assert!(c.released_by("w2", &b));
-        // Two Windows with one Workspace: the first close keeps it.
-        c.held_by("w1", &a);
-        c.held_by("w2", &a);
-        assert!(!c.released_by("w1", &a));
-        assert!(c.released_by("w2", &a));
-        // Never recorded (an older Client): a close stops it, as before.
-        assert!(c.released_by("w3", &b));
     }
 
     #[test]

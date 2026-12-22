@@ -49,6 +49,7 @@ import {
 	subscribePaneRevision,
 } from "../../lib/terminalManager";
 import { typedLaunch } from "../../lib/typedLaunch";
+import { usePaneUnreachable } from "../../lib/workspaceReach";
 import { useAgentsForPane } from "../../stores/hostAgentsStore";
 import { usePromptActionStore } from "../../stores/promptActionStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
@@ -551,6 +552,8 @@ export function TerminalSlot({
 	);
 
 	const keyOverrides = useKeybindingOverrides();
+	// Close Pane is off while the pane's backend is not connected (ADR-0097).
+	const closeUnreachable = usePaneUnreachable(paneId);
 	const contextMenuItems: ContextMenuItem[] = [
 		{
 			label: "Copy",
@@ -627,8 +630,11 @@ export function TerminalSlot({
 			? []
 			: [
 					{
-						label: "Close Pane",
+						label: closeUnreachable
+							? `Close Pane (${closeUnreachable})`
+							: "Close Pane",
 						shortcut: shortcutLabelFor("close-pane", keyOverrides),
+						disabled: closeUnreachable !== null,
 						onClick: onClose,
 					},
 				]),

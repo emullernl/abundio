@@ -15,6 +15,7 @@ import { openNewTask } from "../lib/openNewTask";
 import { collectFilePaneIds, parseTabLayout } from "../lib/paneTree";
 import { scrollToShowTab } from "../lib/tabStripScroll";
 import type { Tab } from "../lib/types";
+import { useTabUnreachable } from "../lib/workspaceReach";
 import { useExplorerStore } from "../stores/explorerStore";
 import { Terminal } from "./Icons";
 import { StatusComposite } from "./StatusComposite";
@@ -110,6 +111,7 @@ function TabItem({
 	cancelRename,
 	icon,
 	statusDot,
+	closeOff,
 }: {
 	tab: Tab;
 	isActive: boolean;
@@ -126,6 +128,9 @@ function TabItem({
 	cancelRename: () => void;
 	icon?: React.ReactNode;
 	statusDot?: React.ReactNode;
+	/** Why closing is off right now (its backend is not connected,
+	 *  ADR-0097), or null. */
+	closeOff?: string | null;
 }) {
 	const [hovered, setHovered] = useState(false);
 	const dirty = useTabIsDirty(tab);
@@ -269,6 +274,8 @@ function TabItem({
 					className="flex items-center justify-center flex-shrink-0 rounded-sm"
 					style={{ width: 20, height: 20, backgroundColor: "transparent" }}
 					aria-label="Close tab (unsaved changes)"
+					disabled={!!closeOff}
+					title={closeOff ?? undefined}
 					onClick={(e) => {
 						e.stopPropagation();
 						onClose();
@@ -277,7 +284,11 @@ function TabItem({
 					<DirtyDot />
 				</button>
 			) : (
-				<CloseButton visible={showClose || dirty} onClick={onClose} />
+				<CloseButton
+					visible={showClose || dirty}
+					onClick={onClose}
+					off={closeOff ?? null}
+				/>
 			)}
 		</div>
 	);
@@ -286,15 +297,22 @@ function TabItem({
 function CloseButton({
 	visible,
 	onClick,
+	off,
 }: {
 	visible: boolean;
 	onClick: () => void;
+	/** Why it is off, shown as its tooltip; null when it works. */
+	off: string | null;
 }) {
-	const [hovered, setHovered] = useState(false);
+	const [hover, setHovered] = useState(false);
+	const hovered = hover && !off;
 
 	return (
 		<button
 			type="button"
+			disabled={!!off}
+			title={off ? `Close tab (${off})` : undefined}
+			aria-label={off ? `Close tab (${off})` : "Close tab"}
 			onClick={(e) => {
 				e.stopPropagation();
 				onClick();
@@ -307,7 +325,7 @@ function CloseButton({
 				backgroundColor: hovered
 					? "color-mix(in srgb, var(--error) 15%, transparent)"
 					: "transparent",
-				opacity: visible ? (hovered ? 1 : 0.6) : 0,
+				opacity: visible ? (hovered ? 1 : off ? 0.3 : 0.6) : 0,
 				transition:
 					"opacity 100ms ease-out, background-color 100ms ease-out, color 100ms ease-out",
 			}}
@@ -339,6 +357,9 @@ export function TabBar({
 }: TabBarProps) {
 	const stripRef = useRef<HTMLDivElement>(null);
 	const tabCount = tabs.length;
+	// Every Tab here is one Workspace's: closing is off while its backend is
+	// not connected (ADR-0097).
+	const closeOff = useTabUnreachable(tabs[0]?.id);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: tabCount re-runs it when a Tab is added or closed beside the active one
 	useLayoutEffect(() => {
 		const strip = stripRef.current;
@@ -465,6 +486,7 @@ export function TabBar({
 							showSeparator={showSeparator}
 							onActivate={() => onActivate(tab.id)}
 							onClose={() => onClose(tab.id)}
+							closeOff={closeOff}
 							onDoubleClick={() => startRename(tab)}
 							onContextMenu={(e) => {
 								e.preventDefault();
@@ -517,8 +539,9 @@ export function TabBar({
 						}}
 					/>
 					<ContextMenuButton
-						label="Close Tab"
+						label={closeOff ? `Close Tab (${closeOff})` : "Close Tab"}
 						shortcut="&#8984;W"
+						disabled={!!closeOff}
 						onClick={() => {
 							onClose(contextMenu.tabId);
 							setContextMenu(null);
@@ -603,18 +626,24 @@ function ContextMenuButton({
 	label,
 	shortcut,
 	onClick,
+	disabled,
 }: {
 	label: string;
 	shortcut?: string;
 	onClick: () => void;
+	disabled?: boolean;
 }) {
-	const [hovered, setHovered] = useState(false);
+	const [hover, setHovered] = useState(false);
+	const hovered = hover && !disabled;
 
 	return (
 		<button
 			type="button"
+			disabled={disabled}
 			className="w-full text-left flex items-center justify-between rounded-md"
 			style={{
+				opacity: disabled ? 0.4 : 1,
+				cursor: disabled ? "default" : undefined,
 				color: hovered ? "var(--bg-primary)" : "var(--fg-primary)",
 				backgroundColor: hovered ? "var(--accent)" : "transparent",
 				fontSize: 13,

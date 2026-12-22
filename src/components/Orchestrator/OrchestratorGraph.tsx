@@ -49,6 +49,7 @@ import {
 import { restartOrchestrator } from "../../lib/orchestratorSession";
 import { toggleOrchestratorFileSearch } from "../../lib/orchestratorTabs";
 import { switchToPane } from "../../lib/paneLocation";
+import { useWorkspaceUnreachable } from "../../lib/workspaceReach";
 import {
 	buildWorkspaceRows,
 	flattenRowsToIds,
@@ -455,6 +456,8 @@ const ContainerNode = memo(function ContainerNode({
 	const { workspaceId, name, host, count } = data;
 	const actions = useContext(ActionsContext);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+	// Closing is off while its backend is not connected (ADR-0097).
+	const closeOff = useWorkspaceUnreachable(workspaceId);
 	return (
 		<>
 			{/* biome-ignore lint/a11y/noStaticElementInteractions: right-click menu of a Workspace container */}
@@ -535,10 +538,16 @@ const ContainerNode = memo(function ContainerNode({
 							onClick: () => openNewTask({ workspaceId }),
 						},
 						{ separator: true },
-						{
-							label: "Close Workspace",
-							onClick: () => actions.closeWorkspace(workspaceId),
-						},
+						closeOff
+							? {
+									label: `Close Workspace (${closeOff})`,
+									disabled: true,
+									onClick: () => {},
+								}
+							: {
+									label: "Close Workspace",
+									onClick: () => actions.closeWorkspace(workspaceId),
+								},
 					]}
 				/>
 			)}

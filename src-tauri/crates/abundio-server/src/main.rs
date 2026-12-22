@@ -230,6 +230,46 @@ impl abundio_core::host_api::HostClients for ServerClients {
     fn set_profile(&self, client: &ClientId, profile_id: &str) {
         self.profiles.lock().unwrap().insert(client.as_str().to_string(), profile_id.to_string());
     }
+    fn holder_alive(&self, key: &str) -> bool {
+        holder_conn(key).is_some_and(|conn| self.connections.is_open(conn))
+    }
+}
+
+/// Who holds a Workspace open (ADR-0097): a Window of one connection. Two
+/// apps both have a `main` Window, so the label alone would make them one
+/// Client: one's close would end the other's terminals, one's disconnect
+/// drop the other's hold.
+fn holder_key(conn: u64, client: &ClientId) -> String {
+    format!("{conn}/{}", client.as_str())
+}
+
+fn holder_conn(key: &str) -> Option<u64> {
+    key.split_once('/').and_then(|(conn, _)| conn.parse().ok())
+}
+
+/// The server's Clients as one request sees them: holds are its
+/// connection's (`holder_key`).
+struct RequestClients<'a> {
+    clients: &'a ServerClients,
+    conn: u64,
+}
+
+impl abundio_core::host_api::HostClients for RequestClients<'_> {
+    fn profiles(&self) -> std::collections::HashMap<String, String> {
+        self.clients.profiles()
+    }
+    fn is_alive(&self, client: &ClientId) -> bool {
+        self.clients.is_alive(client)
+    }
+    fn set_profile(&self, client: &ClientId, profile_id: &str) {
+        self.clients.set_profile(client, profile_id)
+    }
+    fn holder_key(&self, client: &ClientId) -> String {
+        holder_key(self.conn, client)
+    }
+    fn holder_alive(&self, key: &str) -> bool {
+        self.clients.holder_alive(key)
+    }
 }
 
 /// Everything the host commands reach on this server.
@@ -257,12 +297,22 @@ struct ServerHost {
     pending: abundio_core::control_protocol::PendingRequests,
     waits: abundio_core::control_protocol::WaitGraph,
     containers: abundio_core::container::Containers,
+    holders: abundio_core::workspace_holders::WorkspaceHolders,
 }
 
 impl ServerHost {
     /// Each request runs the same host command a local Profile's Window
     /// runs (`host_api`), or one of the server's own (`serve.rs`).
     fn with_host<R>(&self, f: impl FnOnce(&abundio_core::host_api::Host) -> R) -> R {
+        self.with_host_as(&self.clients, f)
+    }
+
+    /// `with_host`, the Clients seen as `clients` (one request's).
+    fn with_host_as<R>(
+        &self,
+        clients: &dyn abundio_core::host_api::HostClients,
+        f: impl FnOnce(&abundio_core::host_api::Host) -> R,
+    ) -> R {
         f(&abundio_core::host_api::Host {
                 workspaces: &self.workspaces,
                 profiles: &self.profiles,
@@ -274,8 +324,9 @@ impl ServerHost {
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
                 containers: &self.containers,
+                holders: &self.holders,
                 events: &self.events,
-                clients: &self.clients,
+                clients,
                 files: &self.files,
                 git: &self.git,
                 worktrees: &self.worktrees,
@@ -292,7 +343,7 @@ impl ServerHost {
 
     fn handler(self: Arc<Self>) -> serve::Handler {
         let builtin = serve::builtin_handler();
-        Arc::new(move |client, command, args| {
+        Arc::new(move |client, conn, command, args| {
             // A Window that was away from this Host asks for its panes'
             // screens (phase 10, a Joined profile reconnecting).
             if command == "pty_resync" {
@@ -303,10 +354,11 @@ impl ServerHost {
                 self.clients.connections.resync(client.as_str(), &ids);
                 return Ok(serde_json::Value::Null);
             }
-            match self.with_host(|host| abundio_core::host_api::dispatch(host, client, command, args.clone())) {
+            let clients = RequestClients { clients: &self.clients, conn };
+            match self.with_host_as(&clients, |host| abundio_core::host_api::dispatch(host, client, command, args.clone())) {
                 Some(result) => result
                     .map_err(|e| serde_json::to_value(&e).unwrap_or_else(|_| serde_json::Value::String(e.to_string()))),
-                None => builtin(client, command, args),
+                None => builtin(client, conn, command, args),
             }
         })
     }
@@ -576,6 +628,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         pending: Default::default(),
         waits: Default::default(),
         containers,
+        holders: Default::default(),
     });
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
@@ -584,8 +637,12 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         // A Client going away never stops its PTYs: their status is kept,
         // no longer sent to it.
         let (status, gone_host) = (status.clone(), host.clone());
-        let gone: serve::ClientGone = Arc::new(move |c: &ClientId| {
+        let gone: serve::ClientGone = Arc::new(move |c: &ClientId, conn: u64| {
             status.release_client(c.as_str());
+            // Going away is not closing (ADR-0097): it no longer has its
+            // Workspaces open, and nothing stops, its containers included.
+            // Only this connection's Window: another app's `main` keeps its.
+            gone_host.holders.drop_client(&holder_key(conn, c));
             gone_host.ptys.sizes.forget_client(c.as_str());
             gone_host.clients.profiles.lock().unwrap().remove(c.as_str());
         });

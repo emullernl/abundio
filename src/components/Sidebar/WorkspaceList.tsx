@@ -10,6 +10,7 @@ import { worktrees } from "../../lib/ipc";
 import { openNewTask } from "../../lib/openNewTask";
 import { buildRemoveWorkspaceMessage } from "../../lib/removeWorkspaceMessage";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { workspaceUnreachable } from "../../lib/workspaceReach";
 import {
 	buildWorkspaceRows,
 	flattenRowsToIds,
@@ -436,12 +437,17 @@ export function WorkspaceList({
 		(workspaceId: string): ContextMenuItem[] => {
 			const role = roleById.get(workspaceId);
 			const ws = workspaces.find((w) => w.id === workspaceId);
+			// Closing and removing change what runs on the Workspace's backend:
+			// off while it is not connected, saying why (ADR-0097).
+			const off = workspaceUnreachable(workspaceId);
+			const why = (label: string) => (off ? `${label} (${off})` : label);
 			// Only an Opened workspace has terminals to close; a dormant one
 			// offers to open instead (the same switch as clicking its row).
 			const items: ContextMenuItem[] = [
 				openedIds.has(workspaceId)
 					? {
-							label: "Close Workspace",
+							label: why("Close Workspace"),
+							disabled: off !== null,
 							onClick: () => requestClose(workspaceId),
 						}
 					: {
@@ -499,7 +505,8 @@ export function WorkspaceList({
 			// and leave the worktree on disk to be re-discovered) — so hide it here.
 			if (!role?.linkedPrimaryCwd) {
 				items.push({
-					label: "Remove Workspace…",
+					label: why("Remove Workspace…"),
+					disabled: off !== null,
 					onClick: () => setPendingDeleteId(workspaceId),
 				});
 			}
@@ -507,7 +514,8 @@ export function WorkspaceList({
 				const primaryCwd = role.linkedPrimaryCwd;
 				items.push({ separator: true });
 				items.push({
-					label: "Remove worktree…",
+					label: why("Remove worktree…"),
+					disabled: off !== null,
 					onClick: () => requestRemoveWorktree(ws, primaryCwd),
 				});
 			}
@@ -614,6 +622,8 @@ export function WorkspaceList({
 				? "Remove worktree…"
 				: "Remove Workspace…",
 			onDelete: () => {
+				// Never while its backend is out of reach (the X says why, ADR-0097).
+				if (workspaceUnreachable(workspace.id)) return;
 				// On a linked worktree the X removes the worktree (deletes the folder),
 				// matching the context menu; everywhere else it removes the workspace.
 				const role = roleById.get(workspace.id);

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { sendNotification } from "../lib/desktop";
+import { takeKept } from "../lib/keptWorkspaces";
 import { sameJson } from "../lib/layoutOps";
 import { findPaneLocation, isPaneVisible } from "../lib/notificationRouter";
 import { parseTabLayout } from "../lib/paneTree";
@@ -811,6 +812,13 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 			set({
 				openedWorkspaceIds: new Set([...s.openedWorkspaceIds, workspaceId]),
 			});
+			// Closed here while another Window kept its terminals running: they
+			// reattach, unless they ended meanwhile (ADR-0097).
+			if (takeKept(workspaceId)) {
+				void import("../lib/paneRestart").then((m) =>
+					m.recoverKeptWorkspace(workspaceId),
+				);
+			}
 		},
 
 		unmarkWorkspaceOpened: (workspaceId) => {

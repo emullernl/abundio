@@ -6,7 +6,11 @@
  * restores too. They are fire-and-forget: a failed write is logged and must
  * never break opening or closing a Workspace.
  */
-import { type WorkspaceRestoreSet, workspaces } from "./ipc";
+import {
+	type WorkspaceCloseAnswer,
+	type WorkspaceRestoreSet,
+	workspaces,
+} from "./ipc";
 
 /** The last write queued per row, so writes to one row land in the order
  *  they were made. The commands are `async`, so Tauri runs each invoke as
@@ -34,17 +38,39 @@ function fire(key: string, what: string, write: () => Promise<void>): void {
 	});
 }
 
-/** Put a Workspace on its Profile's restore list. */
-export function rememberOpened(workspaceId: string): void {
-	fire(`opened:${workspaceId}`, "remember opened", () =>
-		workspaces.setRestoreOpened(workspaceId, true),
+/** Run `write` after the previous write to the same row, and hand back
+ *  its answer or its failure (unlike `fire`). */
+function queued<T>(key: string, write: () => Promise<T>): Promise<T> {
+	const result = (lastWrite.get(key) ?? Promise.resolve()).then(write);
+	const next = result.then(
+		() => {},
+		() => {},
+	);
+	lastWrite.set(key, next);
+	void next.then(() => {
+		if (lastWrite.get(key) === next) lastWrite.delete(key);
+	});
+	return result;
+}
+
+/** **Close workspace** on its backend (ADR-0097), after any open of the same
+ *  Workspace still being sent, so the backend sees them in order. Its
+ *  failure is the caller's: the Workspace then stays open. */
+export function closeOnHost(
+	workspaceId: string,
+	forget: boolean,
+	onlyIfKept = false,
+): Promise<WorkspaceCloseAnswer> {
+	return queued(`opened:${workspaceId}`, () =>
+		workspaces.close(workspaceId, forget, onlyIfKept),
 	);
 }
 
-/** Take a Workspace off its Profile's restore list (the user closed it). */
-export function forgetOpened(workspaceId: string): void {
-	fire(`opened:${workspaceId}`, "forget opened", () =>
-		workspaces.setRestoreOpened(workspaceId, false),
+/** Put a Workspace on its Profile's restore list. Also tells its backend
+ *  that this Window has it open (ADR-0097). */
+export function rememberOpened(workspaceId: string): void {
+	fire(`opened:${workspaceId}`, "remember opened", () =>
+		workspaces.setRestoreOpened(workspaceId, true),
 	);
 }
 

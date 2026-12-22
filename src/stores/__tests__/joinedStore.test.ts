@@ -33,6 +33,11 @@ const workspace = (id: string, ptyId = "", node: Node = {}) => ({
 	],
 });
 
+/** The Window's event handlers, by event: registered once per module. */
+const handlers = vi.hoisted(
+	() => new Map<string, (e: { payload: unknown }) => void>(),
+);
+
 vi.mock("../../lib/ipc", () => ({
 	joinedApi: {
 		list: vi.fn(),
@@ -45,7 +50,12 @@ vi.mock("../../lib/ipc", () => ({
 	hostsApi: {
 		list: vi.fn(() => Promise.resolve([{ id: "box", name: "Build box" }])),
 	},
-	listenToThisWindow: vi.fn(() => Promise.resolve(() => {})),
+	listenToThisWindow: vi.fn(
+		(event: string, handler: (e: { payload: unknown }) => void) => {
+			handlers.set(event, handler);
+			return Promise.resolve(() => {});
+		},
+	),
 	metrics: { onAppMetrics: vi.fn(() => Promise.resolve(() => {})) },
 	// The Host's Agent list follows its settings changes (hostAgentsStore).
 	listen: vi.fn(() => Promise.resolve(() => {})),
@@ -62,7 +72,7 @@ vi.mock("../../lib/ipc", () => ({
 }));
 
 import { joinedHostOfWorkspace, resetRouting } from "../../lib/hostRouting";
-import { joinedApi } from "../../lib/ipc";
+import { joinedApi, workspaces as workspacesApi } from "../../lib/ipc";
 import { LOCAL_MACHINE } from "../../lib/machineLoad";
 import {
 	hasPendingAgent,
@@ -368,6 +378,144 @@ describe("joinedStore (phase 10)", () => {
 			warn.mockRestore();
 			vi.useRealTimers();
 		}
+	});
+
+	/** Joined with "a" and "b" Opened here, then the Host went away. */
+	const awayFromHost = async (
+		restoreSet: () => Promise<unknown>,
+		missing: () => Promise<unknown> = () => Promise.resolve([]),
+	) => {
+		vi.mocked(joinedApi.join).mockResolvedValue(undefined as never);
+		vi.mocked(joinedApi.list).mockResolvedValue([
+			{
+				hostId: "box",
+				remoteProfileId: "remote-p",
+				remoteProfileName: "Build",
+				workspacesJson: "[]",
+				lastSeenMs: 1,
+			},
+		]);
+		let opened: () => Promise<unknown> = () =>
+			Promise.resolve({ opened: ["a", "b"], active: null });
+		vi.mocked(joinedApi.callOn).mockImplementation(((
+			_h: string,
+			command: string,
+		) =>
+			command === "workspace_list"
+				? Promise.resolve([workspace("a", "pa"), workspace("b", "pb")])
+				: command === "host_settings_get"
+					? Promise.resolve(hostSettings)
+					: command === "workspace_restore_set"
+						? opened()
+						: command === "workspace_missing_folders"
+							? missing()
+							: command === "pty_alive"
+								? Promise.resolve(["pa", "pb"])
+								: Promise.resolve(null)) as typeof joinedApi.callOn);
+		await useJoinedStore.getState().loadJoined();
+		await vi.waitFor(() =>
+			expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+				new Set(["a", "b"]),
+			),
+		);
+		usePtyActivityStore.setState({ panePtyMap: { "p-a": "pa", "p-b": "pb" } });
+		handlers.get("host-connection-lost")?.({
+			payload: { host: "box", reason: "gone" },
+		});
+		await vi.waitFor(() =>
+			expect(useJoinedStore.getState().links.box?.state).toBe("offline"),
+		);
+		opened = restoreSet;
+		vi.mocked(workspacesApi.setRestoreOpened).mockClear();
+		handlers.get("host-connected")?.({ payload: { host: "box" } });
+		await vi.waitFor(() =>
+			expect(useJoinedStore.getState().links.box).toEqual({ state: "online" }),
+		);
+	};
+
+	it("back on the Host, shows closed what another window closed meanwhile, and holds the rest again (ADR-0097)", async () => {
+		await awayFromHost(() => Promise.resolve({ opened: ["b"], active: null }));
+		await vi.waitFor(() =>
+			expect(joinedApi.callOn).toHaveBeenCalledWith("box", "pty_resync", {
+				ptyIds: ["pb"],
+			}),
+		);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["b"]),
+		);
+		// Its panes keep their ids for a later open, and nothing was started.
+		const a = useWorkspaceStore.getState().workspaces.find((w) => w.id === "a");
+		expect(JSON.parse(a?.tabs[0].layoutJson ?? "{}").ptyId).toBe("pa");
+		expect(hasPendingAgent("p-a")).toBe(false);
+		// This Window has "b" open again, on the Host.
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("b", true),
+		);
+		expect(workspacesApi.setRestoreOpened).not.toHaveBeenCalledWith(
+			"a",
+			expect.anything(),
+		);
+	});
+
+	it("back on the Host, restarts nothing and closes nothing when its list cannot be read, but holds them all again", async () => {
+		await awayFromHost(() => Promise.reject(new Error("no")));
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("b", true);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["a", "b"]),
+		);
+		expect(joinedApi.callOn).not.toHaveBeenCalledWith(
+			"box",
+			"pty_resync",
+			expect.anything(),
+		);
+	});
+
+	it("back on the Host, never takes a Workspace whose folder is missing there for closed elsewhere", async () => {
+		// Its folder is missing on the Host, so its restore list leaves it out.
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["b"], active: null }),
+			() => Promise.resolve(["a"]),
+		);
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["a", "b"]),
+		);
+	});
+
+	it("back on the Host, closes nothing when its Missing folders cannot be read", async () => {
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["b"], active: null }),
+			() => Promise.reject(new Error("no")),
+		);
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["a", "b"]),
+		);
+	});
+
+	it("a Profile switch tells each connected Host this Window has gone, stopping nothing there", async () => {
+		await awayFromHost(() =>
+			Promise.resolve({ opened: ["a", "b"], active: null }),
+		);
+		vi.mocked(joinedApi.list).mockResolvedValue([]);
+		await useJoinedStore.getState().loadJoined();
+		expect(joinedApi.callOn).toHaveBeenCalledWith(
+			"box",
+			"control_owner_gone",
+			{},
+		);
+		expect(joinedApi.callOn).not.toHaveBeenCalledWith(
+			"box",
+			"workspace_close",
+			expect.anything(),
+		);
 	});
 
 	it("reads a Host's Workspace changes again, except while connecting", () => {

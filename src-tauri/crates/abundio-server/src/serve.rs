@@ -16,12 +16,13 @@ use abundio_core::port_forward::{self, LinkStreams, PortStreamTarget};
 use serde_json::Value;
 
 /// Runs one command for one Client: what the server can do (phase 7b fills
-/// it with the host commands).
-pub type Handler = Arc<dyn Fn(&ClientId, &str, Value) -> Result<Value, Value> + Send + Sync>;
+/// it with the host commands). The `u64` is the Client's connection: Window
+/// labels repeat across apps (each has a `main`), connections never do.
+pub type Handler = Arc<dyn Fn(&ClientId, u64, &str, Value) -> Result<Value, Value> + Send + Sync>;
 
 /// Told when a Client is gone (its Window closed, or its connection ended),
-/// to forget what it held.
-pub type ClientGone = Arc<dyn Fn(&ClientId) + Send + Sync>;
+/// to forget what it held; with the connection it spoke on.
+pub type ClientGone = Arc<dyn Fn(&ClientId, u64) + Send + Sync>;
 
 /// PTY output frames a connection may have queued (each at most 16 KB, so
 /// about 1 MB) before more are dropped: a slow Client never slows a PTY.
@@ -106,6 +107,11 @@ impl Connections {
     /// Open Port forward streams (`StreamOpen`) with `target`. Once.
     pub fn use_port_streams(&self, target: Arc<dyn PortStreamTarget>) {
         let _ = self.port_streams.set(target);
+    }
+
+    /// Whether connection `conn` is still open.
+    pub fn is_open(&self, conn: u64) -> bool {
+        self.conns.lock().unwrap().contains_key(&conn)
     }
 
     /// Whether `client` speaks on an open connection.
@@ -407,7 +413,7 @@ pub fn serve(
                 connections.clients.lock().unwrap().insert(client.clone(), id);
                 let (connections, handler) = (connections.clone(), handler.clone());
                 std::thread::spawn(move || {
-                    let (ok, err) = match handler(&ClientId(client), &command, args) {
+                    let (ok, err) = match handler(&ClientId(client), id, &command, args) {
                         Ok(v) => (Some(v), None),
                         Err(e) => (None, Some(e)),
                     };
@@ -416,7 +422,7 @@ pub fn serve(
             }
             Ok(Some(Frame::Message(Message::ClientClosed { client }))) => {
                 connections.clients.lock().unwrap().remove(&client);
-                gone(&ClientId(client));
+                gone(&ClientId(client), id);
             }
             Ok(Some(Frame::Message(Message::StreamOpen { stream, workspace_id, port }))) => {
                 open_stream(&connections, id, &streams, stream, workspace_id, port);
@@ -436,7 +442,7 @@ pub fn serve(
     // The desktop app went away: every Window it spoke for is gone.
     for client in connections.clients_of(id) {
         connections.clients.lock().unwrap().remove(&client);
-        gone(&ClientId(client));
+        gone(&ClientId(client), id);
     }
     connections.conns.lock().unwrap().remove(&id);
     // Its Port forward streams end with it (after the removal: a stream
@@ -502,7 +508,7 @@ fn open_stream(
 
 /// The commands every server answers before phase 7b brings the rest.
 pub fn builtin_handler() -> Handler {
-    Arc::new(|_client, command, _args| match command {
+    Arc::new(|_client, _conn, command, _args| match command {
         "server_ping" => Ok(serde_json::json!({ "version": host_protocol::VERSION })),
         other => Err(Value::String(format!("{other} is not available on this Host yet"))),
     })
@@ -629,7 +635,7 @@ mod tests {
         let gone_list = Arc::new(Mutex::new(Vec::new()));
         let gone: ClientGone = {
             let g = gone_list.clone();
-            Arc::new(move |c: &ClientId| g.lock().unwrap().push(c.as_str().to_string()))
+            Arc::new(move |c: &ClientId, _conn: u64| g.lock().unwrap().push(c.as_str().to_string()))
         };
         let (connections, client, heard) = pair(builtin_handler(), gone);
         assert_eq!(client.server_version, host_protocol::VERSION);
@@ -658,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_stopping_server_tells_its_clients_nothing_more() {
-        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_, _| {}));
         let ping = || client.request("w1", "server_ping", Value::Null, Some(Duration::from_secs(5))).unwrap();
         ping();
         connections.broadcast_value("before", Value::Null);
@@ -708,7 +714,7 @@ mod tests {
     #[test]
     fn port_forward_streams_cross_the_connection_beside_pty_output() {
         use std::io::{Read, Write};
-        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_| {}));
+        let (connections, client, heard) = pair(builtin_handler(), Arc::new(|_, _| {}));
         // No target yet: refused, with the reason.
         let err = client.open_stream("ws-1", 5173, Duration::from_secs(5)).err().unwrap();
         assert!(err.contains("does not run containers"), "{err}");
@@ -746,13 +752,13 @@ mod tests {
 
     #[test]
     fn a_slow_request_does_not_hold_up_the_others() {
-        let handler: Handler = Arc::new(|_c, command, _a| {
+        let handler: Handler = Arc::new(|_c, _conn, command, _a| {
             if command == "slow" {
                 std::thread::sleep(Duration::from_millis(500));
             }
             Ok(Value::String(command.to_string()))
         });
-        let (_connections, client, _heard) = pair(handler, Arc::new(|_| {}));
+        let (_connections, client, _heard) = pair(handler, Arc::new(|_, _| {}));
         let slow = {
             let client = client.clone();
             std::thread::spawn(move || client.request("w", "slow", Value::Null, None))
@@ -769,11 +775,11 @@ mod tests {
         let gone_list = Arc::new(Mutex::new(Vec::new()));
         let gone: ClientGone = {
             let g = gone_list.clone();
-            Arc::new(move |c: &ClientId| g.lock().unwrap().push(c.as_str().to_string()))
+            Arc::new(move |c: &ClientId, _conn: u64| g.lock().unwrap().push(c.as_str().to_string()))
         };
         let (a, b) = UnixStream::pair().unwrap();
         let connections = Arc::new(Connections::default());
-        let handler: Handler = Arc::new(|_c, _cmd, _a| {
+        let handler: Handler = Arc::new(|_c, _conn, _cmd, _a| {
             std::thread::sleep(Duration::from_secs(60));
             Ok(Value::Null)
         });

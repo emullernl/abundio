@@ -18,9 +18,11 @@ import {
 	profileContainersApi,
 	pty,
 	tabs as tabsApi,
+	type WorkspaceCloseAnswer,
 	workspaces as workspacesApi,
 	worktrees as worktreesApi,
 } from "../lib/ipc";
+import { noteKept } from "../lib/keptWorkspaces";
 import {
 	commitLayout,
 	forgetLayout,
@@ -67,7 +69,12 @@ import type {
 } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
 import {
-	forgetOpened,
+	assertWorkspaceReachable,
+	tabUnreachable,
+	UnreachableError,
+} from "../lib/workspaceReach";
+import {
+	closeOnHost,
 	pickActive,
 	rememberActive,
 } from "../lib/workspaceRestore";
@@ -76,7 +83,8 @@ import {
 	type RemovalEnded,
 	removalErrorText,
 } from "../lib/worktreeRemoval";
-import { stopContainerOnClose, useContainerStore } from "./containerStore";
+import { useCloseNoticeStore } from "./closeNoticeStore";
+import { useContainerStore } from "./containerStore";
 import { useExplorerStore } from "./explorerStore";
 import { agentsForHost } from "./hostAgentsStore";
 import { useNotesStore } from "./notesStore";
@@ -322,12 +330,35 @@ interface WorkspaceState {
 		primaryCwd: string,
 		worktreePath: string,
 	) => Promise<{ ok: boolean; error?: string } | null>;
-	deleteWorkspace: (id: string) => Promise<void>;
-	/** Close a Workspace: kill its PTYs and close its File windows. By default
-	 *  it is also taken off its Profile's **Workspace restore** list, because
-	 *  the user closed it. Profile switch passes `{ forget: false }`: the
-	 *  Workspace must come back when the Profile is opened again (ADR-0052). */
-	closeWorkspace: (id: string, opts?: { forget?: boolean }) => Promise<void>;
+	/** `afterRemoval`: the follow-up to a worktree removal, whose backend
+	 *  already deleted it: no reach check, and a failed delete there is only
+	 *  logged, so this Window drops it either way. */
+	deleteWorkspace: (
+		id: string,
+		opts?: { afterRemoval?: boolean },
+	) => Promise<void>;
+	/** **Close workspace** (ADR-0097): its backend ends every PTY of it,
+	 *  also those in Tabs this Window never showed, then this Window tears
+	 *  its panes down and closes its File windows. By default it is also
+	 *  taken off its Profile's **Workspace restore** list, because the user
+	 *  closed it. Profile switch passes `{ forget: false }`: the Workspace
+	 *  must come back when the Profile is opened again (ADR-0052).
+	 *
+	 *  On a Host another connected Window may have it open: then nothing
+	 *  stops (`kept`), this Window only stops showing it, and a notice says
+	 *  so. Refused while the backend is not connected; a failed close leaves
+	 *  the Workspace open and throws. `null`: no such Workspace here.
+	 *
+	 *  `onlyIfKept`: the caller skipped its busy warning because the check
+	 *  said another Window has it open. If that is no longer so the backend
+	 *  changes nothing and the answer is `wouldEnd`: the caller warns again
+	 *  (or refuses). `afterRemoval`: the follow-up to a worktree removal,
+	 *  whose backend already deleted the Workspace and ended its PTYs, so
+	 *  this Window only drops what it holds of it, reachable or not. */
+	closeWorkspace: (
+		id: string,
+		opts?: { forget?: boolean; onlyIfKept?: boolean; afterRemoval?: boolean },
+	) => Promise<WorkspaceCloseAnswer | null>;
 	renameWorkspace: (id: string, name: string) => Promise<void>;
 	setWorktreeSetupCommands: (id: string, commands: string) => Promise<void>;
 	setActiveWorkspace: (id: string | null) => void;
@@ -634,6 +665,171 @@ export function mergeRemoteWorkspaces(
  * PTY — resuming its last session when it can (**Session resume**, ADR-0050).
  * Agents that no longer exist are skipped — the pane comes up as a plain shell.
  */
+/** Each terminal pane's ptyId as its layout has it, for a pane this Window
+ *  has no live id for (ADR-0020 update). */
+function layoutPtyIds(layout: PaneNode): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const node of terminalNodes(layout)) {
+		if (node.ptyId) out[node.id] = node.ptyId;
+	}
+	return out;
+}
+
+/** Workspaces whose close is on its way to their backend (ADR-0097), with
+ *  how many closes of each are: two quick closes of one Workspace must not
+ *  clear each other's mark. */
+const closingWorkspaces = new Map<string, number>();
+
+function beginClosing(workspaceId: string): void {
+	closingWorkspaces.set(
+		workspaceId,
+		(closingWorkspaces.get(workspaceId) ?? 0) + 1,
+	);
+}
+
+function endClosing(workspaceId: string): void {
+	const left = (closingWorkspaces.get(workspaceId) ?? 1) - 1;
+	if (left > 0) closingWorkspaces.set(workspaceId, left);
+	else closingWorkspaces.delete(workspaceId);
+}
+
+/** Whether `workspaceId`'s close is in flight (tests). */
+export function isClosingWorkspace(workspaceId: string): boolean {
+	return closingWorkspaces.has(workspaceId);
+}
+
+/** The Workspace a PTY belongs to: by the pane running it, else by a
+ *  layout naming it. */
+function workspaceIdOfPty(ptyId: string): string | undefined {
+	const store = useWorkspaceStore.getState();
+	for (const [paneId, id] of Object.entries(
+		usePtyActivityStore.getState().panePtyMap,
+	)) {
+		if (id === ptyId) {
+			const ws = store.findWorkspaceForPane(paneId);
+			if (ws) return ws.id;
+		}
+	}
+	for (const ws of store.workspaces) {
+		for (const t of ws.tabs) {
+			const layout = parseTabLayout(t.layoutJson);
+			if (layout && terminalNodes(layout).some((n) => n.ptyId === ptyId)) {
+				return ws.id;
+			}
+		}
+	}
+	return undefined;
+}
+
+/** The Window's part of a close whose terminals ended: tear every pane down
+ *  at once, synchronously (ADR-0020), close its File windows, and blank its
+ *  layouts' ptyIds so fresh PTYs start on the next open, with the Agents
+ *  they remember queued to relaunch. */
+function tearDownClosedWorkspace(id: string): void {
+	const get = useWorkspaceStore.getState;
+	const state = get();
+	const workspace = state.workspaces.find((s) => s.id === id);
+	if (!workspace) return;
+	for (const tab of workspace.tabs) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (!layout) continue;
+		const fromLayout = layoutPtyIds(layout);
+		for (const paneId of collectPaneIds(layout)) {
+			teardownTerminal(paneId, fromLayout[paneId]);
+		}
+	}
+	useExplorerStore.getState().clearWorkspaceFilePanes(id);
+	// Reset dot to grey
+	usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
+	// Its File windows close with it and are remembered, to reopen with
+	// it. Unsaved edits were asked about by the caller (ADR-0046).
+	fileWindows.close([id]).catch(() => {});
+	const isActive = state.activeWorkspaceId === id;
+	useWorkspaceStore.setState({
+		workspaces: state.workspaces.map((s) =>
+			s.id === id
+				? {
+						...s,
+						tabs: s.tabs.map((t) => {
+							const layout = parseTabLayout(t.layoutJson);
+							if (!layout) return t;
+							const cleared = clearPtyIds(layout);
+							if (!isOrchestrator(s)) {
+								seedPendingAgentsForLayout(cleared);
+							}
+							return {
+								...t,
+								layoutJson: JSON.stringify(cleared),
+							};
+						}),
+					}
+				: s,
+		),
+		activeWorkspaceId: isActive ? null : state.activeWorkspaceId,
+		focusedPaneId: isActive ? null : state.focusedPaneId,
+	});
+}
+
+/** The Window's part of a close another connected Window keeps running
+ *  (ADR-0097): stop showing its panes, as leaving a Joined profile does,
+ *  but keep their ptyIds (reopening reattaches), queue no Agent relaunch
+ *  and keep their logs. A notice says why nothing stopped. */
+function detachKeptWorkspace(id: string): void {
+	const name = detachWorkspaceHere(id);
+	if (name !== null) useCloseNoticeStore.getState().addKept(id, name);
+}
+
+/**
+ * A Joined Workspace Opened here that another Window closed while this one
+ * was away from its Host (ADR-0097): it shows as closed, its panes let go
+ * of terminals that ended there, and nothing is started. Opening it again
+ * starts them as for any closed Workspace.
+ */
+export function detachClosedElsewhere(id: string): void {
+	const panePtys = usePtyActivityStore.getState().panePtyMap;
+	const ptyIds = new Set<string>();
+	for (const tab of useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.id === id)?.tabs ?? []) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (!layout) continue;
+		for (const [paneId, ptyId] of Object.entries(layoutPtyIds(layout))) {
+			ptyIds.add(ptyId);
+			if (panePtys[paneId]) ptyIds.add(panePtys[paneId]);
+		}
+	}
+	detachWorkspaceHere(id);
+	const activity = usePtyActivityStore.getState();
+	for (const ptyId of ptyIds) activity.removePty(ptyId, { local: true });
+}
+
+/** Let go of a Workspace in this Window without ending its terminals: its
+ *  panes detach, keeping their ptyIds, and it is no longer Opened here.
+ *  Reopening it checks which still run (`noteKept`). Its name, or null when
+ *  there is no such Workspace. */
+function detachWorkspaceHere(id: string): string | null {
+	const get = useWorkspaceStore.getState;
+	const state = get();
+	const workspace = state.workspaces.find((s) => s.id === id);
+	if (!workspace) return null;
+	for (const tab of workspace.tabs) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (!layout) continue;
+		for (const paneId of collectPaneIds(layout)) detachTerminal(paneId);
+	}
+	useExplorerStore.getState().clearWorkspaceFilePanes(id);
+	usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
+	fileWindows.close([id]).catch(() => {});
+	// Its terminals may end elsewhere before it is opened here again.
+	noteKept(id);
+	const isActive = state.activeWorkspaceId === id;
+	useWorkspaceStore.setState({
+		activeWorkspaceId: isActive ? null : state.activeWorkspaceId,
+		focusedPaneId: isActive ? null : state.focusedPaneId,
+	});
+	return workspace.name;
+}
+
 function seedPendingAgentsForLayout(
 	layout: PaneNode,
 	agents?: CodingAgent[],
@@ -1241,18 +1437,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		removals.endPending(workspaceId, true);
 		// Drop what this Window holds of it. The record is gone already, so
 		// the delete is a no-op there; without Rust (tests, the demo) these do
-		// the whole teardown.
+		// the whole teardown. Nothing is left to ask the backend, so a link
+		// that dropped since never keeps it in this Window's list.
 		await get()
-			.closeWorkspace(workspaceId)
+			.closeWorkspace(workspaceId, { afterRemoval: true })
 			.catch((e) => console.warn("[worktree] close after removal", e));
 		await get()
-			.deleteWorkspace(workspaceId)
+			.deleteWorkspace(workspaceId, { afterRemoval: true })
 			.catch((e) => console.warn("[worktree] delete after removal", e));
 		return { ok: true };
 	},
 
-	deleteWorkspace: async (id) => {
+	deleteWorkspace: async (id, opts) => {
 		const workspace = get().workspaces.find((s) => s.id === id);
+		// Its backend ends its PTYs with the delete (ADR-0097): never while it
+		// cannot be reached. After a worktree removal the backend deleted it
+		// already, so nothing waits on it.
+		if (workspace && !opts?.afterRemoval) assertWorkspaceReachable(id);
 		if (workspace) {
 			// Permanently tear down every pane across all tabs — kills PTYs, stops
 			// background trackers, and purges activity entries so the Overview bar
@@ -1262,8 +1463,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			for (const tab of workspace.tabs) {
 				const layout = parseTabLayout(tab.layoutJson);
 				if (!layout) continue;
+				const fromLayout = layoutPtyIds(layout);
 				for (const paneId of collectPaneIds(layout)) {
-					teardownTerminal(paneId);
+					teardownTerminal(paneId, fromLayout[paneId]);
 				}
 			}
 		}
@@ -1273,7 +1475,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Close its File windows while their rows still name them; the
 		// delete then cascades the rows away (ADR-0046).
 		await fileWindows.close([id]).catch(() => {});
-		await workspacesApi.delete(id);
+		if (opts?.afterRemoval) {
+			await workspacesApi
+				.delete(id)
+				.catch((e) => console.warn("[worktree] delete after removal", e));
+		} else {
+			await workspacesApi.delete(id);
+		}
 		usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
 		useWorkspaceGitStore.getState().remove(id);
 		set((state) => ({
@@ -1284,62 +1492,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	},
 
 	closeWorkspace: async (id, opts) => {
-		const state = get();
-		const workspace = state.workspaces.find((s) => s.id === id);
-		if (!workspace) return;
-		// A Joined profile's Workspace closes as any other: its terminals stop
-		// (on its Host), as closing means. Only Leave and a Profile switch
-		// stop showing one without stopping it (`detachTerminal`, phase 10).
-		if (opts?.forget ?? true) forgetOpened(id);
-
-		const activityStore = usePtyActivityStore.getState();
-
-		// Permanently tear down every pane: kill PTYs, stop background trackers,
-		// and purge activity entries so the Overview bar counts drop (ADR-0020).
-		for (const tab of workspace.tabs) {
-			const layout = parseTabLayout(tab.layoutJson);
-			if (!layout) continue;
-			for (const paneId of collectPaneIds(layout)) {
-				teardownTerminal(paneId);
-			}
-			// Clean up file pane state
-			useExplorerStore.getState().clearWorkspaceFilePanes(id);
+		if (!get().workspaces.some((s) => s.id === id)) return null;
+		// After a worktree removal its backend deleted it and ended its PTYs
+		// already: only this Window's share is left to drop.
+		if (opts?.afterRemoval) {
+			tearDownClosedWorkspace(id);
+			return "ended";
 		}
-
-		// Reset dot to grey
-		activityStore.unmarkWorkspaceOpened(id);
-		stopContainerOnClose(id);
-
-		// Its File windows close with it and are remembered, to reopen with
-		// it. Unsaved edits were asked about by the caller (ADR-0046).
-		fileWindows.close([id]).catch(() => {});
-
-		// Clear ptyIds from layouts so fresh PTYs spawn on next open, and re-seed
-		// pendingAgentRegistry for any pane that remembers an agent.
-		const isActive = state.activeWorkspaceId === id;
-		set({
-			workspaces: state.workspaces.map((s) =>
-				s.id === id
-					? {
-							...s,
-							tabs: s.tabs.map((t) => {
-								const layout = parseTabLayout(t.layoutJson);
-								if (!layout) return t;
-								const cleared = clearPtyIds(layout);
-								if (!isOrchestrator(s)) {
-									seedPendingAgentsForLayout(cleared);
-								}
-								return {
-									...t,
-									layoutJson: JSON.stringify(cleared),
-								};
-							}),
-						}
-					: s,
-			),
-			activeWorkspaceId: isActive ? null : state.activeWorkspaceId,
-			focusedPaneId: isActive ? null : state.focusedPaneId,
-		});
+		// Closing changes what runs on its backend: never while it cannot be
+		// reached, so nothing is said to stop that did not (ADR-0097).
+		assertWorkspaceReachable(id);
+		// The backend decides and ends its PTYs, every Tab's, shown or not.
+		// Meanwhile their exits are no news here (`setPtyStatus`).
+		beginClosing(id);
+		let answer: WorkspaceCloseAnswer;
+		try {
+			answer = await closeOnHost(
+				id,
+				opts?.forget ?? true,
+				opts?.onlyIfKept ?? false,
+			);
+		} catch (e) {
+			endClosing(id);
+			throw e;
+		}
+		try {
+			if (answer === "kept") detachKeptWorkspace(id);
+			else if (answer === "ended") tearDownClosedWorkspace(id);
+			// `wouldEnd`: nothing changed, the caller decides again.
+		} finally {
+			endClosing(id);
+		}
+		return answer;
 	},
 
 	renameWorkspace: async (id, name) => {
@@ -1615,6 +1799,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	},
 
 	closeTab: async (tabId) => {
+		// Its terminals end on its backend and its layout changes there: never
+		// while that cannot be reached (ADR-0097).
+		const unreachable = tabUnreachable(tabId);
+		if (unreachable) throw new UnreachableError(unreachable);
 		const state = get();
 		// Find which workspace owns this tab
 		const workspace = state.workspaces.find((s) =>
@@ -1631,8 +1819,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		if (tab) {
 			const layout = parseTabLayout(tab.layoutJson);
 			if (layout) {
+				// A pane this Window never showed has only its layout's ptyId,
+				// and on a Host that PTY can still run (ADR-0097).
+				const fromLayout = layoutPtyIds(layout);
 				for (const paneId of collectPaneIds(layout)) {
-					teardownTerminal(paneId);
+					teardownTerminal(paneId, fromLayout[paneId]);
 					useExplorerStore.getState().unregisterFilePane(paneId);
 				}
 			}
@@ -1936,10 +2127,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		await saveLayout(tabId, tab.layoutJson);
 	},
 
-	setPtyStatus: (ptyId, status) =>
+	setPtyStatus: (ptyId, status) => {
+		// A Workspace being closed: its PTYs' ends are the close, not news,
+		// and its panes go as soon as its backend answers (ADR-0097).
+		if (status.type === "exited" && closingWorkspaces.size > 0) {
+			const ws = workspaceIdOfPty(ptyId);
+			if (ws && closingWorkspaces.has(ws)) return;
+		}
 		set((state) => ({
 			ptyStatuses: { ...state.ptyStatuses, [ptyId]: status },
-		})),
+		}));
+	},
 
 	toggleSearch: (paneId) =>
 		set((state) => {

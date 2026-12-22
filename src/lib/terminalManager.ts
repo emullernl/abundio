@@ -3087,13 +3087,18 @@ export function killUnmountedPanePty(paneId: string, ptyId: string): void {
  * finds no instance and no-ops instead of re-starting a tracker on a dead PTY.
  * See ADR-0020.
  */
-export function teardownTerminal(paneId: string): void {
+export function teardownTerminal(paneId: string, layoutPtyId?: string): void {
 	const actStore = usePtyActivityStore.getState();
 	// Authoritative live ptyId: the mounted instance, else panePtyMap (written at
 	// spawn, ahead of the layout write-back, and surviving instance disposal).
-	// Never the layout's node.ptyId. See ADR-0020.
+	// Only when neither has one, the layout's node.ptyId (`layoutPtyId`): on a
+	// Host a pane this Window never showed can still run a PTY, which only its
+	// layout names (ADR-0020 update, ADR-0097).
 	const ptyId =
-		instances.get(paneId)?.ptyId || actStore.panePtyMap[paneId] || "";
+		instances.get(paneId)?.ptyId ||
+		actStore.panePtyMap[paneId] ||
+		layoutPtyId ||
+		"";
 	if (ptyId) {
 		// Stop any tracker started by a prior switch-away first, so the kill's
 		// exit event reaches no listener and can't re-create the entry via the

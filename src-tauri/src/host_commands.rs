@@ -53,6 +53,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let pending = app.state::<crate::control_protocol::PendingRequests>();
     let waits = app.state::<crate::control_protocol::WaitGraph>();
     let containers = app.state::<crate::container::Containers>();
+    let holders = app.state::<crate::workspace_holders::WorkspaceHolders>();
     f(&Host {
         workspaces: &workspaces,
         profiles: &profiles,
@@ -77,6 +78,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         pending: &pending,
         waits: &waits,
         containers: &containers,
+        holders: &holders,
     })
 }
 

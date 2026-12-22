@@ -266,7 +266,7 @@ describe("deleteProfile", () => {
 });
 
 describe("switchProfile", () => {
-	const closeWorkspace = vi.fn(() => Promise.resolve());
+	const closeWorkspace = vi.fn(() => Promise.resolve("ended" as const));
 	const loadWorkspaces = vi.fn(() => Promise.resolve());
 
 	beforeEach(() => {
@@ -288,6 +288,7 @@ describe("switchProfile", () => {
 		);
 		closeWorkspace.mockImplementationOnce(async () => {
 			order.push("close");
+			return "ended" as const;
 		});
 		await useProfileStore.getState().switchProfile("p-work");
 		expect(order).toEqual(["claim", "close"]);
@@ -296,6 +297,16 @@ describe("switchProfile", () => {
 		expect(closeWorkspace).toHaveBeenCalledWith("ws-1", { forget: false });
 		expect(loadWorkspaces).toHaveBeenCalled();
 		expect(useProfileStore.getState().activeProfileId).toBe("p-work");
+	});
+
+	it("forgets what was kept running elsewhere in the old Profile (ADR-0097)", async () => {
+		const { noteKept, takeKept } = await import("../../lib/keptWorkspaces");
+		closeWorkspace.mockImplementationOnce(async () => {
+			noteKept("ws-1");
+			return "ended" as const;
+		});
+		await useProfileStore.getState().switchProfile("p-work");
+		expect(takeKept("ws-1")).toBe(false);
 	});
 
 	// Another Window got there first (e.g. while this one's confirm dialog was

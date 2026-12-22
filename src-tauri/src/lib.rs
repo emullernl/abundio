@@ -78,6 +78,7 @@ pub mod window_background;
 pub mod control_forward;
 pub mod desktop;
 pub mod window_raise;
+pub use abundio_core::workspace_holders;
 pub use abundio_core::workspace_store;
 pub use abundio_core::workspace_folders;
 pub use abundio_core::worktree_commands;
@@ -1266,6 +1267,7 @@ pub fn run() {
             // Per-repo live-sync watcher for git worktree add/remove. See ADR-0017.
             app.manage(worktree_watcher::WorktreeWatcher::new());
             app.manage(worktree_removals::WorktreeRemovals::default());
+            app.manage(workspace_holders::WorkspaceHolders::new());
             worktree_quit::install(app.handle());
 
             // Initialize search manager
@@ -1613,9 +1615,13 @@ pub fn run() {
                     pm.sizes.forget_client(&label);
                 }
                 // The Workspaces it had open: React cleanup never ran, so no
-                // `container_stop` came for them.
-                if let Some(c) = app_handle.try_state::<container::Containers>() {
-                    c.release_client(&label);
+                // close came for them. Their containers stop when only it had
+                // them open (ADR-0097); its PTYs die just below.
+                if let Some(h) = app_handle.try_state::<workspace_holders::WorkspaceHolders>() {
+                    let left = h.take_client(&label);
+                    if let Some(c) = app_handle.try_state::<container::Containers>() {
+                        c.stop_in_background(left);
+                    }
                 }
                 // And its PTYs. Snapshots were saved before the window was
                 // destroyed, and the logs stay, so nothing is lost; a Profile

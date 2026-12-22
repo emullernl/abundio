@@ -25,6 +25,7 @@ import {
 	subscribePaneRevision,
 	togglePaneMouseBlocked,
 } from "../../lib/terminalManager";
+import { usePaneUnreachable } from "../../lib/workspaceReach";
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useControlBadgeStore } from "../../stores/controlBadgeStore";
 import { useAgentsForPane } from "../../stores/hostAgentsStore";
@@ -78,6 +79,8 @@ interface ButtonProps {
 	 *  outside-click handler leaves its mousedown alone and the button can close
 	 *  what it opened. */
 	menuAnchor?: boolean;
+	/** Shown but not clickable; `label` says why. */
+	disabled?: boolean;
 }
 
 function TitleBarButton({
@@ -85,15 +88,18 @@ function TitleBarButton({
 	onClick,
 	label,
 	menuAnchor,
+	disabled,
 }: ButtonProps) {
 	return (
 		<button
 			type="button"
 			title={label}
 			aria-label={label}
+			disabled={disabled}
 			data-pane-menu-anchor={menuAnchor ? "" : undefined}
 			onClick={(e) => {
 				e.stopPropagation();
+				if (disabled) return;
 				onClick(e);
 			}}
 			style={{
@@ -105,13 +111,15 @@ function TitleBarButton({
 				border: "none",
 				borderRadius: 4,
 				background: "transparent",
-				cursor: "pointer",
+				cursor: disabled ? "default" : "pointer",
 				color: "var(--fg-secondary)",
+				opacity: disabled ? 0.4 : 1,
 				flexShrink: 0,
 				padding: 0,
 				transition: "background 100ms ease, color 100ms ease",
 			}}
 			onMouseEnter={(e) => {
+				if (disabled) return;
 				e.currentTarget.style.background = "var(--bg-tertiary)";
 				e.currentTarget.style.color = "var(--fg-primary)";
 			}}
@@ -273,6 +281,25 @@ function MouseBadge({ paneId }: { paneId: string }) {
 	);
 }
 
+/** Close Pane, off while the pane's backend is not connected (ADR-0097). */
+function CloseButton({
+	paneId,
+	onClose,
+}: {
+	paneId: string;
+	onClose: () => void;
+}) {
+	const unreachable = usePaneUnreachable(paneId);
+	return (
+		<TitleBarButton
+			icon={X}
+			onClick={onClose}
+			label={unreachable ? `Close Pane (${unreachable})` : "Close Pane"}
+			disabled={unreachable !== null}
+		/>
+	);
+}
+
 function basename(path: string): string {
 	if (!path) return "";
 	return path.split("/").filter(Boolean).pop() ?? path;
@@ -421,7 +448,7 @@ export function TerminalTitleBar({
 				onClick={onSplitRight}
 				label="Split Right"
 			/>
-			<TitleBarButton icon={X} onClick={onClose} label="Close Pane" />
+			<CloseButton paneId={paneId} onClose={onClose} />
 		</div>
 	);
 }
@@ -552,9 +579,7 @@ function FleetTitleBar({
 				label="Pane Menu"
 				menuAnchor
 			/>
-			{!fleet.noClose && (
-				<TitleBarButton icon={X} onClick={onClose} label="Close Pane" />
-			)}
+			{!fleet.noClose && <CloseButton paneId={paneId} onClose={onClose} />}
 		</div>
 	);
 }

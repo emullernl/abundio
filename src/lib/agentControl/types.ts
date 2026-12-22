@@ -157,6 +157,9 @@ export type ControlErrorCode =
 	| "orchestrator_folder"
 	/** `file open`: a folder, or a file no File window can show. */
 	| "not_a_file"
+	/** A close or remove while the Workspace's Host is not connected
+	 *  (ADR-0097): nothing was closed. */
+	| "host_offline"
 	| "internal";
 
 /** Thrown by a handler; becomes `{ error: { code, message } }`. */
