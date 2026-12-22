@@ -2,7 +2,7 @@ import { isDemoMode } from "./demo";
 import { sentByOwnerOf } from "./hostRouting";
 import { diffLayout, type LayoutOp, sameLayout } from "./layoutOps";
 import { parseTabLayout } from "./paneTree";
-import type { Tab } from "./types";
+import type { PaneNode, Tab } from "./types";
 
 /**
  * The Window's link to the Rust layout store, the authority for every Tab's
@@ -93,6 +93,12 @@ function settle(state: LayoutState): void {
 	const known = versions.get(state.tabId) ?? 0;
 	if (state.version < known) return;
 	versions.set(state.tabId, state.version);
+	// Each edit counts one: more means someone else's edit (another Window's,
+	// or Rust saving a pane's Agent) came in between, whose own event is
+	// still on its way.
+	if (state.applied && known > 0 && state.version > known + 1) {
+		changedElsewhere.add(state.tabId);
+	}
 	if (!state.applied) {
 		console.warn("[layout] Rust did not apply the edit", state.reason);
 	}
@@ -137,6 +143,29 @@ export function onLayoutFromRust(fn: LayoutHandler): void {
 export function forgetLayout(tabId: string): void {
 	base.delete(tabId);
 	versions.delete(tabId);
+}
+
+/** The version of a Tab's layout this Window last heard of: whether one came
+ *  in while something else was read. */
+export function heardLayoutVersion(tabId: string): number | undefined {
+	return versions.get(tabId);
+}
+
+/**
+ * This Window is back on a Tab's backend, which may have restarted (its
+ * versions then start again) and whose layout may have changed meanwhile:
+ * `take` is what the store took from it, without an edit, so that the next
+ * edit does not carry it either.
+ */
+export function resumeLayout(
+	tabId: string,
+	take: (layout: PaneNode) => PaneNode,
+): void {
+	versions.delete(tabId);
+	const known = parseTabLayout(base.get(tabId) ?? "");
+	if (!known) return;
+	base.set(tabId, JSON.stringify(take(known)));
+	changedElsewhere.add(tabId);
 }
 
 /**

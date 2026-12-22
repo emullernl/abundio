@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	joinAnyAnswers,
 	joinSettledAnswers,
 	mergeAnswers,
 	resetRouting,
@@ -127,6 +128,12 @@ describe("hostRouting", () => {
 			]),
 		).toEqual([{ workspaceId: "local" }, { workspaceId: "joined" }]);
 		expect(joinSettledAnswers([])).toEqual([]);
+		// A status answer survives another Host's failure, not everyone's.
+		const no = { status: "rejected" as const, reason: new Error("offline") };
+		expect(joinAnyAnswers([no, { status: "fulfilled", value: ["a"] }])).toEqual(
+			["a"],
+		);
+		expect(() => joinAnyAnswers([no, no])).toThrow("offline");
 	});
 
 	it("cancels a search where it started", () => {

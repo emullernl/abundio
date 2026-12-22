@@ -3,7 +3,8 @@ import { sendNotification } from "../lib/desktop";
 import { takeKept } from "../lib/keptWorkspaces";
 import { sameJson } from "../lib/layoutOps";
 import { findPaneLocation, isPaneVisible } from "../lib/notificationRouter";
-import { parseTabLayout } from "../lib/paneTree";
+import { isOrchestratorPane } from "../lib/orchestrator";
+import { findNode, parseTabLayout } from "../lib/paneTree";
 import {
 	eventStartsTurn,
 	NO_SUBAGENTS,
@@ -21,6 +22,7 @@ import {
 	onStatusSettled,
 	onStatusUpdate,
 	recordScanTickForTests,
+	type StatusOp,
 	type StatusUpdate,
 	type StatusView,
 	sendStatusOp,
@@ -191,7 +193,12 @@ interface PtyActivityState_Store {
 	/** ptyId → its running Subagents; no entry when there are none. */
 	subagentCounts: Record<string, SubagentCount>;
 
-	initPty: (ptyId: string, mode?: PtyDetectionMode) => void;
+	/** `back`: its Host was away, so what Rust answers is no news. */
+	initPty: (
+		ptyId: string,
+		mode?: PtyDetectionMode,
+		opts?: { back?: boolean },
+	) => void;
 	recordOutput: (ptyId: string) => void;
 	setShellCommandRunning: (ptyId: string, running: boolean) => void;
 	/** A failed command or PTY. Only tests call it: the app takes this from Rust, and the recording Rust
@@ -378,6 +385,9 @@ export interface StatusChange {
 	prev: StatusSnapshot;
 	next: StatusSnapshot;
 	cause: StatusEvent;
+	/** The Window only now took the status of a PTY that already ran: nothing
+	 *  happened, so no Turn starts and nobody is notified. */
+	attached?: boolean;
 }
 
 const statusChangeListeners = new Set<(c: StatusChange) => void>();
@@ -553,6 +563,32 @@ function setShellCommandRunningNow(ptyId: string, running: boolean): void {
 
 // ── Store ──
 
+/** PTYs this Window newly tracks, or is back at after its Host was away:
+ *  they may have run for long without it. The value is the answer's seq, null
+ *  until it comes; what Rust changed by itself up to there is no news. */
+const attaching = new Map<string, number | null>();
+
+/** How often this Window heard for itself which Agent a PTY runs, or that it
+ *  exited; and that count when each `init` was sent. An answer to an `init`
+ *  sent before the last time says something older. */
+const agentHeard = new Map<string, number>();
+const agentHeardAtInit = new WeakMap<StatusOp, number>();
+function noteAgentHeard(ptyId: string): void {
+	agentHeard.set(ptyId, (agentHeard.get(ptyId) ?? 0) + 1);
+}
+
+/** Set while the store takes from Rust which Agent a PTY runs: telling Rust
+ *  the same again could undo what it has learnt since. */
+let agentFromRust = false;
+function takeFromRust(change: () => void): void {
+	agentFromRust = true;
+	try {
+		change();
+	} finally {
+		agentFromRust = false;
+	}
+}
+
 /** PTYs this Window removed (a restart, a close). A status Rust sent before
  *  it heard the removal (an exit's Error) must not bring the entry back: it
  *  would count in the Attention count with no pane to show it. Bounded. */
@@ -582,11 +618,14 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		detectedAgentIds: {},
 		subagentCounts: {},
 
-		initPty: (ptyId, mode) => {
+		initPty: (ptyId, mode, opts) => {
+			if (opts?.back || !get().activities[ptyId]) attaching.set(ptyId, null);
 			// Tracked again (a Host's PTY that ran on while it was away).
 			removedPtys.delete(ptyId);
 			initPtyNow(ptyId, mode);
-			sendStatusOp({ op: "init", ptyId, mode: mode ?? null });
+			const op: StatusOp = { op: "init", ptyId, mode: mode ?? null };
+			agentHeardAtInit.set(op, agentHeard.get(ptyId) ?? 0);
+			sendStatusOp(op);
 		},
 
 		setShellCommandRunning: (ptyId, running) => {
@@ -697,19 +736,12 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		},
 
 		noteAgentFromHost: (ptyId, agentId) => {
-			const s = get();
-			const ids = s.agentPtyIds.has(ptyId)
-				? s.agentPtyIds
-				: new Set(s.agentPtyIds).add(ptyId);
-			if (ids === s.agentPtyIds && s.detectedAgentIds[ptyId] === agentId)
-				return;
-			set({
-				agentPtyIds: ids,
-				detectedAgentIds: { ...s.detectedAgentIds, [ptyId]: agentId },
-			});
+			noteAgentHeard(ptyId);
+			recordAgent(ptyId, agentId);
 		},
 
 		setAgentPty: (ptyId, agentId) => {
+			noteAgentHeard(ptyId);
 			const s = get();
 			if (s.agentPtyIds.has(ptyId)) {
 				// Already in agent mode — but the auto-launch path marks the PTY as
@@ -748,15 +780,12 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 		},
 
 		noteAgentExitFromHost: (ptyId) => {
-			const s = get();
-			if (!s.agentPtyIds.has(ptyId)) return;
-			const newSet = new Set(s.agentPtyIds);
-			newSet.delete(ptyId);
-			const { [ptyId]: _, ...restDetected } = s.detectedAgentIds;
-			set({ agentPtyIds: newSet, detectedAgentIds: restDetected });
+			noteAgentHeard(ptyId);
+			recordAgentGone(ptyId);
 		},
 
 		clearAgentPty: (ptyId) => {
+			noteAgentHeard(ptyId);
 			const s = get();
 			if (!s.agentPtyIds.has(ptyId)) return;
 			const newSet = new Set(s.agentPtyIds);
@@ -831,6 +860,8 @@ export const usePtyActivityStore = create<PtyActivityState_Store>(
 
 		removePty: (ptyId, opts) => {
 			noteRemoved(ptyId);
+			attaching.delete(ptyId);
+			agentHeard.delete(ptyId);
 			if (!opts?.local) sendStatusOp({ op: "remove", ptyId });
 			lastOutputTimestamps.delete(ptyId);
 			setSubagentState(ptyId, [], false);
@@ -1002,6 +1033,88 @@ function writeView(ptyId: string, v: StatusView): void {
 	}));
 }
 
+/** Record that `ptyId` runs an Agent, and which when it is known. Only the
+ *  record: its status is Rust's. */
+function recordAgent(ptyId: string, agentId: string | undefined): void {
+	const s = usePtyActivityStore.getState();
+	const known = agentId ?? s.detectedAgentIds[ptyId];
+	if (s.agentPtyIds.has(ptyId) && s.detectedAgentIds[ptyId] === known) return;
+	takeFromRust(() =>
+		usePtyActivityStore.setState({
+			agentPtyIds: new Set(s.agentPtyIds).add(ptyId),
+			...(known === undefined
+				? {}
+				: { detectedAgentIds: { ...s.detectedAgentIds, [ptyId]: known } }),
+		}),
+	);
+}
+
+/** Record that no Agent runs in `ptyId` any more. */
+function recordAgentGone(ptyId: string): void {
+	const s = usePtyActivityStore.getState();
+	if (!s.agentPtyIds.has(ptyId) && !(ptyId in s.detectedAgentIds)) return;
+	const agentPtyIds = new Set(s.agentPtyIds);
+	agentPtyIds.delete(ptyId);
+	const { [ptyId]: _, ...detectedAgentIds } = s.detectedAgentIds;
+	takeFromRust(() =>
+		usePtyActivityStore.setState({ agentPtyIds, detectedAgentIds }),
+	);
+}
+
+/** The Agent saved on the pane that runs `ptyId`. */
+function savedAgentOf(ptyId: string): string | undefined {
+	const { panePtyMap } = usePtyActivityStore.getState();
+	const paneId = getPtyToPaneMap(panePtyMap)[ptyId];
+	const ws = paneId
+		? useWorkspaceStore.getState().findWorkspaceForPane(paneId)
+		: undefined;
+	for (const tab of ws?.tabs ?? []) {
+		const layout = parseTabLayout(tab.layoutJson);
+		const node = layout ? findNode(layout, paneId) : null;
+		if (node?.type === "terminal") return node.agentId;
+	}
+	return undefined;
+}
+
+/**
+ * Take which Agent a PTY runs from Rust's answer to an `init`: a Window that
+ * attaches to a running PTY was not there to see it start (ABUNDIO-63).
+ * Nothing happened, so nothing is stamped, sent back or announced. An answer
+ * older than what this Window heard since is dropped.
+ */
+function takeHostAgent(u: StatusUpdate, init: StatusOp | undefined): void {
+	const { ptyId, agent } = u;
+	if (!agent) return;
+	const heardAt = init && agentHeardAtInit.get(init);
+	if (heardAt !== undefined && heardAt !== (agentHeard.get(ptyId) ?? 0)) return;
+	// A newer update is applied already: the answer must still fit it.
+	const newest = u.seq > (appliedSeq.get(ptyId) ?? 0);
+	const mode = newest
+		? u.view?.mode
+		: usePtyActivityStore.getState().activities[ptyId]?.detectionMode;
+	if (mode === "agent" && agent.state !== "exited") {
+		const id = agent.state === "running" ? agent.agentId : null;
+		recordAgent(ptyId, id ?? savedAgentOf(ptyId));
+	} else if (
+		mode === "shell" &&
+		agent.state === "exited" &&
+		attaching.has(ptyId)
+	) {
+		// Only when attaching: a Window that was there reads the exit from the
+		// shell itself, and then forgets the pane's Agent too.
+		recordAgentGone(ptyId);
+		// The Host leaves the Orchestrator's pane to a Window
+		// (`pane_agent_saver.rs`), which asks which Agent to start.
+		const paneId = getPtyToPaneMap(usePtyActivityStore.getState().panePtyMap)[
+			ptyId
+		];
+		const store = useWorkspaceStore.getState();
+		if (paneId && isOrchestratorPane(store.workspaces, paneId)) {
+			store.stampAgentOnPane(paneId, undefined);
+		}
+	}
+}
+
 /**
  * Apply one update from Rust. The Window already applied its own changes,
  * so an answer to them is only compared, and only once the pane has nothing
@@ -1013,9 +1126,15 @@ function writeView(ptyId: string, v: StatusView): void {
 export function applyRustUpdate(
 	incoming: StatusUpdate,
 	incomingFromScan: boolean,
+	init?: StatusOp,
 ): void {
 	// Sent before Rust heard the removal: nothing is shown for it any more.
 	if (removedPtys.has(incoming.ptyId)) return;
+	// First: the rest returns early when the view needs no change.
+	takeHostAgent(incoming, init);
+	if (incoming.agent && attaching.has(incoming.ptyId)) {
+		attaching.set(incoming.ptyId, incoming.seq);
+	}
 	let u = incoming;
 	let fromScan = incomingFromScan;
 	if (fromScan && u.change) {
@@ -1048,12 +1167,19 @@ export function applyRustUpdate(
 		fromScan = true;
 	}
 	appliedSeq.set(u.ptyId, u.seq);
+	const askedAt = attaching.get(u.ptyId) ?? null;
+	const attached = askedAt !== null && !fromScan && (u.hostSeq ?? 0) <= askedAt;
+	if (askedAt !== null) attaching.delete(u.ptyId);
 	// An answer can overtake the event that carries a change Rust made by
 	// itself: the answer already shows it, under the Window's own cause.
 	const unheardHost =
 		!fromScan &&
 		u.hostSeq != null &&
 		u.hostSeq > (heardHostSeq.get(u.ptyId) ?? 0);
+	// Heard now, so a later answer does not take it for news.
+	if (attached && unheardHost && u.hostSeq != null) {
+		heardHostSeq.set(u.ptyId, u.hostSeq);
+	}
 	const local = statusView(u.ptyId);
 	// A Turn start from Rust reaches the seam even when nothing else changed,
 	// as one of the Window's own does in `applyStatusEvent`: a prompt sent while the
@@ -1063,8 +1189,9 @@ export function applyRustUpdate(
 		: unheardHost
 			? u.hostCause
 			: undefined;
-	const turnStart =
-		hostChange && eventStartsTurn(hostChange)
+	const turnStart = attached
+		? undefined
+		: hostChange && eventStartsTurn(hostChange)
 			? hostChange
 			: deferredTurnStart.get(u.ptyId);
 	deferredTurnStart.delete(u.ptyId);
@@ -1078,6 +1205,16 @@ export function applyRustUpdate(
 				prev: same,
 				next: same,
 				cause: turnStart,
+			});
+		} else if (attached && unheardHost && entry && u.hostCause) {
+			// The same as before, but things happened in between.
+			const same = snap(entry);
+			emitStatusChange({
+				ptyId: u.ptyId,
+				prev: same,
+				next: same,
+				cause: u.hostCause,
+				attached,
 			});
 		}
 		return;
@@ -1110,6 +1247,7 @@ export function applyRustUpdate(
 		fields.length === 1 && fields[0] === "lastActivityAt";
 	if (
 		!fromScan &&
+		!attached &&
 		!deferred &&
 		!hostCause &&
 		!onlyActivityTime &&
@@ -1143,6 +1281,7 @@ export function applyRustUpdate(
 		prev: prevSnap,
 		next: nextSnap,
 		cause: started ?? cause ?? { kind: "focus" },
+		...(attached ? { attached } : {}),
 	});
 }
 
@@ -1166,7 +1305,8 @@ export const __statusViewForTests = statusView;
 // store.subscribe did by scanning all activities is now implicit. See
 // docs/plans/status-machine.md.
 
-subscribeStatusChange(({ ptyId, prev, next, cause }) => {
+subscribeStatusChange(({ ptyId, prev, next, cause, attached }) => {
+	if (attached) return;
 	if (prev.state === next.state) return; // a mode-only change (e.g. agentExited)
 	// A **Mid-turn failure** is not worth pulling the user back to the machine:
 	// the Agent is still generating and an agentStop will follow, so this would
@@ -1623,7 +1763,7 @@ export const selectErrorShellCount = makeShellCountSelector("error");
 // Rust reads each Agent's Title status from the PTY's own title (phase
 // 6d-3), so it needs to know which Agent a PTY runs: tell it on every change.
 usePtyActivityStore.subscribe((s, prev) => {
-	if (s.detectedAgentIds === prev.detectedAgentIds) return;
+	if (s.detectedAgentIds === prev.detectedAgentIds || agentFromRust) return;
 	for (const [ptyId, agentId] of Object.entries(s.detectedAgentIds)) {
 		if (prev.detectedAgentIds[ptyId] !== agentId) {
 			sendStatusOp({ op: "agent", ptyId, agentId });

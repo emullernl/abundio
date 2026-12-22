@@ -103,6 +103,44 @@ export function setAgentId(
 	return { ...tree, first, second };
 }
 
+/** `tree` with each terminal pane's Agent, session and handle as `from` (by
+ *  pane id) has them, and nothing else changed. A pane `from` does not have
+ *  keeps its own. Returns the same tree when nothing changes. */
+export function takeAgents(
+	tree: PaneNode,
+	from: ReadonlyMap<string, Extract<PaneNode, { type: "terminal" }>>,
+): PaneNode {
+	if (tree.type === "terminal") {
+		const now = from.get(tree.id);
+		if (
+			!now ||
+			(tree.agentId === now.agentId &&
+				tree.agentSessionId === now.agentSessionId &&
+				tree.agentHandle === now.agentHandle)
+		) {
+			return tree;
+		}
+		const {
+			agentId: _agent,
+			agentSessionId: _session,
+			agentHandle: _handle,
+			...rest
+		} = tree;
+		const { agentId, agentSessionId, agentHandle } = now;
+		return {
+			...rest,
+			...(agentId === undefined ? {} : { agentId }),
+			...(agentSessionId === undefined ? {} : { agentSessionId }),
+			...(agentHandle === undefined ? {} : { agentHandle }),
+		};
+	}
+	if (tree.type !== "split") return tree;
+	const first = takeAgents(tree.first, from);
+	const second = takeAgents(tree.second, from);
+	if (first === tree.first && second === tree.second) return tree;
+	return { ...tree, first, second };
+}
+
 /** `tree` with no **Agent session id** on any pane: the sessions are left
  *  behind, as when a Workspace moves into or out of its container. */
 export function clearAgentSessions(tree: PaneNode): PaneNode {

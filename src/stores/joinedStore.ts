@@ -21,6 +21,7 @@ import { usePtyActivityStore } from "./ptyActivityStore";
 import { useSettingsStore } from "./settingsStore";
 import {
 	clearPtyIds,
+	heardJoinedLayouts,
 	onJoinedWorkspacesChanged,
 	prepareLoadedWorkspaces,
 	setJoinedWorkspaces,
@@ -221,8 +222,15 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 
 	/** Read the joined Profile's Workspaces from its Host. `agents`: that
 	 *  Host's Agent list, which relaunch lines come from; by default the one
-	 *  last read (a refresh after the connect, which read it). */
-	const refresh = async (entry: JoinedEntry, agents?: CodingAgent[]) => {
+	 *  last read (a refresh after the connect, which read it). `back`: this
+	 *  Window (re)connected, so its open Workspaces take what their Agents
+	 *  did meanwhile. */
+	const refresh = async (
+		entry: JoinedEntry,
+		agents?: CodingAgent[],
+		back = false,
+	) => {
+		const heard = back ? heardJoinedLayouts(entry.hostId) : undefined;
 		const list = await joinedApi.callOn<WorkspaceWithTabs[]>(
 			entry.hostId,
 			"workspace_list",
@@ -245,6 +253,7 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 				new Set(alive),
 				agents ?? agentsForHost(entry.hostId),
 			),
+			heard,
 		);
 		const now = Date.now();
 		set((s) => ({
@@ -287,7 +296,7 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 				m.copyHostPromptActionsOnce(entry.hostId).catch(() => {}),
 			);
 			const reconnect = restored.has(entry.hostId);
-			await refresh(entry, agents);
+			await refresh(entry, agents, true);
 			setLink(entry.hostId, { state: "online" });
 			// Worktrees removed there while this Window was away.
 			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
