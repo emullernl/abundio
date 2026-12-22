@@ -93,6 +93,18 @@ impl LayoutStore {
         ops: &[LayoutOp],
         is_live: &dyn Fn(&str) -> bool,
     ) -> Result<Applied, AbundioError> {
+        self.edit(db, tab_id, &|_| ops.to_vec(), is_live)
+    }
+
+    /// [`LayoutStore::apply`] with the ops made from the layout as it now
+    /// stands, under the same lock: no other edit lands between the two.
+    pub fn edit(
+        &self,
+        db: &WorkspaceStore,
+        tab_id: &str,
+        ops: &dyn Fn(&Value) -> Vec<LayoutOp>,
+        is_live: &dyn Fn(&str) -> bool,
+    ) -> Result<Applied, AbundioError> {
         // One lock over apply and save, so the database sees edits in the
         // order they are numbered.
         let mut tabs = self.tabs.lock().unwrap();
@@ -112,7 +124,7 @@ impl LayoutStore {
             applied,
             reason,
         };
-        let next = match layout_ops::apply(&entry.layout, ops) {
+        let next = match layout_ops::apply(&entry.layout, &ops(&entry.layout)) {
             Ok(next) => next,
             Err(e) => {
                 return Ok(Applied {

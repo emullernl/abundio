@@ -526,6 +526,13 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     let connections = Arc::new(serve::Connections::default());
     #[cfg(unix)]
     connections.go_quiet_on(&STOP_SIGNALS).map_err(|e| format!("catching the stop signals: {e}"))?;
+    // Set in the signal's handler too: no pane forgets its Agent from then on
+    // (`pane_agent_saver`), since the Agents end with the server.
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    for signal in STOP_SIGNALS {
+        signal_hook::flag::register(signal, stopping.clone()).map_err(|e| format!("catching the stop signals: {e}"))?;
+    }
     serve::start_metrics_sampler(connections.clone());
     {
         // Skip-ahead (phase 9): a Client that fell behind gets the screen.
@@ -632,6 +639,17 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         containers,
         holders: Default::default(),
     });
+    {
+        // Before any terminal can start: which Agent each pane runs is saved
+        // here, Window or not.
+        let host = host.clone();
+        abundio_core::pane_agent_saver::start(
+            status.clone(),
+            abundio_core::pane_agent_saver::FORGET_DELAY,
+            stopping.clone(),
+            Box::new(move |f| host.with_host(|h| f(h))),
+        );
+    }
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
     #[cfg(unix)]
@@ -662,6 +680,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         log::info!("{}: stopping", signal_hook::low_level::signal_name(signal).unwrap_or("a stop signal"));
         // The signal's handler did so, unless it came before there were any.
         connections.go_quiet();
+        stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(unix))]
     loop {

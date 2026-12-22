@@ -49,6 +49,15 @@ impl std::fmt::Display for OpError {
 
 const SIDES: [&str; 2] = ["first", "second"];
 
+/// The terminal pane `id` in `tree`.
+pub fn terminal<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
+    match tree.get("type").and_then(Value::as_str) {
+        Some("terminal") => (tree.get("id").and_then(Value::as_str) == Some(id)).then_some(tree),
+        Some("split") => SIDES.iter().find_map(|s| terminal(tree.get(*s)?, id)),
+        _ => None,
+    }
+}
+
 /// The first node with `id`, depth first (`first` before `second`), as
 /// `paneTree.ts`'s `findNode` searches.
 fn locate<'a>(tree: &'a mut Value, id: &str) -> Option<&'a mut Value> {

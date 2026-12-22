@@ -39,6 +39,11 @@ pub struct StatusStore {
     /// `title_status.rs`). Before a title has shown a status, a
     /// Title-status Agent's hooks are dropped.
     titles: DashMap<String, TitleEntry>,
+    /// What the Host knows of each PTY's Agent ([`PaneAgent`]). `titles`
+    /// cannot tell an Agent that exited from one never heard of.
+    pane_agents: DashMap<String, PaneAgent>,
+    /// Where changes of `pane_agents` go, in order (`pane_agent_saver.rs`).
+    pane_agent_changes: std::sync::OnceLock<crossbeam_channel::Sender<PaneAgentChange>>,
     /// OpenCode 1.x: PTYs whose last turn was cancelled (`openCodeCancelGate`).
     open_code_cancelled: dashmap::DashSet<String>,
     /// The latest change Rust made by itself (a hook, an exit, a title, the
@@ -73,6 +78,29 @@ pub struct StatusStore {
     /// and while a hook is applied (`hook_apply::apply`), so a hook that
     /// lands between the two (a `Stop`) is never overwritten by the screen.
     screen_gate: std::sync::Mutex<()>,
+}
+
+/// What the Host knows of the Agent in a PTY (ADR-0063, ABUNDIO-63). Only a
+/// known exit may make a pane forget its Agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum PaneAgent {
+    /// Nothing heard of one.
+    #[default]
+    Unknown,
+    /// One runs: which (`None`: not known yet) and its latest **Agent
+    /// session id**, once a hook named it.
+    Running { agent_id: Option<String>, session_id: Option<String> },
+    /// One ran here and exited, and none started since.
+    Exited,
+}
+
+/// One PTY's [`PaneAgent`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneAgentChange {
+    pub pty_id: String,
+    pub before: PaneAgent,
+    pub after: PaneAgent,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -292,6 +320,7 @@ impl StatusStore {
         self.touched.remove(pty_id);
         self.owners.remove(pty_id);
         self.subagent_logs.remove(pty_id);
+        self.pane_agents.remove(pty_id);
         self.turns.closed(pty_id, crate::hook_apply::now_ms());
     }
 
@@ -351,6 +380,11 @@ pub struct StatusUpdate {
     /// of this update (its seq and cause).
     pub host_seq: Option<u64>,
     pub host_cause: Option<StatusEvent>,
+    /// Only in the answer to `init`: which Agent the PTY runs, for a Window
+    /// that was not there to hear it. Not part of `view`, which is compared
+    /// with the Window's prediction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<PaneAgent>,
 }
 
 /// One status operation from a Window: the store actions of
@@ -389,6 +423,7 @@ impl StatusStore {
             change,
             host_seq: host.as_ref().map(|h| h.0),
             host_cause: host.map(|h| h.1),
+            agent: None,
         }
     }
 
@@ -419,7 +454,9 @@ impl StatusStore {
                 self.watch(&pty_id, client);
                 let before = self.view(&pty_id);
                 self.init(&pty_id, mode);
-                (existed || self.view(&pty_id) != before).then(|| self.update(&pty_id, None))
+                let agent = self.pane_agent(&pty_id);
+                (existed || agent != PaneAgent::Unknown || self.view(&pty_id) != before)
+                    .then(|| StatusUpdate { agent: Some(agent), ..self.update(&pty_id, None) })
             }
             StatusOp::ShellCommandRunning { pty_id, running } => {
                 let before = self.view(&pty_id);
@@ -480,6 +517,13 @@ impl StatusStore {
                 t.reset();
             }
             self.shell_started.remove(pty_id);
+        }
+        match &event {
+            StatusEvent::AgentDetected => self.agent_started(pty_id, None),
+            StatusEvent::AgentExited => {
+                self.agent_exited(pty_id, before.as_ref().is_some_and(|b| b.mode == Mode::Agent))
+            }
+            _ => {}
         }
         let changed = match &before {
             None => true,
@@ -555,6 +599,68 @@ impl StatusStore {
     /// Whether this agent session has announced a **Program status**.
     pub fn program_status_seen(&self, pty_id: &str) -> bool {
         self.titles.get(pty_id).is_some_and(|t| t.program.is_some())
+    }
+
+    /// Hear every change of a PTY's [`PaneAgent`], in order. Once, before
+    /// any PTY starts. Sending never blocks: the store's locks are held.
+    pub fn on_pane_agent_change(&self, changes: crossbeam_channel::Sender<PaneAgentChange>) {
+        let _ = self.pane_agent_changes.set(changes);
+    }
+
+    /// What is known of the PTY's Agent.
+    pub fn pane_agent(&self, pty_id: &str) -> PaneAgent {
+        self.pane_agents.get(pty_id).map(|a| a.clone()).unwrap_or_default()
+    }
+
+    fn change_pane_agent(&self, pty_id: &str, next: impl FnOnce(&PaneAgent) -> Option<PaneAgent>) {
+        let mut now = self.pane_agents.entry(pty_id.to_string()).or_default();
+        let Some(after) = next(&now).filter(|after| *after != *now) else { return };
+        let before = std::mem::replace(&mut *now, after.clone());
+        // Sent under the entry's lock, so changes arrive in the order made.
+        if let Some(tx) = self.pane_agent_changes.get() {
+            let _ = tx.send(PaneAgentChange { pty_id: pty_id.to_string(), before, after });
+        }
+    }
+
+    /// An Agent runs in the PTY, `agent` when it is known which. Another one
+    /// than before has a session of its own.
+    fn agent_started(&self, pty_id: &str, agent: Option<&str>) {
+        self.change_pane_agent(pty_id, |now| match (now, agent) {
+            (PaneAgent::Running { .. }, None) => None,
+            (PaneAgent::Running { agent_id: Some(id), .. }, Some(agent)) if id == agent => None,
+            _ => Some(PaneAgent::Running { agent_id: agent.map(str::to_string), session_id: None }),
+        });
+    }
+
+    /// The Agent's process ended. `agent_mode`: the pane was in agent mode;
+    /// the end of anything else is no Agent's.
+    fn agent_exited(&self, pty_id: &str, agent_mode: bool) {
+        self.change_pane_agent(pty_id, |now| {
+            (agent_mode || matches!(now, PaneAgent::Running { .. })).then_some(PaneAgent::Exited)
+        });
+    }
+
+    /// Whether a hook of `agent` comes from one that the pane's own Agent
+    /// runs (Claude Code calling `codex exec`): another one, known by its own
+    /// hooks, is in the middle of a Turn there. One that quit unseen is not.
+    pub fn runs_inside_another(&self, pty_id: &str, agent: &str) -> bool {
+        let another = matches!(
+            self.pane_agent(pty_id),
+            PaneAgent::Running { agent_id: Some(id), session_id: Some(_) } if id != agent
+        );
+        another && self.view(pty_id).is_some_and(|v| matches!(v.state, DotState::Working | DotState::Waiting))
+    }
+
+    /// `agent`, running in the PTY, is in this conversation now. Nothing when
+    /// another Agent runs there.
+    pub fn note_agent_session(&self, pty_id: &str, agent: &str, session: &str) {
+        self.change_pane_agent(pty_id, |now| match now {
+            PaneAgent::Running { agent_id: Some(id), .. } if id == agent => Some(PaneAgent::Running {
+                agent_id: Some(id.clone()),
+                session_id: Some(session.to_string()),
+            }),
+            _ => None,
+        });
     }
 
     /// The Agent known to run in the PTY.
@@ -786,7 +892,11 @@ impl StatusStore {
     }
 
     /// Which Agent the PTY runs. A different one starts its titles afresh.
+    /// `None` is no exit by itself (`PaneAgent`): that is `AgentExited`.
     pub fn set_agent(&self, pty_id: &str, agent: Option<String>) {
+        if let Some(agent) = &agent {
+            self.agent_started(pty_id, Some(agent));
+        }
         let mut t = self.titles.entry(pty_id.to_string()).or_default();
         if t.agent != agent {
             t.agent = agent;
@@ -803,6 +913,7 @@ impl StatusStore {
         if let Some(mut t) = self.titles.get_mut(pty_id) {
             t.agent = Some(agent.to_string());
         }
+        self.agent_started(pty_id, Some(agent));
     }
 
     /// The PTYs whose screen has been quiet for `quiet_ms` since output last
@@ -920,6 +1031,10 @@ impl StatusStore {
                 ShellCommand::CommandEnd { exit_code } => {
                     if agent_mode {
                         out.extend(self.apply_from_host(pty_id, StatusEvent::AgentExited, config));
+                        self.set_agent(pty_id, None);
+                    } else if matches!(self.pane_agent(pty_id), PaneAgent::Running { .. }) {
+                        // An Agent typed before any Window gave the PTY a status.
+                        self.agent_exited(pty_id, false);
                         self.set_agent(pty_id, None);
                     } else if self.shell_started.remove(pty_id).is_some() {
                         out.extend(self.shell_flag(pty_id, false));
@@ -2181,5 +2296,86 @@ mod tests {
         // The desk's Window closes: nobody shows it, so it is forgotten.
         store.forget_client("desk");
         assert!(store.view("p").is_none());
+    }
+
+    fn running(agent: Option<&str>, session: Option<&str>) -> PaneAgent {
+        PaneAgent::Running { agent_id: agent.map(String::from), session_id: session.map(String::from) }
+    }
+
+    #[test]
+    fn a_panes_agent_is_told_apart_running_exited_and_never_heard_of() {
+        let s = shell_pane();
+        let config = StatusConfig::default();
+        assert_eq!(s.pane_agent("p"), PaneAgent::Unknown);
+        // The end of what is no Agent is no exit.
+        s.apply_from_host("p", StatusEvent::AgentExited, &config);
+        assert_eq!(s.pane_agent("p"), PaneAgent::Unknown);
+        s.apply_from_host("p", StatusEvent::AgentDetected, &config);
+        assert_eq!(s.pane_agent("p"), running(None, None));
+        s.set_agent("p", Some("claude".into()));
+        s.note_agent_session("p", "claude", "s1");
+        s.apply_from_host("p", StatusEvent::AgentDetected, &config);
+        s.set_agent("p", Some("claude".into()));
+        assert_eq!(s.pane_agent("p"), running(Some("claude"), Some("s1")));
+        s.note_agent_session("p", "codex", "other");
+        s.note_agent_session("p", "claude", "s2");
+        assert_eq!(s.pane_agent("p"), running(Some("claude"), Some("s2")));
+        // Another Agent has a session of its own.
+        s.set_agent("p", Some("codex".into()));
+        assert_eq!(s.pane_agent("p"), running(Some("codex"), None));
+        // A Window that forgot its record says nothing about an exit.
+        s.set_agent("p", None);
+        assert_eq!(s.pane_agent("p"), running(Some("codex"), None));
+        s.apply_from_host("p", StatusEvent::AgentExited, &config);
+        s.note_agent_session("p", "codex", "late");
+        assert_eq!(s.pane_agent("p"), PaneAgent::Exited);
+        s.set_agent("p", Some("claude".into()));
+        assert_eq!(s.pane_agent("p"), running(Some("claude"), None));
+        s.remove("p");
+        assert_eq!(s.pane_agent("p"), PaneAgent::Unknown);
+    }
+
+    #[test]
+    fn the_shell_says_when_a_typed_agent_starts_and_exits_even_with_no_status_yet() {
+        for s in [shell_pane(), StatusStore::new()] {
+            shell(&s, "\x1b]7770;command_start;claude\x07", 1);
+            assert_eq!(s.pane_agent("p"), running(Some("claude"), None));
+            shell(&s, "\x1b]7770;command_end;0\x07", 2);
+            assert_eq!(s.pane_agent("p"), PaneAgent::Exited);
+        }
+    }
+
+    #[test]
+    fn only_the_answer_to_init_says_which_agent_runs() {
+        let s = shell_pane();
+        let config = StatusConfig::default();
+        s.set_agent("p", Some("claude".into()));
+        s.note_agent_session("p", "claude", "s1");
+        let u = s.apply_from_host("p", StatusEvent::AgentDetected, &config).unwrap();
+        assert!(serde_json::to_value(&u).unwrap().get("agent").is_none());
+        // The Window's view already equals this one: told all the same.
+        let init = |pty: &str| {
+            let op = StatusOp::Init { pty_id: pty.into(), mode: None };
+            serde_json::to_value(s.run_op(&"back".into(), op, &config).unwrap()).unwrap()["agent"].clone()
+        };
+        assert_eq!(init("p"), serde_json::json!({ "state": "running", "agentId": "claude", "sessionId": "s1" }));
+        assert_eq!(init("new"), serde_json::json!({ "state": "unknown" }));
+        s.apply_from_host("p", StatusEvent::AgentExited, &config);
+        assert_eq!(init("p"), serde_json::json!({ "state": "exited" }));
+    }
+
+    #[test]
+    fn changes_of_a_panes_agent_are_sent_in_order_and_only_once() {
+        let s = shell_pane();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        s.on_pane_agent_change(tx);
+        for _ in 0..2 {
+            s.set_agent("p", Some("claude".into()));
+            s.note_agent_session("p", "claude", "s1");
+        }
+        s.apply_from_host("p", StatusEvent::AgentDetected, &StatusConfig::default());
+        s.apply_from_host("p", StatusEvent::AgentExited, &StatusConfig::default());
+        let after: Vec<_> = rx.try_iter().map(|c| c.after).collect();
+        assert_eq!(after, [running(Some("claude"), None), running(Some("claude"), Some("s1")), PaneAgent::Exited]);
     }
 }

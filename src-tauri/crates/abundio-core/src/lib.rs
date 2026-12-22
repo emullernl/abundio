@@ -58,6 +58,7 @@ pub mod layout_store;
 pub mod migrations;
 pub mod orchestrator;
 pub mod owner_map;
+pub mod pane_agent_saver;
 pub mod pane_facts;
 pub mod pdf_position;
 pub mod pasted_images;

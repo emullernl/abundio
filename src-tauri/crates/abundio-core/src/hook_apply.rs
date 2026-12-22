@@ -97,7 +97,8 @@ pub fn apply(
     }
 
     let adopted =
-        route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd | HookStep::SubagentSeen { .. }));
+        route.steps.iter().any(|s| !matches!(s, HookStep::SessionEnd | HookStep::SubagentSeen { .. }))
+            && !status.runs_inside_another(pty_id, agent);
     // Held to the end, so the screen cannot apply between these steps.
     let _gate = (!route.steps.is_empty()).then(|| status.screen_gate());
     if _gate.is_some() {
@@ -163,6 +164,10 @@ pub fn apply(
     if !foreign {
         status.turns().heard(pty_id, agent, event, &payload, now);
     }
+    let session_id = if adopted { hook_route::session_id(agent, event, &payload) } else { None };
+    if let Some(session) = &session_id {
+        status.note_agent_session(pty_id, agent, session);
+    }
     // Last: entering agent mode above starts the pane's session facts afresh.
     if adopted && agent == "vibe" && event == "session_start" {
         status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
@@ -191,7 +196,7 @@ pub fn apply(
             agent: agent.to_string(),
             adopted,
             session_end: route.steps.contains(&HookStep::SessionEnd),
-            session_id: if adopted { hook_route::session_id(agent, event, &payload) } else { None },
+            session_id,
             dropped: route.dropped,
         },
         updates,

@@ -1390,7 +1390,7 @@ pub fn may_block(command: &str) -> bool {
 const COMMANDS_JSON: &str = include_str!("../commands.json");
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -1415,10 +1415,10 @@ mod tests {
         }
     }
 
-    struct World {
-        workspaces: WorkspaceStore,
+    pub(crate) struct World {
+        pub(crate) workspaces: WorkspaceStore,
         profiles: crate::profile_store::ProfileStore,
-        ptys: crate::pty_manager::PtyManager,
+        pub(crate) ptys: crate::pty_manager::PtyManager,
         status: crate::status_store::StatusStore,
         layouts: crate::layout_store::LayoutStore,
         facts: crate::pane_facts::PaneFactsStore,
@@ -1441,9 +1441,16 @@ mod tests {
         holders: crate::workspace_holders::WorkspaceHolders,
 }
 
-    const PID: &str = "00000000-0000-0000-0000-000000000001";
+    impl World {
+        /// How often `event` was sent to a Window.
+        pub(crate) fn sent(&self, event: &str) -> usize {
+            self.sink.0.lock().unwrap().iter().filter(|(_, e)| e == event).count()
+        }
+    }
 
-    fn world() -> World {
+    pub(crate) const PID: &str = "00000000-0000-0000-0000-000000000001";
+
+    pub(crate) fn world() -> World {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
         let sink = Arc::new(Sink::default());
@@ -1485,7 +1492,7 @@ mod tests {
         }
     }
 
-    fn host_of(w: &World) -> Host<'_> {
+    pub(crate) fn host_of(w: &World) -> Host<'_> {
         Host {
         workspaces: &w.workspaces,
         profiles: &w.profiles,
@@ -2309,7 +2316,7 @@ mod tests {
     /// The names `run` and `env` have a branch for, read from this file.
     fn branches() -> std::collections::BTreeSet<String> {
         let source = include_str!("host_api.rs");
-        branches_in(&source[..source.find("#[cfg(test)]\nmod tests").unwrap()])
+        branches_in(&source[..source.find("#[cfg(test)]\npub(crate) mod tests").unwrap()])
     }
 
     fn branches_in(code: &str) -> std::collections::BTreeSet<String> {
