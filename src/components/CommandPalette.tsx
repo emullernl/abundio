@@ -19,6 +19,7 @@ import { checkIncoming, pullWorkspace } from "../lib/pull";
 import { getTerminal } from "../lib/terminalManager";
 import { themeList } from "../lib/themes";
 import { typedLaunch } from "../lib/typedLaunch";
+import { usePaneUnreachable } from "../lib/workspaceReach";
 import { addWorktreeTargetId } from "../lib/worktreeGrouping";
 import { useExplorerStore } from "../stores/explorerStore";
 import { useAgentsForWorkspace } from "../stores/hostAgentsStore";
@@ -69,6 +70,8 @@ export function CommandPalette({
 		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
 	);
 	const spotlightTileId = useWindowUiStore((s) => s.spotlightTileId);
+	// Close Pane is off while the pane's backend is not connected (ADR-0097).
+	const closeUnreachable = usePaneUnreachable(focusedPaneId);
 	const profilesList = useProfileStore((s) => s.profiles);
 	const activeProfileId = useProfileStore((s) => s.activeProfileId);
 	const { setTheme, debugActivityMeter, toggleDebugActivityMeter } =
@@ -297,9 +300,12 @@ export function CommandPalette({
 				},
 				{
 					id: "action-close-pane",
-					label: "Close Pane",
+					label: closeUnreachable
+						? `Close Pane (${closeUnreachable})`
+						: "Close Pane",
 					category: "Actions",
 					shortcut: "close-pane",
+					disabled: closeUnreachable !== null,
 					action: () => closePane(focusedPaneId),
 				},
 			);
@@ -323,9 +329,12 @@ export function CommandPalette({
 				},
 				{
 					id: "action-close-pane",
-					label: "Close Pane",
+					label: closeUnreachable
+						? `Close Pane (${closeUnreachable})`
+						: "Close Pane",
 					category: "Actions",
 					shortcut: "close-pane",
+					disabled: closeUnreachable !== null,
 					action: () => closePane(focusedPaneId),
 				},
 				{
@@ -491,6 +500,7 @@ export function CommandPalette({
 		activeWorkspaceId,
 		workspaces,
 		focusedPaneId,
+		closeUnreachable,
 		inFleet,
 		spotlightTileId,
 		beginWorkspaceSwitch,

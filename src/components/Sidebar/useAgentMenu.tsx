@@ -9,6 +9,7 @@ import {
 import { writeClipboardText } from "../../lib/clipboard";
 import { switchToPane } from "../../lib/paneLocation";
 import { restartAgentPane } from "../../lib/paneRestart";
+import { usePaneUnreachable } from "../../lib/workspaceReach";
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { requestPaneClose } from "../../stores/paneCloseConfirmStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
@@ -47,6 +48,7 @@ export function useAgentMenu({
 }): { open: (x: number, y: number) => void; element: ReactNode } {
 	const flag = useAgentSignalsStore((s) => s.flags[paneId]);
 	const subagents = usePaneSubagents(paneId);
+	const closeOff = usePaneUnreachable(paneId);
 	const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
 	const offerForget = useFrozenWhile(subagents.count > 0, menuAt !== null);
 	const [naming, setNaming] = useState(false);
@@ -69,10 +71,11 @@ export function useAgentMenu({
 		handle,
 		flagged: !!flag,
 		subagents: offerForget,
+		closeOff,
 	}).map((e) =>
 		"separator" in e
 			? { separator: true }
-			: { label: e.label, onClick: act[e.id] },
+			: { label: e.label, disabled: e.disabled, onClick: act[e.id] },
 	);
 	const items: ContextMenuItem[] =
 		extra.length > 0 ? [...extra, { separator: true }, ...base] : base;

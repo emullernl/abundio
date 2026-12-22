@@ -11,6 +11,7 @@ import {
 import { shortenPath } from "../../lib/shortenPath";
 import { PRIMARY_SIZE } from "../../lib/statusComposite";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { useWorkspaceUnreachable } from "../../lib/workspaceReach";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceGitStore } from "../../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
@@ -127,6 +128,8 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 	// A **Removing worktree** (ADR-0068): greyed, a spinner, nothing to click.
 	// The list's handlers already ignore it; this is how it looks.
 	const removing = useIsRemovingWorkspace(workspace.id);
+	// Removing is off while its backend is not connected (ADR-0097).
+	const deleteOff = useWorkspaceUnreachable(workspace.id);
 
 	const [renameValue, setRenameValue] = useState(workspace.name);
 	const inputRef = useRef<HTMLInputElement>(null);
@@ -449,13 +452,14 @@ export const WorkspaceItem = memo(function WorkspaceItem({
 			{!workspace.joined && !removing && (
 				<button
 					type="button"
+					disabled={deleteOff !== null}
 					onClick={(e) => {
 						e.stopPropagation();
 						onDelete();
 					}}
-					title={deleteLabel}
+					title={deleteOff ? `${deleteLabel} (${deleteOff})` : deleteLabel}
 					aria-label={`${deleteLabel.replace(/…$/, "")}: ${workspace.name}`}
-					className="opacity-0 group-hover:opacity-100 w-6 h-6 rounded-md flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--error)] hover:text-white transition-all"
+					className="opacity-0 group-hover:opacity-100 disabled:group-hover:opacity-40 w-6 h-6 rounded-md flex items-center justify-center text-[var(--fg-secondary)] enabled:hover:bg-[var(--error)] enabled:hover:text-white transition-all"
 				>
 					<X size={12} />
 				</button>

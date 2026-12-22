@@ -6,6 +6,7 @@ import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { useWorkWorkspaces } from "../../hooks/useWorkWorkspaces";
 import { hasFleetAgents, relaunchablePanes } from "../../lib/dormantWorkspaces";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { useReachability } from "../../lib/workspaceReach";
 import {
 	buildWorkspaceRows,
 	flattenRowsToIds,
@@ -228,6 +229,7 @@ function WorkspaceList({
 	const facts = useWorkspaceGitStore((s) => s.worktreeFacts);
 	const missingFolderIds = useWorkspaceStore((s) => s.missingFolderIds);
 	const gitById = useWorkspaceGitStore((s) => s.byWorkspaceId);
+	const unreachable = useReachability();
 	const [query, setQuery] = useState("");
 
 	const ordered = useMemo(() => {
@@ -303,6 +305,8 @@ function WorkspaceList({
 					const isOpen = openedIds.has(w.id);
 					// Can still be closed when Opened; never opened (ADR-0053).
 					const missing = missingFolderIds.has(w.id);
+					// Closing is off while its backend is not connected (ADR-0097).
+					const off = isOpen ? unreachable(w.id) : null;
 					const agents = agentCountByWorkspace.get(w.id) ?? 0;
 					const branch = gitById[w.id]?.currentBranch ?? w.lastBranch;
 					return (
@@ -339,17 +343,17 @@ function WorkspaceList({
 							{missing && <MissingFolderMark rootFolder={w.rootFolder} />}
 							<button
 								type="button"
-								disabled={missing && !isOpen}
+								disabled={(missing && !isOpen) || off !== null}
 								title={
 									missing && !isOpen
 										? `Folder not found: ${w.rootFolder}`
-										: undefined
+										: (off ?? undefined)
 								}
 								onClick={() => (isOpen ? onCloseWorkspace(w.id) : onOpen(w.id))}
 								aria-label={isOpen ? `Close ${w.name}` : `Open ${w.name}`}
 								className={`flex items-center shrink-0 ${
 									isOpen
-										? "text-[var(--fg-secondary)] hover:text-[var(--error)]"
+										? "text-[var(--fg-secondary)] enabled:hover:text-[var(--error)] disabled:opacity-50 disabled:cursor-default"
 										: "text-[var(--accent)] enabled:hover:bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] disabled:opacity-50 disabled:cursor-default"
 								}`}
 								style={{
@@ -358,7 +362,7 @@ function WorkspaceList({
 									gap: 5,
 									borderRadius: 5,
 									fontSize: 11.5,
-									cursor: missing && !isOpen ? "default" : "pointer",
+									cursor: (missing && !isOpen) || off ? "default" : "pointer",
 									border: `1px solid ${
 										isOpen
 											? "var(--border)"

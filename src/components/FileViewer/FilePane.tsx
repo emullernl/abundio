@@ -52,6 +52,7 @@ import {
 } from "../../lib/resolveWorkspacePath";
 import type { GitChangedFile, MarkdownView } from "../../lib/types";
 import { isUnifiedDiffFile } from "../../lib/unifiedDiff";
+import { usePaneUnreachable } from "../../lib/workspaceReach";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useGitChangesStore } from "../../stores/gitChangesStore";
 import { useSettingsStore } from "../../stores/settingsStore";
@@ -134,6 +135,8 @@ export function FilePane({
 }: FilePaneProps) {
 	const registerFilePane = useExplorerStore((s) => s.registerFilePane);
 	const keyOverrides = useKeybindingOverrides();
+	// Close Pane is off while the pane's backend is not connected (ADR-0097).
+	const closeUnreachable = usePaneUnreachable(paneId);
 	const loadCommitDiff = useExplorerStore((s) => s.loadCommitDiff);
 	const unregisterFilePane = useExplorerStore((s) => s.unregisterFilePane);
 	const paneState = useExplorerStore((s) => s.filePanes[paneId]);
@@ -701,8 +704,11 @@ export function FilePane({
 				},
 				{ separator: true },
 				{
-					label: "Close Pane",
+					label: closeUnreachable
+						? `Close Pane (${closeUnreachable})`
+						: "Close Pane",
 					shortcut: shortcutLabelFor("close-pane", keyOverrides),
+					disabled: closeUnreachable !== null,
 					onClick: () => closePane(paneId),
 				},
 			];
