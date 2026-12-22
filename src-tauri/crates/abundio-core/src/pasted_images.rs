@@ -100,6 +100,9 @@ pub fn save_in(dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
     }
     let path = dir.join(file_name(png));
     if path.exists() {
+        // Reused: it starts a new fourteen days, or the sweep that follows
+        // this save could delete the file whose path is about to be given out.
+        touch(&path);
         return Ok(path);
     }
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -128,6 +131,13 @@ pub fn save_in(dir: &Path, png: &[u8]) -> std::io::Result<PathBuf> {
         return Err(e);
     }
     Ok(path)
+}
+
+/// Set `path`'s modification time to now, best-effort.
+fn touch(path: &Path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
 }
 
 /// Remove files in `dir` older than `max_age` (by modification time), our
@@ -162,11 +172,12 @@ pub fn sweep() {
 }
 
 /// The script a container runs as its user to save the image on stdin at
-/// `$1`: parents made owner-only, nothing rewritten, a temporary file of
+/// `$1`: parents made owner-only, nothing rewritten (a reused file is
+/// touched, so the sweep after it keeps it), a temporary file of
 /// this process renamed into place (and removed if that fails), then the
 /// folder swept of files older than fourteen days, best-effort.
 pub const CONTAINER_SCRIPT: &str = "umask 077; d=$(dirname \"$1\"); mkdir -p \"$d\" || exit 1; \
-if [ -e \"$1\" ]; then cat > /dev/null; else t=\"$1.abundio-tmp.$$\"; \
+if [ -e \"$1\" ]; then cat > /dev/null; touch \"$1\"; else t=\"$1.abundio-tmp.$$\"; \
 if cat > \"$t\" && mv -f \"$t\" \"$1\"; then :; else rm -f \"$t\"; exit 1; fi; fi; \
 find \"$d\" -maxdepth 1 -type f -mtime +14 -exec rm -f {} + 2>/dev/null; exit 0";
 
@@ -346,6 +357,25 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert!(!old.exists(), "swept on a save");
         assert!(target.exists() && other.exists());
+        // An expired file handed off again is touched, not swept.
+        let f = fs::File::options().write(true).open(&target).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 20)).unwrap();
+        drop(f);
+        assert!(run(b"one"));
+        assert!(target.exists(), "a reused file survives the sweep after it");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_reused_expired_file_is_kept_by_the_sweep_after_it() {
+        let d = dir();
+        let p = save_in(&d, b"again").unwrap();
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(SystemTime::now() - MAX_AGE - Duration::from_secs(60)).unwrap();
+        drop(f);
+        assert_eq!(save_in(&d, b"again").unwrap(), p);
+        assert_eq!(sweep_dir(&d, MAX_AGE), 0);
+        assert!(p.exists());
         let _ = fs::remove_dir_all(&d);
     }
 }

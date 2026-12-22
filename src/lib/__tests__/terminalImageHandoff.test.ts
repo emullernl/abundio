@@ -121,6 +121,10 @@ describe("when the hand-off is used", () => {
 		});
 		expect(handoffTargetForWorkspace(null)).toBeNull();
 	});
+	it("sends a joined Workspace to its Host even when the routing map lost it", () => {
+		setJoinedWorkspace("joined", null);
+		expect(handoffTargetForPane("j")).toEqual({ workspaceId: "joined", host: "box" });
+	});
 	it("treats every Workspace of a remote Window as remote, on its own backend", () => {
 		useProfileStore.setState({ remote: { hostId: "h" } as never });
 		expect(handoffTargetForPane("l")).toEqual({
