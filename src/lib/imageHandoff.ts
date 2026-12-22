@@ -40,8 +40,7 @@ export function handoffTargetForWorkspace(
 		.workspaces.find((w) => w.id === workspaceId);
 	// The routing map first, as every other command; the Workspace's own
 	// mark if the map lost it, so a joined image never lands on this computer.
-	const host =
-		joinedHostOfWorkspace(workspaceId) ?? ws?.joined?.hostId ?? null;
+	const host = joinedHostOfWorkspace(workspaceId) ?? ws?.joined?.hostId ?? null;
 	const where = {
 		remoteWindow: useProfileStore.getState().remote !== null,
 		joined: !!ws?.joined || host !== null,
