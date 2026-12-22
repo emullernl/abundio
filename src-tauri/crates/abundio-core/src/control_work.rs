@@ -471,6 +471,9 @@ impl Work<'_> {
         let setup: Vec<String> =
             primary.worktree_setup_commands.lines().map(one_line).filter(|l| !l.is_empty()).collect();
         let started = self.fill_worktree(&entry.path, &primary_id, &setup, spec, prompt.as_deref(), ready.as_ref(), &mut made);
+        // The name was held under an id of its own: the Workspace's first pane
+        // may be used, whose id was not known yet. It is in the layout by now.
+        host.handles.release(&own_pane);
         let (ws, placed) = match started {
             Ok(done) => done,
             Err(e) => return Err(self.undo_worktree(&primary.root_folder, &entry.path, made, had, e)),

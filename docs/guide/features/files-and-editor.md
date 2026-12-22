@@ -48,7 +48,7 @@ Abundio watches open files:
 - If you do have unsaved edits, a bar asks you to **Reload from disk** or **Keep my edits**.
 - If the file is deleted, a bar offers to close the pane, or **Save to re-create** it when you have unsaved edits.
 
-Closing a pane, a Tab or the app with unsaved edits asks you first.
+Closing a pane, a Tab or the app with unsaved edits asks you first. If a Workspace is closed from somewhere else, by an Agent or on another computer, [its unsaved text is kept for you](remote-hosts.md#unsaved-text-of-a-workspace-that-closed).
 
 In **Settings ▸ Editor**, **Wrap long lines in the editor** turns on line wrapping for every file and diff.
 

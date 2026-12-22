@@ -120,6 +120,11 @@ impl ControlState {
         })
     }
 
+    /// The Workspace of a pane that shows something.
+    pub fn workspace_of(&self, pane_id: &str) -> Option<String> {
+        lock(&self.signals).get(pane_id).map(|s| s.workspace_id.clone())
+    }
+
     pub fn progress(&self, pane_id: &str) -> Option<String> {
         lock(&self.signals).get(pane_id).and_then(|s| s.progress.clone())
     }
@@ -160,6 +165,7 @@ mod tests {
     fn a_client_clears_only_the_flag_it_saw() {
         let s = ControlState::new();
         assert!(s.set_flag("p", "w", flag("1")).is_some());
+        assert_eq!(s.workspace_of("p").as_deref(), Some("w"));
         assert!(s.set_flag("p", "w", flag("2")).is_some());
         assert!(s.clear_flag("p", Some("1")).is_none(), "a newer one is there");
         let now = s.clear_flag("p", Some("2")).unwrap();

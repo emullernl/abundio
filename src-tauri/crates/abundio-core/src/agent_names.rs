@@ -131,6 +131,12 @@ impl HandleReservations {
             .collect()
     }
 
+    /// Let go of what is held for `pane_id`: its handle is in a layout now,
+    /// or the pane was never made.
+    pub fn release(&self, pane_id: &str) {
+        self.0.lock().unwrap().retain(|_, r| r.pane_id != pane_id);
+    }
+
     /// May `pane_id` (in `workspace_id`) take `handle`?
     pub fn check(
         &self,

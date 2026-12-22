@@ -337,6 +337,8 @@ fn everything(s: &Setup) {
     let folder = s.repo.parent().unwrap().join("repo.worktrees/fix-one");
     assert_eq!(made["folder"], json!(folder));
     s.shows("Fixer", &one, "stub-args <--fast> <do it>");
+    // Its name is held for no other pane.
+    assert_eq!(s.ok(&["agent", "rename", "Fixer", "Fixer", "--workspace", &one])["handle"], "Fixer");
     s.refused(&["worktree", "new", "fix/one"], "branch_in_use");
     std::fs::create_dir_all(s.repo.parent().unwrap().join("repo.worktrees/fix-two")).unwrap();
     std::fs::write(s.repo.parent().unwrap().join("repo.worktrees/fix-two/x"), "x").unwrap();
@@ -467,6 +469,8 @@ fn two_apps_share_what_an_agent_does() {
     let flag = |app: &App| app.heard("agent-signals-changed").last().map(|p| p["flag"].clone());
     until("no flag on the desk", 10, || flag(&desk).filter(|f| !f.is_null()));
     let shown = until("no flag on the laptop", 10, || flag(&laptop).filter(|f| !f.is_null()));
+    laptop.call("agent_signal_clear", json!({ "profileId": "another", "paneId": s.pane, "flagId": shown["id"] }));
+    assert_eq!(laptop.call("agent_signals_list", json!({ "profileId": PROFILE }))[0]["flag"]["id"], shown["id"]);
     laptop.call("agent_signal_clear", json!({ "profileId": PROFILE, "paneId": s.pane, "flagId": shown["id"] }));
     until("the flag stayed on the desk", 10, || flag(&desk).filter(Value::is_null));
 

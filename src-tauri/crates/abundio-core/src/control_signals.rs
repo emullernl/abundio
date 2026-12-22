@@ -94,7 +94,10 @@ pub fn list(host: &Host<'_>, profile_id: &str) -> Vec<PaneSignals> {
                         .is_some_and(|v| v.mode == Mode::Agent)
             });
         if !runs {
-            host.control.clear_pane(&s.pane_id);
+            // The other Clients still show it.
+            if let Some(now) = host.control.clear_pane(&s.pane_id) {
+                changed(host, profile_id, &now);
+            }
         }
         runs
     });
@@ -102,8 +105,13 @@ pub fn list(host: &Host<'_>, profile_id: &str) -> Vec<PaneSignals> {
 }
 
 /// A Client says the user has seen a flag (`flag_id`), or (`None`) that the
-/// pane's Agent left: every Client hears it.
+/// pane's Agent left: every Client hears it. Nothing for a pane of another
+/// Profile than the one named.
 pub fn clear(host: &Host<'_>, profile_id: &str, pane_id: &str, flag_id: Option<&str>) {
+    let Some(workspace) = host.control.workspace_of(pane_id) else { return };
+    if host.workspaces.profile_of(&workspace).ok().flatten().is_some_and(|p| p != profile_id) {
+        return;
+    }
     let now = match flag_id {
         Some(id) => host.control.clear_flag(pane_id, Some(id)),
         None => host.control.clear_pane(pane_id),

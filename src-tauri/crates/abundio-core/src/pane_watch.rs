@@ -68,6 +68,10 @@ fn unsupported(pattern: &str) -> Option<&'static str> {
 #[derive(Default)]
 struct EscapeStripper {
     held: Vec<u8>,
+    /// `held` is a string sequence (OSC, DCS, …) whose end is not in its
+    /// first this many bytes. 0: not one. A long one, such as an inline
+    /// image, is then read once and not again with every piece.
+    searched: usize,
 }
 
 /// An unfinished sequence longer than this is dropped: a program that opens
@@ -77,6 +81,14 @@ const HELD_MAX: usize = 1024 * 1024;
 impl EscapeStripper {
     fn feed(&mut self, bytes: &[u8]) -> String {
         self.held.extend_from_slice(bytes);
+        if self.searched > 0 {
+            let Some(end) = string_end(&self.held, self.searched) else {
+                self.wait_for_end();
+                return String::new();
+            };
+            self.searched = 0;
+            self.held.drain(..end);
+        }
         let all = std::mem::take(&mut self.held);
         let mut out = Vec::with_capacity(all.len());
         let mut i = 0;
@@ -92,9 +104,8 @@ impl EscapeStripper {
             match escape_end(&all, i) {
                 Some(end) => i = end,
                 None => {
-                    if all.len() - i <= HELD_MAX {
-                        self.held = all[i..].to_vec();
-                    }
+                    self.held = all[i..].to_vec();
+                    self.wait_for_end();
                     break;
                 }
             }
@@ -109,23 +120,41 @@ impl EscapeStripper {
         }
         String::from_utf8_lossy(&out).into_owned()
     }
+
+    /// `held` is an unfinished sequence: keep it for the next piece, unless
+    /// it has grown too long.
+    fn wait_for_end(&mut self) {
+        self.searched = 0;
+        if self.held.len() > HELD_MAX {
+            self.held.clear();
+        } else if self.held.get(1).is_some_and(|c| STRING_KINDS.contains(c)) {
+            // The last byte may be the first half of its end (`ESC \`).
+            self.searched = (self.held.len() - 1).max(2);
+        }
+    }
+}
+
+/// What follows the ESC of a sequence that runs until BEL or `ESC \`.
+const STRING_KINDS: &[u8] = b"]P_^X";
+
+/// Just past the end of a string sequence, looked for from `from` on.
+fn string_end(s: &[u8], from: usize) -> Option<usize> {
+    for j in from..s.len() {
+        if s[j] == 0x07 {
+            return Some(j + 1);
+        }
+        if s[j] == 0x1b && *s.get(j + 1)? == b'\\' {
+            return Some(j + 2);
+        }
+    }
+    None
 }
 
 /// Just past the escape sequence starting at `i`; `None`: not complete yet.
 fn escape_end(s: &[u8], i: usize) -> Option<usize> {
     match *s.get(i + 1)? {
         b'[' => (i + 2..s.len()).find(|&j| (0x40..=0x7e).contains(&s[j])).map(|j| j + 1),
-        b']' | b'P' | b'_' | b'^' | b'X' => {
-            for j in i + 2..s.len() {
-                if s[j] == 0x07 {
-                    return Some(j + 1);
-                }
-                if s[j] == 0x1b && *s.get(j + 1)? == b'\\' {
-                    return Some(j + 2);
-                }
-            }
-            None
-        }
+        c if STRING_KINDS.contains(&c) => string_end(s, i + 2),
         // A charset designation takes one more byte.
         b'(' | b')' | b'*' | b'+' => (i + 2 < s.len()).then_some(i + 3),
         _ => Some(i + 2),
@@ -250,6 +279,22 @@ mod tests {
 
     fn matcher(p: &str) -> LineMatcher {
         LineMatcher { pattern: compile(p, false).unwrap(), tail: String::new() }
+    }
+
+    #[test]
+    fn a_string_sequence_in_many_pieces_is_left_out_wherever_it_is_cut() {
+        for end in ["\x07", "\x1b\\"] {
+            let all = format!("a\x1b]1337;File=:{}{end}b\x1b[1mc", "QUJD".repeat(50));
+            for size in 1..9 {
+                let mut s = EscapeStripper::default();
+                let out: String = all.as_bytes().chunks(size).map(|p| s.feed(p)).collect();
+                assert_eq!(out, "abc", "pieces of {size}, ended by {end:?}");
+            }
+        }
+        let mut s = EscapeStripper::default();
+        s.feed(b"\x1b]52;");
+        s.feed(&vec![b'A'; HELD_MAX]);
+        assert!(s.held.is_empty(), "one that never ends is dropped");
     }
 
     #[test]
