@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // PTY ended, and each pane that remembers an Agent must get its relaunch
 // line, built from the Host's own Agent list.
 
-const settingsWith = (switches: Record<string, boolean>, custom = []) => ({
+const settingsWith = (
+	switches: Record<string, boolean>,
+	custom: unknown[] = [],
+) => ({
 	agentSwitches: switches,
 	customAgents: custom,
 	agentHooksEnabled: true,
@@ -13,6 +16,14 @@ const settingsWith = (switches: Record<string, boolean>, custom = []) => ({
 	shellPath: null,
 	scrollback: null,
 });
+
+const mine = {
+	id: "mine",
+	name: "Mine",
+	command: "host-agent",
+	builtin: false,
+	enabled: true,
+};
 
 const layout = {
 	type: "split",
@@ -107,7 +118,10 @@ import {
 	hasPendingAgent,
 	takePendingAgent,
 } from "../../lib/pendingAgentRegistry";
-import { useHostAgentsStore } from "../../stores/hostAgentsStore";
+import {
+	STAND_IN_REREAD_MS,
+	useHostAgentsStore,
+} from "../../stores/hostAgentsStore";
 import { useHostLinkStore } from "../../stores/hostLinkStore";
 import { useJoinedStore } from "../../stores/joinedStore";
 import { useProfileStore } from "../../stores/profileStore";
@@ -273,14 +287,43 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 			expect(useHostAgentsStore.getState().fallback.box).toBe(true);
 			// A remembered built-in still relaunches.
 			expect(takePendingAgent("p-agent")?.command).toContain("sess-1");
-			// A later good read replaces the stand-in.
-			hostSettings.mockResolvedValueOnce(settingsWith({ claude: true }));
-			expect(await useHostAgentsStore.getState().load("box")).toBe(true);
+			// It is read again in the background: still unreadable, then
+			// good, which replaces the stand-in and ends the re-reads.
+			hostSettings
+				.mockResolvedValueOnce(null)
+				.mockResolvedValueOnce(settingsWith({ claude: true }, [mine]));
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS);
+			expect(hostSettings).toHaveBeenCalledTimes(4);
+			expect(useHostAgentsStore.getState().fallback.box).toBe(true);
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS);
+			expect(hostSettings).toHaveBeenCalledTimes(5);
 			expect(useHostAgentsStore.getState().fallback.box).toBeUndefined();
-			expect(
-				useHostAgentsStore.getState().byHost.box.find((a) => a.id === "claude")
-					?.enabled,
-			).toBe(true);
+			const real = useHostAgentsStore.getState().byHost.box;
+			expect(real.find((a) => a.id === "claude")?.enabled).toBe(true);
+			expect(real.some((a) => a.id === "mine")).toBe(true);
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS * 3);
+			expect(hostSettings).toHaveBeenCalledTimes(5);
+		} finally {
+			warn.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("stops reading the stand-in's Host again once the connection is lost", async () => {
+		vi.useFakeTimers();
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			hostSettings.mockResolvedValue(null);
+			const loading = loadWindow();
+			await vi.advanceTimersByTimeAsync(10_000);
+			await loading;
+			expect(useHostAgentsStore.getState().fallback.box).toBe(true);
+			expect(hostSettings).toHaveBeenCalledTimes(3);
+			useHostLinkStore.setState({
+				link: { state: "offline", signIn: false, reason: null, retryAt: null },
+			});
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS * 3);
+			expect(hostSettings).toHaveBeenCalledTimes(3);
 		} finally {
 			warn.mockRestore();
 			vi.useRealTimers();

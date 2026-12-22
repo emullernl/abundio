@@ -113,6 +113,9 @@ export async function readHostAgents(
 	hostId: string,
 	keepTrying: () => boolean,
 	retryMs: readonly number[] = AGENT_LIST_RETRY_MS,
+	/** While the stand-in is used, whether to keep reading again in the
+	 *  background (`rereadStandIn`); by default `keepTrying`. */
+	stillShown: () => boolean = keepTrying,
 ): Promise<CodingAgent[] | null> {
 	for (let strike = 1; ; strike++) {
 		if (!keepTrying()) return null;
@@ -128,6 +131,7 @@ export async function readHostAgents(
 				byHost: { ...state.byHost, [hostId]: standIn },
 				fallback: { ...state.fallback, [hostId]: true },
 			}));
+			rereadStandIn(hostId, stillShown);
 			return standIn;
 		}
 		const wait = retryMs[Math.min(strike - 1, retryMs.length - 1)] ?? 0;
@@ -233,4 +237,41 @@ export function useHostOfWorkspace(
 	);
 	const remoteHost = useProfileStore((s) => s.remote?.hostId ?? null);
 	return joinedHost ?? remoteHost;
+}
+
+/** How often a Host on the stand-in list is read again. */
+export const STAND_IN_REREAD_MS = 30_000;
+
+/** Host → its stand-in re-read timer. */
+const rereads = new Map<string, ReturnType<typeof setInterval>>();
+
+/** Stop reading a Host's settings again in the background (Leave, a
+ *  Profile switch, another load taking over). */
+export function stopStandInReread(hostId: string): void {
+	const timer = rereads.get(hostId);
+	if (timer !== undefined) clearInterval(timer);
+	rereads.delete(hostId);
+}
+
+/**
+ * A Host on the stand-in (`readHostAgents`) is read again every
+ * `STAND_IN_REREAD_MS` while `stillShown()` holds, so its real list (custom
+ * Agents, its switches) replaces the stand-in once its settings can be read.
+ * Stops on the first good read, or once `stillShown()` no longer holds.
+ */
+function rereadStandIn(hostId: string, stillShown: () => boolean): void {
+	stopStandInReread(hostId);
+	const timer = setInterval(() => {
+		if (!stillShown() || !useHostAgentsStore.getState().fallback[hostId]) {
+			stopStandInReread(hostId);
+			return;
+		}
+		void useHostAgentsStore
+			.getState()
+			.load(hostId)
+			.then((ok) => {
+				if (ok && rereads.get(hostId) === timer) stopStandInReread(hostId);
+			});
+	}, STAND_IN_REREAD_MS);
+	rereads.set(hostId, timer);
 }

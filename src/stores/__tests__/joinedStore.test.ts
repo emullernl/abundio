@@ -68,7 +68,7 @@ import {
 	hasPendingAgent,
 	takePendingAgent,
 } from "../../lib/pendingAgentRegistry";
-import { useHostAgentsStore } from "../hostAgentsStore";
+import { STAND_IN_REREAD_MS, useHostAgentsStore } from "../hostAgentsStore";
 import { needsSignIn, useJoinedStore } from "../joinedStore";
 import { useMachineLoadStore } from "../machineLoadStore";
 import { usePtyActivityStore } from "../ptyActivityStore";
@@ -346,6 +346,28 @@ describe("joinedStore (phase 10)", () => {
 		);
 		expect(useJoinedStore.getState().links.box.state).toBe("offline");
 		expect(hasPendingAgent("p-app")).toBe(false);
+	});
+
+	it("reads a stand-in Host's list again while joined, and stops on Leave", async () => {
+		vi.useFakeTimers();
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const reads = vi.fn(() => Promise.resolve(null));
+			restartedHost(reads);
+			await useJoinedStore.getState().loadJoined();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(useJoinedStore.getState().links.box).toEqual({ state: "online" });
+			expect(useHostAgentsStore.getState().fallback.box).toBe(true);
+			expect(reads).toHaveBeenCalledTimes(3);
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS);
+			expect(reads).toHaveBeenCalledTimes(4);
+			await useJoinedStore.getState().leave("box");
+			await vi.advanceTimersByTimeAsync(STAND_IN_REREAD_MS * 3);
+			expect(reads).toHaveBeenCalledTimes(4);
+		} finally {
+			warn.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	it("knows which failures need the user", () => {

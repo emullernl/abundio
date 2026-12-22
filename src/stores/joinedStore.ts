@@ -9,7 +9,11 @@ import { parseTabLayout } from "../lib/paneTree";
 import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
 import type { CodingAgent, WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
-import { agentsForHost, readHostAgents } from "./hostAgentsStore";
+import {
+	agentsForHost,
+	readHostAgents,
+	stopStandInReread,
+} from "./hostAgentsStore";
 import { useMachineLoadStore } from "./machineLoadStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
 import { usePtyActivityStore } from "./ptyActivityStore";
@@ -226,12 +230,15 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			await joinedApi.join(entry.hostId, entry.remoteProfileId, ask);
 			// Its Agents are its own (Host settings, ADR-0064), read before its
 			// Workspaces, whose relaunch lines come from them (ABUNDIO-53).
+			const current = () =>
+				attempts.get(entry.hostId) === attempt &&
+				entryOf(entry.hostId) !== undefined;
 			const agents = await readHostAgents(
 				entry.hostId,
-				() =>
-					attempts.get(entry.hostId) === attempt &&
-					entryOf(entry.hostId) !== undefined &&
-					get().links[entry.hostId]?.state === "connecting",
+				() => current() && get().links[entry.hostId]?.state === "connecting",
+				undefined,
+				// The stand-in is read again while this connection holds.
+				() => current() && get().links[entry.hostId]?.state !== "offline",
 			);
 			// Lost, left or superseded: the link already says so, and the
 			// reconnect reads again.
@@ -301,6 +308,7 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			for (const e of get().entries) {
 				setJoinedWorkspaces(e.hostId, null);
 			}
+			for (const h of attempts.keys()) stopStandInReread(h);
 			set({ entries: [], links: {} });
 			attempts.clear();
 			restored.clear();
@@ -379,6 +387,7 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			await joinedApi.callOn(hostId, "control_owner_gone", {}).catch(() => {});
 			await joinedApi.remove(fallbackProfileId(), hostId);
 			attempts.delete(hostId);
+			stopStandInReread(hostId);
 			setJoinedWorkspaces(hostId, null);
 			useMachineLoadStore.getState().clear(hostId);
 			set((s) => {
