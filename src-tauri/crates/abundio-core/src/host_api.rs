@@ -42,6 +42,11 @@ pub trait HostClients: Send + Sync {
     fn holder_alive(&self, key: &str) -> bool {
         self.is_alive(&ClientId::from(key))
     }
+    /// Whether a terminal keeps running when its Client goes: on a Host. The
+    /// desktop app ends its terminals with their Window.
+    fn ptys_outlive_clients(&self) -> bool {
+        false
+    }
 }
 
 /// Everything a host command reaches.
@@ -51,7 +56,6 @@ pub struct Host<'a> {
     pub ptys: &'a crate::pty_manager::PtyManager,
     pub status: &'a crate::status_store::StatusStore,
     pub layouts: &'a crate::layout_store::LayoutStore,
-    pub facts: &'a crate::pane_facts::PaneFactsStore,
     pub agents: &'a crate::shell_integration::AgentCommands,
     pub env: Option<&'a crate::env_vars::EnvVarStore>,
     pub hook_env: Option<crate::pty_manager::HookEnv>,
@@ -78,6 +82,8 @@ pub struct Host<'a> {
     /// Which connected Clients have each Workspace open (ADR-0097): the last
     /// one to close it ends its terminals and stops its container.
     pub holders: &'a crate::workspace_holders::WorkspaceHolders,
+    /// What Agent control keeps here itself (ADR-0100).
+    pub control: &'a crate::control_state::ControlState,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -184,6 +190,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             if let Some((cols, rows)) = host.ptys.sizes.typed(client.as_str(), &a.pty_id) {
                 host.ptys.resize(&a.pty_id, cols, rows)?;
             }
+            host.control.note_input(client.as_str());
             // As typed in xterm.js: UTF-8 text.
             json(host.ptys.write(&a.pty_id, a.data.into_bytes())?)?
         }
@@ -274,10 +281,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             );
             Value::Null
         }
-        "pane_facts_report" => {
-            host.facts.apply(a!(c, raw, { reports: Vec<crate::pane_facts::PaneFactsReport> }).reports);
-            Value::Null
-        }
 
         // ── Layouts and Tabs ──
         "layout_apply" => {
@@ -330,18 +333,10 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_list" => json(host.workspaces.list(&a!(c, raw, { profile_id: String }).profile_id)?)?,
         "workspace_create" => {
             let a = a!(c, raw, { name: String, root_folder: String, profile_id: String });
-            // A Workspace is made only for a folder that is there (ADR-0079).
-            if !std::path::Path::new(&a.root_folder).is_dir() {
-                return Err(AbundioError::FolderMissing(a.root_folder));
-            }
-            // One folder per Profile, never an Orchestrator folder (GLOSSARY.md).
-            crate::workspace_folders::enforce(&folder_check(host, &a.root_folder, &a.profile_id, None)?)?;
-            let made = host.workspaces.create(&a.name, &a.root_folder, &a.profile_id)?;
-            // Now, while its folder is there: it may be removed before any
-            // git summary.
-            if let Err(e) = crate::worktree_sync::remember(host, &made.workspace.id) {
-                log::warn!("[worktree] cannot remember the repository of {}: {e}", a.root_folder);
-            }
+            let made = {
+                let _making = host.control.making_workspace();
+                create_workspace(host, &a.name, &a.root_folder, &a.profile_id)?
+            };
             workspaces_changed(host, client, &a.profile_id);
             json(made)?
         }
@@ -365,22 +360,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
         "workspace_delete" => {
             let id = a!(c, raw, { id: String }).id;
-            let profile_id = host.workspaces.profile_of(&id)?;
-            // Its container, home volume, network and fence go with it, once
-            // the delete is done; its record goes with the row, so read first.
-            let rows = host.containers.rows_of([&id]);
-            host.workspaces.delete(&id)?;
-            for row in rows {
-                host.containers.remove_row(row);
-            }
-            // Its terminals end with it, whoever had it open (ADR-0097), as a
-            // worktree removal's do (`worktree_removals::finish`).
-            host.holders.forget_workspace(&id);
-            end_ptys_of(host, &id);
-            if let Some(profile_id) = profile_id {
-                workspaces_changed(host, client, &profile_id);
-            }
-            json(())?
+            json(delete_workspace(host, Some(client), &id)?)?
         }
         // **Close workspace** (ADR-0097): what the Window's warning needs to
         // know first, then the close itself, decided again under the lock.
@@ -810,20 +790,29 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
 
         // ── Notes and statistics ──
-        "note_get" => json(host.workspaces.get_note(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        "note_get" => json(host.workspaces.note(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
+        // A save names the revision it was made from; an outdated one is
+        // refused and answered with the note as it is (ADR-0100).
         "note_set" => {
-            let a = a!(c, raw, { workspace_id: String, content: String });
-            host.workspaces.set_note(&a.workspace_id, &a.content)?;
-            if let Some(profile_id) = host.workspaces.profile_of(&a.workspace_id)? {
-                for target in others_on_profile(host, client, &profile_id) {
-                    host.events.to_client(
-                        &target,
-                        "note-changed",
-                        serde_json::json!({ "workspaceId": a.workspace_id, "content": a.content }),
-                    );
+            use crate::workspace_store::NoteSave;
+            let a = a!(c, raw, { workspace_id: String, content: String, base_revision: i64 });
+            match host.workspaces.save_note(&a.workspace_id, &a.content, Some(a.base_revision))? {
+                NoteSave::Outdated(note) => json(serde_json::json!({ "saved": false, "note": note }))?,
+                NoteSave::Saved { revision } => {
+                    if let Some(profile_id) = host.workspaces.profile_of(&a.workspace_id)? {
+                        for target in others_on_profile(host, client, &profile_id) {
+                            host.events.to_client(
+                                &target,
+                                "note-changed",
+                                serde_json::json!({
+                                    "workspaceId": a.workspace_id, "content": a.content, "revision": revision,
+                                }),
+                            );
+                        }
+                    }
+                    json(serde_json::json!({ "saved": true, "revision": revision }))?
                 }
             }
-            json(())?
         }
         "telemetry_record_turn" => {
             let a = a!(c, raw, {
@@ -958,12 +947,26 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             // Only the Window the request was sent to may answer it.
             json(host.pending.reply_from(client.as_str(), &a.id, a.reply))?
         }
+        // ── Attention flags and Progress lines (ADR-0100) ──
+        "agent_signals_list" => {
+            json(crate::control_signals::list(host, &a!(c, raw, { profile_id: String }).profile_id))?
+        }
+        "agent_signal_clear" => {
+            let a = a!(c, raw, { profile_id: String, pane_id: String, flag_id: Option<String> });
+            crate::control_signals::clear(host, &a.profile_id, &a.pane_id, a.flag_id.as_deref());
+            Value::Null
+        }
         "agent_control_pane_closed" => {
             // A pane closed: tell every Window (ADR-0055); its Spawned panes
             // may sit in Workspaces other Windows hold. Only a Window showing
             // a Profile holds panes.
             if host.clients.profiles().contains_key(client.as_str()) {
                 let pane_id = a!(c, raw, { pane_id: String }).pane_id;
+                if let (Some(now), Some(profile)) =
+                    (host.control.clear_pane(&pane_id), host.clients.profiles().get(client.as_str()))
+                {
+                    crate::control_signals::changed(host, profile, &now);
+                }
                 host.events.broadcast("agent-control-pane-closed", serde_json::json!({ "paneId": pane_id }));
             }
             Value::Null
@@ -1077,6 +1080,61 @@ pub struct ClosePty {
 pub struct CloseCheck {
     pub open_elsewhere: bool,
     pub ptys: Vec<ClosePty>,
+}
+
+/// Make a Workspace for a folder that is there (ADR-0079): one per folder in
+/// a Profile, never an Orchestrator folder (GLOSSARY.md). The caller holds
+/// `ControlState::making_workspace` and tells the Windows.
+pub fn create_workspace(
+    host: &Host,
+    name: &str,
+    folder: &str,
+    profile_id: &str,
+) -> Result<crate::workspace_store::WorkspaceWithTabs, AbundioError> {
+    if !std::path::Path::new(folder).is_dir() {
+        return Err(AbundioError::FolderMissing(folder.to_string()));
+    }
+    crate::workspace_folders::enforce(&folder_check(host, folder, profile_id, None)?)?;
+    let made = host.workspaces.create(name, folder, profile_id)?;
+    // Now, while its folder is there: it may be removed before any
+    // git summary.
+    if let Err(e) = crate::worktree_sync::remember(host, &made.workspace.id) {
+        log::warn!("[worktree] cannot remember the repository of {folder}: {e}");
+    }
+    Ok(made)
+}
+
+/// Remove a Workspace for `client` (`None`: the Host does it itself, and
+/// every Client is told).
+pub fn delete_workspace(host: &Host, client: Option<&ClientId>, id: &str) -> Result<(), AbundioError> {
+    let profile_id = host.workspaces.profile_of(id)?;
+    // Its container, home volume, network and fence go with it, once
+    // the delete is done; its record goes with the row, so read first.
+    let rows = host.containers.rows_of([&id.to_string()]);
+    host.workspaces.delete(id)?;
+    for row in rows {
+        host.containers.remove_row(row);
+    }
+    // Its terminals end with it, whoever had it open (ADR-0097), as a
+    // worktree removal's do (`worktree_removals::finish`).
+    host.holders.forget_workspace(id);
+    end_ptys_of(host, id);
+    if let Some(profile_id) = profile_id {
+        workspaces_changed(host, client.unwrap_or(&ClientId(String::new())), &profile_id);
+    }
+    Ok(())
+}
+
+/// An Agent's `workspace close` (ADR-0100): it closes for everyone, whoever
+/// has it open. The user's closes keep ADR-0097 (`close_workspace`).
+pub fn close_for_everyone(host: &Host, workspace_id: &str) -> Result<(), AbundioError> {
+    host.workspaces.set_restore_opened(workspace_id, false)?;
+    host.holders.forget_workspace(workspace_id);
+    end_ptys_of(host, workspace_id);
+    if host.containers.info(workspace_id).enabled {
+        host.containers.stop(workspace_id);
+    }
+    Ok(())
 }
 
 fn alive_test<'h>(host: &'h Host) -> impl Fn(&str) -> bool + 'h {
@@ -1346,7 +1404,9 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
             a.log_id.as_deref(),
             a.pty_id.as_deref(),
             a.workspace_name.as_deref(),
-            a.window_label.as_deref(),
+            // The Client as this Host knows it: two apps may both call their
+            // Window `main`.
+            a.window_label.as_deref().map(|_| client.as_str()),
             a.workspace_id.as_deref(),
             a.inherit_from_workspace_id.as_deref(),
             a.task.as_ref(),
@@ -1453,7 +1513,6 @@ pub(crate) mod tests {
         pub(crate) ptys: crate::pty_manager::PtyManager,
         status: crate::status_store::StatusStore,
         layouts: crate::layout_store::LayoutStore,
-        facts: crate::pane_facts::PaneFactsStore,
         agents: crate::shell_integration::AgentCommands,
         sink: Arc<Sink>,
         events: Events,
@@ -1471,6 +1530,7 @@ pub(crate) mod tests {
         waits: crate::control_protocol::WaitGraph,
             containers: crate::container::Containers,
         holders: crate::workspace_holders::WorkspaceHolders,
+        pub(crate) control: crate::control_state::ControlState,
 }
 
     impl World {
@@ -1499,7 +1559,6 @@ pub(crate) mod tests {
             ptys: crate::pty_manager::PtyManager::new(),
             status: Default::default(),
             layouts: crate::layout_store::LayoutStore::new(),
-            facts: Default::default(),
             agents: Default::default(),
             events: sink.clone(),
             sink,
@@ -1521,6 +1580,7 @@ pub(crate) mod tests {
             waits: Default::default(),
             containers,
             holders: Default::default(),
+            control: Default::default(),
         }
     }
 
@@ -1531,7 +1591,6 @@ pub(crate) mod tests {
         ptys: &w.ptys,
         status: &w.status,
         layouts: &w.layouts,
-        facts: &w.facts,
         agents: &w.agents,
         env: None,
         hook_env: None,
@@ -1550,6 +1609,7 @@ pub(crate) mod tests {
         waits: &w.waits,
         containers: &w.containers,
         holders: &w.holders,
+        control: &w.control,
     }
     }
 
@@ -2274,7 +2334,7 @@ pub(crate) mod tests {
         // A rename, a note and a delete reach it too; never the Window that
         // made them.
         call(&w, "w1", "workspace_update", serde_json::json!({ "id": ws_id, "updates": { "name": "Renamed" } })).unwrap();
-        call(&w, "w1", "note_set", serde_json::json!({ "workspaceId": ws_id, "content": "remember" })).unwrap();
+        call(&w, "w1", "note_set", serde_json::json!({ "workspaceId": ws_id, "content": "remember", "baseRevision": 0 })).unwrap();
         call(&w, "w1", "workspace_delete", serde_json::json!({ "id": ws_id })).unwrap();
         let heard: Vec<(String, String)> = w.sink.0.lock().unwrap().clone();
         assert_eq!(

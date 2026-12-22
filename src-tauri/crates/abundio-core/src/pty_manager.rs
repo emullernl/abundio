@@ -350,6 +350,11 @@ impl PtyManager {
         self.pane_ptys.insert(pane.into(), pty_id.into());
     }
 
+    /// The PTY a pane runs now, if any.
+    pub fn pty_of_pane(&self, pane: &str) -> Option<String> {
+        self.pane_ptys.get(pane).map(|id| id.clone()).filter(|id| self.is_live(id))
+    }
+
     /// Keep `lines` of scrollback in every PTY's screen, now and from now on.
     pub fn set_scrollback(&self, lines: usize) {
         self.scrollback.store(lines, Ordering::Relaxed);
@@ -473,6 +478,29 @@ impl PtyManager {
         }
         self.output_listeners.feed_taps(pty_id, None);
         false
+    }
+
+    /// Type `line` and Enter (more lines apart by `\r`) into a PTY just started, once its shell has
+    /// reported in (or after five seconds, for a shell that never does), on a
+    /// thread of its own.
+    pub fn type_when_ready(&self, pty_id: &str, line: &str) {
+        let Some(tx) = self.entries.get(pty_id).map(|e| e.tx.clone()) else { return };
+        let (listeners, id) = (self.output_listeners.clone(), pty_id.to_string());
+        let bytes = format!("{line}\r").into_bytes();
+        thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(5) {
+                match listeners.facts.get(&id).map(|f| f.shell_integration_seen) {
+                    Some(true) => break,
+                    Some(false) => thread::sleep(Duration::from_millis(50)),
+                    None => return,
+                }
+            }
+            if let Some(listener) = listeners.input.get() {
+                listener(&id, &bytes);
+            }
+            let _ = tx.send(PtyCommand::Write(bytes));
+        });
     }
 
     /// The PTY's size now, as (columns, rows).

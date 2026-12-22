@@ -56,6 +56,10 @@ pub struct HostSettings {
     /// the **Automatic context** (a local one, kept once picked).
     #[serde(default)]
     pub docker_context: Option<String>,
+    /// **Session resume**: relaunched Agents go on in their own session;
+    /// `None`: never chosen here, which is on.
+    #[serde(default)]
+    pub resume_agent_sessions: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -74,7 +78,13 @@ impl HostSettings {
             scrollback: None,
             declined_agents: Vec::new(),
             docker_context: None,
+            resume_agent_sessions: None,
         }
+    }
+
+    /// Whether relaunched Agents resume their session (ADR-0050).
+    pub fn resumes_sessions(&self) -> bool {
+        self.resume_agent_sessions.unwrap_or(true)
     }
 
     /// The commands a typed line starts an Agent with, for this Host's shell

@@ -58,12 +58,19 @@ pub struct Screens {
     pub redraw: Box<dyn Fn(&str) + Send + Sync>,
 }
 
+/// A Client on an open connection, and the name its app calls it by.
+struct Speaker {
+    conn: u64,
+    wire: String,
+}
+
 /// Every open connection and the Clients each speaks for.
 #[derive(Default)]
 pub struct Connections {
     conns: Mutex<HashMap<u64, Conn>>,
-    /// Client → its connection, learnt from the Client's requests.
-    clients: Mutex<HashMap<String, u64>>,
+    /// Client → who it is, learnt from the Client's requests. Two apps may
+    /// both call their Window `main`: here each has an id of its own.
+    clients: Mutex<HashMap<String, Speaker>>,
     next: AtomicU64,
     screens: std::sync::OnceLock<Screens>,
     /// What opens a Port forward's stream into a container (the server's
@@ -120,17 +127,43 @@ impl Connections {
     }
 
     fn conn_of(&self, client: &str) -> Option<u64> {
-        self.clients.lock().unwrap().get(client).copied()
+        self.clients.lock().unwrap().get(client).map(|s| s.conn)
+    }
+
+    /// The Client a connection means by `wire`: that name, or with the
+    /// connection added when another app's Window has it already. It stays
+    /// the same for as long as the connection lasts.
+    fn speaker(&self, conn: u64, wire: &str) -> ClientId {
+        let mut clients = self.clients.lock().unwrap();
+        if let Some(id) = clients.iter().find(|(_, s)| s.conn == conn && s.wire == wire).map(|(id, _)| id.clone()) {
+            return ClientId(id);
+        }
+        let id = match clients.contains_key(wire) {
+            true => abundio_core::control_host::second_client(wire, conn),
+            false => wire.to_string(),
+        };
+        clients.insert(id.clone(), Speaker { conn, wire: wire.to_string() });
+        ClientId(id)
+    }
+
+    /// A Client's connection, and what its app calls it.
+    fn address(&self, client: &str) -> Option<(u64, String)> {
+        self.clients.lock().unwrap().get(client).map(|s| (s.conn, s.wire.clone()))
+    }
+
+    /// The connection a Client speaks on.
+    pub fn connection_of(&self, client: &str) -> Option<u64> {
+        self.conn_of(client)
     }
 
     /// Queue PTY output for `client`, dropped when its connection is behind.
     /// Used once Clients subscribe to PTYs (phase 7c).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn pty_to_client(&self, client: &ClientId, pty_id: &str, bytes: &[u8]) {
-        let Some(conn) = self.conn_of(client.as_str()) else { return };
+        let Some((conn, wire)) = self.address(client.as_str()) else { return };
         if let Some(c) = self.conns.lock().unwrap().get(&conn) {
             let _ = c.pty.try_send(Frame::Pty {
-                client: client.as_str().to_string(),
+                client: wire,
                 pty_id: pty_id.to_string(),
                 bytes: bytes.to_vec(),
             });
@@ -206,7 +239,7 @@ impl Connections {
 
     /// The Clients a connection speaks for.
     fn clients_of(&self, conn: u64) -> Vec<String> {
-        self.clients.lock().unwrap().iter().filter(|(_, c)| **c == conn).map(|(k, _)| k.clone()).collect()
+        self.clients.lock().unwrap().iter().filter(|(_, s)| s.conn == conn).map(|(k, _)| k.clone()).collect()
     }
 
     /// Whether any app is connected right now.
@@ -315,11 +348,11 @@ impl EventSink for Connections {
         if self.is_quiet() {
             return;
         }
-        if let Some(conn) = self.conn_of(client.as_str()) {
+        if let Some((conn, wire)) = self.address(client.as_str()) {
             self.send_control(
                 conn,
                 Frame::Message(Message::Event {
-                    client: Some(client.as_str().to_string()),
+                    client: Some(wire),
                     name: event.to_string(),
                     payload,
                 }),
@@ -410,10 +443,10 @@ pub fn serve(
     loop {
         match Frame::read_from(&mut reader) {
             Ok(Some(Frame::Message(Message::Request { id: req, client, command, args }))) => {
-                connections.clients.lock().unwrap().insert(client.clone(), id);
+                let client = connections.speaker(id, &client);
                 let (connections, handler) = (connections.clone(), handler.clone());
                 std::thread::spawn(move || {
-                    let (ok, err) = match handler(&ClientId(client), id, &command, args) {
+                    let (ok, err) = match handler(&client, id, &command, args) {
                         Ok(v) => (Some(v), None),
                         Err(e) => (None, Some(e)),
                     };
@@ -421,8 +454,9 @@ pub fn serve(
                 });
             }
             Ok(Some(Frame::Message(Message::ClientClosed { client }))) => {
-                connections.clients.lock().unwrap().remove(&client);
-                gone(&ClientId(client), id);
+                let client = connections.speaker(id, &client);
+                connections.clients.lock().unwrap().remove(client.as_str());
+                gone(&client, id);
             }
             Ok(Some(Frame::Message(Message::StreamOpen { stream, workspace_id, port }))) => {
                 open_stream(&connections, id, &streams, stream, workspace_id, port);

@@ -8,7 +8,7 @@ use crate::pdf_position::PdfPosition;
 
 /// The name of a new Workspace's first Tab. Same literal as `FIRST_TAB_NAME`
 /// in `src/lib/tabName.ts`; change both together.
-const FIRST_TAB_NAME: &str = "Tab 1";
+pub(crate) const FIRST_TAB_NAME: &str = "Tab 1";
 
 /// Name of every Orchestrator workspace and of its first Tab.
 pub const ORCHESTRATOR_NAME: &str = "Orchestrator";
@@ -402,6 +402,21 @@ pub fn missing_ids(rows: Vec<(String, String)>, folder_exists: impl Fn(&str) -> 
         .filter(|(_, folder)| !folder_exists(folder))
         .map(|(id, _)| id)
         .collect()
+}
+
+/// A Workspace's note (ADR-0012) and how often it was saved (ADR-0100).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub content: String,
+    pub revision: i64,
+}
+
+/// What a save of a note did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteSave {
+    Saved { revision: i64 },
+    /// Somebody saved it since: the note as it is now.
+    Outdated(Note),
 }
 
 pub struct WorkspaceStore {
@@ -954,6 +969,18 @@ impl WorkspaceStore {
         Self::get_tab_with_conn(&conn, &tab_id)
     }
 
+    /// A Tab at the end of the Tab bar, with this layout from the start.
+    pub fn create_tab_with(&self, workspace_id: &str, name: &str, layout_json: &str) -> Result<Tab, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        let tab_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO tabs (id, workspace_id, name, layout_json, position)
+             VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), -1) + 1 FROM tabs WHERE workspace_id = ?2))",
+            rusqlite::params![tab_id, workspace_id, name, layout_json],
+        )?;
+        Self::get_tab_with_conn(&conn, &tab_id)
+    }
+
     pub fn list_tabs(&self, workspace_id: &str) -> Result<Vec<Tab>, AbundioError> {
         let conn = self.conn.lock().unwrap();
         Self::list_tabs_with_conn(&conn, workspace_id)
@@ -1002,28 +1029,42 @@ impl WorkspaceStore {
     // round-tripped to the frontend editor. A missing row means "no note yet",
     // surfaced as an empty string.
 
-    pub fn get_note(&self, workspace_id: &str) -> Result<String, AbundioError> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT content FROM notes WHERE workspace_id = ?1",
-            [workspace_id],
-            |row| row.get(0),
-        )
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(String::new()),
-            other => Err(AbundioError::Db(other)),
-        })
+    /// A Workspace's note and its revision; empty at revision 0 before the
+    /// first save.
+    pub fn note(&self, workspace_id: &str) -> Result<Note, AbundioError> {
+        Self::note_with_conn(&self.conn.lock().unwrap(), workspace_id)
     }
 
-    pub fn set_note(&self, workspace_id: &str, content: &str) -> Result<(), AbundioError> {
+    fn note_with_conn(conn: &Connection, workspace_id: &str) -> Result<Note, AbundioError> {
+        Ok(conn
+            .query_row("SELECT content, revision FROM notes WHERE workspace_id = ?1", [workspace_id], |row| {
+                Ok(Note { content: row.get(0)?, revision: row.get(1)? })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Save a note made from revision `base` (`None`: whatever it is). One
+    /// from another revision than the note has now is refused, and answered
+    /// with the note as it is (ADR-0100); saving what it already says is no
+    /// new revision.
+    pub fn save_note(&self, workspace_id: &str, content: &str, base: Option<i64>) -> Result<NoteSave, AbundioError> {
         let conn = self.conn.lock().unwrap();
+        let now = Self::note_with_conn(&conn, workspace_id)?;
+        if now.revision > 0 && now.content == content {
+            return Ok(NoteSave::Saved { revision: now.revision });
+        }
+        if base.is_some_and(|b| b != now.revision) {
+            return Ok(NoteSave::Outdated(now));
+        }
+        let revision = now.revision + 1;
         conn.execute(
-            "INSERT INTO notes (workspace_id, content, updated_at)
-             VALUES (?1, ?2, unixepoch())
-             ON CONFLICT(workspace_id) DO UPDATE SET content = ?2, updated_at = unixepoch()",
-            rusqlite::params![workspace_id, content],
+            "INSERT INTO notes (workspace_id, content, updated_at, revision)
+             VALUES (?1, ?2, unixepoch(), ?3)
+             ON CONFLICT(workspace_id) DO UPDATE SET content = ?2, updated_at = unixepoch(), revision = ?3",
+            rusqlite::params![workspace_id, content, revision],
         )?;
-        Ok(())
+        Ok(NoteSave::Saved { revision })
     }
 
     pub fn reorder_workspaces(&self, ids: &[String]) -> Result<(), AbundioError> {
@@ -2513,7 +2554,7 @@ mod tests {
     fn get_note_returns_empty_when_absent() {
         let store = test_store();
         let ws = store.create("Test", "/tmp", DEFAULT_PID).unwrap();
-        assert_eq!(store.get_note(&ws.workspace.id).unwrap(), "");
+        assert_eq!(store.note(&ws.workspace.id).unwrap().content, "");
     }
 
     #[test]
@@ -2521,17 +2562,17 @@ mod tests {
         let store = test_store();
         let ws = store.create("Test", "/tmp", DEFAULT_PID).unwrap();
         let json = r#"{"type":"doc","content":[{"type":"paragraph"}]}"#;
-        store.set_note(&ws.workspace.id, json).unwrap();
-        assert_eq!(store.get_note(&ws.workspace.id).unwrap(), json);
+        store.save_note(&ws.workspace.id, json, None).unwrap();
+        assert_eq!(store.note(&ws.workspace.id).unwrap().content, json);
     }
 
     #[test]
     fn set_note_upserts_without_duplicates() {
         let store = test_store();
         let ws = store.create("Test", "/tmp", DEFAULT_PID).unwrap();
-        store.set_note(&ws.workspace.id, "first").unwrap();
-        store.set_note(&ws.workspace.id, "second").unwrap();
-        assert_eq!(store.get_note(&ws.workspace.id).unwrap(), "second");
+        store.save_note(&ws.workspace.id, "first", None).unwrap();
+        store.save_note(&ws.workspace.id, "second", None).unwrap();
+        assert_eq!(store.note(&ws.workspace.id).unwrap().content, "second");
         let count: i32 = store
             .conn
             .lock()
@@ -2546,10 +2587,24 @@ mod tests {
     }
 
     #[test]
+    fn a_save_from_an_older_revision_is_refused() {
+        let store = test_store();
+        let id = store.create("Test", "/tmp", DEFAULT_PID).unwrap().workspace.id;
+        assert_eq!(store.note(&id).unwrap(), Note::default());
+        assert_eq!(store.save_note(&id, "one", Some(0)).unwrap(), NoteSave::Saved { revision: 1 });
+        assert_eq!(store.save_note(&id, "two", Some(1)).unwrap(), NoteSave::Saved { revision: 2 });
+        let now = Note { content: "two".into(), revision: 2 };
+        assert_eq!(store.save_note(&id, "late", Some(1)).unwrap(), NoteSave::Outdated(now.clone()));
+        assert_eq!(store.note(&id).unwrap(), now);
+        // The same text again: nothing new, whatever it was made from.
+        assert_eq!(store.save_note(&id, "two", Some(0)).unwrap(), NoteSave::Saved { revision: 2 });
+    }
+
+    #[test]
     fn delete_workspace_cascades_to_note() {
         let store = test_store();
         let ws = store.create("Test", "/tmp", DEFAULT_PID).unwrap();
-        store.set_note(&ws.workspace.id, "keep notes").unwrap();
+        store.save_note(&ws.workspace.id, "keep notes", None).unwrap();
         store.delete(&ws.workspace.id).unwrap();
         let count: i32 = store
             .conn

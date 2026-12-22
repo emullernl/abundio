@@ -27,7 +27,7 @@ use abundio_core::events::AgentHookEvent;
 use abundio_core::hook_server::{HookHost, HookServer};
 use abundio_core::{
     agent_hooks, app_paths, change_hub, db_open, env_crypto, env_vars, file_watcher, git_scheduler,
-    layout_store, migrations, pane_facts, pty_manager, search, status_machine, status_store,
+    layout_store, migrations, pty_manager, search, status_machine, status_store,
     workspace_store, worktree_watcher,
 };
 
@@ -230,6 +230,13 @@ impl abundio_core::host_api::HostClients for ServerClients {
     fn set_profile(&self, client: &ClientId, profile_id: &str) {
         self.profiles.lock().unwrap().insert(client.as_str().to_string(), profile_id.to_string());
     }
+    fn holder_key(&self, client: &ClientId) -> String {
+        holder_key(self.connections.connection_of(client.as_str()).unwrap_or(u64::MAX), client)
+    }
+    /// A Host's terminals go on with no app connected.
+    fn ptys_outlive_clients(&self) -> bool {
+        true
+    }
     fn holder_alive(&self, key: &str) -> bool {
         holder_conn(key).is_some_and(|conn| self.connections.is_open(conn))
     }
@@ -267,6 +274,9 @@ impl abundio_core::host_api::HostClients for RequestClients<'_> {
     fn holder_key(&self, client: &ClientId) -> String {
         holder_key(self.conn, client)
     }
+    fn ptys_outlive_clients(&self) -> bool {
+        self.clients.ptys_outlive_clients()
+    }
     fn holder_alive(&self, key: &str) -> bool {
         self.clients.holder_alive(key)
     }
@@ -280,7 +290,6 @@ struct ServerHost {
     ptys: Arc<pty_manager::PtyManager>,
     status: Arc<status_store::StatusStore>,
     layouts: layout_store::LayoutStore,
-    facts: pane_facts::PaneFactsStore,
     agents: Arc<abundio_core::shell_integration::AgentCommands>,
     events: Events,
     hook_env: pty_manager::HookEnv,
@@ -298,6 +307,7 @@ struct ServerHost {
     waits: abundio_core::control_protocol::WaitGraph,
     containers: abundio_core::container::Containers,
     holders: abundio_core::workspace_holders::WorkspaceHolders,
+    control: abundio_core::control_state::ControlState,
 }
 
 impl ServerHost {
@@ -319,12 +329,12 @@ impl ServerHost {
                 ptys: &self.ptys,
                 status: &self.status,
                 layouts: &self.layouts,
-                facts: &self.facts,
                 agents: &self.agents,
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
                 containers: &self.containers,
                 holders: &self.holders,
+                control: &self.control,
                 events: &self.events,
                 clients,
                 files: &self.files,
@@ -620,7 +630,6 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         ptys: ptys.clone(),
         status: status.clone(),
         layouts: layout_store::LayoutStore::new(),
-        facts: pane_facts::PaneFactsStore::new(),
         agents,
         events,
         hook_env: pty_manager::HookEnv { port: hooks.port, token: hooks.token.clone() },
@@ -638,6 +647,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         waits: Default::default(),
         containers,
         holders: Default::default(),
+        control: Default::default(),
     });
     {
         // Before any terminal can start: which Agent each pane runs is saved
@@ -664,6 +674,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             // Only this connection's Window: another app's `main` keeps its.
             gone_host.holders.drop_client(&holder_key(conn, c));
             gone_host.ptys.sizes.forget_client(c.as_str());
+            gone_host.control.forget_client(c.as_str());
             gone_host.clients.profiles.lock().unwrap().remove(c.as_str());
         });
         serve::listen(&socket_path(&data_dir), connections.clone(), host.clone().handler(), gone)?;
