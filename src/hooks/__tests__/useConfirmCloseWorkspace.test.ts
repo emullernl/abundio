@@ -18,12 +18,17 @@ vi.mock("../../stores/ptyActivityStore", async () => {
 	};
 });
 
+vi.mock("../../lib/workspaceReach", () => ({
+	workspaceUnreachable: vi.fn(() => null),
+}));
+
 import type { PaneNode } from "../../lib/types";
 import type { PtyActivityEntry } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import {
 	buildCloseWorkspaceMessage,
 	CLOSE_WORKSPACE_KEEPS,
+	closeFailedMessage,
 	detectWorkForWorkspace,
 	detectWorkInLayout,
 } from "../useConfirmCloseWorkspace";
@@ -223,6 +228,90 @@ describe("detectWorkForWorkspace", () => {
 			hasWorkingAgent: true,
 			hasRunningCommand: true,
 		});
+	});
+});
+
+describe("detectWorkForWorkspace with its backend's statuses (ADR-0097)", () => {
+	const quiet: PtyActivityEntry = {
+		state: "idle",
+		lastOutputAt: null,
+		hasEverReceivedOutput: true,
+		detectionMode: "agent",
+		hookDriven: false,
+		shellCommandRunning: false,
+	};
+
+	it("sees a busy terminal in a Tab this Window never showed", async () => {
+		const { usePtyActivityStore } = await import(
+			"../../stores/ptyActivityStore"
+		);
+		// The never-shown Tab's pane has its PTY in the layout only, and the
+		// Window has no status for it.
+		vi.mocked(useWorkspaceStore.getState).mockReturnValue({
+			workspaces: [
+				{
+					id: "ws-1",
+					tabs: [
+						{ layoutJson: layoutJson(terminal("p1", "pty-shown")) },
+						{ layoutJson: layoutJson(terminal("p2", "pty-hidden")) },
+					],
+				},
+			],
+		} as never);
+		vi.mocked(usePtyActivityStore.getState).mockReturnValue({
+			activities: { "pty-shown": quiet },
+			panePtyMap: {},
+		} as never);
+		expect(detectWorkForWorkspace("ws-1")).toEqual(NONE);
+		expect(
+			detectWorkForWorkspace("ws-1", {
+				openElsewhere: false,
+				ptys: [
+					{
+						ptyId: "pty-hidden",
+						state: "working",
+						mode: "agent",
+						shellCommandRunning: false,
+					},
+				],
+			}),
+		).toEqual({ hasWorkingAgent: true, hasRunningCommand: false });
+	});
+
+	it("takes the backend's status over the Window's", async () => {
+		const { usePtyActivityStore } = await import(
+			"../../stores/ptyActivityStore"
+		);
+		vi.mocked(useWorkspaceStore.getState).mockReturnValue({
+			workspaces: [
+				{ id: "ws-1", tabs: [{ layoutJson: layoutJson(terminal("p", "x")) }] },
+			],
+		} as never);
+		vi.mocked(usePtyActivityStore.getState).mockReturnValue({
+			activities: { x: quiet },
+			panePtyMap: {},
+		} as never);
+		expect(
+			detectWorkForWorkspace("ws-1", {
+				openElsewhere: false,
+				ptys: [
+					{
+						ptyId: "x",
+						state: "idle",
+						mode: "shell",
+						shellCommandRunning: true,
+					},
+				],
+			}),
+		).toEqual({ hasWorkingAgent: false, hasRunningCommand: true });
+	});
+});
+
+describe("closeFailedMessage", () => {
+	it("says the Workspace is still open, and why", () => {
+		expect(closeFailedMessage("api", new Error("Not connected to box"))).toBe(
+			"api is still open: Not connected to box.",
+		);
 	});
 });
 

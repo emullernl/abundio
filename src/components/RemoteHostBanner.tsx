@@ -87,6 +87,14 @@ export function RemoteHostBanner() {
 					unsavedFilePaths(useExplorerStore.getState().filePanes).length > 0;
 				if (loaded && unsaved) {
 					apply({ kind: "connected", caughtUp: false });
+					// The Host forgot this Window while it was away: hold its
+					// Workspaces again, and show closed what closed elsewhere.
+					const profileId = useProfileStore.getState().activeProfileId;
+					if (profileId) {
+						void import("../lib/reconnectPlan").then((m) =>
+							m.reconcileRemoteWindow(profileId),
+						);
+					}
 					return;
 				}
 				window.location.reload();

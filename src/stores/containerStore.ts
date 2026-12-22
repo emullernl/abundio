@@ -1,6 +1,5 @@
 import { create } from "zustand";
 import { newForwards } from "../lib/containerInfo";
-import { containersApi } from "../lib/ipc";
 import type { ContainerInfo, PortForward } from "../lib/types";
 
 /** The most build-log lines kept per Workspace. */
@@ -181,16 +180,4 @@ export function useContainerInfo(
 	return useContainerStore((s) =>
 		workspaceId ? s.byWorkspace[workspaceId] : undefined,
 	);
-}
-
-/** Closing a Workspace stops its container (ADR-0071); its PTYs were just
- *  killed. Nothing to do for a Workspace that is not a Container workspace.
- *  Rust stops every container at quit; a closed Window's Workspaces keep
- *  theirs running until then (or until they are opened and closed again). */
-export function stopContainerOnClose(workspaceId: string): void {
-	const info = useContainerStore.getState().byWorkspace[workspaceId];
-	if (!info?.enabled) return;
-	containersApi
-		.stop(workspaceId)
-		.catch((e) => console.warn("[container] cannot stop", workspaceId, e));
 }

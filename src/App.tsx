@@ -391,6 +391,12 @@ const TabContent = memo(function TabContent({
 	);
 });
 
+/** A pane close refused on the way (its backend went away, ADR-0097): the
+ *  pane stays, and its controls say why. */
+function warnPaneNotClosed(e: unknown): void {
+	console.warn("[close] pane not closed", e);
+}
+
 export function App() {
 	useWorkspace();
 	useSystemReduceTransparency();
@@ -502,6 +508,7 @@ export function App() {
 		pendingPaneId: closePanePendingId,
 		pendingLabel: closePaneLabel,
 		pendingDirtyFileName: closePaneDirtyFileName,
+		pendingBusy: closePaneBusy,
 	} = usePaneCloseConfirmStore();
 	const {
 		pendingTabId: tabClosePendingId,
@@ -1661,25 +1668,25 @@ export function App() {
 							const id = closePanePendingId;
 							clearPaneClose();
 							await useExplorerStore.getState().saveFile(id);
-							await closePaneNow(id);
+							await closePaneNow(id).catch(warnPaneNotClosed);
 						}}
 						onDontSave={async () => {
 							const id = closePanePendingId;
 							clearPaneClose();
-							await closePaneNow(id);
+							await closePaneNow(id).catch(warnPaneNotClosed);
 						}}
 						onCancel={clearPaneClose}
 					/>
 				) : (
 					<ConfirmDialog
 						title="Close pane?"
-						message={`Close ${closePaneLabel ?? "this pane"}?`}
+						message={`Close ${closePaneLabel ?? "this pane"}?${closePaneBusy ? ` ${closePaneBusy}` : ""}`}
 						confirmLabel="Close pane"
 						confirmVariant="danger"
 						onConfirm={() => {
 							const id = closePanePendingId;
 							clearPaneClose();
-							closePaneNow(id);
+							closePaneNow(id).catch(warnPaneNotClosed);
 						}}
 						onCancel={clearPaneClose}
 					/>

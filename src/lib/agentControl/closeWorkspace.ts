@@ -71,3 +71,21 @@ export function closeWorkspaceRefusal(
 		`the Workspace ${JSON.stringify(name)} has live work (${parts.join("; ")}); ${doing} stops it. Add --force only if the user asked`,
 	);
 }
+
+/** Another connected Abundio window has the Workspace open (ADR-0097): a
+ *  close then ends nothing, so its live work is no reason to refuse. Its
+ *  unsaved edits still are: they are this Window's. */
+export function blockersWhenOpenElsewhere(b: CloseBlockers): CloseBlockers {
+	return { ...noBlockers(), unsaved: b.unsaved };
+}
+
+/** A close, remove or pane close while the backend is not connected
+ *  (ADR-0097): refused with the reason the controls show. */
+export function hostOfflineRefusal(reason: string | null): ControlError | null {
+	return reason
+		? new ControlError(
+				"host_offline",
+				`${reason}; nothing was closed. Try again once it is connected`,
+			)
+		: null;
+}

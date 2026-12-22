@@ -15,6 +15,7 @@ import {
 } from "./paneTree";
 import { teardownTerminal } from "./terminalManager";
 import type { PaneNode, Tab } from "./types";
+import { paneUnreachable, UnreachableError } from "./workspaceReach";
 
 /** The Tab holding `paneId`, in any Workspace, with its parsed layout. */
 export function locatePane(
@@ -73,6 +74,10 @@ export async function closePaneNow(
 	// close a pane in any Opened workspace (ADR-0040).
 	const loc = locatePane(paneId);
 	if (!loc) return;
+	// Its terminal ends and its layout changes on its backend: never while
+	// that cannot be reached (ADR-0097). File panes too: the layout is there.
+	const unreachable = paneUnreachable(paneId);
+	if (unreachable) throw new UnreachableError(unreachable);
 	const { tab, layout } = loc;
 	const store = useWorkspaceStore.getState();
 	// Focus moves only when the pane was in the Tab on screen in the
@@ -89,7 +94,9 @@ export async function closePaneNow(
 		// (ADR-0020). If this is the last pane, the closeTab cascade below
 		// re-runs teardownTerminal over the still-stale stored layout — an
 		// intentional, idempotent no-op.
-		teardownTerminal(paneId);
+		// The layout's ptyId stands in for a pane this Window never showed: on
+		// a Host its PTY can still run (ADR-0097).
+		teardownTerminal(paneId, node.ptyId);
 		useAgentSignalsStore.getState().clearPane(paneId);
 	} else if (node?.type === "file") {
 		useExplorerStore.getState().unregisterFilePane(paneId);

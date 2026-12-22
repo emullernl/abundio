@@ -6,6 +6,7 @@ import {
 	listenToThisWindow,
 } from "../lib/ipc";
 import { parseTabLayout } from "../lib/paneTree";
+import { applyReconnectPlan, reconnectPlan } from "../lib/reconnectPlan";
 import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
 import type { CodingAgent, WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
@@ -160,6 +161,28 @@ async function restoreOpened(entry: JoinedEntry): Promise<void> {
 	}
 }
 
+/** Apply `reconnectPlan` to a Joined profile's Host this Window is back
+ *  on. False when its restore list could not be read. */
+async function reconcileOpened(entry: JoinedEntry): Promise<boolean> {
+	const set = await joinedApi
+		.callOn<{ opened: string[]; active: string | null }>(
+			entry.hostId,
+			"workspace_restore_set",
+			{ profileId: entry.remoteProfileId },
+		)
+		.catch(() => null);
+	const opened = usePtyActivityStore.getState().openedWorkspaceIds;
+	const here = useWorkspaceStore
+		.getState()
+		.workspaces.filter(
+			(w) => w.joined?.hostId === entry.hostId && opened.has(w.id),
+		)
+		.map((w) => w.id);
+	const plan = reconnectPlan(here, set ? (set.opened ?? []) : null);
+	applyReconnectPlan(plan);
+	return plan.recover;
+}
+
 /** Recover each of a Host's joined Workspaces open in this Window: only the
  *  panes it had when it went away, and only once. */
 async function recoverOpened(hostId: string): Promise<void> {
@@ -254,11 +277,18 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			void import("../lib/promptActionsCopy").then((m) =>
 				m.copyHostPromptActionsOnce(entry.hostId).catch(() => {}),
 			);
+			const reconnect = restored.has(entry.hostId);
 			await refresh(entry, agents);
 			setLink(entry.hostId, { state: "online" });
 			// Worktrees removed there while this Window was away.
 			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
 			await restoreOpened(entry);
+			// Back after time away: what was closed elsewhere meanwhile shows
+			// closed here; when the Host cannot say, nothing is restarted.
+			if (reconnect && !(await reconcileOpened(entry))) {
+				missed.delete(entry.hostId);
+				return;
+			}
 			// Its Workspaces open here missed the time it was away.
 			await recoverOpened(entry.hostId);
 		} catch (e) {
@@ -314,8 +344,15 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 		links: {},
 
 		loadJoined: async () => {
-			// Another Profile's sections go (a Profile switch).
+			// Another Profile's sections go (a Profile switch). This Window no
+			// longer has their Workspaces open: each Host stops counting it,
+			// and nothing stops there (ADR-0097).
 			for (const e of get().entries) {
+				if (get().links[e.hostId]?.state === "online") {
+					void joinedApi
+						.callOn(e.hostId, "control_owner_gone", {})
+						.catch(() => {});
+				}
 				setJoinedWorkspaces(e.hostId, null);
 			}
 			for (const h of attempts.keys()) stopStandInReread(h);

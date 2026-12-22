@@ -194,8 +194,8 @@ describe("ContainerSettingsSection: Run in (ADR-0084)", () => {
 	const withOther = (self: Partial<ContainerInfo>) => {
 		useWorkspaceStore.setState({
 			workspaces: [
-				{ id: "ws-1", name: "web", profileId: "p" },
-				{ id: "ws-2", name: "api", profileId: "p" },
+				{ id: "ws-1", name: "web", profileId: "p", tabs: [] },
+				{ id: "ws-2", name: "api", profileId: "p", tabs: [] },
 			] as never,
 		});
 		useContainerStore.setState({
@@ -222,7 +222,9 @@ describe("ContainerSettingsSection: Run in (ADR-0084)", () => {
 
 	it("says what to do when no other workspace runs in a container", async () => {
 		useWorkspaceStore.setState({
-			workspaces: [{ id: "ws-1", name: "web", profileId: "p" }] as never,
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p", tabs: [] },
+			] as never,
 		});
 		useContainerStore.setState({
 			byWorkspace: { "ws-1": info({ enabled: false, container: null }) },
@@ -237,8 +239,8 @@ describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () 
 	it("names each container it can run in", async () => {
 		useWorkspaceStore.setState({
 			workspaces: [
-				{ id: "ws-1", name: "web", profileId: "p" },
-				{ id: "ws-2", name: "api", profileId: "p" },
+				{ id: "ws-1", name: "web", profileId: "p", tabs: [] },
+				{ id: "ws-2", name: "api", profileId: "p", tabs: [] },
 			] as never,
 		});
 		useContainerStore.setState({
@@ -296,9 +298,9 @@ describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () 
 		await profileOn(["api", "docs"]);
 		useWorkspaceStore.setState({
 			workspaces: [
-				{ id: "ws-1", name: "web", profileId: "p" },
-				{ id: "ws-2", name: "api", profileId: "p" },
-				{ id: "ws-3", name: "docs", profileId: "p" },
+				{ id: "ws-1", name: "web", profileId: "p", tabs: [] },
+				{ id: "ws-2", name: "api", profileId: "p", tabs: [] },
+				{ id: "ws-3", name: "docs", profileId: "p", tabs: [] },
 			] as never,
 		});
 		useContainerStore.setState({
@@ -324,7 +326,9 @@ describe("ContainerSettingsSection: Run in shows each container (ADR-0084)", () 
 	it("marks the Profile container chosen for a member, and offers a container of its own", async () => {
 		await profileOn(["web"]);
 		useWorkspaceStore.setState({
-			workspaces: [{ id: "ws-1", name: "web", profileId: "p" }] as never,
+			workspaces: [
+				{ id: "ws-1", name: "web", profileId: "p", tabs: [] },
+			] as never,
 		});
 		useContainerStore.setState({
 			byWorkspace: {

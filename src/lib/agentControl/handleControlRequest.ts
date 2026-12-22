@@ -24,6 +24,7 @@ import {
 	startControlActivity,
 } from "../controlActivity";
 import { fleetConsoleShowing } from "../fleetFocus";
+import { checkClose, mergedActivities } from "../hostPtyStatus";
 import { sentByOwnerOf } from "../hostRouting";
 import {
 	type AgentControlEffect,
@@ -34,6 +35,7 @@ import {
 	fileWindows,
 	pty,
 	shells,
+	type WorkspaceCloseCheck,
 	worktrees as worktreesApi,
 } from "../ipc";
 import { defaultWorktreeFolder, shellSupportsTasks } from "../newTask";
@@ -54,12 +56,19 @@ import {
 } from "../terminalManager";
 import type { CodingAgent, WorkspaceWithTabs } from "../types";
 import { workWorkspaces } from "../workspaceKind";
+import {
+	paneUnreachable,
+	UnreachableError,
+	workspaceUnreachable,
+} from "../workspaceReach";
 import { addWorktreeTargetId } from "../worktreeGrouping";
 import { basename, resolvePath } from "../worktreePath";
 import {
 	addPtyBlocker,
+	blockersWhenOpenElsewhere,
 	type CloseBlockers,
 	closeWorkspaceRefusal,
+	hostOfflineRefusal,
 	noBlockers,
 } from "./closeWorkspace";
 import { crowdHint } from "./crowding";
@@ -447,6 +456,8 @@ async function runOp(
 			const pane = resolveTarget(request.target, scope.panes, scope.numbers);
 			const refusal = closeRefusal(caller.paneId, pane.node.id);
 			if (refusal) throw refusal;
+			const offline = hostOfflineRefusal(paneUnreachable(pane.node.id));
+			if (offline) throw offline;
 			const label = paneLabel(scope.numbers.get(pane.node.id) ?? 0);
 			await closePaneNow(pane.node.id, { keepFocus: true });
 			return { pane: label, closed: true };
@@ -487,11 +498,35 @@ async function closeWorkspaceFor(
 	if (!usePtyActivityStore.getState().openedWorkspaceIds.has(ws.id)) {
 		return { workspace: ws.name, closed: true, alreadyClosed: true };
 	}
-	const blockers = await workspaceBlockers([ws]);
-	const refusal = closeWorkspaceRefusal(ws.name, blockers, force);
+	const offline = hostOfflineRefusal(workspaceUnreachable(ws.id));
+	if (offline) throw offline;
+	// What its backend says still runs there, also in Tabs never shown here;
+	// open in another Window, nothing will stop (ADR-0097).
+	const check = await checkClose(ws.id);
+	const blockers = await workspaceBlockers([ws], new Map([[ws.id, check]]));
+	const refusal = closeWorkspaceRefusal(
+		ws.name,
+		check?.openElsewhere ? blockersWhenOpenElsewhere(blockers) : blockers,
+		force,
+	);
 	if (refusal) throw refusal;
-	await useWorkspaceStore.getState().closeWorkspace(ws.id);
-	return { workspace: ws.name, closed: true };
+	let answer: Awaited<
+		ReturnType<ReturnType<typeof useWorkspaceStore.getState>["closeWorkspace"]>
+	>;
+	try {
+		answer = await useWorkspaceStore.getState().closeWorkspace(ws.id);
+	} catch (e) {
+		if (e instanceof UnreachableError) throw hostOfflineRefusal(e.message);
+		throw new ControlError(
+			"internal",
+			`the Workspace ${JSON.stringify(ws.name)} is still open: ${e instanceof Error ? e.message : String(e)}`,
+		);
+	}
+	return {
+		workspace: ws.name,
+		closed: true,
+		...(answer === "kept" ? { terminalsKept: true } : {}),
+	};
 }
 
 /** What stands in the way of closing or removing `list`: live work in its
@@ -500,6 +535,8 @@ async function closeWorkspaceFor(
  *  starting a turn or an edit made meanwhile is seen. */
 async function workspaceBlockers(
 	list: WorkspaceWithTabs[],
+	/** What each Workspace's backend said of its terminals (ADR-0097). */
+	checks: ReadonlyMap<string, WorkspaceCloseCheck | null> = new Map(),
 ): Promise<CloseBlockers> {
 	const many = list.length > 1;
 	const paneSets = await Promise.all(
@@ -541,9 +578,10 @@ async function workspaceBlockers(
 			: undefined;
 		blockers.unsaved.push(owner ? `${owner.name}: ${file}` : file);
 	}
-	const { activities } = usePtyActivityStore.getState();
+	const { activities: own } = usePtyActivityStore.getState();
 	const { filePanes } = useExplorerStore.getState();
 	for (const { ws, panes, numbers } of paneSets) {
+		const activities = mergedActivities(own, checks.get(ws.id) ?? null);
 		// In a set, say whose pane it is.
 		const where = many ? `${ws.name}: ` : "";
 		for (const p of panes) {
@@ -701,7 +739,18 @@ async function removeWorkspacesFor(
 			"that Workspace is not loaded in this Window",
 		);
 	}
-	const blockers = await workspaceBlockers(set);
+	for (const w of set) {
+		const offline = hostOfflineRefusal(workspaceUnreachable(w.id));
+		if (offline) throw offline;
+	}
+	// Removing ends every terminal, also in another Window and in Tabs never
+	// shown here: its backend says which are busy (ADR-0097).
+	const checks = new Map(
+		await Promise.all(
+			set.map(async (w) => [w.id, await checkClose(w.id)] as const),
+		),
+	);
+	const blockers = await workspaceBlockers(set, checks);
 	const refusal = closeWorkspaceRefusal(
 		request.name,
 		blockers,

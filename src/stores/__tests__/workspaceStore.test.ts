@@ -16,6 +16,10 @@ vi.mock("../../lib/ipc", () => ({
 		missingFolders: vi.fn(() => Promise.resolve([])),
 		setRestoreOpened: vi.fn(() => Promise.resolve()),
 		setRestoreActive: vi.fn(() => Promise.resolve()),
+		close: vi.fn(() => Promise.resolve("ended")),
+		closeCheck: vi.fn(() =>
+			Promise.resolve({ openElsewhere: false, ptys: [] }),
+		),
 	},
 	tabs: {
 		create: vi.fn(),
@@ -47,7 +51,10 @@ const markWorkspaceOpened = vi.fn();
 const unmarkWorkspaceOpened = vi.fn();
 // Referenced eagerly in the terminalManager mock factory (not deferred inside a
 // closure like the others), so it must be hoisted alongside the vi.mock call.
-const { teardownTerminal } = vi.hoisted(() => ({ teardownTerminal: vi.fn() }));
+const { teardownTerminal, detachTerminal } = vi.hoisted(() => ({
+	teardownTerminal: vi.fn(),
+	detachTerminal: vi.fn(),
+}));
 let mockOpenedWorkspaceIds = new Set<string>();
 vi.mock("../ptyActivityStore", () => ({
 	usePtyActivityStore: {
@@ -55,6 +62,7 @@ vi.mock("../ptyActivityStore", () => ({
 			markWorkspaceOpened,
 			unmarkWorkspaceOpened,
 			openedWorkspaceIds: mockOpenedWorkspaceIds,
+			panePtyMap: {},
 		})),
 	},
 }));
@@ -62,6 +70,7 @@ vi.mock("../ptyActivityStore", () => ({
 vi.mock("../../lib/terminalManager", () => ({
 	destroyTerminal: vi.fn(),
 	teardownTerminal,
+	detachTerminal,
 }));
 
 import { joinedHostOfWorkspace } from "../../lib/hostRouting";
@@ -129,6 +138,7 @@ beforeEach(() => {
 	markWorkspaceOpened.mockClear();
 	unmarkWorkspaceOpened.mockClear();
 	teardownTerminal.mockClear();
+	detachTerminal.mockClear();
 	mockOpenedWorkspaceIds = new Set();
 	useWorkspaceStore.setState({
 		workspaces: [],
@@ -1034,7 +1044,29 @@ describe("workspaceStore", () => {
 
 			await useWorkspaceStore.getState().deleteWorkspace("workspace-1");
 
-			expect(teardownTerminal).toHaveBeenCalledWith("pane-1");
+			expect(teardownTerminal).toHaveBeenCalledWith("pane-1", undefined);
+		});
+
+		it("ends a terminal this Window never attached to, by its layout's ptyId (ADR-0097)", async () => {
+			const workspace = makeWorkspace({
+				tabs: [
+					makeTab({
+						layoutJson: JSON.stringify({
+							type: "terminal",
+							id: "pane-1",
+							ptyId: "pty-never-shown",
+						}),
+					}),
+				],
+			});
+			useWorkspaceStore.setState({ workspaces: [workspace] });
+
+			await useWorkspaceStore.getState().deleteWorkspace("workspace-1");
+
+			expect(teardownTerminal).toHaveBeenCalledWith(
+				"pane-1",
+				"pty-never-shown",
+			);
 		});
 	});
 
@@ -1064,8 +1096,12 @@ describe("workspaceStore", () => {
 
 			await useWorkspaceStore.getState().closeTab("tab-2");
 
-			expect(teardownTerminal).toHaveBeenCalledWith("pane-b");
-			expect(teardownTerminal).not.toHaveBeenCalledWith("pane-a");
+			expect(teardownTerminal).toHaveBeenCalledWith("pane-b", undefined);
+			expect(teardownTerminal).not.toHaveBeenCalledWith(
+				"pane-a",
+				expect.anything(),
+			);
+			expect(teardownTerminal).not.toHaveBeenCalledWith("pane-a", undefined);
 			expect(
 				useWorkspaceStore.getState().workspaces[0].tabs.map((t) => t.id),
 			).toEqual(["tab-1"]);
@@ -1093,13 +1129,149 @@ describe("workspaceStore", () => {
 
 			await useWorkspaceStore.getState().closeWorkspace("workspace-1");
 
-			expect(teardownTerminal).toHaveBeenCalledWith("pane-a");
-			expect(teardownTerminal).toHaveBeenCalledWith("pane-b");
+			expect(teardownTerminal).toHaveBeenCalledWith("pane-a", undefined);
+			expect(teardownTerminal).toHaveBeenCalledWith("pane-b", undefined);
 			expect(unmarkWorkspaceOpened).toHaveBeenCalledWith("workspace-1");
 			// Its File windows close with it and are remembered (ADR-0046).
 			expect(fileWindows.close).toHaveBeenCalledWith(["workspace-1"]);
 			// Closed, not deleted — the workspace stays in the list.
 			expect(useWorkspaceStore.getState().workspaces).toHaveLength(1);
+		});
+
+		const hostTab = () =>
+			makeTab({
+				id: "tab-1",
+				layoutJson: JSON.stringify({
+					type: "split",
+					id: "split-1",
+					direction: "horizontal",
+					ratio: 0.5,
+					first: { type: "terminal", id: "pane-a", ptyId: "pty-a" },
+					// A pane in a Tab never shown in this Window: its PTY runs on
+					// the Host, and the Window never attached to it.
+					second: { type: "terminal", id: "pane-b", ptyId: "pty-b" },
+				}),
+			});
+
+		it("asks its backend to end its terminals, then ends every pane here, also one never attached (ADR-0097)", async () => {
+			vi.mocked(workspaces.close).mockClear();
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				activeWorkspaceId: "workspace-1",
+			});
+
+			await expect(
+				useWorkspaceStore.getState().closeWorkspace("workspace-1"),
+			).resolves.toBe("ended");
+
+			expect(workspaces.close).toHaveBeenCalledWith("workspace-1", true);
+			expect(teardownTerminal).toHaveBeenCalledWith("pane-b", "pty-b");
+			expect(detachTerminal).not.toHaveBeenCalled();
+		});
+
+		it("keeps the terminals when another window has it open: panes detach, ptyIds stay, a notice says so", async () => {
+			const { useCloseNoticeStore } = await import("../closeNoticeStore");
+			useCloseNoticeStore.setState({ notices: [] });
+			vi.mocked(workspaces.close).mockResolvedValueOnce("kept");
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				activeWorkspaceId: "workspace-1",
+			});
+
+			await expect(
+				useWorkspaceStore.getState().closeWorkspace("workspace-1"),
+			).resolves.toBe("kept");
+
+			expect(teardownTerminal).not.toHaveBeenCalled();
+			expect(detachTerminal).toHaveBeenCalledWith("pane-a");
+			expect(detachTerminal).toHaveBeenCalledWith("pane-b");
+			expect(unmarkWorkspaceOpened).toHaveBeenCalledWith("workspace-1");
+			const layout = JSON.parse(
+				useWorkspaceStore.getState().workspaces[0].tabs[0].layoutJson,
+			);
+			expect(layout.second.ptyId).toBe("pty-b");
+			expect(useCloseNoticeStore.getState().notices.map((n) => n.text)).toEqual(
+				[
+					"Terminals keep running: Test Workspace is also open in another Abundio window.",
+				],
+			);
+			const { takeKept } = await import("../../lib/keptWorkspaces");
+			expect(takeKept("workspace-1")).toBe(true);
+		});
+
+		it("lets no exit of its terminals show while the close is on its way", async () => {
+			let answer: (v: "ended") => void = () => {};
+			vi.mocked(workspaces.close).mockReturnValueOnce(
+				new Promise((r) => {
+					answer = r;
+				}),
+			);
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				ptyStatuses: {},
+			});
+			const closing = useWorkspaceStore
+				.getState()
+				.closeWorkspace("workspace-1");
+			await vi.waitFor(() => expect(workspaces.close).toHaveBeenCalled());
+			useWorkspaceStore
+				.getState()
+				.setPtyStatus("pty-b", { type: "exited", code: 1 });
+			expect(useWorkspaceStore.getState().ptyStatuses["pty-b"]).toBeUndefined();
+			answer("ended");
+			await closing;
+		});
+
+		it("stays open when its backend refuses the close", async () => {
+			vi.mocked(workspaces.close).mockRejectedValueOnce(new Error("lost"));
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+				activeWorkspaceId: "workspace-1",
+			});
+
+			await expect(
+				useWorkspaceStore.getState().closeWorkspace("workspace-1"),
+			).rejects.toThrow("lost");
+
+			expect(teardownTerminal).not.toHaveBeenCalled();
+			expect(unmarkWorkspaceOpened).not.toHaveBeenCalled();
+			expect(useWorkspaceStore.getState().activeWorkspaceId).toBe(
+				"workspace-1",
+			);
+		});
+
+		it("is refused, sending nothing, while its Host is not connected", async () => {
+			const { useProfileStore } = await import("../profileStore");
+			const { useHostLinkStore } = await import("../hostLinkStore");
+			const remoteBefore = useProfileStore.getState().remote;
+			const linkBefore = useHostLinkStore.getState().link;
+			vi.mocked(workspaces.close).mockClear();
+			useProfileStore.setState({
+				remote: { hostId: "box", hostName: "box" } as never,
+			});
+			useHostLinkStore.setState({
+				link: { state: "offline", reason: "", signIn: false, retryAt: null },
+			} as never);
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ tabs: [hostTab()] })],
+			});
+			try {
+				await expect(
+					useWorkspaceStore.getState().closeWorkspace("workspace-1"),
+				).rejects.toThrow("Not connected to box");
+				await expect(
+					useWorkspaceStore.getState().deleteWorkspace("workspace-1"),
+				).rejects.toThrow("Not connected to box");
+				await expect(
+					useWorkspaceStore.getState().closeTab("tab-1"),
+				).rejects.toThrow("Not connected to box");
+				expect(workspaces.close).not.toHaveBeenCalled();
+				expect(teardownTerminal).not.toHaveBeenCalled();
+				expect(useWorkspaceStore.getState().workspaces).toHaveLength(1);
+			} finally {
+				useProfileStore.setState({ remote: remoteBefore });
+				useHostLinkStore.setState({ link: linkBefore });
+			}
 		});
 	});
 
@@ -1231,10 +1403,12 @@ describe("workspaceStore", () => {
 
 		it("closing forgets by default, and keeps with { forget: false }", async () => {
 			useWorkspaceStore.setState({ workspaces: three() });
+			vi.mocked(workspaces.close).mockClear();
 			await useWorkspaceStore.getState().closeWorkspace("a");
-			expect(workspaces.setRestoreOpened).toHaveBeenCalledWith("a", false);
-			vi.mocked(workspaces.setRestoreOpened).mockClear();
+			// One call does both, on its backend (ADR-0097).
+			expect(workspaces.close).toHaveBeenCalledWith("a", true);
 			await useWorkspaceStore.getState().closeWorkspace("b", { forget: false });
+			expect(workspaces.close).toHaveBeenCalledWith("b", false);
 			await new Promise((r) => setTimeout(r, 0));
 			expect(workspaces.setRestoreOpened).not.toHaveBeenCalled();
 		});

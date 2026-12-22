@@ -137,3 +137,70 @@ describe("buildCloseTerminalMessage", () => {
 		).toBe("An agent and a command are still running in this tab.");
 	});
 });
+
+describe("detectRunningForTab with its backend's statuses (ADR-0097)", () => {
+	const setup = async () => {
+		const { useWorkspaceStore } = await import("../../stores/workspaceStore");
+		const { usePtyActivityStore } = await import(
+			"../../stores/ptyActivityStore"
+		);
+		const layout: PaneNode = {
+			type: "split",
+			id: "s",
+			direction: "horizontal",
+			ratio: 0.5,
+			first: { type: "terminal", id: "p1", ptyId: "pty-shown" },
+			// Never shown in this Window: no status entry for it here.
+			second: { type: "terminal", id: "p2", ptyId: "pty-hidden" },
+		};
+		vi.mocked(useWorkspaceStore.getState).mockReturnValue({
+			workspaces: [
+				{ id: "ws", tabs: [{ id: "t", layoutJson: layoutJson(layout) }] },
+			],
+		} as never);
+		vi.mocked(usePtyActivityStore.getState).mockReturnValue({
+			activities: {
+				"pty-shown": {
+					state: "idle",
+					detectionMode: "shell",
+					shellCommandRunning: false,
+					hookDriven: false,
+					hasEverReceivedOutput: true,
+					lastOutputAt: null,
+				},
+			},
+			agentPtyIds: new Set(),
+			panePtyMap: {},
+		} as never);
+	};
+
+	it("knows which Tabs hold a terminal it has no status for", async () => {
+		await setup();
+		const { tabHasUnknownPty } = await import("../useConfirmCloseTerminalTab");
+		expect(tabHasUnknownPty("t")).toBe(true);
+	});
+
+	it("warns about an Agent in a pane this Window never showed", async () => {
+		await setup();
+		const { detectRunningForTab } = await import(
+			"../useConfirmCloseTerminalTab"
+		);
+		expect(detectRunningForTab("t")).toEqual({
+			hasAgent: false,
+			hasCommand: false,
+		});
+		expect(
+			detectRunningForTab("t", {
+				openElsewhere: false,
+				ptys: [
+					{
+						ptyId: "pty-hidden",
+						state: "idle",
+						mode: "agent",
+						shellCommandRunning: false,
+					},
+				],
+			}),
+		).toEqual({ hasAgent: true, hasCommand: false });
+	});
+});

@@ -4,6 +4,10 @@ import { useEffect } from "react";
 import { takeContainerInfo } from "../../lib/containerSync";
 import { containersApi } from "../../lib/ipc";
 import {
+	type CloseNotice,
+	useCloseNoticeStore,
+} from "../../stores/closeNoticeStore";
+import {
 	type ForwardNotice,
 	type PortAsk,
 	useContainerStore,
@@ -64,6 +68,54 @@ function Notice({ notice }: { notice: ForwardNotice }) {
 				type="button"
 				aria-label="Dismiss"
 				onClick={() => useContainerStore.getState().dismissNotice(notice.id)}
+				className="flex-shrink-0 rounded text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors"
+				style={{ padding: 2 }}
+			>
+				<X size={12} />
+			</button>
+		</motion.div>
+	);
+}
+
+/** A close that stopped nothing, because another connected Abundio window
+ *  has the Workspace open (ADR-0097). Goes by itself, like a forward's. */
+function KeptNotice({ notice }: { notice: CloseNotice }) {
+	useEffect(() => {
+		const t = setTimeout(
+			() => useCloseNoticeStore.getState().dismiss(notice.id),
+			NOTICE_MS,
+		);
+		return () => clearTimeout(t);
+	}, [notice.id]);
+	return (
+		<motion.div
+			layout
+			role="status"
+			data-close-notice={notice.workspaceId}
+			initial={{ opacity: 0, y: 8 }}
+			animate={{ opacity: 1, y: 0 }}
+			exit={{ opacity: 0 }}
+			transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+			className="flex items-start rounded-lg pointer-events-auto"
+			style={{
+				gap: 10,
+				padding: "9px 10px 9px 12px",
+				width: 300,
+				backgroundColor: "var(--bg-secondary)",
+				border: "1px solid var(--border)",
+				boxShadow: "0 12px 28px rgba(0,0,0,0.35)",
+			}}
+		>
+			<span
+				className="flex-1 min-w-0"
+				style={{ fontSize: 12, color: "var(--fg-primary)" }}
+			>
+				{notice.text}
+			</span>
+			<button
+				type="button"
+				aria-label="Dismiss"
+				onClick={() => useCloseNoticeStore.getState().dismiss(notice.id)}
 				className="flex-shrink-0 rounded text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors"
 				style={{ padding: 2 }}
 			>
@@ -155,12 +207,14 @@ function AskNotice({ ask }: { ask: PortAsk }) {
 
 /**
  * The notices for **Port forwards** that just appeared (ABIO-16), stacked
- * at the bottom right above the status bar. Each goes after a few seconds.
- * Ports the Port policy asks about stay until answered.
+ * at the bottom right above the status bar, and those of a close that kept
+ * its terminals running (ADR-0097). Each goes after a few seconds. Ports the
+ * Port policy asks about stay until answered.
  */
 export function ForwardNotices() {
 	const notices = useContainerStore((s) => s.notices);
 	const asks = useContainerStore((s) => s.asks);
+	const closeNotices = useCloseNoticeStore((s) => s.notices);
 	return (
 		<div
 			className="fixed flex flex-col items-end pointer-events-none"
@@ -177,6 +231,9 @@ export function ForwardNotices() {
 				))}
 				{notices.slice(-3).map((n) => (
 					<Notice key={n.id} notice={n} />
+				))}
+				{closeNotices.slice(-3).map((n) => (
+					<KeptNotice key={`close-${n.id}`} notice={n} />
 				))}
 			</AnimatePresence>
 		</div>

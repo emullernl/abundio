@@ -266,7 +266,7 @@ describe("deleteProfile", () => {
 });
 
 describe("switchProfile", () => {
-	const closeWorkspace = vi.fn(() => Promise.resolve());
+	const closeWorkspace = vi.fn(() => Promise.resolve("ended" as const));
 	const loadWorkspaces = vi.fn(() => Promise.resolve());
 
 	beforeEach(() => {
@@ -288,6 +288,7 @@ describe("switchProfile", () => {
 		);
 		closeWorkspace.mockImplementationOnce(async () => {
 			order.push("close");
+			return "ended" as const;
 		});
 		await useProfileStore.getState().switchProfile("p-work");
 		expect(order).toEqual(["claim", "close"]);

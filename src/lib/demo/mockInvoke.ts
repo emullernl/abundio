@@ -125,7 +125,41 @@ const demoPromptActions: PromptActionRow[] = [
 	),
 ];
 
+/** paneId → the PTY the demo last "spawned" for it: what a close asks
+ *  about (`workspace_close_check`). */
+const demoPtyByPane = new Map<string, string>();
+
+const DEMO_HOST_STATE = {
+	active: "working",
+	ready: "ready",
+	waiting: "waiting",
+	error: "error",
+	idle: "idle",
+} as const;
+
+/** The demo has one Window and no Host: nothing is open elsewhere, and its
+ *  terminals' statuses are the fixtures' (ADR-0097). */
+function demoCloseCheck(workspaceId: string) {
+	return {
+		openElsewhere: false,
+		ptys: (fixtures.panesByWorkspace[workspaceId] ?? []).flatMap((paneId) => {
+			const ptyId = demoPtyByPane.get(paneId);
+			const spec = fixtures.agentPanes[paneId];
+			if (!ptyId || !spec) return [];
+			return [
+				{
+					ptyId,
+					state: DEMO_HOST_STATE[spec.state],
+					mode: spec.mode,
+					shellCommandRunning: spec.mode === "shell" && spec.state === "active",
+				},
+			];
+		}),
+	};
+}
+
 function seedPane(paneId: string, ptyId: string): void {
+	demoPtyByPane.set(paneId, ptyId);
 	publish(`pty-status-${ptyId}`, { type: "running" });
 
 	// Panes the user creates at runtime (new tab, split, launch picker) aren't
@@ -205,6 +239,15 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return { opened: [], active: null };
 		case "workspace_missing_folders":
 			return [];
+		case "workspace_close_check":
+			return demoCloseCheck(String(args.id ?? ""));
+		case "workspace_close": {
+			for (const paneId of fixtures.panesByWorkspace[String(args.id ?? "")] ??
+				[]) {
+				demoPtyByPane.delete(paneId);
+			}
+			return "ended";
+		}
 		// A demo folder clashes only with a demo Workspace already there.
 		case "workspace_folder_check": {
 			const path = String(args.rootFolder ?? "").replace(/\/+$/, "");

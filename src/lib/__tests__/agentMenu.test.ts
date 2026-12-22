@@ -22,6 +22,20 @@ describe("agentMenuEntries", () => {
 		]);
 	});
 
+	it("keeps Close Pane listed but off while its Host is not connected, saying why (ADR-0097)", () => {
+		const close = agentMenuEntries({
+			handle: undefined,
+			flagged: false,
+			subagents: false,
+			closeOff: "Not connected to box",
+		}).find((e) => !("separator" in e) && e.id === "close");
+		expect(close).toEqual({
+			id: "close",
+			label: "Close Pane (Not connected to box)",
+			disabled: true,
+		});
+	});
+
 	it("hides Clear Attention Flag when no flag is set", () => {
 		expect(
 			ids({ handle: "Agent Two", flagged: false, subagents: false }),

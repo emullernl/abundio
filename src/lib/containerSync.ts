@@ -8,7 +8,8 @@
  * - starts the refused panes again once their container is ready, or once
  *   the Workspace stops being a Container workspace.
  *
- * Stopping on close is `stopContainerOnClose`, called by `closeWorkspace`.
+ * Stopping on close is the Host's: the last connected Client to close a
+ * Workspace stops its container (`workspace_close`, ADR-0097).
  * Started once per Profile Window (`App.tsx`); returns a stop function.
  */
 import { useContainerStore } from "../stores/containerStore";

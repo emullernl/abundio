@@ -805,8 +805,25 @@ export const workspaces = {
 	restoreSet: (profileId: string) =>
 		invoke<WorkspaceRestoreSet>("workspace_restore_set", { profileId }),
 
+	/** `opened`: also tells the Workspace's backend that this Window has it
+	 *  open, which keeps its terminals running when another Window closes it
+	 *  (ADR-0097). */
 	setRestoreOpened: (id: string, opened: boolean) =>
 		invoke<void>("workspace_set_restore_opened", { id, opened }),
+
+	/** What closing a Workspace would do, asked of its backend before the
+	 *  warning (ADR-0097): whether another connected Window has it open, and
+	 *  the status of each of its live terminals, also those this Window never
+	 *  showed. */
+	closeCheck: (id: string) =>
+		invoke<WorkspaceCloseCheck>("workspace_close_check", { id }),
+
+	/** **Close workspace** on its backend (ADR-0097): `ended` when its
+	 *  terminals ended, `kept` when another connected Window has it open.
+	 *  `forget`: take it off the Profile's restore list (not on a Profile
+	 *  switch). */
+	close: (id: string, forget: boolean) =>
+		invoke<WorkspaceCloseAnswer>("workspace_close", { id, forget }),
 
 	setRestoreActive: (profileId: string, id: string | null) =>
 		invoke<void>("workspace_set_restore_active", { profileId, id }),
@@ -994,6 +1011,26 @@ export const containersApi = {
 			},
 		),
 };
+
+/** One live terminal of a Workspace, as its backend's status store has
+ *  it (`workspace_close_check`). `state` and `mode` are null when the backend
+ *  has no status for it. The states are the canonical ones (`working`, not
+ *  the store's legacy `active`). */
+export interface HostPtyStatus {
+	ptyId: string;
+	state: "idle" | "working" | "waiting" | "ready" | "error" | null;
+	mode: "agent" | "shell" | null;
+	shellCommandRunning: boolean;
+}
+
+/** See `workspaces.closeCheck`. */
+export interface WorkspaceCloseCheck {
+	openElsewhere: boolean;
+	ptys: HostPtyStatus[];
+}
+
+/** See `workspaces.close`. */
+export type WorkspaceCloseAnswer = "ended" | "kept";
 
 /** See `workspaces.restoreSet`. `opened` is in sidebar order. */
 export interface WorkspaceRestoreSet {
