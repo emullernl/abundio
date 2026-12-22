@@ -71,6 +71,7 @@ import { shouldRefocusAfterProjection } from "./projectionFocus";
 import { trackPtyResize } from "./projectionResize";
 import { stripControlChars } from "./promptActions";
 import { resyncSnapshot } from "./ptyResync";
+import { noteKilledPty, takeReplacedPty } from "./replacedPty";
 import {
 	createRevealHolds,
 	holdUntilRendered,
@@ -2019,6 +2020,9 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 				.stampAgentSessionOnPane(paneId, notice.agent, notice.sessionId);
 		}
 	});
+	// The PTY `pty_spawn` answered with: another than `currentPtyId` when the
+	// pane already runs one (another Window started it, ADR-0096).
+	let spawnedPtyId: string | null = null;
 	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
 		pty.onOutput(currentPtyId, (data) => {
 			// A remote pane's screen after this Window fell behind (phase 9
@@ -2285,19 +2289,38 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 							// workspace happens to be in front.
 							...ownerSpawnContext(paneId),
 							windowLabel: currentWindowLabel(),
+							// The PTY this Window killed for the pane, which may
+							// not be gone yet (a restart, a quick reopen).
+							replacesPtyId: takeReplacedPty(paneId),
 						},
 						pendingTask,
 						managed,
-					).catch((err) => {
-						const reason =
-							folderMissingReason(err) ?? containerUnavailableReason(err);
-						if (!reason) throw err;
-						refusedReason = reason;
-						return currentPtyId;
-					}),
+					)
+						.then((id) => {
+							spawnedPtyId = id;
+							return id;
+						})
+						.catch((err) => {
+							const reason =
+								folderMissingReason(err) ?? containerUnavailableReason(err);
+							if (!reason) throw err;
+							refusedReason = reason;
+							return currentPtyId;
+						}),
 				]
 			: []),
 	]);
+
+	// The pane already ran a PTY: attach to it instead (ADR-0096).
+	if (spawnedPtyId && spawnedPtyId !== currentPtyId) {
+		unlistenOutput();
+		unlistenActivity();
+		unlistenStatus();
+		hookNoticeHandlers.delete(currentPtyId);
+		onDataSub.dispose();
+		await attachToRunningPty(paneId, managed, cwd, currentPtyId, spawnedPtyId);
+		return;
+	}
 
 	if (refusedReason) {
 		managed.refused = true;
@@ -2338,27 +2361,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 		resizePtyToTerminal(managed);
 	}
 
-	if (isNewPty) {
-		// Write ptyId to the correct tab's layout. Scoped to the pane's OWN
-		// workspace: a background pane spawning (or restarting) while another
-		// workspace is active would otherwise write its ptyId into the active
-		// workspace's layout.
-		const store = useWorkspaceStore.getState();
-		const workspace = store.findWorkspaceForPane(paneId);
-		if (workspace) {
-			for (const tab of workspace.tabs) {
-				const layout = parseTabLayout(tab.layoutJson);
-				if (!layout) continue;
-				if (containsPane(layout, paneId)) {
-					const updated = setPtyIdInLayout(layout, paneId, currentPtyId);
-					// Saved, so Rust knows which PTY the pane runs (Agent
-					// control reads it there, ADR-0063).
-					void store.updateLayout(tab.id, updated);
-					break;
-				}
-			}
-		}
-	}
+	if (isNewPty) writePtyIdToLayout(paneId, currentPtyId);
 
 	const onTitleSub = term.onTitleChange((title) => {
 		// A **Title status** (ADR-0047) is Rust's to read, from its own screen.
@@ -2406,6 +2409,62 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	) {
 		setTimeout(() => void retryContainerRefusedPanes(refusal.workspaceId), 0);
 	}
+}
+
+/** Write a pane's PTY id into its Tab's layout. Scoped to the pane's OWN
+ *  workspace: a background pane spawning (or restarting) while another
+ *  workspace is active would otherwise write its ptyId into the active
+ *  workspace's layout. */
+function writePtyIdToLayout(paneId: string, ptyId: string): void {
+	const store = useWorkspaceStore.getState();
+	const workspace = store.findWorkspaceForPane(paneId);
+	if (!workspace) return;
+	for (const tab of workspace.tabs) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (!layout) continue;
+		if (containsPane(layout, paneId)) {
+			const updated = setPtyIdInLayout(layout, paneId, ptyId);
+			// Saved, so Rust knows which PTY the pane runs (Agent
+			// control reads it there, ADR-0063).
+			void store.updateLayout(tab.id, updated);
+			break;
+		}
+	}
+}
+
+/**
+ * A spawn found the pane already running `runningPtyId` (another Window or
+ * computer started it first, ADR-0096): nothing was started, so take that
+ * PTY as a reattach does. The id this Window made up goes, with its
+ * activity entry; the pending Agent or Task goes too, since the running PTY
+ * has its own and typing the start line would start a second one.
+ */
+async function attachToRunningPty(
+	paneId: string,
+	managed: ManagedTerminal,
+	cwd: string,
+	unusedPtyId: string,
+	runningPtyId: string,
+): Promise<void> {
+	console.info(
+		`[pty] ${paneId}: already runs ${runningPtyId}; attaching instead of starting ${unusedPtyId}`,
+	);
+	const act = usePtyActivityStore.getState();
+	act.removePty(unusedPtyId);
+	takePendingAgent(paneId);
+	takePendingTask(paneId);
+	managed.awaitingTaskStart = false;
+	managed.awaitingTypedAgentStart = false;
+	managed.startupBuffer = null;
+	managed.startupShellReady = true;
+	managed.ptyId = runningPtyId;
+	bumpPaneRevision(paneId);
+	// What the running PTY printed so far, as a reattach replays it.
+	const log = await pty.readLog(paneId).catch(() => null);
+	if (log) managed.restoreData = log;
+	managed.restoreIsLive = true;
+	await initPty(paneId, managed, cwd);
+	writePtyIdToLayout(paneId, runningPtyId);
 }
 
 /** Try to flush the startup buffer. Only flushes once BOTH the terminal is
@@ -2493,7 +2552,10 @@ async function spawnNewPty(
 				fallbackWithinSecs: task.fallbackWithinSecs,
 			},
 		});
-		usePtyActivityStore.getState().setAgentPty(id, task.agentId);
+		// Another id: the pane already ran a PTY, and the Task never started.
+		if (id === options.ptyId) {
+			usePtyActivityStore.getState().setAgentPty(id, task.agentId);
+		}
 		return id;
 	} catch (err) {
 		const reason = String(err).replace(/^PTY error: /, "");
@@ -2816,6 +2878,8 @@ export async function restartPanePty(
 		// handler would re-create the activity entry we are about to remove.
 		stopBackgroundTracking(oldPtyId);
 		pty.kill(oldPtyId).catch(() => {});
+		// The new spawn names it, so it replaces it even if not gone yet.
+		noteKilledPty(paneId, oldPtyId);
 		// Must precede initPty. ADR-0020's invariant is "a live tracker has a
 		// matching panePtyMap entry"; initPty re-registers with the new ptyId.
 		usePtyActivityStore.getState().removePty(oldPtyId);
@@ -2977,6 +3041,7 @@ export function livePtyIdByPane(): Record<string, string> {
 export function killUnmountedPanePty(paneId: string, ptyId: string): void {
 	stopBackgroundTracking(ptyId);
 	pty.kill(ptyId).catch(() => {});
+	noteKilledPty(paneId, ptyId);
 	const act = usePtyActivityStore.getState();
 	act.removePty(ptyId);
 	act.removePane(paneId);
@@ -3014,6 +3079,8 @@ export function teardownTerminal(paneId: string): void {
 	disposeInstance(paneId, false);
 	if (ptyId) {
 		pty.kill(ptyId).catch(() => {});
+		// A Workspace closed and opened again starts this pane anew.
+		noteKilledPty(paneId, ptyId);
 		actStore.removePty(ptyId);
 	}
 	// deleteLog is keyed by paneId, not the live PTY, so run it even for a cold
