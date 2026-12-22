@@ -381,7 +381,10 @@ describe("joinedStore (phase 10)", () => {
 	});
 
 	/** Joined with "a" and "b" Opened here, then the Host went away. */
-	const awayFromHost = async (restoreSet: () => Promise<unknown>) => {
+	const awayFromHost = async (
+		restoreSet: () => Promise<unknown>,
+		missing: () => Promise<unknown> = () => Promise.resolve([]),
+	) => {
 		vi.mocked(joinedApi.join).mockResolvedValue(undefined as never);
 		vi.mocked(joinedApi.list).mockResolvedValue([
 			{
@@ -404,9 +407,11 @@ describe("joinedStore (phase 10)", () => {
 					? Promise.resolve(hostSettings)
 					: command === "workspace_restore_set"
 						? opened()
-						: command === "pty_alive"
-							? Promise.resolve(["pa", "pb"])
-							: Promise.resolve(null)) as typeof joinedApi.callOn);
+						: command === "workspace_missing_folders"
+							? missing()
+							: command === "pty_alive"
+								? Promise.resolve(["pa", "pb"])
+								: Promise.resolve(null)) as typeof joinedApi.callOn);
 		await useJoinedStore.getState().loadJoined();
 		await vi.waitFor(() =>
 			expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
@@ -452,9 +457,12 @@ describe("joinedStore (phase 10)", () => {
 		);
 	});
 
-	it("back on the Host, restarts nothing and changes nothing when its list cannot be read", async () => {
+	it("back on the Host, restarts nothing and closes nothing when its list cannot be read, but holds them all again", async () => {
 		await awayFromHost(() => Promise.reject(new Error("no")));
-		await new Promise((r) => setTimeout(r, 0));
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("b", true);
 		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
 			new Set(["a", "b"]),
 		);
@@ -462,6 +470,33 @@ describe("joinedStore (phase 10)", () => {
 			"box",
 			"pty_resync",
 			expect.anything(),
+		);
+	});
+
+	it("back on the Host, never takes a Workspace whose folder is missing there for closed elsewhere", async () => {
+		// Its folder is missing on the Host, so its restore list leaves it out.
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["b"], active: null }),
+			() => Promise.resolve(["a"]),
+		);
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["a", "b"]),
+		);
+	});
+
+	it("back on the Host, closes nothing when its Missing folders cannot be read", async () => {
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["b"], active: null }),
+			() => Promise.reject(new Error("no")),
+		);
+		await vi.waitFor(() =>
+			expect(workspacesApi.setRestoreOpened).toHaveBeenCalledWith("a", true),
+		);
+		expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+			new Set(["a", "b"]),
 		);
 	});
 

@@ -6,7 +6,7 @@ import {
 	listenToThisWindow,
 } from "../lib/ipc";
 import { parseTabLayout } from "../lib/paneTree";
-import { applyReconnectPlan, reconnectPlan } from "../lib/reconnectPlan";
+import { applyReconnectPlan, planFromHost } from "../lib/reconnectPlan";
 import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
 import type { CodingAgent, WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
@@ -164,21 +164,30 @@ async function restoreOpened(entry: JoinedEntry): Promise<void> {
 /** Apply `reconnectPlan` to a Joined profile's Host this Window is back
  *  on. False when its restore list could not be read. */
 async function reconcileOpened(entry: JoinedEntry): Promise<boolean> {
-	const set = await joinedApi
-		.callOn<{ opened: string[]; active: string | null }>(
-			entry.hostId,
-			"workspace_restore_set",
-			{ profileId: entry.remoteProfileId },
-		)
-		.catch(() => null);
+	const args = { profileId: entry.remoteProfileId };
+	const [set, missing] = await Promise.all([
+		joinedApi
+			.callOn<{ opened: string[]; active: string | null }>(
+				entry.hostId,
+				"workspace_restore_set",
+				args,
+			)
+			.catch(() => null),
+		joinedApi
+			.callOn<string[]>(entry.hostId, "workspace_missing_folders", args)
+			.catch(() => null),
+	]);
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds;
 	const here = useWorkspaceStore
 		.getState()
 		.workspaces.filter(
 			(w) => w.joined?.hostId === entry.hostId && opened.has(w.id),
-		)
-		.map((w) => w.id);
-	const plan = reconnectPlan(here, set ? (set.opened ?? []) : null);
+		);
+	const plan = planFromHost(
+		here,
+		set ? (set.opened ?? []) : null,
+		Array.isArray(missing) ? missing : null,
+	);
 	applyReconnectPlan(plan);
 	return plan.recover;
 }

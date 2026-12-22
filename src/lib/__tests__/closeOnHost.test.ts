@@ -10,7 +10,7 @@ vi.mock("../workspaceRestore", () => ({}));
 import { keptNoticeText } from "../../stores/closeNoticeStore";
 import { entryFromHost, livePtyIds, mergedActivities } from "../hostPtyStatus";
 import { clearKept, noteKept, takeKept } from "../keptWorkspaces";
-import { reconnectPlan } from "../reconnectPlan";
+import { planFromHost, reconnectPlan } from "../reconnectPlan";
 
 describe("entryFromHost", () => {
 	it("reads the Host's status as the entry the busy tests read", () => {
@@ -91,10 +91,29 @@ describe("reconnectPlan", () => {
 		});
 	});
 
-	it("changes nothing and restarts nothing when the list cannot be read", () => {
+	it("closes nothing and restarts nothing when the list cannot be read, but holds them all again", () => {
 		expect(reconnectPlan(["a", "b"], null)).toEqual({
 			closedElsewhere: [],
-			stillOpen: [],
+			stillOpen: ["a", "b"],
+			recover: false,
+		});
+	});
+
+	it("never takes a Workspace the list cannot speak for as closed elsewhere", () => {
+		expect(reconnectPlan(["a", "o", "m"], [], new Set(["o", "m"]))).toEqual({
+			closedElsewhere: ["a"],
+			stillOpen: ["o", "m"],
+			recover: true,
+		});
+	});
+
+	it("leaves out the Orchestrator workspace and Missing folders, and needs both lists", () => {
+		const ws = (id: string, kind?: string) => ({ id, kind }) as never;
+		const here = [ws("a"), ws("orch", "orchestrator"), ws("m")];
+		expect(planFromHost(here, [], ["m"]).closedElsewhere).toEqual(["a"]);
+		expect(planFromHost(here, [], null)).toEqual({
+			closedElsewhere: [],
+			stillOpen: ["a", "orch", "m"],
 			recover: false,
 		});
 	});
