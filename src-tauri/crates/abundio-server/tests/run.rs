@@ -1122,3 +1122,91 @@ fn a_slow_host_times_out_to_a_caller_with_a_limit_and_answers_again_after() {
     assert_eq!(answer["account"], "buildbot");
     assert_eq!(answer["reviewRequested"].as_array().unwrap().len(), 1);
 }
+
+/// ADR-0096: after the server restarts, every app showing the Profile starts
+/// the same pane again by itself. One PTY runs, both apps get its id and can
+/// read its screen; a deliberate restart (`replacesPtyId`) still replaces it,
+/// and the other app restarting it too attaches to the new one.
+#[test]
+fn two_apps_starting_one_pane_after_a_server_restart_get_one_pty() {
+    use abundio_core::host_client::HostProcess;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let profile = "00000000-0000-0000-0000-000000000001";
+    let script = folder.path().join("pane.sh");
+    std::fs::write(&script, "echo pane-up-$$\nsleep 60\n").unwrap();
+    let spawn_args = |pty_id: &str, replaces: Option<&str>, ws: &serde_json::Value| {
+        let mut args = serde_json::json!({
+            "cwd": folder.path(), "cols": 80, "rows": 24, "workspaceId": ws,
+            "command": format!("/bin/sh {}", script.display()),
+            "logId": "pane-1", "ptyId": pty_id,
+        });
+        if let Some(r) = replaces {
+            args["replacesPtyId"] = serde_json::json!(r);
+        }
+        args
+    };
+
+    // Before: one app, one pane running.
+    let mut first = server(dir.path());
+    let mut log = log_lines(first.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let (a, pa) = HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet)).unwrap();
+    let call = |app: &abundio_core::host_client::HostClient, w: &str, command: &str, args: serde_json::Value| {
+        app.request(w, command, args, Some(Duration::from_secs(10))).unwrap()
+    };
+    let ws = call(&a, "laptop", "workspace_create", serde_json::json!({ "name": "R", "rootFolder": folder.path(), "profileId": profile }));
+    let ws = ws["id"].clone();
+    let before = call(&a, "laptop", "pty_spawn", spawn_args("before", None, &ws));
+    assert_eq!(before, "before");
+    drop(pa);
+    drop(a);
+
+    // The server stops, and starts again on the same data folder.
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(first.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert!(first.wait().unwrap().success());
+    let mut second = server(dir.path());
+    let mut log = log_lines(second.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let (a, _pa) = HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet)).unwrap();
+    let (b, _pb) = HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet)).unwrap();
+    for (app, w) in [(&a, "laptop"), (&b, "desk")] {
+        call(app, w, "client_profile_set", serde_json::json!({ "profileId": profile }));
+        assert_eq!(call(app, w, "pty_alive", serde_json::json!({ "ptyIds": ["before"] })), serde_json::json!([]));
+    }
+
+    // Both apps start the pane at once, each with an id of its own.
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let starts: Vec<_> = [(a.clone(), "laptop", "from-laptop"), (b.clone(), "desk", "from-desk")]
+        .into_iter()
+        .map(|(app, w, id)| {
+            let (gate, args) = (gate.clone(), spawn_args(id, None, &ws));
+            std::thread::spawn(move || {
+                gate.wait();
+                app.request(w, "pty_spawn", args, Some(Duration::from_secs(10))).unwrap()
+            })
+        })
+        .collect();
+    let ids: Vec<String> = starts.into_iter().map(|t| t.join().unwrap().as_str().unwrap().to_string()).collect();
+    assert_eq!(ids[0], ids[1], "two PTYs for one pane: {ids:?}");
+    let pty = ids[0].clone();
+    let alive = call(&a, "laptop", "pty_alive", serde_json::json!({ "ptyIds": ["from-laptop", "from-desk"] }));
+    assert_eq!(alive, serde_json::json!([pty]), "exactly one PTY runs");
+    let shows = |app: &abundio_core::host_client::HostClient, w: &str, id: &str| {
+        call(app, w, "pty_read_screen", serde_json::json!({ "ptyId": id, "visible": true })).to_string().contains("pane-up-")
+    };
+    until("the laptop never saw the pane's screen", 30, || shows(&a, "laptop", &pty));
+    until("the desk never saw the pane's screen", 30, || shows(&b, "desk", &pty));
+
+    // A deliberate restart replaces it; the other app restarting it too,
+    // naming the same old PTY, attaches to the new one.
+    let restarted = call(&a, "laptop", "pty_spawn", spawn_args("restarted", Some(&pty), &ws));
+    assert_eq!(restarted, "restarted");
+    let late = call(&b, "desk", "pty_spawn", spawn_args("late", Some(&pty), &ws));
+    assert_eq!(late, "restarted");
+    let alive = call(&b, "desk", "pty_alive", serde_json::json!({ "ptyIds": [pty, "restarted", "late"] }));
+    assert_eq!(alive, serde_json::json!(["restarted"]));
+
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(second.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert!(second.wait().unwrap().success());
+}
