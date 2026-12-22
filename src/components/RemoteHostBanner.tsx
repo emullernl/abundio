@@ -11,8 +11,19 @@ import { serverUpdateTitle, serverVersionMismatch } from "../lib/serverVersion";
 import { unsavedFilePaths } from "../lib/unsavedFiles";
 import { useExplorerStore } from "../stores/explorerStore";
 import { useHostLinkStore } from "../stores/hostLinkStore";
+import { useNotesStore } from "../stores/notesStore";
 import { useProfileStore } from "../stores/profileStore";
+import { useUnsavedTextStore } from "../stores/unsavedTextStore";
 import { primaryButtonClass } from "./PromptActions/fieldStyles";
+
+/** Bring this Window's notes in step with its Host's, within 5 seconds. */
+function syncNotes(): Promise<unknown> {
+	const notes = useNotesStore.getState();
+	return Promise.race([
+		notes.syncNotes([...notes.loadedWorkspaceIds]),
+		new Promise((r) => setTimeout(r, 5000)),
+	]);
+}
 
 /** Below the macOS title bar strip (fixed, drawn over the layout). */
 const TOP = (isMac ? 28 : 0) + 10;
@@ -84,7 +95,11 @@ export function RemoteHostBanner() {
 				if (!mine(e.payload.host)) return;
 				const loaded = !useProfileStore.getState().remoteError;
 				const unsaved =
-					unsavedFilePaths(useExplorerStore.getState().filePanes).length > 0;
+					unsavedFilePaths(useExplorerStore.getState().filePanes).length > 0 ||
+					useUnsavedTextStore.getState().entries.length > 0;
+				// Notes typed while it was away are saved, or kept below what the
+				// Host's note became (ADR-0100), before a reload drops them.
+				const notesSynced = syncNotes();
 				if (loaded && unsaved) {
 					apply({ kind: "connected", caughtUp: false });
 					// The Host forgot this Window while it was away: hold its
@@ -94,10 +109,13 @@ export function RemoteHostBanner() {
 						void import("../lib/reconnectPlan").then((m) =>
 							m.reconcileRemoteWindow(profileId),
 						);
+						void import("../lib/agentControl/userSignals").then((m) =>
+							m.syncSignals(null, profileId),
+						);
 					}
 					return;
 				}
-				window.location.reload();
+				void notesSynced.finally(() => window.location.reload());
 			}),
 		];
 		return () => {
@@ -137,7 +155,12 @@ export function RemoteHostBanner() {
 		title = `Connected to ${remote.hostName} again.`;
 		detail = "Save your files, then reload to catch up.";
 		action = "Reload";
-		onAction = () => window.location.reload();
+		onAction = () => {
+			// Text of a Workspace closed meanwhile would go with the page.
+			const kept = useUnsavedTextStore.getState();
+			if (kept.entries.length > 0) kept.setOpen(true);
+			else void syncNotes().finally(() => window.location.reload());
+		};
 	} else if (mismatch) {
 		// Another server version: only an update in Settings fixes it.
 		title = serverUpdateTitle(remote.hostName, mismatch);

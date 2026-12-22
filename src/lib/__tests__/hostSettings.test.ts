@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hostSettingsFromApp } from "../hostSettings";
+import { hostSettingsFromApp, resumesSessions } from "../hostSettings";
 import type { CodingAgent } from "../types";
 
 const agent = (
@@ -38,6 +38,22 @@ describe("hostSettingsFromApp", () => {
 			scrollback: 5000,
 			declinedAgents: ["codex"],
 			dockerContext: null,
+			resumeAgentSessions: true,
 		});
+	});
+
+	it("carries this computer's Session resume over; none chosen is on", () => {
+		const app = {
+			agents: [],
+			agentHooksEnabled: true,
+			agentSkillEnabled: true,
+			shellPath: null,
+			terminalScrollback: 1000,
+			declinedWatchOffers: [],
+		};
+		const off = hostSettingsFromApp({ ...app, resumeAgentSessions: false });
+		expect(resumesSessions(off)).toBe(false);
+		expect(resumesSessions({ resumeAgentSessions: null })).toBe(true);
+		expect(resumesSessions(null)).toBe(true);
 	});
 });

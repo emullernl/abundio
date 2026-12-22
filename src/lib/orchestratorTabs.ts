@@ -14,16 +14,13 @@ import {
 	type OrchestratorFileTab,
 	orchestrator as orchestratorApi,
 } from "./ipc";
+import { tabPaneId } from "./orchestratorTabId";
 import type { PdfPosition } from "./pdfView";
 import { workWorkspaces } from "./workspaceKind";
 
-const store = () => useOrchestratorStore.getState();
+export { tabPaneId };
 
-/** The File pane id an Orchestrator file tab's buffer lives under. Never a
- *  pane of any layout. */
-export function tabPaneId(tabId: string): string {
-	return `orch-tab:${tabId}`;
-}
+const store = () => useOrchestratorStore.getState();
 
 /** The name a file tab shows: the file's own name. */
 export function tabLabel(tab: Pick<OrchestratorFileTab, "path">): string {

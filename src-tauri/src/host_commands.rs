@@ -33,7 +33,6 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let ptys = app.state::<crate::pty_manager::PtyManager>();
     let status = app.state::<std::sync::Arc<crate::status_store::StatusStore>>();
     let layouts = app.state::<std::sync::Arc<crate::layout_store::LayoutStore>>();
-    let facts = app.state::<crate::pane_facts::PaneFactsStore>();
     let agents = app.state::<std::sync::Arc<crate::shell_integration::AgentCommands>>();
     let events = app.state::<crate::event_sink::Events>();
     let env = app.try_state::<crate::env_vars::EnvVarStore>();
@@ -54,13 +53,13 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let waits = app.state::<crate::control_protocol::WaitGraph>();
     let containers = app.state::<crate::container::Containers>();
     let holders = app.state::<crate::workspace_holders::WorkspaceHolders>();
+    let control = app.state::<crate::control_state::ControlState>();
     f(&Host {
         workspaces: &workspaces,
         profiles: &profiles,
         ptys: &ptys,
         status: &status,
         layouts: &layouts,
-        facts: &facts,
         agents: &agents,
         env: env.as_deref(),
         hook_env,
@@ -79,6 +78,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         waits: &waits,
         containers: &containers,
         holders: &holders,
+        control: &control,
     })
 }
 

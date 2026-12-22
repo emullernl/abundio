@@ -1,6 +1,7 @@
 // Agents speaking to the user about their own pane (ADR-0056): the
 // **Attention flag** (`notify`) and the **Progress line** (`progress`), and
-// when each ends.
+// when each ends. Their Host keeps them (ADR-0100); this Window shows them,
+// decides about its own desktop notifications, and says what the user saw.
 
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
@@ -13,6 +14,7 @@ import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { sendNotification } from "../desktop";
 import { targetPaneId } from "../fleetFocus";
+import { agentSignals, type PaneSignals } from "../ipc";
 import { isPaneVisible } from "../notificationRouter";
 import { onPaneInput } from "../paneInput";
 import { findPaneLocation } from "../paneLocation";
@@ -47,26 +49,120 @@ export function notifyPopupAllowed(opts: {
 
 const lastPopupAt = new Map<string, number>();
 
-/** `notify`: set the pane's Attention flag, and pop a desktop notification
- *  when the user is elsewhere (at most once a minute per pane). */
-export function notifyUser(
-	paneId: string,
-	senderName: string,
-	message: string,
-): { popup: boolean } {
-	useAgentSignalsStore.getState().setFlag(paneId, message);
-	const now = Date.now();
+/** Flags this Window (or the page it was before a reload) has shown the
+ *  user, by id, so coming back never tells of one twice. */
+const SHOWN_KEY = "abundio-shown-flags";
+const SHOWN_KEPT = 300;
+
+function shownFlags(): string[] {
+	try {
+		const list = JSON.parse(sessionStorage.getItem(SHOWN_KEY) ?? "[]");
+		return Array.isArray(list) ? list : [];
+	} catch {
+		return [];
+	}
+}
+
+function noteShown(ids: string[]): void {
+	if (ids.length === 0) return;
+	const kept = shownFlags().filter((id) => !ids.includes(id));
+	try {
+		sessionStorage.setItem(
+			SHOWN_KEY,
+			JSON.stringify([...kept, ...ids].slice(-SHOWN_KEPT)),
+		);
+	} catch {
+		// Private mode: at worst a flag is told of again.
+	}
+}
+
+/** What a pane shows changed on its Host. A new flag pops a desktop
+ *  notification when the user is elsewhere (at most once a minute per
+ *  pane, in each app). Exported for tests. */
+export function onSignals(now: PaneSignals): void {
+	const before = useAgentSignalsStore.getState().flags[now.paneId]?.id;
+	useAgentSignalsStore.getState().take(now);
+	const { paneId, flag } = now;
+	if (!flag || flag.id === before) return;
+	noteShown([flag.id]);
+	const at = Date.now();
 	const popup = notifyPopupAllowed({
 		lastPopupAt: lastPopupAt.get(paneId),
-		now,
+		now: at,
 		blurredMs: getWindowBlurredMs(),
 		paneVisible: isPaneVisible(paneId),
 	});
 	if (popup) {
-		lastPopupAt.set(paneId, now);
-		sendPanePopup(paneId, `${senderName}: ${message}`);
+		lastPopupAt.set(paneId, at);
+		sendPanePopup(paneId, `${flag.by}: ${flag.message}`);
 	}
-	return { popup };
+}
+
+/** The one notification for the flags raised while no app was connected, or
+ *  `null` for none. Pure. */
+export function flagSummary(
+	flags: readonly { by: string; message: string }[],
+): string | null {
+	if (flags.length === 0) return null;
+	if (flags.length === 1) return `${flags[0].by}: ${flags[0].message}`;
+	const names = [...new Set(flags.map((f) => f.by))];
+	const shown = names.slice(0, 3).join(", ");
+	const more = names.length > 3 ? ` and ${names.length - 3} more` : "";
+	return `${flags.length} Agents want your attention: ${shown}${more}`;
+}
+
+/** Counts reads of each backend's flags: a newer one wins. */
+const reads = new Map<string | null, number>();
+
+/**
+ * This Window is on a backend (again): take every flag and Progress line it
+ * has for the Profile (`hostId` null: the Window's own backend), and tell of
+ * the flags not shown before in one notification.
+ */
+export async function syncSignals(
+	hostId: string | null,
+	profileId: string,
+): Promise<void> {
+	const read = (reads.get(hostId) ?? 0) + 1;
+	reads.set(hostId, read);
+	let list: PaneSignals[];
+	try {
+		list = await agentSignals.list(hostId, profileId);
+	} catch (e) {
+		console.warn("[signals] cannot read what Agents show", e);
+		return;
+	}
+	if (reads.get(hostId) !== read) return;
+	const store = useAgentSignalsStore.getState();
+	const listed = new Set(list.map((s) => s.paneId));
+	const ofThisHost = (paneId: string) => {
+		const ws = useWorkspaceStore.getState().findWorkspaceForPane(paneId);
+		return !ws || (ws.joined?.hostId ?? null) === hostId;
+	};
+	for (const paneId of new Set([
+		...Object.keys(store.flags),
+		...Object.keys(store.progress),
+	])) {
+		if (!listed.has(paneId) && ofThisHost(paneId)) store.forget(paneId);
+	}
+	for (const s of list) store.take(s);
+	const shown = new Set(shownFlags());
+	const fresh = list.flatMap((s) =>
+		s.flag && !shown.has(s.flag.id) ? [{ ...s.flag, paneId: s.paneId }] : [],
+	);
+	noteShown(fresh.map((f) => f.id));
+	const text = flagSummary(fresh);
+	if (!text) return;
+	if (fresh.length === 1) sendPanePopup(fresh[0].paneId, text);
+	else popUp(text, { type: "pty" });
+}
+
+function popUp(body: string, extra: Record<string, string>): void {
+	try {
+		sendNotification({ title: currentNotificationTitle(), body, extra });
+	} catch {
+		// Notifications may not be permitted
+	}
 }
 
 /** A desktop notification that takes the user to `paneId` when clicked. */
@@ -77,22 +173,17 @@ export function sendPanePopup(paneId: string, text: string): void {
 				.getState()
 				.workspaces.find((w) => w.id === loc.workspaceId)?.name
 		: undefined;
-	try {
-		sendNotification({
-			title: currentNotificationTitle(),
-			body: workspaceName ? `${workspaceName}: ${text}` : text,
-			extra: loc
-				? {
-						type: "pty",
-						paneId,
-						workspaceId: loc.workspaceId,
-						tabId: loc.tabId,
-					}
-				: { type: "pty" },
-		});
-	} catch {
-		// Notifications may not be permitted
-	}
+	popUp(
+		workspaceName ? `${workspaceName}: ${text}` : text,
+		loc
+			? {
+					type: "pty",
+					paneId,
+					workspaceId: loc.workspaceId,
+					tabId: loc.tabId,
+				}
+			: { type: "pty" },
+	);
 }
 
 function paneOfPty(ptyId: string): string | undefined {
@@ -108,7 +199,7 @@ function paneOfPty(ptyId: string): string | undefined {
  *   (with the Window focused), the Window gains focus while it is the target,
  *   or the user types into it; and when a prompt starts the Agent working;
  * - everything about a pane goes when its Agent leaves agent mode.
- * Returns the unsubscribe.
+ * Each is told to the Host, so it goes in every app. Returns the unsubscribe.
  */
 export function startSignalClearing(): () => void {
 	const store = () => useAgentSignalsStore.getState();
@@ -146,13 +237,15 @@ export function startSignalClearing(): () => void {
 		onPaneInput((paneId) => {
 			if (store().flags[paneId]) store().clearFlag(paneId);
 		}),
-		subscribeStatusChange(({ ptyId, prev, next }) => {
+		subscribeStatusChange(({ ptyId, prev, next, attached }) => {
 			const paneId = paneOfPty(ptyId);
 			if (!paneId) return;
 			if (prev.detectionMode === "agent" && next.detectionMode !== "agent") {
 				store().clearPane(paneId);
 				return;
 			}
+			// Only learning what it does already, not a new turn.
+			if (attached) return;
 			// A prompt reached it: it started a new turn.
 			if (next.state === "active" && prev.state !== "active") {
 				if (store().flags[paneId]) store().clearFlag(paneId);
@@ -161,5 +254,16 @@ export function startSignalClearing(): () => void {
 	];
 	return () => {
 		for (const u of unsubs) u();
+	};
+}
+
+/** Follow what Agents show, on every backend, and end it when it stops
+ *  meaning anything. Returns the stop. */
+export function startSignals(): () => void {
+	const unlisten = agentSignals.onChanged(onSignals);
+	const stopClearing = startSignalClearing();
+	return () => {
+		stopClearing();
+		unlisten.then((fn) => fn()).catch(() => {});
 	};
 }

@@ -80,6 +80,7 @@ export function FileWindowApp() {
 			unlisten.then((fn) => fn()).catch(() => {});
 		};
 	}, []);
+	useHandOver(info);
 
 	if (loadError) return <LoadError message={loadError} />;
 	if (!info) return <Shell />;
@@ -94,6 +95,43 @@ export function FileWindowApp() {
 		default:
 			return <TextWindow info={info} />;
 	}
+}
+
+/** This window's unsaved text, while it has some (one text per window). */
+let unsavedText: (() => { content: string; base: string } | null) | null = null;
+
+/**
+ * This window's Workspace was closed or removed elsewhere, so nobody was
+ * asked about its unsaved text (ADR-0100): the Profile window gets it, and
+ * this one closes. Its row stays, as with every close by its owner.
+ */
+function useHandOver(info: FileWindowInfo | null): void {
+	useEffect(() => {
+		if (!info) return;
+		const unlisten = fileWindows.onHandOver(async ({ workspaceIds, from }) => {
+			if (!workspaceIds.includes(info.workspaceId)) return;
+			const text = unsavedText?.() ?? null;
+			if (text) {
+				try {
+					await fileWindows.sendUnsavedText(from, {
+						workspaceName: info.workspaceName,
+						filePath: info.filePath,
+						...text,
+					});
+				} catch (e) {
+					// Not handed over: it stays here, on screen.
+					console.error("[file-window] cannot hand over its text", e);
+					return;
+				}
+			}
+			await appWindow()
+				?.destroy()
+				.catch(() => {});
+		});
+		return () => {
+			unlisten.then((fn) => fn()).catch(() => {});
+		};
+	}, [info]);
 }
 
 /**
@@ -129,6 +167,16 @@ function TextWindow({ info }: { info: FileWindowInfo }) {
 	bufferRef.current = buffer;
 	const infoRef = useRef(info);
 	infoRef.current = info;
+
+	useEffect(() => {
+		unsavedText = () => {
+			const b = bufferRef.current;
+			return b && isDirty(b) ? { content: b.content, base: b.saved } : null;
+		};
+		return () => {
+			unsavedText = null;
+		};
+	}, []);
 
 	const colorMode = useSettingsStore((s) => s.markdownPreviewColorMode);
 	const toggleColorMode = useSettingsStore(

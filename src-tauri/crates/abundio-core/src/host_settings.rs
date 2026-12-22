@@ -56,6 +56,10 @@ pub struct HostSettings {
     /// the **Automatic context** (a local one, kept once picked).
     #[serde(default)]
     pub docker_context: Option<String>,
+    /// **Session resume**: relaunched Agents go on in their own session;
+    /// `None`: never chosen here, which is on.
+    #[serde(default)]
+    pub resume_agent_sessions: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -74,7 +78,13 @@ impl HostSettings {
             scrollback: None,
             declined_agents: Vec::new(),
             docker_context: None,
+            resume_agent_sessions: None,
         }
+    }
+
+    /// Whether relaunched Agents resume their session (ADR-0050).
+    pub fn resumes_sessions(&self) -> bool {
+        self.resume_agent_sessions.unwrap_or(true)
     }
 
     /// The commands a typed line starts an Agent with, for this Host's shell
@@ -188,20 +198,11 @@ mod tests {
         assert_eq!((read.shell_path, read.scrollback), (None, None));
     }
 
-    /// The built-ins Rust knows are the app's (`agents.ts`), and each one's
-    /// id is its command, which the seeding looks up.
+    /// The seeding looks a built-in up by its id, which is its command too.
     #[test]
     fn knows_the_apps_built_in_agents() {
-        let ts = include_str!("../../../../src/lib/agents.ts");
-        let block = ts.split("export const BUILTIN_AGENTS").nth(1).unwrap().split("\n];").next().unwrap();
-        let field = |name: &str| -> Vec<String> {
-            block
-                .lines()
-                .filter_map(|l| l.trim().strip_prefix(&format!("{name}: \"")))
-                .map(|rest| rest.split('"').next().unwrap().to_string())
-                .collect()
-        };
-        assert_eq!(field("id"), BUILTIN_AGENT_IDS);
-        assert_eq!(field("command"), BUILTIN_AGENT_IDS);
+        let defs = crate::agent_defs::builtins();
+        assert_eq!(defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), BUILTIN_AGENT_IDS);
+        assert_eq!(defs.iter().map(|d| d.command.as_str()).collect::<Vec<_>>(), BUILTIN_AGENT_IDS);
     }
 }

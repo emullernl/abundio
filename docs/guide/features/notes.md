@@ -39,6 +39,8 @@ Agents running in an Abundio pane can use the Note through the `abundio` command
 
 Agents are told to change only their own lines unless you ask them to change yours. When an Agent changes the Note while it is open in front of you, the change appears straight away, and **Cmd+Z** (macOS) / **Ctrl+Z** (Windows/Linux) undoes it in one step.
 
+On a [Host](remote-hosts.md), Agents can change the Note while no app is connected, and other computers can too. Nothing is overwritten: if you typed something here that was not saved yet, for example because the connection was gone, your text is added below the newer Note under **Unsaved notes from** with the date and time.
+
 An Agent can reach the Notes of the other Workspaces in its Profile too, when it names them. The [Orchestrator](orchestrator.md) reads Notes to answer your questions.
 
 To stop Agents from using the `abundio` command at all, turn off **Let agents control panes** in **Settings ▸ Agents**.

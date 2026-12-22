@@ -73,6 +73,7 @@ vi.mock("../../lib/ipc", () => ({
 
 import { joinedHostOfWorkspace, resetRouting } from "../../lib/hostRouting";
 import { joinedApi, workspaces as workspacesApi } from "../../lib/ipc";
+import { clearKept, noteKept } from "../../lib/keptWorkspaces";
 import { LOCAL_MACHINE } from "../../lib/machineLoad";
 import {
 	hasPendingAgent,
@@ -83,7 +84,10 @@ import { needsSignIn, refreshesOnChange, useJoinedStore } from "../joinedStore";
 import { useMachineLoadStore } from "../machineLoadStore";
 import { usePtyActivityStore } from "../ptyActivityStore";
 import { useSettingsStore } from "../settingsStore";
-import { useWorkspaceStore } from "../workspaceStore";
+import {
+	tellJoinedWorkspacesChanged,
+	useWorkspaceStore,
+} from "../workspaceStore";
 
 /** The Host's settings: its own custom Agent "mine", started its way. */
 const hostSettings = {
@@ -458,6 +462,49 @@ describe("joinedStore (phase 10)", () => {
 			"a",
 			expect.anything(),
 		);
+	});
+
+	it("back on the Host, opens what an Agent opened there meanwhile, but not what this Window closed (ADR-0100)", async () => {
+		noteKept("closed-here");
+		await awayFromHost(
+			() =>
+				Promise.resolve({
+					opened: ["a", "b", "new", "closed-here"],
+					active: null,
+				}),
+			undefined,
+			[
+				workspace("a", "pa"),
+				workspace("b", "pb"),
+				workspace("new", "pa", { agentId: "claude" }),
+				workspace("closed-here"),
+			],
+		);
+		await vi.waitFor(() =>
+			expect(usePtyActivityStore.getState().openedWorkspaceIds).toEqual(
+				new Set(["a", "b", "new"]),
+			),
+		);
+		// Its Agent runs there already.
+		expect(hasPendingAgent("p-new")).toBe(false);
+		expect(useWorkspaceStore.getState().activeWorkspaceId).toBeNull();
+		clearKept();
+	});
+
+	it("opens and closes with an Agent on the Host, in the background (ADR-0100)", async () => {
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["a", "b"], active: null }),
+			undefined,
+			[workspace("a", "pa"), workspace("b", "pb"), workspace("new")],
+		);
+		const opened = () => usePtyActivityStore.getState().openedWorkspaceIds;
+		await vi.waitFor(() => expect(opened()).toEqual(new Set(["a", "b"])));
+		tellJoinedWorkspacesChanged("box", {
+			profileId: "remote-p",
+			opened: ["new"],
+			closed: ["a"],
+		});
+		await vi.waitFor(() => expect(opened()).toEqual(new Set(["b", "new"])));
 	});
 
 	it("back on the Host, takes the Agent a pane got meanwhile, without an edit (ABUNDIO-63)", async () => {

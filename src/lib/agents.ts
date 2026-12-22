@@ -1,3 +1,4 @@
+import agentsJson from "../../src-tauri/crates/abundio-core/agents.json";
 import type { CodingAgent } from "./types";
 
 /** The one element of `CodingAgent.taskArgs` that the Task prompt replaces. */
@@ -13,110 +14,31 @@ export const SESSION_ID_PLACEHOLDER = "{session}";
 // one-shot, so it needs `-i` even though Claude/Codex/Grok/Vibe take it bare
 // (Vibe's one-shot form is `-p`).
 
-export const BUILTIN_AGENTS: CodingAgent[] = [
-	{
-		id: "claude",
-		name: "Claude Code",
-		command: "claude",
-		taskArgs: ["{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
+/** A built-in Agent as `agents.json` declares it. */
+interface BuiltinAgentEntry {
+	id: string;
+	name: string;
+	command: string;
+	/** Its **Handle prefix** ("Claude" in "Claude 1"). */
+	handlePrefix: string;
+	taskArgs?: string[];
+	resumeArgs?: string[];
+}
+
+/**
+ * The built-in Agents, declared once for both languages (ADR-0100): the
+ * backend starts Agents itself (`agent_defs.rs`), so it reads the same file.
+ * An Agent's id is its command, as Rust's lists assume.
+ */
+export const BUILTIN_AGENT_ENTRIES: readonly BuiltinAgentEntry[] = agentsJson;
+
+export const BUILTIN_AGENTS: CodingAgent[] = BUILTIN_AGENT_ENTRIES.map(
+	({ handlePrefix: _prefix, ...agent }) => ({
+		...agent,
 		builtin: true,
 		enabled: true,
-	},
-	{
-		id: "copilot",
-		name: "GitHub Copilot CLI",
-		command: "copilot",
-		taskArgs: ["-i", "{prompt}"],
-		resumeArgs: ["--resume={session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "gemini",
-		name: "Gemini CLI",
-		command: "gemini",
-		taskArgs: ["-i", "{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "codex",
-		name: "Codex",
-		command: "codex",
-		taskArgs: ["{prompt}"],
-		resumeArgs: ["resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "opencode",
-		name: "OpenCode",
-		command: "opencode",
-		taskArgs: ["--prompt", "{prompt}"],
-		resumeArgs: ["--session", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "qwen",
-		name: "Qwen Code",
-		command: "qwen",
-		taskArgs: ["-i", "{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "kimi",
-		name: "Kimi Code",
-		command: "kimi",
-		resumeArgs: ["--session", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "grok",
-		name: "Grok Build",
-		command: "grok",
-		taskArgs: ["{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		id: "vibe",
-		name: "Mistral Vibe",
-		command: "vibe",
-		taskArgs: ["{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		// Google's Antigravity CLI. Its id is its command, as Rust's built-in
-		// lists assume. `-i` keeps it interactive (`-p` is one-shot).
-		id: "agy",
-		name: "Antigravity",
-		command: "agy",
-		taskArgs: ["-i", "{prompt}"],
-		resumeArgs: ["--conversation", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-	{
-		// Proton's Lumo Code. A bare prompt keeps it interactive (`-p` is
-		// one-shot).
-		id: "lumo",
-		name: "Lumo Code",
-		command: "lumo",
-		taskArgs: ["{prompt}"],
-		resumeArgs: ["--resume", "{session}"],
-		builtin: true,
-		enabled: true,
-	},
-];
+	}),
+);
 
 /**
  * Check if a terminal title matches any enabled agent's command.

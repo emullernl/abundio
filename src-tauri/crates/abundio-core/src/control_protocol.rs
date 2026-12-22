@@ -434,8 +434,7 @@ pub enum Request {
     /// `new` deletes it.
     #[serde(rename = "notes.edit", rename_all = "camelCase")]
     NotesEdit { old: String, new: String },
-    /// Wait for a line of new output matching `pattern` (a JavaScript regex,
-    /// compiled by the Window).
+    /// Wait for a line of new output matching `pattern` (a Rust `regex`).
     #[serde(rename = "pane.watch", rename_all = "camelCase")]
     PaneWatch {
         target: Target,
@@ -477,20 +476,6 @@ pub enum Parsed {
 
 /// Default limit for `--wait` calls: 30 minutes.
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1000;
-
-/// How long a call that does not wait may take before the Window counts as
-/// unresponsive. `agent start` waits for the Agent to come up (30 s), so this
-/// is a little longer.
-pub const PLAIN_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// How long Rust waits for the Window's answer to a call that does not wait
-/// on a pane. Deleting a worktree's folder can take minutes.
-pub fn reply_limit(request: &Request) -> Duration {
-    match request {
-        Request::WorktreeRemove { .. } => Duration::from_millis(DEFAULT_WAIT_TIMEOUT_MS),
-        _ => PLAIN_REPLY_TIMEOUT,
-    }
-}
 
 /// Whether `s` is a valid **Agent handle**: `[a-z][a-z0-9_-]{0,31}`, and never
 /// shaped like a Pane number (`p` then digits only), so the two cannot clash.
@@ -1402,7 +1387,8 @@ Panes (only those of your own Workspace):
   abundio pane close <pane>               close a pane (never your own)
   abundio pane watch <pane> --match <regex> [-i] [--timeout <ms>]
                                           wait for a line of new output matching a
-                                          JavaScript regex; prints that line
+                                          regex (Rust syntax: no lookaround or
+                                          backreferences); prints that line
 ";
     const AGENT: &str = "\
 Agents:
@@ -1424,11 +1410,13 @@ Agents:
     const WORKSPACE: &str = "\
 Workspaces:
   abundio workspace list                  every Workspace of your Profile: name, folder,
-                                          branch, whether it is open, and its Agents
+                                          branch, whether it is open, and its Agents;
+                                          \"appConnected\" says whether an Abundio app
+                                          shows the Profile now
   abundio workspace close <name> [--force]
-                                          close another Workspace, as the sidebar's
-                                          Close does: its terminals stop, its row and
-                                          files stay. Refused while an Agent is working
+                                          close another Workspace in every Abundio
+                                          app: its terminals stop, its row and files
+                                          stay. Refused while an Agent is working
                                           or waiting, or a command runs, unless --force;
                                           always refused over unsaved edits
   abundio workspace add <folder> [--name <name>]
@@ -1461,7 +1449,8 @@ Workspaces:
 ";
     const YOU: &str = "\
 You and the user (Agents only, about your own pane):
-  abundio notify <message>                ask the user to come and look at your pane
+  abundio notify <message>                ask the user to come and look at your pane;
+                                          kept for them when no app is connected
   abundio progress <text> | --clear       a short line saying what you are doing
 ";
     const NOTES: &str = "\
@@ -1493,6 +1482,8 @@ Files (show the user a file of a Workspace):
                                           --commit the file as that commit changed it.
                                           Nothing moves the user's focus unless --focus:
                                           use it only when they asked to see the file.
+                                          The one command that needs a connected app:
+                                          with none it fails with no_app.
 ";
     const TAB: &str = "\
 Tabs:
@@ -1860,7 +1851,6 @@ pub fn remove_set(
 pub fn remove_scope_for(
     caller: &Caller,
     set: &[WorkspaceRow],
-    live_window: Option<String>,
 ) -> Result<Scope, Answer> {
     let target = &set[0];
     if !caller.is_outside() {
@@ -1879,7 +1869,7 @@ pub fn remove_scope_for(
     Ok(Scope {
         workspace_id: target.id.clone(),
         open: false,
-        window_label: live_window.unwrap_or_else(|| caller.window_label.clone()),
+        window_label: caller.window_label.clone(),
         client_id: None,
     })
 }
@@ -1888,7 +1878,6 @@ pub fn remove_scope_for(
 pub fn close_scope_for(
     caller: &Caller,
     target: &WorkspaceRow,
-    live_window: Option<String>,
 ) -> Result<Scope, Answer> {
     // An outside caller's "own" Workspace is a stand-in (ADR-0079).
     if target.id == caller.workspace_id && !caller.is_outside() {
@@ -1901,7 +1890,7 @@ pub fn close_scope_for(
     Ok(Scope {
         workspace_id: target.id.clone(),
         open: false,
-        window_label: live_window.unwrap_or_else(|| caller.window_label.clone()),
+        window_label: caller.window_label.clone(),
         client_id: None,
     })
 }
@@ -2734,15 +2723,12 @@ mod tests {
     fn workspace_close_never_targets_the_callers_own_workspace() {
         let me = caller("a");
         let row = |id: &str| WorkspaceRow { id: id.into(), name: id.into(), folder: "/x".into() };
-        let own = close_scope_for(&me, &row("ws"), Some("main".into())).err().unwrap();
+        let own = close_scope_for(&me, &row("ws")).err().unwrap();
         assert_eq!(own.status, 409);
         assert!(own.body.contains("own_workspace"));
-        // Routed to the Window holding its live PTYs, never opened.
-        let there = close_scope_for(&me, &row("api"), Some("window-2".into())).unwrap();
-        assert_eq!((there.workspace_id.as_str(), there.open, there.window_label.as_str()), ("api", false, "window-2"));
-        // No live PTY: the caller's Window answers (it holds it if Opened at all).
-        let idle = close_scope_for(&me, &row("api"), None).unwrap();
-        assert_eq!((idle.open, idle.window_label.as_str()), (false, "main"));
+        // Never opened for it.
+        let there = close_scope_for(&me, &row("api")).unwrap();
+        assert_eq!((there.workspace_id.as_str(), there.open), ("api", false));
     }
 
     #[test]
@@ -2833,8 +2819,6 @@ mod tests {
         assert_eq!(refuse_workspace_flag(&r, Some("api")).unwrap().status, 400);
         assert!(refuse_workspace_flag(&r, None).is_none());
         // A long deletion is no timeout (a plain call's limit is 45 s).
-        assert_eq!(reply_limit(&r), Duration::from_secs(30 * 60));
-        assert_eq!(reply_limit(&req(&["workspace", "remove", "x"])), PLAIN_REPLY_TIMEOUT);
     }
 
     #[test]
@@ -2866,17 +2850,17 @@ mod tests {
     fn workspace_remove_never_takes_the_callers_own_workspace() {
         let row = |id: &str| WorkspaceRow { id: id.into(), name: id.into(), folder: "/x".into() };
         let me = caller("a"); // in "ws"
-        let own = remove_scope_for(&me, &[row("ws")], None).err().unwrap();
+        let own = remove_scope_for(&me, &[row("ws")]).err().unwrap();
         assert!(own.body.contains("own_workspace"));
         // Sitting in one of the main folder's worktrees.
-        let along = remove_scope_for(&me, &[row("main"), row("ws")], None).err().unwrap();
+        let along = remove_scope_for(&me, &[row("main"), row("ws")]).err().unwrap();
         assert!(along.body.contains("own_workspace") && along.body.contains("main"), "{}", along.body);
-        let there = remove_scope_for(&me, &[row("api")], Some("window-2".into())).unwrap();
-        assert_eq!((there.workspace_id.as_str(), there.open, there.window_label.as_str()), ("api", false, "window-2"));
+        let there = remove_scope_for(&me, &[row("api")]).unwrap();
+        assert_eq!((there.workspace_id.as_str(), there.open), ("api", false));
         // An outside caller's "own" Workspace is only a stand-in (ADR-0079).
         let outside = Caller { label: Some("Agent One@laptop".into()), ..caller("a") };
-        assert!(remove_scope_for(&outside, &[row("ws")], None).is_ok());
-        assert!(close_scope_for(&outside, &row("ws"), None).is_ok());
+        assert!(remove_scope_for(&outside, &[row("ws")]).is_ok());
+        assert!(close_scope_for(&outside, &row("ws")).is_ok());
     }
 
     #[test]

@@ -46,7 +46,6 @@ import {
 	insertBesideNode,
 	parseTabLayout,
 	pruneOrphanDerived,
-	replaceNode,
 	setAgentHandle,
 	setAgentId,
 	setAgentSessionId,
@@ -70,7 +69,8 @@ import type {
 	WorktreeEntry,
 	WorktreeRemoval,
 } from "../lib/types";
-import { isOrchestrator } from "../lib/workspaceKind";
+import { keepUnsavedText } from "../lib/unsavedText";
+import { isOrchestrator, workWorkspaces } from "../lib/workspaceKind";
 import {
 	assertWorkspaceReachable,
 	tabUnreachable,
@@ -89,7 +89,7 @@ import {
 import { useCloseNoticeStore } from "./closeNoticeStore";
 import { useContainerStore } from "./containerStore";
 import { useExplorerStore } from "./explorerStore";
-import { agentsForHost } from "./hostAgentsStore";
+import { agentsForHost, resumeForHost } from "./hostAgentsStore";
 import { useNotesStore } from "./notesStore";
 import { useOrchestratorStore } from "./orchestratorStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
@@ -378,15 +378,11 @@ interface WorkspaceState {
 		 *  active Tab or moving focus — the Fleet Console's New agent, which must
 		 *  not rearrange the Workspace view (ADR-0040). Defaults to true.
 		 *  `task`: start `agent` on a **New task**, in a Tab named after it.
-		 *  `name`: the Tab's name, over every default.
-		 *  `spawn`: opened by Agent control (ADR-0054); its pane is a
-		 *  **Spawned pane** of `ownerPaneId`, with `handle` as its Agent
-		 *  handle. */
+		 *  `name`: the Tab's name, over every default. */
 		opts?: {
 			activate?: boolean;
 			task?: TaskSeed;
 			name?: string;
-			spawn?: { ownerPaneId: string; handle?: string };
 		},
 	) => Promise<Tab>;
 	closeTab: (tabId: string) => Promise<void>;
@@ -571,6 +567,8 @@ export function prepareLoadedWorkspaces(
 	alive: ReadonlySet<string>,
 	agents: CodingAgent[],
 	paneIds: string[] = [],
+	/** That backend's **Session resume** setting. */
+	resume = true,
 ): WorkspaceWithTabs[] {
 	const cleaned = list.map((s) => ({
 		...s,
@@ -591,7 +589,7 @@ export function prepareLoadedWorkspaces(
 		if (isOrchestrator(ws)) continue;
 		for (const t of ws.tabs) {
 			const layout = parseTabLayout(t.layoutJson);
-			if (layout) seedPendingAgentsForLayout(layout, agents);
+			if (layout) seedPendingAgentsForLayout(layout, agents, resume);
 		}
 	}
 	return cleaned;
@@ -832,12 +830,16 @@ function detachKeptWorkspace(id: string): void {
 }
 
 /**
- * A Joined Workspace Opened here that another Window closed while this one
- * was away from its Host (ADR-0097): it shows as closed, its panes let go
- * of terminals that ended there, and nothing is started. Opening it again
- * starts them as for any closed Workspace.
+ * A Workspace closed for every app by an Agent (ADR-0100), or by another
+ * Window while this one was away from its Host (ADR-0097): it shows as
+ * closed, its panes let go of terminals that ended there, and nothing is
+ * started. Opening it again starts them as for any closed Workspace. Nobody
+ * was asked about its unsaved text here, so that is kept.
  */
 export function detachClosedElsewhere(id: string): void {
+	if (!usePtyActivityStore.getState().openedWorkspaceIds.has(id)) return;
+	keepUnsavedText([id], { removed: false });
+	leaveGoneWorkspaces([id]);
 	const panePtys = usePtyActivityStore.getState().panePtyMap;
 	const ptyIds = new Set<string>();
 	for (const tab of useWorkspaceStore
@@ -850,7 +852,7 @@ export function detachClosedElsewhere(id: string): void {
 			if (panePtys[paneId]) ptyIds.add(panePtys[paneId]);
 		}
 	}
-	detachWorkspaceHere(id);
+	detachWorkspaceHere(id, { closeFileWindows: false });
 	const activity = usePtyActivityStore.getState();
 	for (const ptyId of ptyIds) activity.removePty(ptyId, { local: true });
 }
@@ -859,7 +861,11 @@ export function detachClosedElsewhere(id: string): void {
  *  panes detach, keeping their ptyIds, and it is no longer Opened here.
  *  Reopening it checks which still run (`noteKept`). Its name, or null when
  *  there is no such Workspace. */
-function detachWorkspaceHere(id: string): string | null {
+function detachWorkspaceHere(
+	id: string,
+	/** `false`: they close themselves (`keepUnsavedText`). */
+	{ closeFileWindows = true } = {},
+): string | null {
 	const get = useWorkspaceStore.getState;
 	const state = get();
 	const workspace = state.workspaces.find((s) => s.id === id);
@@ -871,7 +877,7 @@ function detachWorkspaceHere(id: string): string | null {
 	}
 	useExplorerStore.getState().clearWorkspaceFilePanes(id);
 	usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
-	fileWindows.close([id]).catch(() => {});
+	if (closeFileWindows) fileWindows.close([id]).catch(() => {});
 	// Its terminals may end elsewhere before it is opened here again.
 	noteKept(id);
 	const isActive = state.activeWorkspaceId === id;
@@ -885,11 +891,12 @@ function detachWorkspaceHere(id: string): string | null {
 function seedPendingAgentsForLayout(
 	layout: PaneNode,
 	agents?: CodingAgent[],
+	resume?: boolean,
 ): void {
 	for (const node of terminalNodes(layout)) {
 		// Still running (reattached): its Agent is running too.
 		if (node.ptyId) continue;
-		const command = relaunchCommandForPane(node, agents);
+		const command = relaunchCommandForPane(node, agents, resume);
 		if (!command) continue;
 		setPendingAgent(node.id, { command });
 	}
@@ -1056,6 +1063,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			alive,
 			agents,
 			allPaneIds,
+			resumeForHost(useProfileStore.getState().remote?.hostId ?? null),
 		);
 
 		// Set default active tab for each workspace
@@ -1804,25 +1812,6 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			}
 		}
 
-		// Opened by Agent control: the owner on its pane (a **Spawned pane**),
-		// written before the Tab reaches the store, so nothing can render (and
-		// spawn) without it.
-		if (opts?.spawn && !seedLayout) {
-			const { ownerPaneId, handle } = opts.spawn;
-			const layout = parseTabLayout(tab.layoutJson) ?? finalLayout;
-			const paneId = collectTerminalIds(layout)[0];
-			const node = paneId ? findNode(layout, paneId) : null;
-			if (node?.type === "terminal") {
-				const owned = replaceNode(layout, node.id, {
-					...node,
-					spawnedBy: ownerPaneId,
-					...(handle ? { agentHandle: handle } : {}),
-				});
-				tab.layoutJson = JSON.stringify(owned);
-			}
-			saveLayout(tab.id, tab.layoutJson).catch(() => {});
-		}
-
 		if (!activate) {
 			set((state) => ({
 				workspaces: state.workspaces.map((s) =>
@@ -2425,13 +2414,32 @@ onLayoutFromRust((tabId, layoutJson) => {
 	}));
 });
 
+/** A Profile's Workspaces changed on their backend (`workspaces-changed`). */
+export interface WorkspacesChanged {
+	profileId: string;
+	/** An Agent opened these: they open in every app, in the background. */
+	opened?: string[];
+	/** An Agent closed these, for every app; their terminals ended. */
+	closed?: string[];
+}
+
 /** Told when a Joined profile's Workspaces changed on its Host. */
-const joinedListeners = new Set<(hostId: string, profileId: string) => void>();
+const joinedListeners = new Set<
+	(hostId: string, change: WorkspacesChanged) => void
+>();
 export function onJoinedWorkspacesChanged(
-	fn: (hostId: string, profileId: string) => void,
+	fn: (hostId: string, change: WorkspacesChanged) => void,
 ): () => void {
 	joinedListeners.add(fn);
 	return () => joinedListeners.delete(fn);
+}
+
+/** Exported for tests. */
+export function tellJoinedWorkspacesChanged(
+	hostId: string,
+	change: WorkspacesChanged,
+): void {
+	for (const fn of joinedListeners) fn(hostId, change);
 }
 
 /** Which Workspace a new worktree's Workspace takes its container setting
@@ -2544,6 +2552,7 @@ function dropWorkspacesLocally(ids: string[]): void {
 			}
 			forgetLayout(tab.id);
 		}
+		useExplorerStore.getState().clearWorkspaceFilePanes(id);
 		useNotesStore.getState().cancelPendingSave(id);
 		usePtyActivityStore.getState().unmarkWorkspaceOpened(id);
 		useWorkspaceGitStore.getState().remove(id);
@@ -2595,11 +2604,15 @@ export function setJoinedWorkspaces(
 	}
 	const kept = new Set((fresh ?? []).map((w) => w.id));
 	const removedIds = mine.map((w) => w.id).filter((id) => !kept.has(id));
+	if (fresh) {
+		keepUnsavedText(removedIds, { removed: true });
+		leaveGoneWorkspaces(removedIds);
+	}
 	dropWorkspacesLocally(removedIds);
 	for (const w of merged.workspaces) setJoinedWorkspace(w.id, hostId);
+	const { activeWorkspaceId } = useWorkspaceStore.getState();
 	const activeGone =
-		all.activeWorkspaceId !== null &&
-		removedIds.includes(all.activeWorkspaceId);
+		activeWorkspaceId !== null && removedIds.includes(activeWorkspaceId);
 	const activeTabByWorkspace = { ...all.activeTabByWorkspace };
 	for (const w of merged.workspaces) {
 		if (!activeTabByWorkspace[w.id] && w.tabs[0]) {
@@ -2609,7 +2622,7 @@ export function setJoinedWorkspaces(
 	useWorkspaceStore.setState({
 		workspaces: [...others, ...merged.workspaces],
 		activeTabByWorkspace,
-		...(activeGone ? { activeWorkspaceId: null } : {}),
+		...(activeGone ? { activeWorkspaceId: null, focusedPaneId: null } : {}),
 	});
 }
 
@@ -2695,9 +2708,81 @@ useWorkspaceStore.subscribe((state, prev) => {
 		.pruneGone(new Set(state.workspaces.map((w) => w.id)));
 });
 
+/** Never leave the user looking at nothing: if the Workspace on screen was
+ *  closed or removed elsewhere, go to another Opened one. */
+function leaveGoneWorkspaces(removedIds: readonly string[]): void {
+	const { activeWorkspaceId, workspaces, setActiveWorkspace } =
+		useWorkspaceStore.getState();
+	if (!activeWorkspaceId || !removedIds.includes(activeWorkspaceId)) return;
+	const { openedWorkspaceIds } = usePtyActivityStore.getState();
+	const next = workWorkspaces(workspaces).find(
+		(w) =>
+			openedWorkspaceIds.has(w.id) &&
+			!removedIds.includes(w.id) &&
+			!isRemovingWorkspace(w.id),
+	);
+	setActiveWorkspace(next?.id ?? null);
+}
+
+/** The Workspaces of this Window's own backend as they are now, with what
+ *  changed: closed for all, or opened, by an Agent. Exported for tests. */
+export async function takeWorkspaceChange(
+	change: WorkspacesChanged,
+): Promise<void> {
+	for (const id of change.closed ?? []) detachClosedElsewhere(id);
+	const listed = await workspacesApi.list(change.profileId);
+	const known = new Set(
+		useWorkspaceStore.getState().workspaces.map((w) => w.id),
+	);
+	// Ones not seen here come with the terminals already running in them.
+	const added = listed.filter((w) => !known.has(w.id));
+	const alive = await alivePtys(added);
+	// Another Profile is on screen by now.
+	if (change.profileId !== fallbackProfileId()) return;
+	const host = useProfileStore.getState().remote?.hostId ?? null;
+	const prepared = new Map(
+		prepareLoadedWorkspaces(
+			added,
+			alive,
+			agentsForHost(host),
+			[],
+			resumeForHost(host),
+		).map((w) => [w.id, w]),
+	);
+	const all = useWorkspaceStore.getState();
+	const joined = all.workspaces.filter((w) => w.joined);
+	const merged = mergeRemoteWorkspaces(
+		{ ...all, workspaces: all.workspaces.filter((w) => !w.joined) },
+		listed.map((w) => prepared.get(w.id) ?? w),
+		true,
+	);
+	keepUnsavedText(merged.removedIds, { removed: true });
+	leaveGoneWorkspaces(merged.removedIds);
+	dropWorkspacesLocally(merged.removedIds);
+	const activeTabByWorkspace = { ...all.activeTabByWorkspace };
+	for (const w of prepared.values()) {
+		if (!activeTabByWorkspace[w.id] && w.tabs[0]) {
+			activeTabByWorkspace[w.id] = w.tabs[0].id;
+		}
+	}
+	useWorkspaceStore.setState({
+		workspaces: [...merged.workspaces, ...joined],
+		activeTabByWorkspace,
+	});
+	for (const id of change.opened ?? []) {
+		if (merged.workspaces.some((w) => w.id === id)) {
+			usePtyActivityStore.getState().markWorkspaceOpened(id);
+		}
+	}
+}
+
+/** Taken one at a time: an older list must not land last. */
+let workspaceChanges: Promise<void> = Promise.resolve();
+
 // Another Window of this Profile made, renamed, moved or deleted a
-// Workspace (phase 9: another app on the same Host).
-onSharedFromRust<{ profileId: string; fromHost?: string }>(
+// Workspace (phase 9: another app on the same Host), or an Agent opened or
+// closed one (ADR-0100).
+onSharedFromRust<WorkspacesChanged & { fromHost?: string }>(
 	"workspaces-changed",
 	(change) => {
 		// Ids are unique only within one backend: where it came from decides.
@@ -2705,34 +2790,16 @@ onSharedFromRust<{ profileId: string; fromHost?: string }>(
 		const from = change.fromHost ?? null;
 		// A Joined profile's list is read again by its own section (phase 10).
 		if (from !== own) {
-			if (from) for (const fn of joinedListeners) fn(from, change.profileId);
+			if (from) tellJoinedWorkspacesChanged(from, change);
 			return;
 		}
 		// Another Profile of this Window's own backend: not shown here.
 		if (change.profileId !== fallbackProfileId()) return;
-		workspacesApi
-			.list(change.profileId)
-			.then((fresh) => {
-				const all = useWorkspaceStore.getState();
-				const joined = all.workspaces.filter((w) => w.joined);
-				const state = {
-					...all,
-					workspaces: all.workspaces.filter((w) => !w.joined),
-				};
-				const merged = mergeRemoteWorkspaces(state, fresh);
-				const { removedIds } = merged;
-				const next = {
-					workspaces: [...merged.workspaces, ...joined],
-					activeWorkspaceId:
-						all.activeWorkspaceId &&
-						joined.some((w) => w.id === all.activeWorkspaceId)
-							? all.activeWorkspaceId
-							: merged.activeWorkspaceId,
-				};
-				dropWorkspacesLocally(removedIds);
-				useWorkspaceStore.setState(next);
-			})
-			.catch((e) => console.warn("[sync] cannot read the Workspaces again", e));
+		workspaceChanges = workspaceChanges.then(() =>
+			takeWorkspaceChange(change).catch((e) =>
+				console.warn("[sync] cannot read the Workspaces again", e),
+			),
+		);
 	},
 );
 

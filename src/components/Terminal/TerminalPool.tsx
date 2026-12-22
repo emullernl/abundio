@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { isWatchedAgent, sizeForHiddenPane } from "../../lib/hiddenAgentStart";
 import { collectTerminals, parseTabLayout } from "../../lib/paneTree";
 import { hasPendingAgent } from "../../lib/pendingAgentRegistry";
-import { shownGrid, startPtyUnlessShown } from "../../lib/terminalManager";
+import {
+	followHiddenPty,
+	shownGrid,
+	startPtyUnlessShown,
+} from "../../lib/terminalManager";
 import {
 	hostOfWorkspace,
 	useHostAgentsStore,
@@ -71,6 +75,14 @@ export function TerminalPool() {
 	const agents = useSettingsStore((s) => s.agents);
 	const hostAgents = useHostAgentsStore((s) => s.byHost);
 	const hiddenStarts = useRef(new Map<string, () => void>());
+	// One that already runs (an Agent started it, or it ran on while no app
+	// was connected) is followed at once, shown or not (ADR-0100). First: it
+	// also takes back an Agent queued to start in its pane.
+	useEffect(() => {
+		for (const t of terminals) {
+			if (t.ptyId) followHiddenPty(t.paneId, t.ptyId, t.cwd);
+		}
+	}, [terminals]);
 	useEffect(() => {
 		const starts = hiddenStarts.current;
 		const present = new Set(terminals.map((t) => t.paneId));
@@ -88,10 +100,6 @@ export function TerminalPool() {
 			);
 			const list = host ? (hostAgents[host] ?? []) : agents;
 			if (!isWatchedAgent(list, t.agentId)) continue;
-			// Agent control's `agent start` in a hidden Tab also seeds a pending
-			// Agent and calls `startPtyUnlessShown` itself, so a pane can have two
-			// waits. That is harmless: both check `started()`, so the PTY spawns
-			// once, at whichever size is asked first.
 			starts.set(
 				t.paneId,
 				startPtyUnlessShown(t.paneId, () => {

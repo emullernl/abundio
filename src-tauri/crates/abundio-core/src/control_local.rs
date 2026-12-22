@@ -2,7 +2,7 @@
 //! phase 5), instead of asking the Window that owns the Workspace: it has the
 //! layouts (`layout_store.rs`, saved through to the database), every PTY's
 //! status (`status_store.rs`) and screen (`screen.rs`), and the facts only
-//! the Window sees, mirrored (`pane_facts.rs`).
+//! each PTY says of itself (`pane_facts.rs`).
 //!
 //! A port of the Window's `describe.ts`, `resolveTarget.ts`, `settle.ts` and
 //! `waitForPane.ts`, whose tests it carries over. What the user sees of a
@@ -681,7 +681,7 @@ fn require_agent(f: &LiveFacts) -> Result<(), CtlError> {
 /// Run `f` with the target's Control badge and graph line up, as the
 /// Window's `withBadge` and `noteActivity` did. A pane acting on itself
 /// shows neither.
-fn with_effects<T>(
+pub fn with_effects<T>(
     effects: &dyn Effects,
     scope: &Scope,
     pane: &Pane,

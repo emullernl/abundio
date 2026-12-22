@@ -291,6 +291,7 @@ const HOST_EVENTS: &[&str] = &[
     "agent-control-pane-closed",
     "agent-control-request",
     "agent-hook-applied",
+    crate::control_signals::CHANGED_EVENT,
     "app-metrics",
     "container-changed",
     "profile-container-changed",
@@ -932,7 +933,7 @@ mod tests {
     /// A Host may send only a server's own events (ADR-0065).
     #[test]
     fn a_host_may_send_only_a_servers_events() {
-        for ok in ["workspaces-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "app-metrics", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
+        for ok in ["workspaces-changed", "agent-signals-changed", "status-updates", "agent-control-request", "container-port-ask", "container-port-answered", "app-metrics", "watch-offer", "watch-offer-closed", "pty-status-3f2a-9c", "git-state-ws_1", "search-progress-abc"] {
             assert!(host_event_allowed(ok), "{ok}");
         }
         for bad in ["settings-store-changed", "ssh-prompt", "update-available", "whats-new", "save-all-before-quit",

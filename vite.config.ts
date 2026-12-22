@@ -6,8 +6,10 @@ import { defineConfig, normalizePath, type Plugin } from "vite";
 
 const host = process.env.TAURI_DEV_HOST;
 // With forward slashes on Windows too, as the watcher hands paths to `ignored`.
-const COMMAND_TABLE = normalizePath(
-	join(import.meta.dirname, "src-tauri/crates/abundio-core/commands.json"),
+const SHARED_WITH_RUST = ["commands.json", "agents.json"].map((name) =>
+	normalizePath(
+		join(import.meta.dirname, "src-tauri/crates/abundio-core", name),
+	),
 );
 
 /**
@@ -83,11 +85,12 @@ export default defineConfig(async () => ({
 			: undefined,
 		watch: {
 			// Cargo writes there all the time; the frontend imports only the
-			// command table (ADR-0089), and the folders on the way to it must
-			// stay watched too.
+			// files both languages read (the command table, ADR-0089, and the
+			// list of Agents, ADR-0100), and the folders on the way to them
+			// must stay watched too.
 			ignored: (path: string) =>
 				/[\\/]src-tauri([\\/]|$)/.test(path) &&
-				!`${COMMAND_TABLE}/`.startsWith(`${path}/`),
+				!SHARED_WITH_RUST.some((f) => `${f}/`.startsWith(`${path}/`)),
 		},
 	},
 }));

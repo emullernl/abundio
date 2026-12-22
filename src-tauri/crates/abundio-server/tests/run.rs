@@ -317,8 +317,8 @@ fn the_app_reaches_the_server_through_connect() {
     let listed = call("fs_list_dir", serde_json::json!({ "path": folder.path() })).unwrap();
     assert_eq!(listed[0]["name"], "notes.md");
     // Notes and Prompt actions live on the Host too.
-    call("note_set", serde_json::json!({ "workspaceId": ws["id"], "content": "remember" })).unwrap();
-    assert_eq!(call("note_get", serde_json::json!({ "workspaceId": ws["id"] })).unwrap(), "remember");
+    call("note_set", serde_json::json!({ "workspaceId": ws["id"], "content": "remember", "baseRevision": 0 })).unwrap();
+    assert_eq!(call("note_get", serde_json::json!({ "workspaceId": ws["id"] })).unwrap()["content"], "remember");
     let before = call("prompt_actions_list", serde_json::Value::Null).unwrap().as_array().unwrap().len();
     call(
         "prompt_action_create",
@@ -645,7 +645,7 @@ fn two_apps_on_one_host_share_its_profile_and_take_turns_sizing_a_pane() {
     assert_eq!(joined[0]["ptyId"], pty, "the desk did not get the pane's status");
     // A rename and a note save on the laptop reach the desk.
     call(&a, "laptop", "workspace_update", serde_json::json!({ "id": ws["id"], "updates": { "name": "Renamed" } }));
-    call(&a, "laptop", "note_set", serde_json::json!({ "workspaceId": ws["id"], "content": "from the laptop" }));
+    call(&a, "laptop", "note_set", serde_json::json!({ "workspaceId": ws["id"], "content": "from the laptop", "baseRevision": 0 }));
     until("the desk never heard of the rename and the note", 10, || {
         let heard = heard_b.events.lock().unwrap().clone();
         let has = |e: &str| heard.iter().any(|(c, n)| c.as_deref() == Some("desk") && n == e);

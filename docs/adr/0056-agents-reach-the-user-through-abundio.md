@@ -4,6 +4,8 @@ status: accepted
 
 # Agents reach the user through Abundio
 
+> **Update: amended by ADR-0100.** Attention flags and Progress lines are kept by the backend, not by one Window. Every attached Client shows them, and clearing a flag in one clears it in all. `notify` works with no Client attached; a Client that attaches later shows one desktop notification for the flags still open.
+
 With **Agent control** (ADR-0054, ADR-0055) Agents can drive each other, but they have no way to reach the user except through their own terminal. An Agent that needs the user to look has to wait until it ends its turn. And while it works, the only sign of what it is doing is its status icon.
 
 An Agent that needs an answer already has a way to ask: every coding Agent has its own question tool, and a question asked with it shows the Pane as **Waiting**, which counts in the **Attention count** and sends a notification when the user is elsewhere. The one gap is a helper: when an Agent works for another Agent, its caller sees the question before the user does.

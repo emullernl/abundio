@@ -29,16 +29,12 @@ use crate::status_store::StoreView;
 use crate::workspace_store::WorkspaceWithTabs;
 
 
-/// Where `workspace close <name>` goes. Never the caller's own Workspace,
-/// and never opened for the call: a Workspace with no live PTY is routed to
-/// the caller's Window, which holds it if it is Opened at all (a Profile is
-/// open in at most one Window) and otherwise answers that it is closed.
-/// A Missing folder is no reason to refuse: closing starts nothing.
+/// What `workspace close <name>` closes. Never the caller's own Workspace,
+/// and never opened for the call. A Missing folder is no reason to refuse: closing starts nothing.
 fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, Answer> {
     let store = host.workspaces;
     let target = workspace_in_profile(store, caller, name)?;
-    let live = host.ptys.control_tokens().window_for_workspace(&target.id);
-    close_scope_for(caller, &target, live)
+    close_scope_for(caller, &target)
 }
 
 /// Every Workspace of the caller's Profile, as resolution needs them, and
@@ -134,10 +130,7 @@ fn remove_scope(
             ));
         }
     }
-    let live = set
-        .iter()
-        .find_map(|r| host.ptys.control_tokens().window_for_workspace(&r.id));
-    let scope = remove_scope_for(caller, &set, live)?;
+    let scope = remove_scope_for(caller, &set)?;
     let container_ids = set
         .iter()
         .filter(|r| host.workspaces.container_enabled(&r.id).unwrap_or(false))
@@ -292,8 +285,7 @@ pub(crate) fn worktree_remove_scope(
         }
         None => origin.common_dir.clone(),
     };
-    let live = host.ptys.control_tokens().window_for_workspace(&target.id);
-    let scope = close_scope_for(caller, &target, live)?;
+    let scope = close_scope_for(caller, &target)?;
     Ok((
         Request::WorktreeRemove {
             name: target.name,
@@ -391,32 +383,25 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
             &format!("the Workspace {:?} has lost its folder ({})", target.name, target.folder),
         ));
     }
-    let live = host.ptys.control_tokens().window_for_workspace(&target.id);
-    Ok(match live {
-        Some(window_label) => Scope {
-            workspace_id: target.id.clone(),
-            open: false,
-            window_label,
-            client_id: None,
-        },
-        // Not Opened anywhere: the caller's Window opens it in the background.
-        None => Scope {
-            workspace_id: target.id.clone(),
-            open: true,
-            window_label: caller.window_label.clone(),
-            client_id: None,
-        },
+    Ok(Scope {
+        // Opened nowhere: the Host opens it first, in the background.
+        open: !crate::control_work::in_use(host, &target.id),
+        workspace_id: target.id,
+        window_label: caller.window_label.clone(),
+        client_id: None,
     })
 }
 
 fn workspace_list_answer(host: &Host<'_>, caller: &Caller) -> Answer {
     let store = host.workspaces;
-    let is_open = |ws: &str| host.ptys.control_tokens().window_for_workspace(ws).is_some();
+    let profile = store.profile_of(&caller.workspace_id).ok().flatten().unwrap_or_default();
+    let is_open = |ws: &str| crate::control_work::is_open(host, &profile, ws);
     // A container pane is not told of Workspaces it cannot reach.
     let reach = container_reach(host, caller);
     let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));
     match crate::control_protocol::workspace_listing_within(store, caller, &is_open, &within) {
         Ok(mut v) => {
+            v["appConnected"] = json!(!crate::control_spawn::connected(host, &profile).is_empty());
             // Then each Joined profile's Host's, by their `@host` names
             // (ADR-0065); never for a caller that is not this computer's.
             if caller.label.is_none() && reach.is_none() {
@@ -433,71 +418,98 @@ fn workspace_list_answer(host: &Host<'_>, caller: &Caller) -> Answer {
     }
 }
 
-/// Send `request` to the target's Window and wait up to `limit` for its reply
-/// (`None`: no limit). On a timeout the Window is told to drop the request.
-fn ask_window(
+/// How long a connected Client has to show a file.
+const FILE_OPEN_LIMIT: Duration = Duration::from_secs(10);
+
+/// `file open`, the one call a Client carries out (ADR-0100): the one that
+/// started the caller's terminal if it is still connected, else the one the
+/// user typed in last, else any showing the Profile. With none, or one that
+/// does not answer (its computer asleep), the Agent is told that no app is
+/// available. An interrupted CLI ends the wait.
+fn ask_client_to_open(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Request) -> Answer {
+    let file = match request {
+        Request::FileOpen { rel, .. } => rel.as_str(),
+        _ => "",
+    };
+    let no_app = |why: &str| {
+        error_answer(
+            503,
+            "no_app",
+            &format!(
+                "{why}, so the file was not shown. Tell the user about it with `abundio notify`, for example: abundio notify \"Please look at {file}\""
+            ),
+        )
+    };
+    let profile = host.workspaces.profile_of(&scope.workspace_id).ok().flatten().unwrap_or_default();
+    let clients = crate::control_spawn::connected(host, &profile);
+    let Some(client) = host.control.pick_client(&clients, &caller.window_label) else {
+        return no_app("no Abundio app is connected");
+    };
+    let value = match serde_json::to_value(request) {
+        Ok(v) => v,
+        Err(e) => return error_answer(500, "internal", &e.to_string()),
+    };
+    let pending = host.pending;
+    // A Tab or File window needs its Workspace open. An Orchestrator tab
+    // shows the file of a closed one (ADR-0058).
+    if scope.open && !orchestrator_tab(host, caller, request) {
+        let (id, cancel) = pending.register(&client);
+        if let Some(call) = &scope.client_id {
+            pending.track_client(call, &id, &caller.pty_id, &client);
+        }
+        let opened = open_scope(host, &profile, caller, scope, &cancel);
+        if let Some(call) = &scope.client_id {
+            pending.untrack_client(call, &caller.pty_id, &id);
+        }
+        pending.forget(&id);
+        if let Err(e) = opened {
+            return ctl_error_answer(e);
+        }
+    }
+    let (id, rx) = pending.register(&client);
+    if let Some(call) = &scope.client_id {
+        pending.track_client(call, &id, &caller.pty_id, &client);
+    }
+    let _ = emit_to(host, &client, "agent-control-request", ControlEvent { id: &id, caller, target: scope, request: &value });
+    let reply = wait_for_reply(&rx, Some(FILE_OPEN_LIMIT), WINDOW_CHECK_EVERY, || {
+        host.clients.is_alive(&ClientId::from(client.as_str()))
+    });
+    if let Some(call) = &scope.client_id {
+        pending.untrack_client(call, &caller.pty_id, &id);
+    }
+    pending.forget(&id);
+    match reply {
+        Reply::Answer(v) => answer_from_reply(v),
+        Reply::WindowGone => no_app("the Abundio app disconnected before it answered"),
+        Reply::TimedOut => {
+            let _ = emit_to(host, &client, "agent-control-cancel", json!({ "id": id }));
+            no_app("the connected Abundio app did not answer within 10 seconds (its computer may be asleep)")
+        }
+    }
+}
+
+/// Whether `file open` lands in an **Orchestrator tab** (`fileOpenPlace` in
+/// `fileOpen.ts`).
+fn orchestrator_tab(host: &Host<'_>, caller: &Caller, request: &Request) -> bool {
+    matches!(request, Request::FileOpen { window: false, .. })
+        && host
+            .workspaces
+            .kind_of(&caller.workspace_id)
+            .is_ok_and(|k| k.as_deref() == Some("orchestrator"))
+}
+
+/// Open the closed Workspace a call is for, in the background (ADR-0055).
+fn open_scope(
     host: &Host<'_>,
+    profile_id: &str,
     caller: &Caller,
     scope: &Scope,
-    request: &Value,
-    limit: Option<Duration>,
-) -> Result<Value, Answer> {
-    if !host.clients.is_alive(&ClientId::from(scope.window_label.as_str())) {
-        return Err(error_answer(
-            503,
-            "window_gone",
-            "the Window that owns this Workspace is closed",
-        ));
-    }
-    let pending = host.pending;
-    let (id, rx) = pending.register(&scope.window_label);
-    if let Some(client) = &scope.client_id {
-        pending.track_client(client, &id, &caller.pty_id, &scope.window_label);
-    }
-    let event = ControlEvent {
-        id: &id,
-        caller,
-        target: scope,
-        request,
-    };
-    if emit_to(host, &scope.window_label, "agent-control-request", event)
-        .is_err()
-    {
-        pending.forget(&id);
-        if let Some(client) = &scope.client_id {
-            pending.untrack_client(client, &caller.pty_id, &id);
-        }
-        return Err(error_answer(503, "window_gone", "could not reach the Window"));
-    }
-    let reply = wait_for_reply(&rx, limit, WINDOW_CHECK_EVERY, || {
-        host.clients.is_alive(&ClientId::from(scope.window_label.as_str()))
-    });
-    if let Some(client) = &scope.client_id {
-        pending.untrack_client(client, &caller.pty_id, &id);
-    }
-    match reply {
-        Reply::Answer(v) => Ok(v),
-        Reply::WindowGone => {
-            pending.forget(&id);
-            Err(error_answer(
-                503,
-                "window_gone",
-                "the Window that owned this Workspace closed before it answered; the action may have happened, so check before retrying",
-            ))
-        }
-        Reply::TimedOut => {
-            pending.forget(&id);
-            let _ = emit_to(host, &scope.window_label,
-                "agent-control-cancel",
-                json!({ "id": id }),
-            );
-            Err(error_answer(
-                504,
-                "timeout",
-                "no answer in time; the action may still have happened, so check before retrying",
-            ))
-        }
-    }
+    cancel: &crossbeam_channel::Receiver<Value>,
+) -> Result<(), crate::control_local::CtlError> {
+    use crate::control_spawn as spawn;
+    let size = host.ptys.size_of(&caller.pty_id).unwrap_or(spawn::DEFAULT_SIZE);
+    let owner = spawn::owner_label(host, profile_id, &caller.window_label)?;
+    spawn::open_workspace(host, profile_id, &scope.workspace_id, &owner, size, cancel)
 }
 
 /// Send `event` to one Window (a Client of this Host).
@@ -506,36 +518,54 @@ fn emit_to(host: &Host<'_>, label: &str, event: &str, payload: impl serde::Seria
     Ok(())
 }
 
-/// What the user sees of a call Rust answers, drawn by the owning Window.
-struct WindowEffects<'a> {
-    host: &'a Host<'a>,
-    window_label: &'a str,
+/// What the user sees of a call, drawn by every Client showing the Profile.
+/// Never waited for: with none connected nothing is drawn.
+pub struct HostEffects<'a> {
+    pub host: &'a Host<'a>,
+    pub profile_id: &'a str,
 }
 
-impl crate::control_local::Effects for WindowEffects<'_> {
+impl HostEffects<'_> {
+    fn send(&self, payload: Value) {
+        crate::control_spawn::tell(self.host, self.profile_id, "agent-control-effect", &payload);
+    }
+}
+
+impl crate::control_local::Effects for HostEffects<'_> {
     fn begin(&self, caller_pane: &str, target_pane: &str, by: &str, kind: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        let _ = emit_to(
-            self.host,
-            self.window_label,
-            "agent-control-effect",
-            json!({
-                "type": "begin", "id": id, "callerPaneId": caller_pane,
-                "targetPaneId": target_pane, "by": by, "kind": kind,
-            }),
-        );
+        self.send(json!({
+            "type": "begin", "id": id, "callerPaneId": caller_pane,
+            "targetPaneId": target_pane, "by": by, "kind": kind,
+        }));
         id
     }
     fn end(&self, id: &str) {
-        let _ = emit_to(self.host, self.window_label, "agent-control-effect", json!({ "type": "end", "id": id }));
+        self.send(json!({ "type": "end", "id": id }));
     }
-    fn input(&self, pane_id: &str, data: &str) {
-        let _ = emit_to(
-            self.host,
-            self.window_label,
-            "agent-control-effect",
-            json!({ "type": "input", "paneId": pane_id, "data": data }),
-        );
+    /// What a keystroke does to the pane's status, done here: a Client that
+    /// shows the pane may be asleep, or there may be none. A prompt is not
+    /// sent to a Waiting Agent, and a Working one stays so.
+    fn input(&self, pane_id: &str, _data: &str) {
+        use crate::status_machine::{DotState, Key, StatusEvent};
+        if let Some(now) = self.host.control.clear_flag(pane_id, None) {
+            crate::control_signals::changed(self.host, self.profile_id, &now);
+        }
+        let Some(pty) = self.host.ptys.pty_of_pane(pane_id) else { return };
+        let settled = self
+            .host
+            .status
+            .view(&pty)
+            .is_some_and(|v| v.pre_error_state.is_some() || matches!(v.state, DotState::Ready | DotState::Error));
+        if !settled {
+            return;
+        }
+        let event = StatusEvent::Keystroke { key: Key::Other, now: chrono::Utc::now().timestamp_millis() };
+        if let Some(update) = self.host.status.apply_from_host(&pty, event, &self.host.status.config()) {
+            for watcher in self.host.status.watchers(&pty) {
+                self.host.events.to_client(&watcher, "status-updates", vec![update.clone()]);
+            }
+        }
     }
 }
 
@@ -552,65 +582,119 @@ fn resolve_in_rust(host: &Host<'_>, caller: &Caller, scope: &Scope, target: &Tar
     crate::control_local::resolve(&live, caller, &scope.workspace_id, target).map_err(ctl_error_answer)
 }
 
-/// A call Rust answers itself (`control_local.rs`). A Workspace Opened
-/// nowhere is first opened by the Window, in the background, as before.
-fn handle_in_rust(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Request) -> Answer {
-    if scope.open {
-        let open = json!({ "op": "workspace.open" });
-        match ask_window(host, caller, scope, &open, Some(PLAIN_REPLY_TIMEOUT)) {
-            Ok(reply) if reply.get("error").is_some() => return answer_from_reply(reply),
-            Ok(_) => {}
-            Err(answer) => return answer,
+/// Which part of the Host carries a call out.
+enum Doer {
+    /// Reads, typing and renames (`control_local.rs`).
+    Local,
+    /// Starting, opening, closing and removing (`control_work.rs`).
+    Work,
+    /// `notify` and `progress` (`control_signals.rs`).
+    Signals,
+    /// The Workspace notes (`notes_control.rs`).
+    Notes,
+    /// `pane watch` (`pane_watch.rs`).
+    Watch,
+}
+
+fn doer(request: &Request) -> Option<Doer> {
+    match request {
+        r if crate::control_local::handles(r) => Some(Doer::Local),
+        r if crate::control_work::handles(r) => Some(Doer::Work),
+        Request::Notify { .. } | Request::Progress { .. } => Some(Doer::Signals),
+        Request::NotesRead | Request::NotesAppend { .. } | Request::NotesWrite { .. } | Request::NotesEdit { .. } => {
+            Some(Doer::Notes)
         }
+        Request::PaneWatch { .. } => Some(Doer::Watch),
+        _ => None,
     }
+}
+
+/// Carry a call out here, on the Host. A Workspace Opened nowhere is opened
+/// first, in the background, when the call needs its panes.
+fn handle_on_host(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Request, who: Doer) -> Answer {
+    let profile_id = host.workspaces.profile_of(&scope.workspace_id).ok().flatten().unwrap_or_default();
+    // An interrupted CLI cancels the call through its pending entry.
+    let pending = host.pending;
+    let (id, cancel) = pending.register(&scope.window_label);
+    if let Some(client) = &scope.client_id {
+        pending.track_client(client, &id, &caller.pty_id, &scope.window_label);
+    }
+    let answer = (|| {
+        if matches!(request, Request::Notify { .. } | Request::Progress { .. } | Request::WorktreeNew { .. }) {
+            crate::control_signals::require_agent(host, caller).map_err(ctl_error_answer)?;
+        }
+        if scope.open {
+            open_scope(host, &profile_id, caller, scope, &cancel).map_err(ctl_error_answer)?;
+        }
+        match who {
+            Doer::Work => crate::control_work::run(host, caller, scope, request, &cancel).map_err(ctl_error_answer),
+            Doer::Signals => crate::control_signals::run(host, caller, request)
+                .unwrap_or(Ok(Value::Null))
+                .map_err(ctl_error_answer),
+            Doer::Notes => crate::notes_control::run(host, caller, &scope.workspace_id, request).map_err(ctl_error_answer),
+            Doer::Local | Doer::Watch => wait_or_read(host, caller, scope, request, &profile_id, &cancel),
+        }
+    })();
+    if let Some(client) = &scope.client_id {
+        pending.untrack_client(client, &caller.pty_id, &id);
+    }
+    pending.forget(&id);
+    match answer {
+        Ok(v) => Answer { status: 200, body: v.to_string() },
+        Err(answer) => answer,
+    }
+}
+
+/// The calls that may wait on another pane: a wait that would close a loop
+/// of Agents waiting on each other is refused first.
+fn wait_or_read(
+    host: &Host<'_>,
+    caller: &Caller,
+    scope: &Scope,
+    request: &Request,
+    profile_id: &str,
+    cancel: &crossbeam_channel::Receiver<Value>,
+) -> Result<Value, Answer> {
     let (limit, wait_target) = match request {
         Request::AgentWait { target, timeout_ms, .. }
+        | Request::PaneWatch { target, timeout_ms, .. }
         | Request::AgentPrompt { target, wait: true, timeout_ms, .. } => {
             (timeout_ms.map(Duration::from_millis), Some(target))
         }
         _ => (None, None),
     };
-    // A wait refuses a loop first, as the Window path does.
     let graph = host.waits;
     let wait_id = uuid::Uuid::new_v4().to_string();
     if let Some(target) = wait_target {
-        let target_pane = match resolve_in_rust(host, caller, scope, target) {
-            Ok(p) => p,
-            Err(answer) => return answer,
-        };
+        let target_pane = resolve_in_rust(host, caller, scope, target)?;
         if !graph.try_add(&wait_id, &caller.pane_id, &target_pane) {
-            return error_answer(
+            return Err(error_answer(
                 409,
                 "cycle",
                 "that Agent is already waiting on you (directly or through others), so this wait would never end",
-            );
+            ));
         }
-    }
-    let pending = host.pending;
-    // An interrupted CLI cancels the call through its pending entry.
-    let (id, cancel) = pending.register(&scope.window_label);
-    if let Some(client) = &scope.client_id {
-        pending.track_client(client, &id, &caller.pty_id, &scope.window_label);
     }
     let live = HostLive { host };
-    let effects = WindowEffects { host, window_label: &scope.window_label };
-    let outcome = crate::control_local::run(&live, &effects, caller, &scope.workspace_id, request, &cancel, limit);
-    if let Some(client) = &scope.client_id {
-        pending.untrack_client(client, &caller.pty_id, &id);
-    }
-    pending.forget(&id);
+    let effects = HostEffects { host, profile_id };
+    let outcome = match request {
+        Request::PaneWatch { .. } => {
+            crate::pane_watch::run(host, &live, &effects, caller, &scope.workspace_id, request, cancel, limit)
+        }
+        _ => crate::control_local::run(&live, &effects, caller, &scope.workspace_id, request, cancel, limit),
+    };
     graph.remove(&wait_id);
     match outcome {
-        Ok(Ok(v)) => Answer { status: 200, body: v.to_string() },
-        Ok(Err(e)) => ctl_error_answer(e),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(ctl_error_answer(e)),
         Err(crate::control_local::WaitStop::Cancelled) => {
-            error_answer(409, "cancelled", "the call was interrupted")
+            Err(error_answer(409, "cancelled", "the call was interrupted"))
         }
-        Err(crate::control_local::WaitStop::TimedOut) => error_answer(
+        Err(crate::control_local::WaitStop::TimedOut) => Err(error_answer(
             504,
             "timeout",
             "no answer in time; the action may still have happened, so check before retrying",
-        ),
+        )),
     }
 }
 
@@ -627,7 +711,7 @@ pub fn handle(
         return workspace_list_answer(host, caller);
     }
     let request = match (retry, request) {
-        // The prompt reached the Window the first time; only wait again.
+        // The prompt went out the first time; only wait again.
         (
             true,
             Request::AgentPrompt {
@@ -650,58 +734,10 @@ pub fn handle(
         }
         (_, r) => r,
     };
-
-    if crate::control_local::handles(&request) {
-        return handle_in_rust(host, caller, scope, &request);
+    match doer(&request) {
+        Some(who) => handle_on_host(host, caller, scope, &request, who),
+        None => ask_client_to_open(host, caller, scope, &request),
     }
-
-    let wait = match &request {
-        Request::AgentWait {
-            target, timeout_ms, ..
-        } => Some((target.clone(), *timeout_ms)),
-        Request::AgentPrompt {
-            target,
-            wait: true,
-            timeout_ms,
-            ..
-        } => Some((target.clone(), *timeout_ms)),
-        Request::PaneWatch {
-            target, timeout_ms, ..
-        } => Some((target.clone(), *timeout_ms)),
-        _ => None,
-    };
-    let value = match serde_json::to_value(&request) {
-        Ok(v) => v,
-        Err(e) => return error_answer(500, "internal", &e.to_string()),
-    };
-
-    let Some((target, timeout_ms)) = wait else {
-        return match ask_window(host, caller, scope, &value, Some(reply_limit(&request))) {
-            Ok(reply) => answer_from_reply(reply),
-            Err(answer) => answer,
-        };
-    };
-
-    // A wait: learn the target's pane, refuse a loop, then wait.
-    let target_pane = match resolve_in_rust(host, caller, scope, &target) {
-        Ok(p) => p,
-        Err(answer) => return answer,
-    };
-    let graph = host.waits;
-    let wait_id = uuid::Uuid::new_v4().to_string();
-    if !graph.try_add(&wait_id, &caller.pane_id, &target_pane) {
-        return error_answer(
-            409,
-            "cycle",
-            "that Agent is already waiting on you (directly or through others), so this wait would never end",
-        );
-    }
-    let answer = match ask_window(host, caller, scope, &value, timeout_ms.map(Duration::from_millis)) {
-        Ok(reply) => answer_from_reply(reply),
-        Err(answer) => answer,
-    };
-    graph.remove(&wait_id);
-    answer
 }
 
 /// Serve one `/control` request. Runs on its own thread: the hook server's
@@ -1075,7 +1111,22 @@ fn run_call(
 /// and never a pane id of this Host. A pane it starts here records it as
 /// its owner (`spawnedBy`).
 pub fn outside_caller_id(client: &ClientId, owner: &str) -> String {
-    format!("outside:{}:{owner}", client.as_str())
+    format!("outside:{}:{owner}", client_name(client.as_str()))
+}
+
+/// The id a Host gives a Client whose app calls it `name`, when another
+/// app's Client has that name already (each has a `main` Window).
+pub fn second_client(name: &str, connection: u64) -> String {
+    format!("{name}@{connection}")
+}
+
+/// What its own app calls a Client. The panes it owns are recorded by that:
+/// its connection, and so its id here, may be another one tomorrow.
+fn client_name(id: &str) -> &str {
+    match id.rsplit_once('@') {
+        Some((name, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => id,
+    }
 }
 
 /// An Agent control call from `client` on behalf of an Agent on its own
@@ -1133,13 +1184,8 @@ pub fn call_from_client(
         pty_id: id.clone(),
         pane_id: id,
         workspace_id: home.clone(),
-        // The Window holding that Workspace, else the carrying Client's own,
-        // which opens it as it would for one of its own Agents.
-        window_label: host
-            .ptys
-            .control_tokens()
-            .window_for_workspace(&home)
-            .unwrap_or_else(|| client.as_str().to_string()),
+        // The Client that carries the call: a file it opens is shown there.
+        window_label: client.as_str().to_string(),
         label: Some(label.to_string()),
     };
     let (answer, log) = run_call(host, &caller, None, argv, false, request_id);
@@ -1179,7 +1225,7 @@ pub fn owner_gone(host: &Host<'_>, client: &ClientId, owner: Option<&str>) -> us
         return 0;
     };
     let exact = owner.map(|o| outside_caller_id(client, o));
-    let prefix = format!("outside:{}:", client.as_str());
+    let prefix = outside_caller_id(client, "");
     let owned = |by: &str| match &exact {
         Some(id) => by == id,
         None => by.starts_with(&prefix),
@@ -1294,7 +1340,28 @@ impl crate::control_local::Live for HostLive<'_> {
         self.host.ptys.is_live(pty_id)
     }
     fn facts(&self, pane_id: &str) -> PaneFacts {
-        self.host.facts.get(pane_id)
+        let Some(pty) = self.host.ptys.pty_of_pane(pane_id) else { return PaneFacts::default() };
+        let own = self.host.ptys.pty_facts(&pty).unwrap_or_default();
+        let agent = match self.host.status.pane_agent(&pty) {
+            crate::status_store::PaneAgent::Running { agent_id, .. } => agent_id,
+            _ => None,
+        };
+        let settings = crate::host_settings::get(self.host.workspaces).ok().flatten();
+        let prefix = agent.as_ref().and_then(|id| {
+            crate::agent_defs::of_host(settings.as_ref())
+                .into_iter()
+                .find(|a| &a.id == id)
+                .and_then(|a| a.prefix().map(str::to_string))
+        });
+        PaneFacts {
+            title: own.title,
+            cwd: own.cwd,
+            command: own.command,
+            detected_agent_id: agent,
+            progress: self.host.control.progress(pane_id),
+            shell_integration_seen: own.shell_integration_seen,
+            handle_prefix: prefix,
+        }
     }
     fn read_screen(&self, pty_id: &str, visible: bool, lines: Option<usize>) -> Result<Vec<String>, AbundioError> {
         self.host.ptys.read_screen(pty_id, visible, lines)
@@ -1361,6 +1428,15 @@ mod tests {
         // this computer's.
         assert_eq!(remote_address(&v(&["agent", "prompt", "Reviewer", "mail me@home"])), None);
         assert_eq!(remote_address(&v(&["agent", "list"])), None);
+    }
+
+    #[test]
+    fn a_second_apps_window_keeps_its_name_as_an_owner() {
+        let second = ClientId(second_client("main", 7));
+        assert_eq!(second.as_str(), "main@7");
+        assert_eq!(outside_caller_id(&second, "p"), "outside:main:p");
+        assert_eq!(outside_caller_id(&ClientId("window-1".into()), "p"), "outside:window-1:p");
+        assert_eq!(client_name("a@b"), "a@b");
     }
 
     #[test]

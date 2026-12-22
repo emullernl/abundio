@@ -31,7 +31,6 @@ pub use abundio_core::screen;
 pub use abundio_core::status_machine;
 pub use abundio_core::layout_ops;
 pub use abundio_core::layout_store;
-pub use abundio_core::pane_facts;
 pub use abundio_core::pdf_position;
 pub use abundio_core::control_host;
 pub use abundio_core::control_local;
@@ -81,6 +80,7 @@ pub mod control_forward;
 pub mod desktop;
 pub mod window_raise;
 pub use abundio_core::workspace_holders;
+pub use abundio_core::control_state;
 pub use abundio_core::workspace_store;
 pub use abundio_core::workspace_folders;
 pub use abundio_core::worktree_commands;
@@ -1173,7 +1173,6 @@ pub fn run() {
             // scan starts once the event sink exists, below.
             let status_store = std::sync::Arc::new(status_store::StatusStore::new());
             app.manage(status_store.clone());
-            app.manage(pane_facts::PaneFactsStore::new());
             // Every Tab's layout, the authority (ADR-0063, phase 4).
             app.manage(std::sync::Arc::new(layout_store::LayoutStore::new()));
 
@@ -1280,6 +1279,7 @@ pub fn run() {
             app.manage(worktree_watcher::WorktreeWatcher::new());
             app.manage(worktree_removals::WorktreeRemovals::default());
             app.manage(workspace_holders::WorkspaceHolders::new());
+            app.manage(control_state::ControlState::default());
             worktree_quit::install(app.handle());
 
             // Initialize search manager
@@ -1638,6 +1638,9 @@ pub fn run() {
                 }
                 if let Some(pm) = app_handle.try_state::<PtyManager>() {
                     pm.sizes.forget_client(&label);
+                }
+                if let Some(control) = app_handle.try_state::<control_state::ControlState>() {
+                    control.forget_client(&label);
                 }
                 // The Workspaces it had open: React cleanup never ran, so no
                 // close came for them. Their containers stop when only it had

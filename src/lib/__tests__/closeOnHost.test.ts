@@ -87,6 +87,8 @@ describe("reconnectPlan", () => {
 		expect(reconnectPlan(["a", "b"], ["b", "c"])).toEqual({
 			closedElsewhere: ["a"],
 			stillOpen: ["b"],
+			// Opened there meanwhile, by an Agent or another app (ADR-0100).
+			openedElsewhere: ["c"],
 			recover: true,
 		});
 	});
@@ -95,6 +97,7 @@ describe("reconnectPlan", () => {
 		expect(reconnectPlan(["a", "b"], null)).toEqual({
 			closedElsewhere: [],
 			stillOpen: ["a", "b"],
+			openedElsewhere: [],
 			recover: false,
 		});
 	});
@@ -103,6 +106,7 @@ describe("reconnectPlan", () => {
 		expect(reconnectPlan(["a", "o", "m"], [], new Set(["o", "m"]))).toEqual({
 			closedElsewhere: ["a"],
 			stillOpen: ["o", "m"],
+			openedElsewhere: [],
 			recover: true,
 		});
 	});
@@ -114,6 +118,7 @@ describe("reconnectPlan", () => {
 		expect(planFromHost(here, [], null)).toEqual({
 			closedElsewhere: [],
 			stillOpen: ["a", "orch", "m"],
+			openedElsewhere: [],
 			recover: false,
 		});
 	});

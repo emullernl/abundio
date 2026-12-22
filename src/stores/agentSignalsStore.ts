@@ -1,22 +1,27 @@
 import { create } from "zustand";
+import { agentSignals, type PaneSignals } from "../lib/ipc";
+import { fallbackProfileId } from "./profileStore";
+import { useWorkspaceStore } from "./workspaceStore";
 
 // What Agents show the user about their own pane through Agent control
-// (ADR-0056): the **Attention flag** and the **Progress line**. Per Window,
-// in memory only, keyed by pane id.
+// (ADR-0056): the **Attention flag** and the **Progress line**, by pane id.
+// Their Host keeps them (ADR-0100); this is what it last said. What the user
+// clears here goes at once, and the Host is told, so it goes in every app.
 
-export interface AttentionFlag {
-	message: string;
-	at: number;
-}
+export type AttentionFlag = NonNullable<PaneSignals["flag"]>;
 
 interface AgentSignalsState {
 	flags: Record<string, AttentionFlag>;
 	progress: Record<string, string>;
-	setFlag: (paneId: string, message: string) => void;
+	/** What a pane shows now, as its Host says. */
+	take: (now: PaneSignals) => void;
+	/** The user has seen a flag: gone here and in every other app. */
 	clearFlag: (paneId: string) => void;
-	setProgress: (paneId: string, text: string | null) => void;
-	/** Forget everything about a pane (it closed, or its Agent left). */
+	/** Everything about a pane ends (it closed, or its Agent left), here and
+	 *  in every other app. */
 	clearPane: (paneId: string) => void;
+	/** Drop a pane here only: its Host already did. */
+	forget: (paneId: string) => void;
 }
 
 function without<T>(map: Record<string, T>, key: string): Record<string, T> {
@@ -25,22 +30,40 @@ function without<T>(map: Record<string, T>, key: string): Record<string, T> {
 	return rest;
 }
 
-export const useAgentSignalsStore = create<AgentSignalsState>()((set) => ({
+function tellHost(paneId: string, flagId: string | null): void {
+	const profileId =
+		useWorkspaceStore.getState().findWorkspaceForPane(paneId)?.profileId ??
+		fallbackProfileId();
+	Promise.resolve(agentSignals.clear(profileId, paneId, flagId)).catch((e) =>
+		console.warn("[signals] the Host did not hear of it", e),
+	);
+}
+
+export const useAgentSignalsStore = create<AgentSignalsState>()((set, get) => ({
 	flags: {},
 	progress: {},
-	setFlag: (paneId, message) =>
+	take: ({ paneId, flag, progress }) =>
 		set((s) => ({
-			flags: { ...s.flags, [paneId]: { message, at: Date.now() } },
-		})),
-	clearFlag: (paneId) => set((s) => ({ flags: without(s.flags, paneId) })),
-	setProgress: (paneId, text) =>
-		set((s) => ({
+			flags: flag ? { ...s.flags, [paneId]: flag } : without(s.flags, paneId),
 			progress:
-				text === null
+				progress === null
 					? without(s.progress, paneId)
-					: { ...s.progress, [paneId]: text },
+					: { ...s.progress, [paneId]: progress },
 		})),
-	clearPane: (paneId) =>
+	clearFlag: (paneId) => {
+		const flag = get().flags[paneId];
+		if (!flag) return;
+		set((s) => ({ flags: without(s.flags, paneId) }));
+		// By id: one the Agent raised meanwhile stays.
+		tellHost(paneId, flag.id);
+	},
+	clearPane: (paneId) => {
+		const { flags, progress } = get();
+		if (!(paneId in flags) && !(paneId in progress)) return;
+		get().forget(paneId);
+		tellHost(paneId, null);
+	},
+	forget: (paneId) =>
 		set((s) => ({
 			flags: without(s.flags, paneId),
 			progress: without(s.progress, paneId),

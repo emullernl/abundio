@@ -1,7 +1,7 @@
 // A new pane's PTY normally starts when its terminal is first shown, at the
-// size it is shown at (`ensurePtySpawned` from `projectInto`). A pane that
-// Agent control opens in a Tab or Workspace nobody is looking at is never
-// shown, so without this it would not start until the user went there.
+// size it is shown at (`ensurePtySpawned` from `projectInto`). A remembered
+// Agent in a Tab nobody is looking at is never shown, so without this it
+// would not come back until the user went there.
 // `startUnlessShown` gives it a moment to be shown, then starts it hidden.
 // Showing it later resizes the PTY like any switch back to a pane.
 

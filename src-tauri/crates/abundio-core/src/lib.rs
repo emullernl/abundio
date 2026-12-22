@@ -5,6 +5,7 @@
 //! reach the app around them through traits (`event_sink::EventSink`,
 //! `hook_server::HookHost`, `control_local::Live`).
 
+pub mod agent_defs;
 pub mod agent_hooks;
 pub mod agent_names;
 pub mod agent_registry;
@@ -27,6 +28,10 @@ pub mod container_store;
 pub mod control_host;
 pub mod control_local;
 pub mod control_protocol;
+pub mod control_signals;
+pub mod control_spawn;
+pub mod control_state;
+pub mod control_work;
 pub mod copilot_log;
 pub mod db_open;
 pub mod devcontainer;
@@ -59,7 +64,10 @@ pub mod migrations;
 pub mod orchestrator;
 pub mod owner_map;
 pub mod pane_agent_saver;
+pub mod notes_control;
+pub mod notes_text;
 pub mod pane_facts;
+pub mod pane_watch;
 pub mod pdf_position;
 pub mod pasted_images;
 pub mod port_forward;

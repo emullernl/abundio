@@ -17,6 +17,11 @@ export function takeKept(workspaceId: string): boolean {
 	return kept.delete(workspaceId);
 }
 
+/** Whether `workspaceId` was closed here and kept elsewhere. */
+export function isKept(workspaceId: string): boolean {
+	return kept.has(workspaceId);
+}
+
 /** Forget every one (a Profile switch, tests). */
 export function clearKept(): void {
 	kept.clear();

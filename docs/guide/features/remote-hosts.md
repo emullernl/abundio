@@ -65,7 +65,7 @@ While the Host is not connected, has not sent numbers yet, or has sent none for 
 
 Closing the Window, quitting Abundio or losing the network does **not** stop anything on the Host. Agents keep working and their status keeps updating. When you open the Profile again, Abundio reattaches to the running terminals, and each pane shows the Agent that runs in it now. Agents that were quit, started or moved to a new conversation while you were away are remembered as they are now.
 
-Closing a Workspace is different: see [Closing a Workspace on a Host](#closing-a-workspace-on-a-host).
+Agents can also start new work while no app is connected: see [Agents working while you are away](#agents-working-while-you-are-away). Closing a Workspace is different: see [Closing a Workspace on a Host](#closing-a-workspace-on-a-host).
 
 If the connection drops while the Window is open:
 
@@ -73,16 +73,41 @@ If the connection drops while the Window is open:
 - A banner says **Reconnecting to <host>…** and tries again, waiting a little longer each time (up to 30 seconds). Click **Try now** to retry at once.
 - If ssh needs you (a password, or a host key to trust), the banner says **Sign in needed**, with **Sign in**.
 - Once connected again, the panes catch up on what they missed. If you have unsaved files, Abundio asks you to save them first and then **Reload**.
+- Workspaces that were opened or closed on the Host meanwhile open or close here too.
+
+### Agents working while you are away
+
+With [Let agents control panes](../reference/settings.md#agents) on, an Agent on the Host can do everything the `abundio` command offers without an Abundio app: make a worktree and start another Agent in it, open Tabs and panes, add, close and remove Workspaces, and read and write the notes. A laptop that sleeps with its Window open does not hold it up.
+
+When you are back:
+
+- The Workspaces the Agent made are in the list and open, with their Agents running. You are not switched to them.
+- A pane whose Agent asked for you (`abundio notify`) is marked, and one notification says how many Agents did. Looking at the pane clears the mark on all your computers.
+- Its progress line shows what it is doing.
+
+The one thing an Agent cannot do then is show you a file, since there is no screen to show it on. It is told so, and can leave you a message instead.
+
+When an Agent closes a Workspace, it closes in every Abundio window, and its terminals stop. It cannot close or remove one while a connected window has unsaved text in it.
+
+### Unsaved text of a Workspace that closed
+
+If a Workspace is closed or removed on another computer or by an Agent while you have unsaved text in one of its files here, that text is not lost. Abundio shows **Unsaved text** with each file, and for each one you choose:
+
+- **Save**: writes it to the file. If the file changed on disk meanwhile, Abundio asks before replacing it. If its folder no longer exists, you can only copy the text.
+- **Copy**: puts the text on the clipboard.
+- **Discard**, or **Discard all** for everything. Abundio asks once more.
+
+**Decide later** closes the dialog and keeps the text for as long as this window is open; click the **unsaved** count in the Status bar to open it again. Quitting Abundio warns you while there is some left.
 
 ### After the server restarts
 
 When the Abundio server on the Host stops (an update, a manual restart or a reboot of the Host), every terminal on it ends. The layouts are kept. When you next open the Profile, or the Window reconnects to it (a Joined profile too, on reconnect or when the app starts):
 
-- Each pane that ran an Agent starts that Agent again, resuming its conversation when **Resume the last session when agents relaunch** is on (Settings ▸ Agents) and the conversation is known. That is the conversation the Agent was in last, also when it moved to a new one while no app was connected. Agents in hidden Tabs come back too. Abundio first reads the Host's Agent list, so the Agents start the way that Host defines them; if the list cannot be read yet, it waits and tries again instead of opening plain shells.
+- Each pane that ran an Agent starts that Agent again, resuming its conversation when **Resume the last session when agents relaunch** is on for that Host (Settings ▸ Agents) and the conversation is known. That is the conversation the Agent was in last, also when it moved to a new one while no app was connected. Agents in hidden Tabs come back too. Abundio first reads the Host's Agent list, so the Agents start the way that Host defines them; if the list cannot be read yet, it waits and tries again instead of opening plain shells.
 - A pane that ran a plain shell, or whose Agent you had quit (also while no app was connected), opens a fresh shell. Commands that ran in it are not started again.
 - An Agent stops where it was: a reply it was in the middle of is not continued, and it waits for you.
 
-Nothing starts while no app is connected. With several computers showing the Profile, each Agent starts only once, and all of them show that one terminal.
+After such a restart, nothing starts again until an app connects. With several computers showing the Profile, each Agent starts only once, and all of them show that one terminal.
 
 ## Closing a Workspace on a Host
 
@@ -96,7 +121,7 @@ While the Host is not connected (also while the banner says **Connected to <host
 
 ## Host settings
 
-Some settings belong to the machine, not to you: the Agent list (which Agents are on, and your custom Agents), whether Abundio writes its hooks and skill into the Agents, whether Agent control is on, the default shell, and terminal scrollback. These are **Host settings**. Every Profile on a Host shares them.
+Some settings belong to the machine, not to you: the Agent list (which Agents are on, and your custom Agents), whether Abundio writes its hooks and skill into the Agents, whether Agent control is on, whether Agents resume their last session, the default shell, and terminal scrollback. These are **Host settings**. Every Profile on a Host shares them.
 
 To edit them, open Settings and pick the Host in **Host settings for** at the top. Settings then shows only the sections that belong to the Host (Agents, Containers, Profiles and Terminal). Appearance, fonts, the keyboard shortcuts and Prompt actions stay with this computer.
 

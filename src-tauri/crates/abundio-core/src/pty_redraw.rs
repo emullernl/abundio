@@ -88,6 +88,12 @@ impl Sizer {
         self.printed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The size it should have, as (columns, rows).
+    pub fn size(&self) -> (u16, u16) {
+        let size = lock(&self.size);
+        (size.cols, size.rows)
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), AbundioError> {
         let mut size = lock(&self.size);
         if (cols, rows) == (size.cols, size.rows) {

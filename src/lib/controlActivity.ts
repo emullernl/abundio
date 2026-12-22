@@ -1,12 +1,9 @@
 /**
  * What the **Orchestrator view**'s graph animates (ADR-0057): Agent control
- * calls from one pane at another, for as long as each runs. In memory, this
- * Window only (Agent control is carried out by the Window that owns the
- * target's Workspace, and a Profile lives in one Window, so every call of the
- * Profile passes here).
+ * calls from one pane at another, for as long as each runs. In memory; the
+ * Host tells every Window showing the Profile (`agent-control-effect`).
  */
 
-import type { ControlRequest } from "./agentControl/types";
 import { currentWindowLabel } from "./appWindow";
 
 export interface ControlActivity {
@@ -24,14 +21,6 @@ export type ControlActivityEvent =
 	| { type: "end"; id: number }
 	/** A call aimed at no pane (`file open`): the caller's node pulses. */
 	| { type: "pulse"; paneId: string };
-
-/** The Window's own read: Rust answers the others and says their kind. */
-const READ_OPS = new Set<ControlRequest["op"]>(["pane.watch"]);
-
-/** Whether a call with `op` only looks at its target. */
-export function controlKind(op: ControlRequest["op"]): "read" | "act" {
-	return READ_OPS.has(op) ? "read" : "act";
-}
 
 type Listener = (e: ControlActivityEvent) => void;
 const listeners = new Set<Listener>();

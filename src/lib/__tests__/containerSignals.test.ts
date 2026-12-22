@@ -65,8 +65,12 @@ beforeEach(() => {
 		panePtyMap: { "pane-1": "pty-1" },
 		openedWorkspaceIds: new Set(["ws-a"]),
 	});
-	useAgentSignalsStore.getState().setFlag("pane-1", "look at this");
-	useAgentSignalsStore.getState().setProgress("pane-1", "step 2 of 5");
+	useAgentSignalsStore.getState().take({
+		paneId: "pane-1",
+		workspaceId: "ws-a",
+		flag: { id: "f1", message: "look at this", at: 1, by: "Agent One" },
+		progress: "step 2 of 5",
+	});
 	useContainerStore.setState({ byWorkspace: {} });
 });
 

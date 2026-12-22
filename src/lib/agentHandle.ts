@@ -58,11 +58,6 @@ export function handleKey(s: string): string {
 		.replace(/^-+|-+$/g, "");
 }
 
-/** Whether two handles name the same Agent. */
-export function sameHandle(a: string | undefined, b: string): boolean {
-	return a !== undefined && handleKey(a) === handleKey(b);
-}
-
 /** Every handle in `tree`, as stored, with its pane id. */
 export function handlesIn(
 	tree: PaneNode,

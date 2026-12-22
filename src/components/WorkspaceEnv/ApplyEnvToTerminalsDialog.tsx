@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import { type LivePane, restartWorkspacePtys } from "../../lib/paneRestart";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { useResumeForWorkspace } from "../../stores/hostAgentsStore";
 import { useWorkspaceEnvStore } from "../../stores/workspaceEnvStore";
 
 interface Props {
@@ -29,7 +29,7 @@ export function ApplyEnvToTerminalsDialog({
 	const clearDirty = useWorkspaceEnvStore((s) => s.clearInjectedDirty);
 
 	const agentCount = panes.filter((p) => p.agentId).length;
-	const resume = useSettingsStore((s) => s.resumeAgentSessions);
+	const resume = useResumeForWorkspace(workspaceId);
 
 	const run = async () => {
 		setBusy(true);
