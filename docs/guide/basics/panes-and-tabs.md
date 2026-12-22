@@ -59,7 +59,7 @@ On a [Host](../features/remote-hosts.md#closing-a-workspace-on-a-host), closing 
 Each pane's title bar shows its title, its status icon and, for an agent, its **Agent handle** (its name, such as "Claude 2"). On the right are buttons to split, close and open the pane menu (**⋯**). The pane menu, also opened by right-clicking a terminal (unless the program in it uses the mouse, see below), offers:
 
 - **Copy**, **Paste** and **Find** (search the terminal's text).
-- **Clear Terminal** and **Reset Terminal**.
+- **Clear Terminal** and **Reset Terminal**: remove the terminal's old text for good. See [Clearing a terminal](#clearing-a-terminal).
 - **Agents**: start an agent in this pane.
 - **Name Agent…** / **Rename Agent…** and **Add Prompt Action…**, in a pane running an agent. See [Prompt actions](../features/prompt-actions.md).
 - **Forget Running Subagents**, while the pane's agent has [subagents](agents-and-status-icons.md#subagents).
@@ -71,7 +71,18 @@ Each pane's title bar shows its title, its status icon and, for an agent, its **
 - **Find in the terminal**: **Cmd+F** (macOS) / **Ctrl+F** (Windows/Linux).
 - **Open a file from the output**: hold **Cmd** (macOS) / **Ctrl** (Windows/Linux) and click a file path printed in the terminal, such as a compiler error. It opens in the editor, at the line number when the path has one.
 - **Text size**: **Cmd+=** / **Cmd+-** (macOS) or **Ctrl+=** / **Ctrl+-** (Windows/Linux).
-- **Scrollback is kept.** When you restart Abundio, each terminal shows its earlier output again.
+- **Scrollback is kept.** When you restart Abundio, each terminal shows its earlier output again, except what you cleared.
+
+### Clearing a terminal
+
+Both items are in the pane's menu, and both are permanent: the text is gone from every window that shows the pane, from what Abundio saved to show again later, and from what other agents can read.
+
+- **Clear Terminal** removes the old text and keeps the program running. The line your cursor is on stays. An agent, or another program that fills the whole pane, is asked to draw its screen again. An agent may then show its conversation again: Abundio does not touch that conversation, only the agent's own command (such as `/clear`) ends it.
+- **Reset Terminal** also ends the program in the pane and starts a fresh terminal. Restarting a terminal does that too, but keeps the text.
+
+**Ctrl+L** only empties the visible page; what you scrolled past stays.
+
+On a [Host](../features/remote-hosts.md), both need the connection. While the Host is not connected they are greyed out and say **Not connected to <host>**.
 
 ### Images for an agent
 

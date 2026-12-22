@@ -301,6 +301,12 @@ _Avoid_: memo, scratchpad, comment
 **PTY**: A pseudo-terminal process bound to a Pane. Identified by a `ptyId` string. Spawned on first render; IDs from previous sessions are cleared on load, unless that PTY still runs (on a **Host**), when the Pane reattaches to it. A Pane has at most one running PTY, also when several **Clients** show it: the first to start it does, and the others attach to that one.
 _Avoid_: terminal process, shell
 
+**Clear Terminal**: Removing a Pane's old text for good while its program keeps running: from every **Window** and **Client** showing the Pane, from what is saved to restore it, and from what other **Agents** can read. The line with the cursor stays. An Agent is made to draw its screen again and may show its own conversation again, which Abundio does not touch. Refused while the Pane's **Host** is not connected.
+_Avoid_: clear screen (that is Ctrl+L, which erases only the visible page), clear conversation (the Agent's own command)
+
+**Reset Terminal**: Ending a Pane's **PTY** and starting a fresh one with none of the old text, which is removed as **Clear Terminal** does. A restart also starts a new PTY, but keeps the text.
+_Avoid_: restart (keeps the text), clear (keeps the program running)
+
 **Agent**: An AI coding CLI tool (Claude Code, Copilot, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity, Lumo Code, or a user-added one) that can be launched inside a Pane. Not spawned until the user requests one. Two independent facts are kept about each: whether it is **Installed** on this machine, and whether it is **Watched** by Abundio. They are deliberately separable — an Installed Agent the user switched off stays off, and a Watched Agent that is not Installed is merely an offer that will fail.
 _Avoid_: "detected agent" unqualified — say **Installed** or **Watched**; the bare word "detection" has meant both, and also the runtime title/process match that decides a Pane is in **agent mode**.
 
