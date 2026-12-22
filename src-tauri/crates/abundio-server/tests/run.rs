@@ -1284,6 +1284,68 @@ fn running(app: &abundio_core::host_client::HostClient, w: &str, ids: &[&String]
     alive.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
 }
 
+/// ABUNDIO-64 (ADR-0099): Clear Terminal in one app clears the pane in every
+/// app, and one that attaches later replays none of the old text.
+#[test]
+fn a_clear_reaches_every_app_and_stays_after_a_reattach() {
+    use abundio_core::host_client::{HostListener, HostProcess};
+    use abundio_core::screen_snapshot::RESYNC_MARK;
+    use base64::Engine;
+    #[derive(Default)]
+    struct Output(std::sync::Mutex<Vec<Vec<u8>>>);
+    impl HostListener for Output {
+        fn event(&self, _c: Option<&str>, _n: &str, _p: serde_json::Value) {}
+        fn pty(&self, _c: &str, _pty_id: &str, bytes: &[u8]) {
+            self.0.lock().unwrap().push(bytes.to_vec());
+        }
+        fn closed(&self, _why: &str) {}
+    }
+    let host = CloseSetup::new();
+    std::fs::write(&host.script, "echo secret-text\nprintf 'prompt> '\nread x\necho after-clear\nsleep 60\n").unwrap();
+    let connect = |w: &str| {
+        let heard = std::sync::Arc::new(Output::default());
+        let (app, process) = HostProcess::spawn(connect_command(host._dir.path()), heard.clone()).unwrap();
+        close_call(&app, w, "client_profile_set", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+        (app, process, heard)
+    };
+    let (a, _pa, heard_a) = connect("laptop");
+    let (b, _pb, heard_b) = connect("desk");
+    let ws = host.workspace(&a, "laptop");
+    let pty = host.spawn(&a, "laptop", &ws, "pane-1");
+    let screen = |app: &abundio_core::host_client::HostClient, w: &str| {
+        close_call(app, w, "pty_read_screen", serde_json::json!({ "ptyId": pty, "visible": false })).to_string()
+    };
+    let log = |app: &abundio_core::host_client::HostClient, w: &str| {
+        let log = close_call(app, w, "pty_read_log", serde_json::json!({ "logId": "pane-1" }));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(log.as_str().unwrap_or_default()).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    until("the pane never printed", 30, || screen(&b, "desk").contains("prompt>"));
+    // What a reattach replayed before: the old text.
+    assert!(log(&b, "desk").contains("secret-text"));
+
+    let cleared = close_call(&a, "laptop", "pty_clear", serde_json::json!({ "paneId": "pane-1", "redraw": true }));
+    assert_eq!(cleared, serde_json::json!(pty));
+    for heard in [&heard_a, &heard_b] {
+        until("an app was not told to clear", 30, || {
+            let frames = heard.0.lock().unwrap();
+            frames.iter().any(|f| {
+                let text = String::from_utf8_lossy(f);
+                f.starts_with(RESYNC_MARK) && text.contains("prompt>") && !text.contains("secret-text")
+            })
+        });
+    }
+    // The program runs on, and everyone goes on hearing it.
+    close_call(&b, "desk", "pty_write", serde_json::json!({ "ptyId": pty, "data": "\n" }));
+    until("nothing after the clear", 30, || screen(&a, "laptop").contains("after-clear"));
+
+    let (c, _pc, _) = connect("later");
+    for text in [log(&c, "later"), screen(&c, "later")] {
+        assert!(text.contains("prompt>") && text.contains("after-clear") && !text.contains("secret-text"), "{text:?}");
+    }
+    host.stop();
+}
+
 /// ABUNDIO-55: closing a Workspace on a Host ends all its terminals, also
 /// those in a Tab the closing app never showed (never attached to). Before
 /// the fix the app closed with one `pty_kill` per terminal it had attached

@@ -172,7 +172,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
     use crate::orchestrator as orch;
     use crate::prompt_actions as pa;
     use crate::git_commands as gc;
-    use crate::pty_manager::PtyManager;
     use crate::worktree_commands as wt;
     let c = command;
     let out = match command {
@@ -197,7 +196,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
         "pty_kill" => json(host.ptys.kill(&a!(c, raw, { pty_id: String }).pty_id)?)?,
         "pty_alive" => json(host.ptys.alive(&a!(c, raw, { pty_ids: Vec<String> }).pty_ids))?,
-        "pty_redraw" => json(host.ptys.redraw(&a!(c, raw, { pty_id: String }).pty_id)?)?,
+        "pty_redraw" => {
+            json(host.ptys.redraw(&a!(c, raw, { pty_id: String }).pty_id, crate::pty_redraw::Redraw::Gentle)?)?
+        }
+        "pty_clear" => {
+            let a = a!(c, raw, { pane_id: String, redraw: bool });
+            json(pty_clear(host, &a.pane_id, a.redraw)?)?
+        }
         "pty_read_screen" => {
             let a = a!(c, raw, { pty_id: String, visible: bool, lines: Option<usize> });
             json(host.ptys.read_screen(&a.pty_id, a.visible, a.lines)?)?
@@ -206,16 +211,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             host.ptys.set_scrollback(a!(c, raw, { lines: usize }).lines);
             Value::Null
         }
-        "pty_read_log" => json(PtyManager::read_log(&a!(c, raw, { log_id: String }).log_id)?)?,
-        "pty_delete_log" => json(PtyManager::delete_log(&a!(c, raw, { log_id: String }).log_id)?)?,
+        "pty_read_log" => json(host.ptys.recordings.read_log(&a!(c, raw, { log_id: String }).log_id)?)?,
+        "pty_delete_log" => json(host.ptys.recordings.delete_log(&a!(c, raw, { log_id: String }).log_id)?)?,
         "pty_cleanup_stale_logs" => {
-            json(PtyManager::cleanup_stale_logs(&a!(c, raw, { pane_ids: Vec<String> }).pane_ids)?)?
+            json(host.ptys.recordings.cleanup_stale_logs(&a!(c, raw, { pane_ids: Vec<String> }).pane_ids)?)?
         }
         "pty_write_snapshot" => {
             let a = a!(c, raw, { pane_id: String, data: String });
-            json(PtyManager::write_snapshot(&a.pane_id, &a.data)?)?
+            json(host.ptys.recordings.write_snapshot(&a.pane_id, &a.data)?)?
         }
-        "pty_read_snapshot" => json(PtyManager::read_snapshot(&a!(c, raw, { pane_id: String }).pane_id)?)?,
+        "pty_read_snapshot" => json(host.ptys.recordings.read_snapshot(&a!(c, raw, { pane_id: String }).pane_id)?)?,
         "default_shell" => json(crate::shell_env::default_shell())?,
         "list_available_shells" => json(crate::shell_env::list_available_shells())?,
 
@@ -1271,6 +1276,25 @@ struct SpawnArgs {
     /// The pane's PTY this spawn replaces (a deliberate restart, ADR-0096):
     /// without it, a pane that already runs a PTY gets that one back.
     replaces_pty_id: Option<String>,
+    /// **Reset Terminal** (ADR-0099): the new PTY starts with nothing saved of
+    /// the old one. An attach removes nothing.
+    fresh_log: Option<bool>,
+}
+
+/// **Clear Terminal** (ADR-0099). Answers with the PTY whose Windows were told
+/// to clear, `None` when the pane has none here. An Agent or a full-screen
+/// program is asked to draw its screen again; a shell's prompt is still there.
+fn pty_clear(host: &Host, pane: &str, redraw: bool) -> Result<Option<String>, AbundioError> {
+    let cleared = host.ptys.clear_pane(pane);
+    if let Some(pty) = cleared.pty_id.as_deref().filter(|_| redraw) {
+        let agent = host.status.view(pty).is_some_and(|v| v.mode == crate::status_machine::Mode::Agent);
+        if agent || cleared.full_screen {
+            // Gone meanwhile: nothing to draw.
+            let _ = host.ptys.redraw(pty, crate::pty_redraw::Redraw::Full);
+        }
+    }
+    cleared.saved?;
+    Ok(cleared.pty_id)
 }
 
 fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, AbundioError> {
@@ -1298,6 +1322,14 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
     // id as `log_id`. When the pane already runs one, that id comes back and
     // the caller attaches to it.
     let outcome = host.ptys.spawn_once(a.log_id.as_deref(), a.replaces_pty_id.as_deref(), || {
+        if let (Some(pane), Some(true)) = (a.log_id.as_deref(), a.fresh_log) {
+            // The old PTY has ended by now: a pane with old text on disk is
+            // better than one with no shell. The clear before a reset told
+            // the user of it.
+            if let Err(e) = host.ptys.recordings.start_fresh(pane) {
+                log::warn!("[pty] {pane}: its saved text could not be removed: {e}");
+            }
+        }
         let pty_id = host.ptys.spawn(
             crate::pty_manager::SpawnDeps {
                 events: host.events.clone(),

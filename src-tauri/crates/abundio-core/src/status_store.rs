@@ -1098,6 +1098,18 @@ impl StatusStore {
         self.by_host(self.apply_change(pty_id, event, &self.config()))
     }
 
+    /// The PTY's program was asked to draw its screen again: what it prints
+    /// now is an answer, not the Agent at work, as after input. Unlike input
+    /// it is no act of the user's. A Working one is left alone: its output
+    /// is what keeps it Working.
+    pub fn expect_redraw(&self, pty_id: &str, now: i64) {
+        if self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent && v.state != DotState::Working) {
+            let mut g = self.gates.entry(pty_id.to_string()).or_default();
+            g.last_input_at = now;
+            g.bytes_since_idle = 0;
+        }
+    }
+
     /// One read of the PTY's output (`bytes` long), for the output heuristic
     /// of an agent-mode pane with no hooks (`reduce_output`; a hook-driven
     /// one only keeps its activity time). Only a change is worth telling a
@@ -1293,6 +1305,8 @@ pub fn listen_activity(
     events: crate::event_sink::Events,
 ) {
     use crate::event_sink::EventsExt;
+    let redraw = store.clone();
+    ptys.on_redraw(std::sync::Arc::new(move |pty: &str| redraw.expect_redraw(pty, crate::hook_apply::now_ms())));
     let input = store.clone();
     let input_events = events.clone();
     ptys.on_input(std::sync::Arc::new(move |pty: &str, data: &[u8]| {
@@ -1424,6 +1438,28 @@ mod tests {
 
     fn hook(t: Transition, now: i64) -> StatusEvent {
         StatusEvent::Hook { transition: t, now, starts_turn: None }
+    }
+
+    /// A redraw's output leaves an idle Agent without hooks idle, and starts
+    /// no Turn; the same output unasked for is work.
+    #[test]
+    fn a_redraw_is_not_the_agent_at_work() {
+        let config = StatusConfig::default();
+        for (asked, state) in [(true, DotState::Idle), (false, DotState::Working)] {
+            let store = StatusStore::new();
+            store.init("p", Some(Mode::Agent));
+            let before = store.view("p").unwrap();
+            if asked {
+                store.expect_redraw("p", 100_000);
+            }
+            for i in 0..6 {
+                store.output("p", config.activity_byte_threshold as usize, 100_100 + i * 200);
+            }
+            assert_eq!(store.view("p").unwrap().state, state, "asked: {asked}");
+            if asked {
+                assert_eq!(store.view("p").unwrap(), before);
+            }
+        }
     }
 
     #[test]
