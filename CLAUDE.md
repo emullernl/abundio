@@ -73,6 +73,7 @@ The modules below are listed together; which crate holds each is decided by whet
 - `gh_commands.rs` — GitHub CLI integration: PR status, review requests, user's PRs.
 - `dev_environments.rs` — Desktop IDE detection and launch (VS Code, Cursor, JetBrains, etc.). Pure Rust, no app state.
 - `process_monitor.rs` — Process monitoring for PTY child processes.
+- `pasted_images.rs` (core) and `pasted_image_handoff.rs` (desktop) — The **remote and container image hand-off** (ADR-0098): the desktop reads and prepares a clipboard or dropped image (PNG, 4096 px, 2048 px retry, 25 MB cap) and calls the Host's `pasted_image_save` through `host_call`; the Host saves it in its **Pasted image cache** (`pasted-images/` under the versioned root, or `~/.abundio/pasted-images` in a container via `Containers::save_pasted_image`) and returns the path the Agent sees. Errors carry `E_PASTED_IMAGE_*` codes, mapped by `src/lib/pastedImageErrors.ts`. The Window side: `lib/imageHandoff.ts` (when), `lib/terminalImageHandoff.ts` (paste and drop), `lib/promptImageHandoff.ts` (Prompt action attachments), `stores/imageHandoffStore.ts` + `ImageHandoffCue` (the "Sending image…" chip).
 - `user_guide.rs` — `DOCS_URL` and opening the **User guide** in the system browser (Help ▸ Abundio Documentation, the `open_docs` command for the command palette). ADR-0083.
 - `lib.rs` — App entry with `Builder::setup()` that initializes DB, PTY manager, agent registry, and file watcher via `app.manage()`.
 

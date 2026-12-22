@@ -73,6 +73,12 @@ Each pane's title bar shows its title, its status icon and, for an agent, its **
 - **Text size**: **Cmd+=** / **Cmd+-** (macOS) or **Ctrl+=** / **Ctrl+-** (Windows/Linux).
 - **Scrollback is kept.** When you restart Abundio, each terminal shows its earlier output again.
 
+### Images for an agent
+
+To show an agent a screenshot or another image, copy it and paste with the normal paste shortcut (or **Paste** in the pane's menu), or drop one image file on the agent's pane. The agent gets the image itself, not a file path. A small thumbnail of each image appears at the bottom of the pane until the agent starts working on your prompt. Both can be turned off in **Settings ▸ Terminal** (see [Settings](../reference/settings.md)).
+
+When the agent runs on a [remote Host](../features/remote-hosts.md) or in a [container](../features/containers.md), it cannot read your computer's clipboard or files. Abundio then copies the image there: **Sending image…** shows at the bottom of the pane, and once the image has arrived, its location is typed into the prompt where your cursor is. The prompt is not sent, so you can keep typing. Large images are made smaller first; an image still larger than 25 MB is not sent. If the image cannot be sent, for example because the Host is not connected or the container is not running, the pane says why and nothing is typed. The copies are kept in a hidden folder outside your project and removed after about two weeks.
+
 ### Programs that use the mouse
 
 Some programs, such as `vim`, `tmux` and many agents, take over the mouse. In those panes, clicks go to the program, and you select text by holding **Option** (macOS) or **Shift** (Windows/Linux) while you drag. A small mouse badge in the title bar shows this; click it to give the mouse back to Abundio for that pane. To stop all programs from taking the mouse, turn on **Settings ▸ Terminal ▸ Block mouse reporting**.

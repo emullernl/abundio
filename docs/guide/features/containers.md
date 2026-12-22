@@ -168,3 +168,4 @@ If a container's context is removed, or its engine isn't running, the Workspace 
 - **MCP servers** of a shared container are copied for the folder of the Workspace that made it only.
 - **Paths.** On macOS and Linux the folder has the same path inside the container. On a Windows computer it is at `/workspace/<name>`.
 - The [Orchestrator](orchestrator.md) never runs in a container.
+- **Images.** A copied or dropped image for an agent in a container is copied into the container (a hidden folder in its home folder), and its location there is typed into the prompt. **Reset container** removes those copies. See [Images for an agent](../basics/panes-and-tabs.md#images-for-an-agent).

@@ -70,3 +70,7 @@ scrollback is cosmetic, and must not fail the import.
 - Adding a new state file means deciding which side it belongs on. The default
   should be *versioned*: sharing is the exception, and the failure mode of
   getting it wrong is silent.
+
+## Update: the pasted image cache
+
+The **Pasted image cache** on a Host lives at `pasted-images/` under the **versioned root**, for the same reason as the other epoch state: an older build has no business reading a cache belonging to a newer one. Its content-hashed PNGs are swept after about fourteen days (at Host startup and during a save) and a save never rewrites an existing file. The container copy does not live here: it is in the container user's home volume (ADR-0071).
