@@ -237,13 +237,15 @@ export function startSignalClearing(): () => void {
 		onPaneInput((paneId) => {
 			if (store().flags[paneId]) store().clearFlag(paneId);
 		}),
-		subscribeStatusChange(({ ptyId, prev, next }) => {
+		subscribeStatusChange(({ ptyId, prev, next, attached }) => {
 			const paneId = paneOfPty(ptyId);
 			if (!paneId) return;
 			if (prev.detectionMode === "agent" && next.detectionMode !== "agent") {
 				store().clearPane(paneId);
 				return;
 			}
+			// Only learning what it does already, not a new turn.
+			if (attached) return;
 			// A prompt reached it: it started a new turn.
 			if (next.state === "active" && prev.state !== "active") {
 				if (store().flags[paneId]) store().clearFlag(paneId);

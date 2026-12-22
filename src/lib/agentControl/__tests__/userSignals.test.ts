@@ -40,6 +40,11 @@ const sent = h.sent;
 
 import { useAgentSignalsStore } from "../../../stores/agentSignalsStore";
 import { useOrchestratorStore } from "../../../stores/orchestratorStore";
+import {
+	__emitStatusChangeForTests,
+	type StatusChange,
+	usePtyActivityStore,
+} from "../../../stores/ptyActivityStore";
 import { useWindowUiStore } from "../../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../../stores/workspaceStore";
 import { notePaneInput } from "../../paneInput";
@@ -200,6 +205,23 @@ describe("when a flag clears", () => {
 		expect(flags().a).toBeUndefined();
 		// Its Host is told, so it goes in every app; by id, so a newer one stays.
 		expect(h.cleared).toEqual([[expect.any(String), "a", "a:look"]]);
+	});
+
+	it("on a new turn, but not on learning that one already runs", () => {
+		usePtyActivityStore.setState({ panePtyMap: { a: "pty-a" } });
+		raise("a", "look");
+		const view = (state: string) =>
+			({ state, detectionMode: "agent" }) as StatusChange["next"];
+		const turn = {
+			ptyId: "pty-a",
+			prev: view("idle"),
+			next: view("active"),
+			cause: { kind: "hook" },
+		} as unknown as StatusChange;
+		__emitStatusChangeForTests({ ...turn, attached: true });
+		expect(flags().a).toBeDefined();
+		__emitStatusChangeForTests(turn);
+		expect(flags().a).toBeUndefined();
 	});
 
 	it("when focus moves to the pane, only with the Window focused", () => {

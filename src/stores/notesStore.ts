@@ -63,6 +63,9 @@ function clearTimer(workspaceId: string): void {
 	saveTimers.delete(workspaceId);
 }
 
+/** The newest version heard of a note that is not read here yet. */
+const heardUnread = new Map<string, Note>();
+
 /** A note changed on its Host: by another Window (its content only), or by
  *  an Agent (the change itself too, and the revision it was made to). */
 export interface RemoteNote extends Note {
@@ -202,8 +205,12 @@ export const useNotesStore = create<NotesState>((set, get) => {
 		loadNote: async (workspaceId) => {
 			if (get().loadedWorkspaceIds.has(workspaceId)) return;
 			try {
-				const note = await notesApi.get(workspaceId);
+				const read = await notesApi.get(workspaceId);
 				if (get().loadedWorkspaceIds.has(workspaceId)) return;
+				// A change heard of while the read was on its way is newer.
+				const heard = heardUnread.get(workspaceId);
+				heardUnread.delete(workspaceId);
+				const note = heard && heard.revision > read.revision ? heard : read;
 				revisions.set(workspaceId, note.revision);
 				put(workspaceId, note.content);
 				set((state) => ({
@@ -240,8 +247,14 @@ export const useNotesStore = create<NotesState>((set, get) => {
 
 		applyRemote: (workspaceId, note) =>
 			inTurn(workspaceId, async () => {
-				// Not read here yet: it is, as it is by then, when shown.
-				if (!get().loadedWorkspaceIds.has(workspaceId)) return;
+				// Not read here yet: kept for a read that may be on its way.
+				if (!get().loadedWorkspaceIds.has(workspaceId)) {
+					const heard = heardUnread.get(workspaceId);
+					if (!heard || note.revision > heard.revision) {
+						heardUnread.set(workspaceId, note);
+					}
+					return;
+				}
 				const base = revisions.get(workspaceId) ?? 0;
 				if (note.revision <= base) return;
 				if (!unsaved.has(workspaceId)) {

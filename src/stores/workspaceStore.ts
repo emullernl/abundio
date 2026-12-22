@@ -70,7 +70,7 @@ import type {
 	WorktreeRemoval,
 } from "../lib/types";
 import { keepUnsavedText } from "../lib/unsavedText";
-import { isOrchestrator } from "../lib/workspaceKind";
+import { isOrchestrator, workWorkspaces } from "../lib/workspaceKind";
 import {
 	assertWorkspaceReachable,
 	tabUnreachable,
@@ -839,6 +839,7 @@ function detachKeptWorkspace(id: string): void {
 export function detachClosedElsewhere(id: string): void {
 	if (!usePtyActivityStore.getState().openedWorkspaceIds.has(id)) return;
 	keepUnsavedText([id], { removed: false });
+	leaveGoneWorkspaces([id]);
 	const panePtys = usePtyActivityStore.getState().panePtyMap;
 	const ptyIds = new Set<string>();
 	for (const tab of useWorkspaceStore
@@ -2603,12 +2604,15 @@ export function setJoinedWorkspaces(
 	}
 	const kept = new Set((fresh ?? []).map((w) => w.id));
 	const removedIds = mine.map((w) => w.id).filter((id) => !kept.has(id));
-	if (fresh) keepUnsavedText(removedIds, { removed: true });
+	if (fresh) {
+		keepUnsavedText(removedIds, { removed: true });
+		leaveGoneWorkspaces(removedIds);
+	}
 	dropWorkspacesLocally(removedIds);
 	for (const w of merged.workspaces) setJoinedWorkspace(w.id, hostId);
+	const { activeWorkspaceId } = useWorkspaceStore.getState();
 	const activeGone =
-		all.activeWorkspaceId !== null &&
-		removedIds.includes(all.activeWorkspaceId);
+		activeWorkspaceId !== null && removedIds.includes(activeWorkspaceId);
 	const activeTabByWorkspace = { ...all.activeTabByWorkspace };
 	for (const w of merged.workspaces) {
 		if (!activeTabByWorkspace[w.id] && w.tabs[0]) {
@@ -2618,7 +2622,7 @@ export function setJoinedWorkspaces(
 	useWorkspaceStore.setState({
 		workspaces: [...others, ...merged.workspaces],
 		activeTabByWorkspace,
-		...(activeGone ? { activeWorkspaceId: null } : {}),
+		...(activeGone ? { activeWorkspaceId: null, focusedPaneId: null } : {}),
 	});
 }
 
@@ -2704,6 +2708,22 @@ useWorkspaceStore.subscribe((state, prev) => {
 		.pruneGone(new Set(state.workspaces.map((w) => w.id)));
 });
 
+/** Never leave the user looking at nothing: if the Workspace on screen was
+ *  closed or removed elsewhere, go to another Opened one. */
+function leaveGoneWorkspaces(removedIds: readonly string[]): void {
+	const { activeWorkspaceId, workspaces, setActiveWorkspace } =
+		useWorkspaceStore.getState();
+	if (!activeWorkspaceId || !removedIds.includes(activeWorkspaceId)) return;
+	const { openedWorkspaceIds } = usePtyActivityStore.getState();
+	const next = workWorkspaces(workspaces).find(
+		(w) =>
+			openedWorkspaceIds.has(w.id) &&
+			!removedIds.includes(w.id) &&
+			!isRemovingWorkspace(w.id),
+	);
+	setActiveWorkspace(next?.id ?? null);
+}
+
 /** The Workspaces of this Window's own backend as they are now, with what
  *  changed: closed for all, or opened, by an Agent. Exported for tests. */
 export async function takeWorkspaceChange(
@@ -2737,6 +2757,7 @@ export async function takeWorkspaceChange(
 		true,
 	);
 	keepUnsavedText(merged.removedIds, { removed: true });
+	leaveGoneWorkspaces(merged.removedIds);
 	dropWorkspacesLocally(merged.removedIds);
 	const activeTabByWorkspace = { ...all.activeTabByWorkspace };
 	for (const w of prepared.values()) {
@@ -2747,9 +2768,6 @@ export async function takeWorkspaceChange(
 	useWorkspaceStore.setState({
 		workspaces: [...merged.workspaces, ...joined],
 		activeTabByWorkspace,
-		activeWorkspaceId: joined.some((w) => w.id === all.activeWorkspaceId)
-			? all.activeWorkspaceId
-			: merged.activeWorkspaceId,
 	});
 	for (const id of change.opened ?? []) {
 		if (merged.workspaces.some((w) => w.id === id)) {

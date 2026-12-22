@@ -63,6 +63,22 @@ describe("notesStore", () => {
 		expect(useNotesStore.getState().loadedWorkspaceIds.has("w1")).toBe(true);
 	});
 
+	it("loadNote takes a change heard while the read was on its way", async () => {
+		let answer!: (n: { content: string; revision: number }) => void;
+		vi.mocked(notes.get).mockReturnValueOnce(
+			new Promise((r) => {
+				answer = r;
+			}),
+		);
+		const loading = useNotesStore.getState().loadNote("racing");
+		await useNotesStore
+			.getState()
+			.applyRemote("racing", { content: doc("old", "added"), revision: 5 });
+		answer({ content: doc("old"), revision: 4 });
+		await loading;
+		expect(textOf("racing")).toContain("added");
+	});
+
 	it("loadNote is a no-op once loaded", async () => {
 		vi.mocked(notes.get).mockResolvedValue({ content: "once", revision: 1 });
 		await useNotesStore.getState().loadNote("w1");

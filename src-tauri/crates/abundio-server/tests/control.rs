@@ -546,6 +546,18 @@ fn a_worktree_whose_terminal_cannot_start_is_taken_back() {
     // The same call works once the cause is gone.
     set_shell("/bin/bash");
     s.ok(&["worktree", "new", "halfway", "--agent", "stub"]);
+
+    // A Workspace kept from an earlier worktree there keeps its notes.
+    let id = app.workspaces().into_iter().find(|w| w["name"] == "halfway").unwrap()["id"].clone();
+    s.ok(&["notes", "append", "keep me", "--workspace", "halfway"]);
+    s.ok(&["workspace", "close", "halfway", "--force"]);
+    let folder = s.repo.parent().unwrap().join("repo.worktrees/halfway");
+    git(&s.repo, &["worktree", "remove", "--force", folder.to_str().unwrap()]);
+    set_shell(broken.to_str().unwrap());
+    let (code, why) = s.cli(&["worktree", "new", "halfway", "--agent", "stub"]);
+    assert_ne!(code, 0, "{why}");
+    assert!(!folder.exists());
+    assert!(app.call("note_get", json!({ "workspaceId": id }))["content"].to_string().contains("keep me"));
 }
 
 #[test]
@@ -584,4 +596,41 @@ fn a_file_of_a_closed_workspace_opens_it_in_every_app() {
     }
     let asked = one.heard("agent-control-request").len() + two.heard("agent-control-request").len();
     assert_eq!(asked, 1, "one app shows the file");
+}
+
+#[test]
+fn a_workspace_an_agent_opened_ends_once_both_apps_closed_it() {
+    let s = Setup::new();
+    let (one, two) = (s.app("main", Box::new(|_| None)), s.app("main", Box::new(|_| None)));
+    // A call that comes in over the second app's connection.
+    let folder = s.repo.parent().unwrap().join("shared");
+    std::fs::create_dir_all(&folder).unwrap();
+    let made = two.call(
+        "control_call",
+        json!({ "profileId": PROFILE, "label": "Agent One", "owner": "p", "requestId": "r1",
+                "argv": ["workspace", "add", folder] }),
+    );
+    let id = one.workspaces().into_iter().find(|w| w["name"] == "shared").unwrap_or_else(|| panic!("{made}"))["id"].clone();
+    let first = one.call("workspace_close", json!({ "id": id, "forget": true }));
+    assert!(first.to_string().contains("kept"), "{first}");
+    let last = two.call("workspace_close", json!({ "id": id, "forget": true }));
+    assert!(!last.to_string().contains("kept"), "{last}");
+}
+
+#[test]
+fn a_workspace_only_remembered_as_open_is_opened_for_a_call() {
+    let s = Setup::new();
+    let app = s.app("main", Box::new(|_| None));
+    let folder = s.repo.parent().unwrap().join("later");
+    std::fs::create_dir_all(&folder).unwrap();
+    s.ok(&["workspace", "add", folder.to_str().unwrap()]);
+    s.ok(&["agent", "start", "--kind", "stub", "--handle", "Sleeper", "--workspace", "later"]);
+    s.ok(&["workspace", "close", "later", "--force"]);
+    let id = app.workspaces().into_iter().find(|w| w["name"] == "later").unwrap()["id"].clone();
+    // On the restore list, as after a start that reopens nothing.
+    app.call("workspace_set_restore_opened", json!({ "id": id, "opened": true }));
+    drop(app.connection);
+    until("an app is still counted", 10, || (s.ok(&["workspace", "list"])["appConnected"] == false).then_some(()));
+    let there = s.ok(&["agent", "list", "--workspace", "later"]);
+    assert_eq!(there["agents"][0]["handle"], "Sleeper", "{there}");
 }

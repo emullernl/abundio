@@ -243,7 +243,9 @@ pub fn await_agent(host: &Host<'_>, pty_id: &str, cancel: &Receiver<Value>) -> R
 }
 
 /// A Container workspace's container, started and ready; nothing to do for
-/// any other Workspace.
+/// any other Workspace. One that runs already is prepared too: that is what
+/// counts this Workspace as open in a Shared container (ADR-0084), so closing
+/// another member does not stop it.
 pub fn await_container(
     host: &Host<'_>,
     workspace_id: &str,
@@ -251,10 +253,13 @@ pub fn await_container(
     cancel: &Receiver<Value>,
 ) -> Result<(), CtlError> {
     use crate::container::Phase;
-    if !host.workspaces.container_enabled(workspace_id)? || host.containers.exec_target(workspace_id).is_ok() {
+    if !host.workspaces.container_enabled(workspace_id)? {
         return Ok(());
     }
     let info = host.containers.prepare(workspace_id).map_err(|e| err("container", e.to_string()))?;
+    if host.containers.exec_target(workspace_id).is_ok() {
+        return Ok(());
+    }
     if info.needs_restart {
         return Err(err(
             "container",

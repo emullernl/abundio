@@ -459,6 +459,9 @@ impl Work<'_> {
             None => None,
         };
 
+        // A Workspace left from an earlier worktree here, its folder gone: it
+        // is used again, and never deleted if this fails.
+        let had = workspace_at(host, &self.profile_id, &folder.to_string_lossy()).map(|w| w.workspace.id);
         let entry = crate::git_libgit2::add_worktree(&primary.root_folder, branch, &folder.to_string_lossy()).map_err(|e| {
             let why = e.to_string();
             let code = if why.to_lowercase().contains("exist") { "exists" } else { "internal" };
@@ -470,7 +473,7 @@ impl Work<'_> {
         let started = self.fill_worktree(&entry.path, &primary_id, &setup, spec, prompt.as_deref(), ready.as_ref(), &mut made);
         let (ws, placed) = match started {
             Ok(done) => done,
-            Err(e) => return Err(self.undo_worktree(&primary.root_folder, &entry.path, made, e)),
+            Err(e) => return Err(self.undo_worktree(&primary.root_folder, &entry.path, made, had, e)),
         };
         let mut reply = json!({ "workspace": ws.workspace.name, "folder": ws.workspace.root_folder, "branch": branch });
         if let Some(placed) = &placed {
@@ -506,7 +509,7 @@ impl Work<'_> {
         if new {
             *made = Some(id.clone());
         }
-        let was_open = !new && is_open(host, &self.profile_id, &id);
+        let was_open = !new && in_use(host, &id);
         // A worktree of a Container workspace gets a container of its own
         // (ADR-0072), before anything starts in it.
         if was_open && !host.workspaces.container_enabled(&id)? {
@@ -551,7 +554,13 @@ impl Work<'_> {
                             &first.tab_id,
                             crate::workspace_store::TabUpdate { name: Some(name), ..Default::default() },
                         )?;
-                        let patch = LayoutOp::Patch { id: pane.id.clone(), set: pane.fields.clone(), unset: vec![] };
+                        // What the pane remembers of an Agent before this one.
+                        let unset = ["agentSessionId", "agentHandle"]
+                            .into_iter()
+                            .filter(|k| !pane.fields.contains_key(*k))
+                            .map(String::from)
+                            .collect();
+                        let patch = LayoutOp::Patch { id: pane.id.clone(), set: pane.fields.clone(), unset };
                         let pty = self.start(&id, &pane, None, || {
                             spawn::edit_quietly(host, &first.tab_id, &|_| vec![patch.clone()]).map(|_| ())
                         })?;
@@ -581,7 +590,15 @@ impl Work<'_> {
 
     /// `worktree new` failed after git made the worktree: nothing of it is
     /// kept. A folder that cannot be cleaned up is named in the error.
-    fn undo_worktree(&self, primary: &str, path: &str, made: Option<String>, why: CtlError) -> CtlError {
+    /// `had`: the Workspace this folder had before; it stays, closed.
+    fn undo_worktree(
+        &self,
+        primary: &str,
+        path: &str,
+        made: Option<String>,
+        had: Option<String>,
+        why: CtlError,
+    ) -> CtlError {
         // A Workspace the user (or the worktree watcher) had is theirs, and
         // so is what runs in it.
         let ours = match &made {
@@ -594,7 +611,13 @@ impl Work<'_> {
         }
         let mut left = Vec::new();
         if let Some(w) = workspace_at(self.host, &self.profile_id, path) {
-            if let Err(e) = crate::host_api::delete_workspace(self.host, None, &w.workspace.id) {
+            let id = &w.workspace.id;
+            let ended = if had.as_ref() == Some(id) {
+                crate::host_api::close_for_everyone(self.host, id)
+            } else {
+                crate::host_api::delete_workspace(self.host, None, id)
+            };
+            if let Err(e) = ended {
                 left.push(format!("its Workspace could not be removed ({e})"));
             }
         }
@@ -857,10 +880,17 @@ fn release_owned(host: &Host<'_>, profile_id: &str, owner: &str) {
 
 // ── Workspaces ──
 
-/// Whether a Workspace is Opened in its Profile, with or without an app.
-pub fn is_open(host: &Host<'_>, profile_id: &str, workspace_id: &str) -> bool {
+/// Whether something runs in a Workspace or a Client has it open. One only
+/// on the restore list does not count: nothing of it was started, for example
+/// with reopening at start turned off, so a call to it opens it first.
+pub fn in_use(host: &Host<'_>, workspace_id: &str) -> bool {
     host.ptys.control_tokens().window_for_workspace(workspace_id).is_some()
         || !host.holders.holders_of(workspace_id).is_empty()
+}
+
+/// Whether a Workspace is Opened in its Profile, with or without an app.
+pub fn is_open(host: &Host<'_>, profile_id: &str, workspace_id: &str) -> bool {
+    in_use(host, workspace_id)
         || host
             .workspaces
             .restore_set(profile_id)

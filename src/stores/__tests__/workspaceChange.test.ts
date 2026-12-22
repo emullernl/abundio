@@ -134,6 +134,23 @@ describe("Workspaces an Agent closed or removed", () => {
 		expect(h.detached).toEqual(["fa"]);
 	});
 
+	it("removing the one on screen goes to another open one", async () => {
+		h.list = [ws("a", terminal("pa", "x")), ws("b", terminal("pb", "y"))];
+		h.alive = ["y"];
+		await change({ opened: ["b"] });
+		useWorkspaceStore.setState({
+			activeWorkspaceId: "a",
+			focusedPaneId: "pa",
+		});
+		h.list = h.list.slice(1);
+		await change({});
+		expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("b");
+		expect(useWorkspaceStore.getState().focusedPaneId).not.toBe("pa");
+		h.list = [];
+		await change({});
+		expect(useWorkspaceStore.getState().activeWorkspaceId).toBeNull();
+	});
+
 	it("a removed one goes, and its unsaved text is kept", async () => {
 		h.list = [];
 		await change({});

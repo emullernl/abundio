@@ -272,7 +272,10 @@ impl abundio_core::host_api::HostClients for RequestClients<'_> {
         self.clients.set_profile(client, profile_id)
     }
     fn holder_key(&self, client: &ClientId) -> String {
-        holder_key(self.conn, client)
+        // An Agent's call opens a Workspace for every Client, not only this
+        // request's own (ADR-0100).
+        let conn = self.clients.connections.connection_of(client.as_str()).unwrap_or(self.conn);
+        holder_key(conn, client)
     }
     fn ptys_outlive_clients(&self) -> bool {
         self.clients.ptys_outlive_clients()

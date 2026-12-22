@@ -383,10 +383,9 @@ fn resolve_scope(host: &Host<'_>, caller: &Caller, workspace: Option<&str>) -> R
             &format!("the Workspace {:?} has lost its folder ({})", target.name, target.folder),
         ));
     }
-    let profile = store.profile_of(&target.id).ok().flatten().unwrap_or_default();
     Ok(Scope {
         // Opened nowhere: the Host opens it first, in the background.
-        open: !crate::control_work::is_open(host, &profile, &target.id),
+        open: !crate::control_work::in_use(host, &target.id),
         workspace_id: target.id,
         window_label: caller.window_label.clone(),
         client_id: None,
