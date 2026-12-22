@@ -33,6 +33,7 @@ import { TabBar } from "./components/TabBar";
 import { SplitContainer } from "./components/Terminal/SplitContainer";
 import { TerminalPool } from "./components/Terminal/TerminalPool";
 import { Titlebar } from "./components/Titlebar";
+import { UnsavedTextDialog } from "./components/UnsavedTextDialog";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { WhatsNewCard } from "./components/WhatsNewCard";
 import { useConfirmCloseTerminalTab } from "./hooks/useConfirmCloseTerminalTab";
@@ -49,6 +50,7 @@ import { useWorkspace } from "./hooks/useWorkspace";
 import { useWorktreeSync } from "./hooks/useWorktreeSync";
 import { startAgentCommandsSync } from "./lib/agentCommandsSync";
 import { startAgentControl } from "./lib/agentControl/handleControlRequest";
+import { syncSignals } from "./lib/agentControl/userSignals";
 import { cycleAgent } from "./lib/agentCycle";
 import {
 	finalizeAllOpenTurns,
@@ -124,6 +126,10 @@ import {
 } from "./lib/terminalClipboard";
 import { setAllTerminalsFontSize } from "./lib/terminalManager";
 import { unsavedFilePaths } from "./lib/unsavedFiles";
+import {
+	saveAllUnsavedText,
+	startUnsavedTextHandOver,
+} from "./lib/unsavedText";
 import { addWindowFocusListener } from "./lib/windowFocus";
 import { cycleOpenedWorkspace } from "./lib/workspaceCycle";
 import { isOrchestrator, workWorkspaces } from "./lib/workspaceKind";
@@ -182,6 +188,7 @@ import {
 	clearTabClose,
 	useTabCloseConfirmStore,
 } from "./stores/tabCloseConfirmStore";
+import { useUnsavedTextStore } from "./stores/unsavedTextStore";
 import { useUpdateStore } from "./stores/updateStore";
 import { startWatchOffers } from "./stores/watchOfferStore";
 import { useWindowUiStore } from "./stores/windowUiStore";
@@ -741,9 +748,17 @@ export function App() {
 		void (async () => {
 			if (await hostsApi.remoteProfileForWindow().catch(() => null)) return;
 			const have = await hostSettingsApi.get().catch(() => undefined);
-			if (have !== null) return;
+			if (have === undefined) return;
+			// Session resume became a Host setting later (ADR-0100): a record
+			// from before gets this computer's value, once.
+			if (have && have.resumeAgentSessions != null) return;
+			const { resumeAgentSessions } = useSettingsStore.getState();
 			await hostSettingsApi
-				.set(hostSettingsFromApp(useSettingsStore.getState()))
+				.set(
+					have
+						? { ...have, resumeAgentSessions }
+						: hostSettingsFromApp(useSettingsStore.getState()),
+				)
 				.then(() =>
 					console.info(
 						"[host settings] this computer's moved into its database",
@@ -850,9 +865,10 @@ export function App() {
 			// in other webviews, so ask about them first (ADR-0046).
 			const opened = [...usePtyActivityStore.getState().openedWorkspaceIds];
 			if (!(await confirmFileWindowsClean(opened))) return;
-			const dirtyPaneCount = Object.values(
-				useExplorerStore.getState().filePanes,
-			).filter((p) => p.isDirty).length;
+			const dirtyPaneCount =
+				Object.values(useExplorerStore.getState().filePanes).filter(
+					(p) => p.isDirty,
+				).length + useUnsavedTextStore.getState().entries.length;
 			const counts = busyCounts(usePtyActivityStore.getState().activities);
 			switch (decideWindowClose(dirtyPaneCount, hasBusyWork(counts))) {
 				case "save-confirm":
@@ -934,16 +950,22 @@ export function App() {
 	// confirmation, and answer its Save and Quit by saving all of them.
 	useEffect(() => {
 		let last = "";
-		const report = (paths: string[]) => {
+		const report = () => {
+			const paths = [
+				...new Set([
+					...unsavedFilePaths(useExplorerStore.getState().filePanes),
+					...useUnsavedTextStore.getState().entries.map((t) => t.filePath),
+				]),
+			].sort();
 			const key = paths.join("\n");
 			if (key === last) return;
 			last = key;
 			windowSession.reportUnsavedFiles(paths).catch(() => {});
 		};
-		report(unsavedFilePaths(useExplorerStore.getState().filePanes));
-		const unsubscribe = useExplorerStore.subscribe((state) => {
-			report(unsavedFilePaths(state.filePanes));
-		});
+		report();
+		const unsubscribe = useExplorerStore.subscribe(report);
+		const unsubscribeKept = useUnsavedTextStore.subscribe(report);
+		const stopHandOver = startUnsavedTextHandOver();
 		const unlisten = windowSession.onSaveAllBeforeQuit(() => {
 			const explorer = useExplorerStore.getState();
 			for (const [paneId, pane] of Object.entries(explorer.filePanes)) {
@@ -953,9 +975,12 @@ export function App() {
 					});
 				}
 			}
+			void saveAllUnsavedText();
 		});
 		return () => {
 			unsubscribe();
+			unsubscribeKept();
+			stopHandOver();
 			unlisten.then((fn) => fn()).catch(() => {});
 		};
 	}, []);
@@ -972,6 +997,13 @@ export function App() {
 	useEffect(() => {
 		if (!workspacesInitialized) return;
 		return installOrchestratorSession();
+	}, [workspacesInitialized, activeProfileId]);
+
+	// What this Profile's Agents show the user, some of it raised while no app
+	// was here to see it (ADR-0100). A Joined profile's: `joinedStore`.
+	useEffect(() => {
+		if (!workspacesInitialized || !activeProfileId) return;
+		void syncSignals(null, activeProfileId);
 	}, [workspacesInitialized, activeProfileId]);
 
 	// Go ▸ Orchestrator in the native menu (ADR-0057).
@@ -1746,10 +1778,11 @@ export function App() {
 					const dirtyEntries = Object.entries(
 						useExplorerStore.getState().filePanes,
 					).filter(([, p]) => p.isDirty);
-					const name =
-						dirtyEntries.length === 1
-							? (dirtyEntries[0][1].fileName ?? "file")
-							: `${dirtyEntries.length} files`;
+					const names = [
+						...dirtyEntries.map(([, p]) => p.fileName ?? "file"),
+						...useUnsavedTextStore.getState().entries.map((t) => t.fileName),
+					];
+					const name = names.length === 1 ? names[0] : `${names.length} files`;
 					return (
 						<SaveConfirmDialog
 							fileName={name}
@@ -1760,6 +1793,8 @@ export function App() {
 									),
 								);
 								setAppCloseRequested(false);
+								// One that cannot be saved without asking is asked about.
+								if (!(await saveAllUnsavedText())) return;
 								await proceedWithClose();
 							}}
 							onDontSave={async () => {
@@ -1784,6 +1819,7 @@ export function App() {
 				/>
 			)}
 			<FileWindowCloseConfirmDialog />
+			<UnsavedTextDialog />
 			<DragPanePreview />
 			<UpdatePrompt />
 			<WhatsNewCard />

@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
+	cleared: [] as unknown[],
+	listed: [] as unknown[],
 	sent: [] as unknown[],
 	visible: true,
 	blurredMs: null as number | null,
@@ -11,6 +13,16 @@ const h = vi.hoisted(() => ({
 vi.mock("@tauri-apps/plugin-notification", () => ({
 	sendNotification: (n: unknown) => h.sent.push(n),
 	onAction: async () => () => {},
+}));
+vi.mock("../../ipc", async (original) => ({
+	...(await original<object>()),
+	agentSignals: {
+		clear: async (...a: unknown[]) => {
+			h.cleared.push(a);
+		},
+		list: async () => h.listed,
+		onChanged: async () => () => {},
+	},
 }));
 vi.mock("../../notificationRouter", () => ({
 	isPaneVisible: () => h.visible,
@@ -28,22 +40,33 @@ const sent = h.sent;
 
 import { useAgentSignalsStore } from "../../../stores/agentSignalsStore";
 import { useOrchestratorStore } from "../../../stores/orchestratorStore";
-import { usePtyActivityStore } from "../../../stores/ptyActivityStore";
 import { useWindowUiStore } from "../../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../../stores/workspaceStore";
 import { notePaneInput } from "../../paneInput";
-import { requireAgentCaller } from "../handleControlRequest";
 import {
+	flagSummary,
 	NOTIFY_POPUP_GAP_MS,
 	notifyPopupAllowed,
-	notifyUser,
+	onSignals,
 	startSignalClearing,
+	syncSignals,
 } from "../userSignals";
 
+/** A pane's Agent raises a flag, as its Host tells it. */
+const raise = (paneId: string, message: string, id = `${paneId}:${message}`) =>
+	onSignals({
+		paneId,
+		workspaceId: "ws",
+		flag: { id, message, at: 1, by: "Agent One" },
+		progress: null,
+	});
 const flags = () => useAgentSignalsStore.getState().flags;
 
 beforeEach(() => {
 	sent.length = 0;
+	h.cleared.length = 0;
+	h.listed = [];
+	sessionStorage.clear();
 	h.visible = true;
 	h.blurredMs = null;
 	h.windowFocused = true;
@@ -77,24 +100,88 @@ describe("notifyPopupAllowed", () => {
 	});
 });
 
-describe("notifyUser", () => {
-	it("flags the pane, and pops once while the user is away", () => {
+describe("a flag raised", () => {
+	it("shows, and pops once while the user is away", () => {
 		h.visible = false;
-		expect(notifyUser("pane-n1", "Agent One", "Tests are green").popup).toBe(
-			true,
-		);
+		raise("pane-n1", "Tests are green");
 		expect(flags()["pane-n1"].message).toBe("Tests are green");
 		expect(sent).toHaveLength(1);
 		expect(JSON.stringify(sent[0])).toContain("Agent One: Tests are green");
 		// A second call inside the minute only updates the message.
-		expect(notifyUser("pane-n1", "Agent One", "Still green").popup).toBe(false);
+		raise("pane-n1", "Still green");
 		expect(flags()["pane-n1"].message).toBe("Still green");
 		expect(sent).toHaveLength(1);
 	});
-	it("flags without a popup when the user is looking", () => {
-		expect(notifyUser("pane-n2", "A", "hi").popup).toBe(false);
-		expect(flags()["pane-n2"]).toBeDefined();
+	it("does not pop when the user is looking, nor for a Progress line", () => {
+		raise("pane-n2", "hi");
+		h.visible = false;
+		onSignals({
+			paneId: "pane-n2",
+			workspaceId: "ws",
+			flag: flags()["pane-n2"],
+			progress: "2 of 3",
+		});
+		expect(useAgentSignalsStore.getState().progress["pane-n2"]).toBe("2 of 3");
 		expect(sent).toHaveLength(0);
+	});
+	it("goes when another app cleared it", () => {
+		raise("pane-n3", "hi");
+		onSignals({
+			paneId: "pane-n3",
+			workspaceId: "ws",
+			flag: null,
+			progress: null,
+		});
+		expect(flags()["pane-n3"]).toBeUndefined();
+		expect(h.cleared).toEqual([]);
+	});
+});
+
+describe("coming back to a Host", () => {
+	const signals = (paneId: string, by: string) => ({
+		paneId,
+		workspaceId: "ws",
+		flag: { id: `f-${paneId}`, message: "done", at: 1, by },
+		progress: null,
+	});
+
+	it("tells of every flag not shown before in one notification, once", async () => {
+		raise("s1", "seen already", "f-s1");
+		h.listed = [
+			signals("s1", "Agent One"),
+			signals("s2", "Agent Two"),
+			signals("s3", "Agent Three"),
+		];
+		await syncSignals(null, "p");
+		expect(Object.keys(flags()).sort()).toEqual(["s1", "s2", "s3"]);
+		expect(sent).toHaveLength(1);
+		expect(JSON.stringify(sent[0])).toContain(
+			"2 Agents want your attention: Agent Two, Agent Three",
+		);
+		await syncSignals(null, "p");
+		expect(sent).toHaveLength(1);
+	});
+
+	it("shows one flag with its Agent's own message", async () => {
+		h.listed = [signals("s4", "Agent Four")];
+		await syncSignals(null, "p");
+		expect(JSON.stringify(sent[0])).toContain("Agent Four: done");
+	});
+
+	it("drops what the Host no longer has", async () => {
+		raise("gone", "old");
+		await syncSignals(null, "p");
+		expect(flags()).toEqual({});
+	});
+});
+
+describe("flagSummary", () => {
+	it("counts what it does not name", () => {
+		const f = (by: string) => ({ by, message: "m" });
+		expect(flagSummary([])).toBeNull();
+		expect(flagSummary(["A", "B", "C", "D", "E"].map(f))).toBe(
+			"5 Agents want your attention: A, B, C and 2 more",
+		);
 	});
 });
 
@@ -106,15 +193,17 @@ describe("when a flag clears", () => {
 	afterEach(() => stop());
 
 	it("on typing into the pane", () => {
-		useAgentSignalsStore.getState().setFlag("a", "look");
+		raise("a", "look");
 		notePaneInput("b");
 		expect(flags().a).toBeDefined();
 		notePaneInput("a");
 		expect(flags().a).toBeUndefined();
+		// Its Host is told, so it goes in every app; by id, so a newer one stays.
+		expect(h.cleared).toEqual([[expect.any(String), "a", "a:look"]]);
 	});
 
 	it("when focus moves to the pane, only with the Window focused", () => {
-		useAgentSignalsStore.getState().setFlag("a", "look");
+		raise("a", "look");
 		h.windowFocused = false;
 		useWorkspaceStore.setState({ focusedPaneId: "a" });
 		expect(flags().a).toBeDefined();
@@ -129,46 +218,11 @@ describe("when a flag clears", () => {
 		useWorkspaceStore.setState({ focusedPaneId: "orch" });
 		useWindowUiStore.setState({ orchestratorViewOpen: true });
 		useOrchestratorStore.setState({ peekPaneId: "a", peekFocused: false });
-		useAgentSignalsStore.getState().setFlag("a", "look");
+		raise("a", "look");
 		useOrchestratorStore.setState({ peekFocused: true });
 		expect(flags().a).toBeUndefined();
 		useWindowUiStore.setState({ orchestratorViewOpen: false });
 		useOrchestratorStore.setState({ peekPaneId: null, peekFocused: false });
 		useWorkspaceStore.setState({ focusedPaneId: null });
-	});
-});
-
-describe("requireAgentCaller", () => {
-	it("refuses a plain shell and allows an Agent", () => {
-		usePtyActivityStore.setState({
-			activities: {
-				sh: {
-					state: "idle",
-					lastOutputAt: null,
-					hasEverReceivedOutput: true,
-					detectionMode: "shell",
-					hookDriven: false,
-					shellCommandRunning: false,
-				},
-				ag: {
-					state: "active",
-					lastOutputAt: null,
-					hasEverReceivedOutput: true,
-					detectionMode: "agent",
-					hookDriven: true,
-					shellCommandRunning: false,
-				},
-			},
-		});
-		const caller = (ptyId: string) => ({
-			ptyId,
-			paneId: "p",
-			workspaceId: "ws",
-		});
-		expect(() => requireAgentCaller(caller("sh"))).toThrow(
-			expect.objectContaining({ code: "agents_only" }),
-		);
-		expect(() => requireAgentCaller(caller("none"))).toThrow();
-		expect(() => requireAgentCaller(caller("ag"))).not.toThrow();
 	});
 });

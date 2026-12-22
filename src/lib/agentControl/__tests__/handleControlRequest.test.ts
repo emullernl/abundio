@@ -1,20 +1,27 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const paneNumbers = vi.fn();
+const dirtyWindows = vi.fn();
 vi.mock("../../ipc", () => ({
-	agentControl: {
-		paneNumbers: (...a: unknown[]) => paneNumbers(...a),
-		handleCheck: async () => ({ ok: true }),
-		handleDefault: async () => "Agent One",
-	},
+	agentControl: {},
+	agentSignals: {},
+	fileWindows: { dirty: (ids: string[]) => dirtyWindows(ids) },
+	workspaces: { setRestoreOpened: async () => {} },
 	tabs: { update: async () => {} },
+}));
+const openFileFor = vi.fn();
+vi.mock("../fileOpen", () => ({
+	openFileFor: (...a: unknown[]) => openFileFor(...a),
+}));
+const revealed: string[] = [];
+vi.mock("../../paneLocation", async (original) => ({
+	...(await original<object>()),
+	revealPane: (paneId: string) => revealed.push(paneId),
 }));
 
 const terminals = new Map<string, unknown>();
 vi.mock("../../terminalManager", () => ({
 	getTerminal: (id: string) => terminals.get(id),
-	startPtyUnlessShown: () => () => {},
 	noteControlInput: vi.fn(),
 }));
 
@@ -22,6 +29,7 @@ import {
 	BADGE_MIN_VISIBLE_MS,
 	useControlBadgeStore,
 } from "../../../stores/controlBadgeStore";
+import { useExplorerStore } from "../../../stores/explorerStore";
 import { usePtyActivityStore } from "../../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../../stores/workspaceStore";
 import { noteControlInput } from "../../terminalManager";
@@ -52,9 +60,10 @@ const layout = {
 
 beforeEach(() => {
 	terminals.clear();
-	paneNumbers.mockImplementation(async (_ws: string, ids: string[]) =>
-		ids.map((id, i) => [id, i + 1]),
-	);
+	revealed.length = 0;
+	openFileFor.mockReset().mockResolvedValue({ opened: "tab" });
+	dirtyWindows.mockReset().mockResolvedValue([]);
+	useExplorerStore.setState({ filePanes: {} });
 	useWorkspaceStore.setState({
 		workspaces: [
 			{
@@ -90,17 +99,95 @@ beforeEach(() => {
 	});
 });
 
-describe("runRequest", () => {
-	it("opens the caller's own Workspace for Rust's reads: nothing to do", async () => {
-		expect(await runRequest(caller, { op: "workspace.open" })).toEqual({
-			opened: true,
-		});
+const fileOpen = {
+	op: "file.open" as const,
+	path: "/w/a.ts",
+	rel: "a.ts",
+	window: false,
+	focus: false,
+	line: null,
+	diff: false,
+	preview: false,
+	commit: null,
+};
+
+describe("file open", () => {
+	it("shows the file in the target Workspace", async () => {
+		expect(await runRequest(caller, fileOpen)).toEqual({ opened: "tab" });
+		expect(openFileFor.mock.calls[0][2]).toBe("ws");
 	});
 
-	it("reports a Workspace this Window does not have", async () => {
+	it("waits for a Workspace the Host has just made", async () => {
+		const answer = runRequest(caller, fileOpen, undefined, {
+			workspaceId: "new",
+		});
+		await Promise.resolve();
+		expect(openFileFor).not.toHaveBeenCalled();
+		useWorkspaceStore.setState((s) => ({
+			workspaces: [
+				...s.workspaces,
+				{ ...s.workspaces[0], id: "new", tabs: [] },
+			],
+		}));
+		await answer;
+		expect(openFileFor.mock.calls[0][2]).toBe("new");
+	});
+
+	it("shows nothing once the Host stopped waiting", async () => {
+		const abort = new AbortController();
+		const answer = runRequest(caller, fileOpen, abort.signal, {
+			workspaceId: "never",
+		});
+		abort.abort();
+		await expect(answer).rejects.toMatchObject({ code: "cancelled" });
+		expect(openFileFor).not.toHaveBeenCalled();
+	});
+});
+
+describe("unsaved.check", () => {
+	it("names the Workspace's unsaved files, in panes and File windows", async () => {
+		const [ws] = useWorkspaceStore.getState().workspaces;
+		const withFile = {
+			...layout,
+			second: { type: "file", id: "f", filePath: "/w/b.ts" },
+		};
+		useWorkspaceStore.setState({
+			workspaces: [
+				{
+					...ws,
+					tabs: [{ ...ws.tabs[0], layoutJson: JSON.stringify(withFile) }],
+				},
+			],
+		});
+		useExplorerStore.setState({
+			filePanes: {
+				f: { filePath: "/w/b.ts", fileName: "b.ts", isDirty: true } as never,
+				elsewhere: { fileName: "x.ts", isDirty: true } as never,
+			},
+		});
+		dirtyWindows.mockResolvedValue([{ label: "md-1", filePath: "/w/a.md" }]);
+		expect(
+			await runRequest(caller, { op: "unsaved.check", workspaceIds: ["ws"] }),
+		).toEqual({ unsaved: ["a.md", "b.ts"] });
+	});
+
+	it("says so when it cannot tell", async () => {
+		dirtyWindows.mockRejectedValue(new Error("no"));
 		await expect(
-			runRequest({ ...caller, workspaceId: "other" }, { op: "workspace.open" }),
-		).rejects.toMatchObject({ code: "not_found" });
+			runRequest(caller, { op: "unsaved.check", workspaceIds: ["ws"] }),
+		).rejects.toMatchObject({ code: "state_unknown" });
+	});
+});
+
+describe("--focus", () => {
+	it("shows the pane, once it is here", async () => {
+		applyControlEffect({
+			type: "focus",
+			workspaceId: "ws",
+			tabId: "t",
+			paneId: "b",
+		});
+		await vi.waitFor(() => expect(revealed).toEqual(["b"]));
 	});
 });
 
@@ -132,8 +219,11 @@ describe("toReply", () => {
 			result: { a: 1 },
 		});
 		expect(
-			toReply({ status: "rejected", reason: new ControlError("busy", "no") }),
-		).toEqual({ error: { code: "busy", message: "no" } });
+			toReply({
+				status: "rejected",
+				reason: new ControlError("not_a_file", "no"),
+			}),
+		).toEqual({ error: { code: "not_a_file", message: "no" } });
 		expect(toReply({ status: "rejected", reason: new Error("boom") })).toEqual({
 			error: { code: "internal", message: "boom" },
 		});

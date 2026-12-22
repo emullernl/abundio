@@ -15,11 +15,15 @@ vi.mock("../ipc", () => ({
 		},
 	},
 }));
-vi.mock("../terminalManager", () => ({ teardownTerminal: () => {} }));
+const detached: string[] = [];
+vi.mock("../terminalManager", () => ({
+	teardownTerminal: () => {},
+	detachTerminal: (paneId: string) => detached.push(paneId),
+}));
 
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { closePaneNow, releaseOwner } from "../closePane";
+import { closePaneNow, dropClosedPane, releaseOwner } from "../closePane";
 import type { PaneNode, WorkspaceWithTabs } from "../types";
 
 const tree: PaneNode = {
@@ -92,14 +96,53 @@ describe("closePaneNow", () => {
 		expect(tabJson("t2")).not.toContain("spawnedBy");
 	});
 
-	it("without keepFocus, focuses the first terminal as before", async () => {
+	it("focuses the first terminal", async () => {
 		await closePaneNow("b");
 		expect(useWorkspaceStore.getState().focusedPaneId).toBe("a");
 	});
+});
 
-	it("with keepFocus, leaves focus on another open pane", async () => {
-		await closePaneNow("b", { keepFocus: true });
+describe("dropClosedPane (an Agent closed it, ADR-0100)", () => {
+	const closeB = () => {
+		// Its layout without the pane has already come in.
+		const [ws] = useWorkspaceStore.getState().workspaces;
+		const left = {
+			...tree,
+			second: { type: "terminal", id: "c", ptyId: "pc" },
+		};
+		useWorkspaceStore.setState({
+			workspaces: [
+				{
+					...ws,
+					tabs: ws.tabs.map((t) =>
+						t.id === "t1" ? { ...t, layoutJson: JSON.stringify(left) } : t,
+					),
+				},
+			],
+		});
+	};
+	beforeEach(() => {
+		detached.length = 0;
+		usePtyActivityStore.setState({ panePtyMap: { b: "pb", c: "pc" } });
+	});
+
+	it("lets go of the pane and leaves the user's focus where it is", () => {
+		closeB();
+		dropClosedPane("b");
+		expect(detached).toEqual(["b"]);
 		expect(useWorkspaceStore.getState().focusedPaneId).toBe("c");
+	});
+
+	it("moves focus only when it was on that pane", () => {
+		useWorkspaceStore.setState({ focusedPaneId: "b" });
+		closeB();
+		dropClosedPane("b");
+		expect(useWorkspaceStore.getState().focusedPaneId).toBe("a");
+	});
+
+	it("keeps a pane that is still in a layout", () => {
+		dropClosedPane("b");
+		expect(detached).toEqual([]);
 	});
 });
 

@@ -21,7 +21,6 @@ import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { recordThresholdHit } from "./activityGate";
-import { setShellIntegrationSeen } from "./agentControl/integrationSeen";
 import {
 	activityAction,
 	applyAgentExit,
@@ -636,10 +635,6 @@ export interface ManagedTerminal {
 	filterResetsTimer: ReturnType<typeof setTimeout> | null;
 	/** True once the shell's first precmd/command_end has fired — shell init is complete */
 	startupShellReady: boolean;
-	/** Shell integration has reported in this PTY (a prompt, a command or a
-	 *  cwd). `abundio pane run` types only into a shell it can see is at its
-	 *  prompt, which takes this. */
-	shellIntegrationSeen: boolean;
 	/** A **New task** spawn whose Agent has not started yet. Such a pane has no
 	 *  startup buffer (its `-c` shell never prints a prompt, so the buffer would
 	 *  only drain at the safety timeout), and the task script's `command_start`
@@ -1632,7 +1627,6 @@ export async function createTerminal(
 		startupBuffer: [],
 		startupFlushScheduled: false,
 		startupShellReady: false,
-		shellIntegrationSeen: false,
 		awaitingTaskStart: false,
 		refused: false,
 		containerRefusal: null,
@@ -1806,6 +1800,28 @@ export function startPtyUnlessShown(
 		},
 		subscribe: (listener) => subscribePaneRevision(paneId, listener),
 	});
+}
+
+/**
+ * Follow a running PTY whose pane is not on screen, without attaching: one an
+ * Agent started here, or that ran on while no app was connected. Its status
+ * and its Agent show at once (the Agents list, the badges); its text is
+ * loaded when the pane is first shown. Nothing is resized.
+ */
+export function followHiddenPty(
+	paneId: string,
+	ptyId: string,
+	cwd: string,
+): void {
+	const act = usePtyActivityStore.getState();
+	if (act.panePtyMap[paneId] || isPtySpawned(paneId)) return;
+	// It has its own: the one queued for a fresh start must not run later.
+	takePendingAgent(paneId);
+	useWorkspaceStore.getState().setPtyStatus(ptyId, { type: "running" });
+	act.initPty(ptyId);
+	act.registerPane(paneId, ptyId);
+	act.setCwd(ptyId, cwd);
+	void startBackgroundTracking(ptyId);
 }
 
 /**
@@ -2097,10 +2113,6 @@ async function initPty(
 			// Always parse and strip shell integration sequences in both modes,
 			// so command_end is detected even while in agent mode.
 			const { cleaned, commands } = shellIntegration.parse(data);
-			if (commands.length > 0 && !managed.shellIntegrationSeen) {
-				managed.shellIntegrationSeen = true;
-				setShellIntegrationSeen(paneId, true);
-			}
 
 			// Cache store state once per chunk to avoid repeated getState() calls
 			const actState = usePtyActivityStore.getState();
@@ -2974,8 +2986,6 @@ export async function restartPanePty(
 	managed.startupShellReady = false;
 	managed.awaitingTaskStart = false;
 	managed.awaitingTypedAgentStart = false;
-	managed.shellIntegrationSeen = false;
-	setShellIntegrationSeen(managed.paneId, false);
 	// `settled` deliberately stays true: the pane is already projected and
 	// painted, and clearing it would make the flush wait for the safety timeout.
 

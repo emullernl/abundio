@@ -4,7 +4,7 @@ import type { CodingAgent } from "./types";
  * **Host settings** (ADR-0064, `GLOSSARY.md`), as a Host keeps them
  * (`host_settings.rs`): which built-in Agents are on there, its custom
  * Agents, whether Abundio writes its hooks and skill into them, its default
- * shell and scrollback.
+ * shell and scrollback, and **Session resume**.
  */
 export interface HostSettings {
 	/** Built-in Agent id → on here. One not listed is off. */
@@ -22,6 +22,16 @@ export interface HostSettings {
 	/** The **Docker context** for Container workspaces; `null`: the current
 	 *  one, if it is on this Host. Missing from an older Host's record. */
 	dockerContext?: string | null;
+	/** **Session resume** (ADR-0050): relaunched Agents go on in their own
+	 *  session. `null` or missing: never chosen there, which is on. */
+	resumeAgentSessions?: boolean | null;
+}
+
+/** Whether a Host's relaunched Agents resume their session. */
+export function resumesSessions(
+	s: Pick<HostSettings, "resumeAgentSessions"> | null | undefined,
+): boolean {
+	return s?.resumeAgentSessions ?? true;
 }
 
 /** This computer's Host settings as the app kept them until now, in its own
@@ -34,6 +44,7 @@ export function hostSettingsFromApp(app: {
 	terminalScrollback: number;
 	declinedWatchOffers: string[];
 	dockerContext?: string | null;
+	resumeAgentSessions?: boolean;
 }): HostSettings {
 	const agentSwitches: Record<string, boolean> = {};
 	for (const a of app.agents) if (a.builtin) agentSwitches[a.id] = a.enabled;
@@ -46,5 +57,6 @@ export function hostSettingsFromApp(app: {
 		scrollback: app.terminalScrollback,
 		declinedAgents: app.declinedWatchOffers,
 		dockerContext: app.dockerContext ?? null,
+		resumeAgentSessions: app.resumeAgentSessions ?? true,
 	};
 }

@@ -5,6 +5,7 @@ import {
 	joinedApi,
 	listenToThisWindow,
 } from "../lib/ipc";
+import { isKept } from "../lib/keptWorkspaces";
 import { parseTabLayout } from "../lib/paneTree";
 import { applyReconnectPlan, planFromHost } from "../lib/reconnectPlan";
 import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
@@ -13,14 +14,17 @@ import { isOrchestrator } from "../lib/workspaceKind";
 import {
 	agentsForHost,
 	readHostAgents,
+	resumeForHost,
 	stopStandInReread,
 } from "./hostAgentsStore";
 import { useMachineLoadStore } from "./machineLoadStore";
+import { useNotesStore } from "./notesStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
 import { usePtyActivityStore } from "./ptyActivityStore";
 import { useSettingsStore } from "./settingsStore";
 import {
 	clearPtyIds,
+	detachClosedElsewhere,
 	heardJoinedLayouts,
 	onJoinedWorkspacesChanged,
 	prepareLoadedWorkspaces,
@@ -127,6 +131,9 @@ function noteAway(hostId: string): void {
 	missed.set(hostId, ids);
 }
 
+/** Host → its Workspace changes heard so far, taken one at a time. */
+const changes = new Map<string, Promise<void>>();
+
 /** Hosts whose Opened workspaces this load already reopened. */
 const restored = new Set<string>();
 
@@ -162,6 +169,19 @@ async function restoreOpened(entry: JoinedEntry): Promise<void> {
 	}
 }
 
+/** Open a Host's Workspaces here, in the background: opened there by an
+ *  Agent, or in another app meanwhile. */
+function openHere(hostId: string, ids: readonly string[]): void {
+	const mine = useWorkspaceStore
+		.getState()
+		.workspaces.filter((w) => w.joined?.hostId === hostId);
+	for (const id of ids) {
+		if (mine.some((w) => w.id === id)) {
+			usePtyActivityStore.getState().markWorkspaceOpened(id);
+		}
+	}
+}
+
 /** Apply `reconnectPlan` to a Joined profile's Host this Window is back
  *  on. False when its restore list could not be read. */
 async function reconcileOpened(entry: JoinedEntry): Promise<boolean> {
@@ -190,6 +210,13 @@ async function reconcileOpened(entry: JoinedEntry): Promise<boolean> {
 		Array.isArray(missing) ? missing : null,
 	);
 	applyReconnectPlan(plan);
+	if (useSettingsStore.getState().reopenWorkspacesOnOpen) {
+		// One closed in this Window stays closed here (ADR-0097).
+		openHere(
+			entry.hostId,
+			plan.openedElsewhere.filter((id) => !isKept(id)),
+		);
+	}
 	return plan.recover;
 }
 
@@ -252,6 +279,8 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 				shown(list),
 				new Set(alive),
 				agents ?? agentsForHost(entry.hostId),
+				[],
+				resumeForHost(entry.hostId),
 			),
 			heard,
 		);
@@ -300,6 +329,16 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			setLink(entry.hostId, { state: "online" });
 			// Worktrees removed there while this Window was away.
 			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
+			// What its Agents show the user, and its notes, moved on meanwhile.
+			void import("../lib/agentControl/userSignals")
+				.then((m) => m.syncSignals(entry.hostId, entry.remoteProfileId))
+				.catch(() => {});
+			void useNotesStore.getState().syncNotes(
+				useWorkspaceStore
+					.getState()
+					.workspaces.filter((w) => w.joined?.hostId === entry.hostId)
+					.map((w) => w.id),
+			);
 			await restoreOpened(entry);
 			// Back after time away: what was closed elsewhere meanwhile shows
 			// closed here; when the Host cannot say, nothing is restarted.
@@ -347,13 +386,21 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			"host-connect-failed",
 			(e) => down(e.payload.host, e.payload.reason, e.payload.signIn),
 		);
-		onJoinedWorkspacesChanged((hostId, profileId) => {
+		onJoinedWorkspacesChanged((hostId, { profileId, opened, closed }) => {
 			const entry = get().entries.find(
 				(e) => e.hostId === hostId && e.remoteProfileId === profileId,
 			);
-			if (entry && refreshesOnChange(get().links[entry.hostId])) {
-				void refresh(entry).catch(() => {});
-			}
+			if (!entry) return;
+			// One change after the other: an older list must not land last.
+			const turn = (changes.get(hostId) ?? Promise.resolve()).then(async () => {
+				if (!entryOf(hostId)) return;
+				for (const id of closed ?? []) detachClosedElsewhere(id);
+				// The connect reads the list, and what is open there, itself.
+				if (!refreshesOnChange(get().links[hostId])) return;
+				await refresh(entry).catch(() => {});
+				openHere(hostId, opened ?? []);
+			});
+			changes.set(hostId, turn);
 		});
 	};
 

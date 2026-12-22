@@ -2,7 +2,7 @@ import { useAgentSignalsStore } from "../stores/agentSignalsStore";
 import { useExplorerStore } from "../stores/explorerStore";
 import { releaseOwnerOnHosts } from "../stores/joinedStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
-import { useWorkspaceStore } from "../stores/workspaceStore";
+import { restoreTabFocus, useWorkspaceStore } from "../stores/workspaceStore";
 import { agentControl } from "./ipc";
 import {
 	clearSpawnedBy,
@@ -13,7 +13,7 @@ import {
 	parseTabLayout,
 	removeNode,
 } from "./paneTree";
-import { teardownTerminal } from "./terminalManager";
+import { detachTerminal, teardownTerminal } from "./terminalManager";
 import type { PaneNode, Tab } from "./types";
 import { paneUnreachable, UnreachableError } from "./workspaceReach";
 
@@ -63,13 +63,10 @@ async function releaseSpawned(ownerPaneId: string) {
 /**
  * Close a pane now, with no confirmation: tear its terminal down, remove it
  * from its Tab (closing the Tab if it was the last pane) and, if it was in
- * the Tab on screen, focus another. The confirmed close and Agent control's
- * `pane close` both end here.
+ * the Tab on screen, focus another. (An Agent's `pane close` is carried out
+ * by the Host, ADR-0100: `dropClosedPane`.)
  */
-export async function closePaneNow(
-	paneId: string,
-	opts: { keepFocus?: boolean } = {},
-): Promise<void> {
+export async function closePaneNow(paneId: string): Promise<void> {
 	// Found by id rather than taken from the active Tab: a Fleet tile can
 	// close a pane in any Opened workspace (ADR-0040).
 	const loc = locatePane(paneId);
@@ -122,20 +119,33 @@ export async function closePaneNow(
 	}
 	if (node?.type === "terminal") await releaseSpawned(paneId);
 	if (!newLayout || !inActiveTab) return;
-	// `keepFocus` (Agent control): leave focus where it is when it is on
-	// another pane still open, so an Agent closing a pane it spawned does not
-	// pull focus from wherever the user is. Otherwise focus the first terminal.
-	const focused = useWorkspaceStore.getState().focusedPaneId;
-	if (
-		opts.keepFocus &&
-		focused &&
-		focused !== paneId &&
-		containsPane(newLayout, focused)
-	) {
-		return;
-	}
 	const terminals = collectTerminals(newLayout);
 	useWorkspaceStore
 		.getState()
 		.setFocusedPane(terminals.length > 0 ? terminals[0].id : null);
+}
+
+/**
+ * A pane closed on its backend, by an Agent or in another Window: drop what
+ * this Window still holds of it. Its layout came first, so a pane still in
+ * one is not gone. Focus moves only when it was on that pane.
+ */
+export function dropClosedPane(paneId: string): void {
+	if (locatePane(paneId)) return;
+	if (usePtyActivityStore.getState().panePtyMap[paneId]) detachTerminal(paneId);
+	useAgentSignalsStore.getState().forget(paneId);
+	const s = useWorkspaceStore.getState();
+	if (s.focusedPaneId !== paneId) return;
+	const tab = s.getActiveTab();
+	useWorkspaceStore.setState({
+		focusedPaneId:
+			tab && s.activeWorkspaceId
+				? restoreTabFocus(
+						s.workspaces,
+						s.activeWorkspaceId,
+						tab.id,
+						s.focusedPaneByTab,
+					)
+				: null,
+	});
 }

@@ -217,8 +217,11 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 	});
 
 	it("starts the Agent fresh when session resume is off", async () => {
-		useSettingsStore.setState({ resumeAgentSessions: false });
-		hostSettings.mockResolvedValue(settingsWith({ claude: true }));
+		// The Host's own setting (ADR-0100); this computer's is on.
+		hostSettings.mockResolvedValue({
+			...settingsWith({ claude: true }),
+			resumeAgentSessions: false,
+		});
 		await loadWindow();
 		expect(takePendingAgent("p-agent")?.command).toBe("claude");
 	});

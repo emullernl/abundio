@@ -342,7 +342,9 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			};
 		}
 		case "note_get":
-			return "";
+			return { content: "", revision: 0 };
+		case "agent_signals_list":
+			return [];
 
 		// ── Git ──
 		case "git_fetch_bundle":

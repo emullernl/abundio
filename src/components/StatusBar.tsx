@@ -17,6 +17,7 @@ import { useWorkspaceStore } from "../stores/workspaceStore";
 import { Folder, GitBranch, Grid, Terminal } from "./Icons";
 import { IncomingChip } from "./IncomingChip";
 import { MachineLoadReadout } from "./MachineLoadReadout";
+import { UnsavedTextChip } from "./UnsavedTextDialog";
 import { InjectedBundlePill } from "./WorkspaceEnv/InjectedBundlePill";
 
 function Separator() {
@@ -257,6 +258,7 @@ export function StatusBar() {
 	const rightCluster = (
 		// Pinned: it never shrinks, so the left cluster always gives way first.
 		<div className="flex items-center gap-3 flex-shrink-0 whitespace-nowrap">
+			<UnsavedTextChip />
 			<MachineLoadReadout />
 			{activeProfile && (
 				<>

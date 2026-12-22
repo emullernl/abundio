@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { create } from "zustand";
 import { BUILTIN_AGENTS } from "../lib/agents";
-import type { HostSettings } from "../lib/hostSettings";
+import { type HostSettings, resumesSessions } from "../lib/hostSettings";
 import { joinedApi, listen } from "../lib/ipc";
 import type { CodingAgent } from "../lib/types";
 import { useProfileStore } from "./profileStore";
@@ -156,6 +156,32 @@ export function agentsForHost(hostId: string | null): CodingAgent[] {
 	return hostId
 		? (useHostAgentsStore.getState().byHost[hostId] ?? EMPTY)
 		: useSettingsStore.getState().agents;
+}
+
+/** Whether a Host's relaunched Agents resume their session (**Session
+ *  resume**, a Host setting); `null`: this computer's. On until read. */
+export function resumeForHost(hostId: string | null): boolean {
+	return hostId
+		? resumesSessions(useHostAgentsStore.getState().settings[hostId])
+		: useSettingsStore.getState().resumeAgentSessions;
+}
+
+/** `resumeForHost` for the Host a pane is on. */
+export function resumeForPane(paneId: string): boolean {
+	const store = useWorkspaceStore.getState();
+	return resumeForHost(
+		hostOfWorkspace(store.findWorkspaceForPane?.(paneId)?.id),
+	);
+}
+
+/** `resumeForHost` for the Host a Workspace is on, as a hook. */
+export function useResumeForWorkspace(workspaceId: string): boolean {
+	const host = useHostOfWorkspace(workspaceId);
+	const onHost = useHostAgentsStore((s) =>
+		host ? resumesSessions(s.settings[host]) : true,
+	);
+	const own = useSettingsStore((s) => s.resumeAgentSessions);
+	return host ? onHost : own;
 }
 
 export function agentsForWorkspace(

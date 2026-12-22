@@ -11,6 +11,9 @@
  * Window still holds every one again, or another app's close would end
  * terminals shown here.
  *
+ * `openedElsewhere` are the ones opened meanwhile, by an Agent or in another
+ * app (ADR-0100): a Joined profile's open here too, in the background.
+ *
  * The list cannot speak for every Workspace: the Orchestrator workspace is
  * never on it, nor one whose folder is missing (ADR-0053). Those
  * (`unjudged`) are never taken for closed elsewhere.
@@ -29,15 +32,26 @@ export function reconnectPlan(
 	openedHere: readonly string[],
 	hostOpened: readonly string[] | null,
 	unjudged: ReadonlySet<string> = new Set(),
-): { closedElsewhere: string[]; stillOpen: string[]; recover: boolean } {
+): {
+	closedElsewhere: string[];
+	stillOpen: string[];
+	openedElsewhere: string[];
+	recover: boolean;
+} {
 	if (!hostOpened) {
-		return { closedElsewhere: [], stillOpen: [...openedHere], recover: false };
+		return {
+			closedElsewhere: [],
+			stillOpen: [...openedHere],
+			openedElsewhere: [],
+			recover: false,
+		};
 	}
 	const listed = new Set(hostOpened);
 	const closed = (id: string) => !listed.has(id) && !unjudged.has(id);
 	return {
 		closedElsewhere: openedHere.filter(closed),
 		stillOpen: openedHere.filter((id) => !closed(id)),
+		openedElsewhere: hostOpened.filter((id) => !openedHere.includes(id)),
 		recover: true,
 	};
 }

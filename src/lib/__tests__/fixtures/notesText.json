@@ -1,0 +1,8896 @@
+[
+	{
+		"op": "read",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"expected": ""
+	},
+	{
+		"op": "read",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"expected": "Plan **now** or *later*\n~~old~~\nnext line\n***~~all~~***\n\n- a bullet\n- \n- [x] done\n  - [ ] sub é ☃ 🎉\n- [ ] ship\nquoted"
+	},
+	{
+		"op": "read",
+		"doc": {
+			"type": "doc",
+			"content": []
+		},
+		"expected": ""
+	},
+	{
+		"op": "read",
+		"doc": {
+			"type": "doc"
+		},
+		"expected": ""
+	},
+	{
+		"op": "write",
+		"text": "",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "  \n\n ",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "one\n\ntwo",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "one"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "two"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "Plan **now** or *later*\n- [ ] one\n  - [x] ~~two~~\n- a bullet\nEnd",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "one"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": true
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "two",
+															"marks": [
+																{
+																	"type": "strike"
+																}
+															]
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "End"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "- [X] done\n      - [ ] too deep\n- next\n  under next\n    - deeper",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "too deep"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "next"
+										}
+									]
+								},
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "under next"
+										}
+									]
+								},
+								{
+									"type": "bulletList",
+									"content": [
+										{
+											"type": "listItem",
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "deeper"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "* star\n*not a bullet*\n-no space\n- ",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "star"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "not a bullet",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "-no space"
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "a **b** *c* ~~d~~ ***e*** 2*3 = 6 ** ~~",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "a "
+						},
+						{
+							"type": "text",
+							"text": "b",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "c",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "d",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "e",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " 2"
+						},
+						{
+							"type": "text",
+							"text": "3 = 6 ",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": "* ~~"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "**é☃** *🎉* ****",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "é☃",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "🎉",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "**"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "write",
+		"text": "- [ ]\n- [y] no box\n\ttabbed",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[ ]"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[y] no box"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "tabbed"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "  \n\n ",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "  \n\n ",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "one\n\ntwo",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "one"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "two"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "one\n\ntwo",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "one"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "two"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "Plan **now** or *later*\n- [ ] one\n  - [x] ~~two~~\n- a bullet\nEnd",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "one"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": true
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "two",
+															"marks": [
+																{
+																	"type": "strike"
+																}
+															]
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "End"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "Plan **now** or *later*\n- [ ] one\n  - [x] ~~two~~\n- a bullet\nEnd",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "one"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": true
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "two",
+															"marks": [
+																{
+																	"type": "strike"
+																}
+															]
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "End"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "- [X] done\n      - [ ] too deep\n- next\n  under next\n    - deeper",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "too deep"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "next"
+										}
+									]
+								},
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "under next"
+										}
+									]
+								},
+								{
+									"type": "bulletList",
+									"content": [
+										{
+											"type": "listItem",
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "deeper"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "- [X] done\n      - [ ] too deep\n- next\n  under next\n    - deeper",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "too deep"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "next"
+										}
+									]
+								},
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "under next"
+										}
+									]
+								},
+								{
+									"type": "bulletList",
+									"content": [
+										{
+											"type": "listItem",
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "deeper"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "* star\n*not a bullet*\n-no space\n- ",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "star"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "not a bullet",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "-no space"
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "* star\n*not a bullet*\n-no space\n- ",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "star"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "not a bullet",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "-no space"
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "a **b** *c* ~~d~~ ***e*** 2*3 = 6 ** ~~",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "a "
+						},
+						{
+							"type": "text",
+							"text": "b",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "c",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "d",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "e",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " 2"
+						},
+						{
+							"type": "text",
+							"text": "3 = 6 ",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": "* ~~"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "a **b** *c* ~~d~~ ***e*** 2*3 = 6 ** ~~",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "a "
+						},
+						{
+							"type": "text",
+							"text": "b",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "c",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "d",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "e",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " 2"
+						},
+						{
+							"type": "text",
+							"text": "3 = 6 ",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": "* ~~"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "**é☃** *🎉* ****",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "é☃",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "🎉",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "**"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "**é☃** *🎉* ****",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "é☃",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "🎉",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " "
+						},
+						{
+							"type": "text",
+							"text": "**"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"text": "- [ ]\n- [y] no box\n\ttabbed",
+		"byline": "Claude 1",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Claude 1:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[ ]"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[y] no box"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "tabbed"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "append",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph"
+				}
+			]
+		},
+		"text": "- [ ]\n- [y] no box\n\ttabbed",
+		"byline": "p2",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "p2:",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[ ]"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "[y] no box"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "tabbed"
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "- [ ] ship",
+		"new": "- [x] ship",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "ship",
+		"new": "ship **today**",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship "
+										},
+										{
+											"type": "text",
+											"text": "today",
+											"marks": [
+												{
+													"type": "bold"
+												}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "now",
+		"new": "soon",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "soon",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "**now** or *later*\n~~old~~",
+		"new": "only\nthis",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan only"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "this"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "a bullet",
+		"new": "Now:",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "Now:"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "- [x] done\n  - [ ] sub é ☃ 🎉",
+		"new": "",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "🎉",
+		"new": "- x",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ - x"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "nope",
+		"new": "x",
+		"expected": "not_found"
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "- [",
+		"new": "x",
+		"expected": "ambiguous"
+	},
+	{
+		"op": "edit",
+		"doc": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "blockquote",
+					"content": [
+						{
+							"type": "paragraph",
+							"content": [
+								{
+									"type": "text",
+									"text": "quoted"
+								}
+							]
+						}
+					]
+				}
+			]
+		},
+		"old": "quoted",
+		"new": "",
+		"expected": {
+			"type": "doc",
+			"content": [
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "Plan "
+						},
+						{
+							"type": "text",
+							"text": "now",
+							"marks": [
+								{
+									"type": "bold"
+								}
+							]
+						},
+						{
+							"type": "text",
+							"text": " or "
+						},
+						{
+							"type": "text",
+							"text": "later",
+							"marks": [
+								{
+									"type": "italic"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "old",
+							"marks": [
+								{
+									"type": "strike"
+								}
+							]
+						},
+						{
+							"type": "hardBreak"
+						},
+						{
+							"type": "text",
+							"text": "next line"
+						}
+					]
+				},
+				{
+					"type": "paragraph",
+					"content": [
+						{
+							"type": "text",
+							"text": "all",
+							"marks": [
+								{
+									"type": "bold"
+								},
+								{
+									"type": "italic"
+								},
+								{
+									"type": "strike"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "paragraph"
+				},
+				{
+					"type": "bulletList",
+					"content": [
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "a bullet"
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "listItem",
+							"content": [
+								{
+									"type": "paragraph"
+								}
+							]
+						}
+					]
+				},
+				{
+					"type": "taskList",
+					"attrs": {
+						"tight": true
+					},
+					"content": [
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": true
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "done"
+										}
+									]
+								},
+								{
+									"type": "taskList",
+									"content": [
+										{
+											"type": "taskItem",
+											"attrs": {
+												"checked": false
+											},
+											"content": [
+												{
+													"type": "paragraph",
+													"content": [
+														{
+															"type": "text",
+															"text": "sub é ☃ 🎉"
+														}
+													]
+												}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"type": "taskItem",
+							"attrs": {
+								"checked": false
+							},
+							"content": [
+								{
+									"type": "paragraph",
+									"content": [
+										{
+											"type": "text",
+											"text": "ship"
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	}
+]

@@ -1,6 +1,7 @@
 import { Channel, invoke as realInvoke } from "@tauri-apps/api/core";
 import {
 	emit as realEmit,
+	emitTo as realEmitTo,
 	listen as realListen,
 	type UnlistenFn,
 } from "@tauri-apps/api/event";
@@ -140,6 +141,17 @@ export function listen<T>(
  *  sync). A no-op in the browser demo, which has one window only. */
 export function emit(event: string, payload?: unknown): Promise<void> {
 	return isDemoMode() ? Promise.resolve() : realEmit(event, payload);
+}
+
+/** Send an event to one window by its label (`listenToThisWindow` there). */
+function emitToWindow(
+	label: string,
+	event: string,
+	payload: unknown,
+): Promise<void> {
+	return isDemoMode()
+		? Promise.resolve()
+		: realEmitTo({ kind: "WebviewWindow", label }, event, payload);
 }
 
 /** The **User guide** on the website (ADR-0083). Rust holds the URL and opens
@@ -1081,13 +1093,27 @@ export interface WorkspaceRestoreSet {
 	active: string | null;
 }
 
-export const notes = {
-	/** Fetch a workspace's note (TipTap JSON string). `""` means no note yet. */
-	get: (workspaceId: string) => invoke<string>("note_get", { workspaceId }),
+/** A Workspace's note as its backend has it: TipTap JSON (`""`: none yet),
+ *  and its revision, one more with every save (ADR-0100). */
+export interface Note {
+	content: string;
+	revision: number;
+}
 
-	/** Upsert a workspace's note. `content` is an opaque TipTap JSON string. */
-	set: (workspaceId: string, content: string) =>
-		invoke<void>("note_set", { workspaceId, content }),
+/** What a save got: the new revision, or, when it was made from an older
+ *  one than the backend has, the note as it is there. */
+export type NoteSaveAnswer =
+	| { saved: true; revision: number }
+	| { saved: false; note: Note };
+
+export const notes = {
+	/** Fetch a workspace's note. */
+	get: (workspaceId: string) => invoke<Note>("note_get", { workspaceId }),
+
+	/** Save a workspace's note, made from revision `baseRevision`. Refused
+	 *  when the note is newer than that (ADR-0100). */
+	set: (workspaceId: string, content: string, baseRevision: number) =>
+		invoke<NoteSaveAnswer>("note_set", { workspaceId, content, baseRevision }),
 };
 
 export const profiles = {
@@ -1820,6 +1846,19 @@ function onMachine<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
 	return realInvoke<T>("host_call", { command, args });
 }
 
+/** Files on exactly one machine, for text whose Workspace is gone from the
+ *  Window: with no Workspace, a path says nothing about where it is. */
+export const machineFiles = {
+	read: (hostId: string | null, path: string) =>
+		onMachine<FileContent>(hostId, "fs_read_file", { path }),
+	write: (hostId: string | null, path: string, content: string) =>
+		onMachine<void>(hostId, "fs_write_file", { path, content }),
+	kinds: (hostId: string | null, paths: string[]) =>
+		onMachine<Array<"file" | "dir" | "missing">>(hostId, "fs_path_kinds", {
+			paths,
+		}),
+};
+
 export const fs = {
 	listDir: (path: string) => invoke<DirEntry[]>("fs_list_dir", { path }),
 	/** The home folder where the Window's backend runs (a Host's, remotely). */
@@ -2482,6 +2521,15 @@ export interface DirtyFileWindow {
 	filePath: string;
 }
 
+/** A File window's unsaved text, handed to its Profile window. */
+export interface FileWindowText {
+	workspaceName: string;
+	filePath: string;
+	content: string;
+	/** What was on disk when it was last read or saved. */
+	base: string;
+}
+
 export const fileWindows = {
 	/** Opens the target's File window, or focuses the one showing it. */
 	open: (workspaceId: string, target: FileWindowTarget) =>
@@ -2535,6 +2583,26 @@ export const fileWindows = {
 	raise: (workspaceId: string) =>
 		invoke<void>("file_windows_raise", { workspaceId }),
 
+	/** Closes these Workspaces' File windows when no one could be asked about
+	 *  their unsaved text (closed or removed elsewhere): each sends it to
+	 *  this Window (`onUnsavedText`) and closes, still remembered. Works for
+	 *  a Workspace whose rows are gone too. */
+	handOver: (workspaceIds: string[], from: string) =>
+		emit("file-window-hand-over", { workspaceIds, from }),
+	onHandOver: (
+		callback: (e: { workspaceIds: string[]; from: string }) => void,
+	) =>
+		listen<{ workspaceIds: string[]; from: string }>(
+			"file-window-hand-over",
+			(e) => callback(e.payload),
+		),
+	sendUnsavedText: (to: string, text: FileWindowText) =>
+		emitToWindow(to, "file-window-unsaved-text", text),
+	onUnsavedText: (callback: (text: FileWindowText) => void) =>
+		listenToThisWindow<FileWindowText>("file-window-unsaved-text", (e) =>
+			callback(e.payload),
+		),
+
 	/** Rust aims this at one File window, so it is heard on this webview. */
 	onSaveRequested: (callback: () => void) =>
 		listenToThisWindow<void>("file-window-save", () => callback()),
@@ -2576,24 +2644,9 @@ export type AgentControlEffect =
 	| { type: "end"; id: string }
 	/** Bytes Rust typed into a pane (`agent prompt`): keep them as the
 	 *  keystrokes they stand for. */
-	| { type: "input"; paneId: string; data: string };
-
-/** What the Window knows about one pane that Rust does not see yet. */
-export interface PaneFacts {
-	title: string | null;
-	cwd: string | null;
-	command: string | null;
-	detectedAgentId: string | null;
-	progress: string | null;
-	shellIntegrationSeen: boolean;
-	/** The **Handle prefix** a Default handle for this pane starts with. */
-	handlePrefix: string;
-}
-
-export interface PaneFactsReport {
-	paneId: string;
-	facts: PaneFacts | null;
-}
+	| { type: "input"; paneId: string; data: string }
+	/** `--focus` on a pane an Agent opened: show it. */
+	| { type: "focus"; workspaceId: string; tabId: string; paneId: string };
 
 /** What a hook Rust applied leaves for the Window (`hook_apply::HookNotice`). */
 export interface HookNotice {
@@ -2607,6 +2660,50 @@ export interface HookNotice {
 	sessionId: string | null;
 	dropped: string | null;
 }
+
+/** What one pane's Agent shows the user (ADR-0056), as its Host keeps it:
+ *  its **Attention flag** and its **Progress line**. */
+export interface PaneSignals {
+	paneId: string;
+	workspaceId: string;
+	flag: {
+		id: string;
+		message: string;
+		/** Epoch milliseconds. */
+		at: number;
+		/** The Agent, as the user knows it. */
+		by: string;
+	} | null;
+	progress: string | null;
+}
+
+export const agentSignals = {
+	/** Every flag and Progress line of a Profile's panes. `hostId`: a Joined
+	 *  profile's Host, or `null` for the Window's own backend. */
+	list: (hostId: string | null, profileId: string) =>
+		hostId
+			? joinedApi.callOn<PaneSignals[]>(hostId, "agent_signals_list", {
+					profileId,
+				})
+			: invoke<PaneSignals[]>("agent_signals_list", { profileId }),
+	/** The user has seen a flag, or (no `flagId`) the pane's Agent left: gone
+	 *  in every app. */
+	clear: (profileId: string, paneId: string, flagId: string | null) =>
+		invoke<void>("agent_signal_clear", { profileId, paneId, flagId }),
+	/** A pane's flag or Progress line changed on its Host. */
+	onChanged: (cb: (now: PaneSignals) => void) =>
+		listenToThisWindow<PaneSignals & { fromHost?: string }>(
+			"agent-signals-changed",
+			(e) => {
+				if (
+					sentByOwnerOf(e.payload.fromHost, "pane", e.payload.paneId, {
+						unknownOk: true,
+					})
+				)
+					cb(e.payload);
+			},
+		),
+};
 
 export const agentControl = {
 	reply: (id: string, reply: AgentControlReply) =>
@@ -2662,7 +2759,6 @@ export const agentControl = {
 			},
 		),
 
-	/** Rust stopped waiting for this request (timeout): drop it. */
 	/** What the user sees of a call Rust answers itself: the target's
 	 *  Control badge and the Orchestrator graph's line, begun and ended. */
 	onEffect: (cb: (e: AgentControlEffect) => void) =>
@@ -2675,7 +2771,7 @@ export const agentControl = {
 				const pane =
 					p.type === "begin"
 						? p.targetPaneId
-						: p.type === "input"
+						: p.type === "input" || p.type === "focus"
 							? p.paneId
 							: null;
 				if (
@@ -2685,9 +2781,7 @@ export const agentControl = {
 					cb(p);
 			},
 		),
-	/** Tell Rust what the Window knows about its panes (`pane_facts.rs`). */
-	reportPaneFacts: (reports: PaneFactsReport[]) =>
-		invoke<void>("pane_facts_report", { reports }),
+	/** Rust stopped waiting for this request (timeout, an interrupted CLI). */
 	onCancel: (cb: (id: string) => void) =>
 		listenToThisWindow<{ id: string }>("agent-control-cancel", (e) =>
 			cb(e.payload.id),

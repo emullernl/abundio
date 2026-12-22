@@ -8,7 +8,11 @@
  * Active before Active again.
  */
 
-import { agentsForWorkspace, hostOfWorkspace } from "../stores/hostAgentsStore";
+import {
+	agentsForWorkspace,
+	hostOfWorkspace,
+	resumeForHost,
+} from "../stores/hostAgentsStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
@@ -133,7 +137,7 @@ async function startAgentIn(
 		agentId,
 		sessionId,
 		mode: mode === "fresh" || ranOtherAgent ? "fresh" : "resume",
-		resumeSetting: settings.resumeAgentSessions,
+		resumeSetting: resumeForHost(hostOfWorkspace(ws.id)),
 		shellOk: !shell || shellSupportsTasks(shell),
 	});
 	if (!start) return;

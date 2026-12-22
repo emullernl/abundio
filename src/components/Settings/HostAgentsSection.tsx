@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { seedWatchedFromInstalled } from "../../lib/agentSeeding";
+import { resumesSessions } from "../../lib/hostSettings";
 import type { AgentHookStatus } from "../../lib/ipc";
 import type { CodingAgent } from "../../lib/types";
 import { agentsFromHostSettings } from "../../stores/hostAgentsStore";
@@ -18,8 +19,8 @@ import { SectionLabel, ToggleRow } from "./primitives";
  * Settings ▸ Agents for a Host (ADR-0064, phase 10d-3): its Agent list, its
  * hooks, the Abundio skill and Agent control, all its own, read from it and
  * written to it. What is installed and which hooks are registered are that
- * Host's too. The app icon badge and session resume are this computer's, so
- * they stay under This computer.
+ * Host's too. The app icon badge is this computer's, so it stays under This
+ * computer.
  */
 export function HostAgentsSection() {
 	const settings = useSettingsHostStore((s) => s.settings);
@@ -158,6 +159,15 @@ export function HostAgentsSection() {
 					style={{ marginBottom: 18 }}
 					label="Agent status hooks"
 					description={`Registers hooks in every supported agent on ${hostName}, so its status icon reflects real agent state. Edits each agent's global config there.`}
+				/>
+				<ToggleRow
+					checked={resumesSessions(settings)}
+					onChange={(v) =>
+						void change((s) => ({ ...s, resumeAgentSessions: v }))
+					}
+					style={{ marginBottom: 18 }}
+					label="Resume the last session when agents relaunch"
+					description={`When a workspace on ${hostName} opens, or its terminals restart for a changed environment, each agent comes back into the conversation it last had in that pane instead of starting fresh. New task never resumes.`}
 				/>
 				<SectionLabel>Agent Control</SectionLabel>
 				<ToggleRow

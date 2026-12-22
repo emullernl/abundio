@@ -47,6 +47,9 @@ export interface FilePaneState {
 	content: string | null;
 	mime: string | null;
 	isDirty: boolean;
+	/** What the file held when its unsaved edits began, so a save after its
+	 *  Workspace is gone can tell whether the file changed since. */
+	baseContent?: string | null;
 	language: string | null;
 	diffSource: "git" | "file" | null;
 	externallyChanged: boolean;
@@ -879,7 +882,12 @@ export const useExplorerStore = create<ExplorerState>((set, get) => ({
 			return {
 				filePanes: {
 					...s.filePanes,
-					[paneId]: { ...pane, content, isDirty: true },
+					[paneId]: {
+						...pane,
+						content,
+						isDirty: true,
+						baseContent: pane.isDirty ? pane.baseContent : pane.content,
+					},
 				},
 			};
 		});

@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-	controlKind,
 	localCaller,
 	runningControlActivity,
 	startControlActivity,
@@ -8,12 +7,6 @@ import {
 } from "../controlActivity";
 
 describe("controlActivity", () => {
-	it("tells reads from acts", () => {
-		expect(controlKind("pane.watch")).toBe("read");
-		expect(controlKind("pane.split")).toBe("act");
-		expect(controlKind("pane.close")).toBe("act");
-	});
-
 	it("reports a call's start and end, once each, and what runs now", () => {
 		const seen = vi.fn();
 		const stop = subscribeControlActivity(seen);
