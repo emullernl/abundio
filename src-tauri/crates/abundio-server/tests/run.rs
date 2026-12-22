@@ -1364,6 +1364,46 @@ fn a_workspace_open_in_another_connected_app_keeps_its_terminals_until_it_closes
     t.stop();
 }
 
+/// ADR-0097: two apps on one Host both have a `main` Window. Each is its
+/// own Client: one's close keeps the other's terminals, and one's going
+/// drops only its own hold.
+#[test]
+fn two_apps_each_with_a_main_window_are_two_clients() {
+    let t = CloseSetup::new();
+    let (a, pa) = t.app("main");
+    let (b, _pb) = t.app("main");
+    let ws = t.workspace(&a, "main");
+    for app in [&a, &b] {
+        close_call(app, "main", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    }
+    let pty = t.spawn(&b, "main", &ws, "pane-1");
+
+    let check = close_call(&a, "main", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true, "the other app's main has it open");
+    let answer = close_call(&a, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "kept", "the other app's terminals must keep running");
+    assert_eq!(running(&b, "main", &[&pty]).len(), 1);
+
+    // The first app opens it again, then goes away: the second app's hold
+    // stays, so the first app's return and close still keeps them.
+    close_call(&a, "main", "workspace_set_restore_opened", serde_json::json!({ "id": ws, "opened": true }));
+    drop(pa);
+    drop(a);
+    let (c, _pc) = t.app("main");
+    let check = close_call(&c, "main", "workspace_close_check", serde_json::json!({ "id": ws }));
+    assert_eq!(check["openElsewhere"], true, "a going app dropped another app's hold");
+    let answer = close_call(&c, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "kept");
+    assert_eq!(running(&b, "main", &[&pty]).len(), 1);
+
+    // The last app closes it: they end.
+    let answer = close_call(&b, "main", "workspace_close", serde_json::json!({ "id": ws, "forget": true }));
+    assert_eq!(answer, "ended");
+    assert!(running(&b, "main", &[&pty]).is_empty());
+
+    t.stop();
+}
+
 /// ADR-0097: an app that went away (asleep, quit, connection lost) does not
 /// keep terminals alive, and its going ends nothing.
 #[test]

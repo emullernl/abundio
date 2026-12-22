@@ -255,6 +255,9 @@ pub(crate) fn finish(host: &Host, workspace_id: &str, profile_id: &str) -> Resul
     let tabs = host.workspaces.list_tabs(workspace_id).unwrap_or_default();
     let rows = host.containers.rows_of([&workspace_id.to_string()]);
     host.workspaces.delete(workspace_id)?;
+    // Nobody has a deleted Workspace open any more (ADR-0097): a Window's
+    // close of it that follows must not answer `kept`.
+    host.holders.forget_workspace(workspace_id);
     for row in rows {
         host.containers.remove_row(row);
     }

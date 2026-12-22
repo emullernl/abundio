@@ -31,6 +31,17 @@ pub trait HostClients: Send + Sync {
     /// Window, phase 7d). The desktop app keeps its own Windows' Profiles
     /// itself, so it has nothing to do here.
     fn set_profile(&self, _client: &ClientId, _profile_id: &str) {}
+    /// Who holds a Workspace open (ADR-0097): one per connected app's
+    /// Window. Window labels repeat across apps (every app has a `main`), so
+    /// a server keys them by connection too; the desktop app's labels are
+    /// its own and unique.
+    fn holder_key(&self, client: &ClientId) -> String {
+        client.as_str().to_string()
+    }
+    /// Whether the holder `key` (from `holder_key`) is still connected.
+    fn holder_alive(&self, key: &str) -> bool {
+        self.is_alive(&ClientId::from(key))
+    }
 }
 
 /// Everything a host command reaches.
@@ -382,13 +393,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "container_prepare" => {
             let ws = a!(c, raw, { workspace_id: String }).workspace_id;
             let info = host.containers.prepare(&ws)?;
-            host.holders.hold(client.as_str(), &ws);
+            host.holders.hold(&host.clients.holder_key(client), &ws);
             json(info)?
         }
         // Stops only once no other Window has it open.
         "container_stop" => {
             let ws = a!(c, raw, { workspace_id: String }).workspace_id;
-            if host.holders.release(client.as_str(), &ws, |c| host.clients.is_alive(&ClientId::from(c))) {
+            if host.holders.release(&host.clients.holder_key(client), &ws, alive_test(host)) {
                 host.containers.stop(&ws);
             }
             Value::Null
@@ -506,7 +517,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "workspace_set_restore_opened" => {
             let a = a!(c, raw, { id: String, opened: bool });
             if a.opened {
-                host.holders.hold(client.as_str(), &a.id);
+                host.holders.hold(&host.clients.holder_key(client), &a.id);
             }
             json(host.workspaces.set_restore_opened(&a.id, a.opened)?)?
         }
@@ -1020,7 +1031,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             // No owner: the Client left the Profile, which closes nothing
             // (ADR-0097); it no longer has its Workspaces open.
             if a.owner.is_none() {
-                host.holders.drop_client(client.as_str());
+                host.holders.drop_client(&host.clients.holder_key(client));
             }
             json(crate::control_host::owner_gone(host, client, a.owner.as_deref()))?
         }
@@ -1062,7 +1073,7 @@ pub struct CloseCheck {
 }
 
 fn alive_test<'h>(host: &'h Host) -> impl Fn(&str) -> bool + 'h {
-    move |c: &str| host.clients.is_alive(&ClientId::from(c))
+    move |c: &str| host.clients.holder_alive(c)
 }
 
 fn close_check(host: &Host, client: &ClientId, workspace_id: &str) -> CloseCheck {
@@ -1083,7 +1094,7 @@ fn close_check(host: &Host, client: &ClientId, workspace_id: &str) -> CloseCheck
         })
         .collect();
     ptys.sort_by(|a, b| a.pty_id.cmp(&b.pty_id));
-    CloseCheck { open_elsewhere: host.holders.open_elsewhere(client.as_str(), workspace_id, alive_test(host)), ptys }
+    CloseCheck { open_elsewhere: host.holders.open_elsewhere(&host.clients.holder_key(client), workspace_id, alive_test(host)), ptys }
 }
 
 /// End every PTY started in `workspace_id`. Each status goes first, so the
@@ -1113,7 +1124,7 @@ pub enum CloseAnswer {
 /// that waits on Docker. A Workspace that is gone (a worktree removal ran
 /// first) closes with nothing to end.
 pub fn close_workspace(host: &Host, client: &ClientId, workspace_id: &str, forget: bool) -> CloseAnswer {
-    let outcome = host.holders.close(client.as_str(), workspace_id, alive_test(host), || {
+    let outcome = host.holders.close(&host.clients.holder_key(client), workspace_id, alive_test(host), || {
         end_ptys_of(host, workspace_id);
         if forget {
             if let Err(e) = host.workspaces.set_restore_opened(workspace_id, false) {
@@ -1777,8 +1788,11 @@ mod tests {
         let c = closed.clone();
         w.removals.set_teardown_listener(Arc::new(move |id| c.lock().unwrap().push(id.to_string())));
         w.sink.0.lock().unwrap().clear();
+        // Another Window has it open (ADR-0097).
+        w.holders.hold("w2", &ws_id);
         assert_eq!(drop_removed(&w), vec![ws_id.clone()]);
         assert!(!has(&w, &ws_id));
+        assert!(w.holders.holders_of(&ws_id).is_empty(), "a deleted Workspace keeps no holder");
         assert_eq!(*closed.lock().unwrap(), vec![ws_id.clone()], "its File windows close");
         let mut heard = w.sink.0.lock().unwrap().clone();
         heard.sort();
