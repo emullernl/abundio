@@ -92,3 +92,86 @@ describe("AttachmentField — Paste from clipboard", () => {
 		expect(container.textContent).toContain("read failed");
 	});
 });
+
+describe("AttachmentField — hand-off to a remote Host or container", () => {
+	const PREVIEW = { thumb: "t", full: "f", width: 4, height: 2 };
+
+	function renderWith(
+		handoff: () => Promise<{ path: string; preview: typeof PREVIEW }>,
+		onHandedOff = vi.fn(),
+	) {
+		const onChange = vi.fn();
+		act(() => {
+			root.render(
+				<AttachmentField
+					multiple
+					paths={[]}
+					onChange={onChange}
+					handoff={handoff}
+					onHandedOff={onHandedOff}
+				/>,
+			);
+		});
+		return { onChange, onHandedOff };
+	}
+
+	it("attaches the path on the Host, not the local clipboard route", async () => {
+		const handoff = vi.fn().mockResolvedValue({
+			path: "/home/abundio/.abundio/pasted-images/a.png",
+			preview: PREVIEW,
+		});
+		const { onChange, onHandedOff } = renderWith(handoff);
+		await clickPaste();
+		expect(fromClipboard).not.toHaveBeenCalled();
+		expect(onChange).toHaveBeenCalledWith([
+			"/home/abundio/.abundio/pasted-images/a.png",
+		]);
+		expect(onHandedOff).toHaveBeenCalledWith(
+			"/home/abundio/.abundio/pasted-images/a.png",
+			PREVIEW,
+		);
+	});
+
+	it("says Sending image… while it travels", async () => {
+		let finish: (v: unknown) => void = () => {};
+		const handoff = vi.fn(
+			() =>
+				new Promise<{ path: string; preview: typeof PREVIEW }>((r) => {
+					finish = r as (v: unknown) => void;
+				}),
+		);
+		renderWith(handoff);
+		await act(async () => {
+			pasteButton().click();
+		});
+		expect(container.textContent).toContain("Sending image…");
+		await act(async () => {
+			finish({ path: "/p.png", preview: PREVIEW });
+		});
+		expect(container.textContent).not.toContain("Sending image…");
+	});
+
+	it("shows the plain reason and attaches nothing when it fails", async () => {
+		const handoff = vi
+			.fn()
+			.mockRejectedValue("Invalid operation: E_PASTED_IMAGE_HOST: raw detail");
+		const { onChange, onHandedOff } = renderWith(handoff);
+		await clickPaste();
+		expect(onChange).not.toHaveBeenCalled();
+		expect(onHandedOff).not.toHaveBeenCalled();
+		expect(container.textContent).toContain(
+			"The image could not be attached: the remote computer is not connected.",
+		);
+		expect(container.textContent).not.toContain("raw detail");
+	});
+
+	it("refuses copied files", async () => {
+		const handoff = vi.fn().mockRejectedValue("E_PASTED_IMAGE_FILES: files");
+		const { onChange } = renderWith(handoff);
+		await clickPaste();
+		expect(onChange).not.toHaveBeenCalled();
+		expect(container.textContent).toContain(
+			"Copied files cannot be attached to a remote or container Workspace. Paste an image instead.",
+		);
+	});
+});

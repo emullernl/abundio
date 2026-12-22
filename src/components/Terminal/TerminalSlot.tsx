@@ -37,6 +37,10 @@ import {
 	type PromptAction,
 } from "../../lib/promptActions";
 import {
+	addHandedOffToTray,
+	promptHandoff,
+} from "../../lib/promptImageHandoff";
+import {
 	copyTerminalSelection,
 	pasteIntoTerminal,
 } from "../../lib/terminalClipboard";
@@ -60,6 +64,7 @@ import { FileDropHighlight } from "../FileDropHighlight";
 import { PaneDropIndicator } from "../PaneDropIndicator";
 import { ActionBar, PROMPT_ACTION_ATTR } from "./ActionBar";
 import { DebugActivityMeter } from "./DebugActivityMeter";
+import { ImageHandoffCue } from "./ImageHandoffCue";
 import { NameAgentDialog } from "./NameAgentDialog";
 import { type ContextMenuItem, PaneContextMenu } from "./PaneContextMenu";
 import { ParameterDialog } from "./ParameterDialog";
@@ -687,6 +692,7 @@ export function TerminalSlot({
 				className="w-full flex-1 min-h-0"
 				style={{ overflow: "hidden" }}
 			/>
+			<ImageHandoffCue paneId={paneId} />
 			<PasteTray paneId={paneId} />
 			<ActionBar
 				paneId={paneId}
@@ -763,7 +769,8 @@ export function TerminalSlot({
 					key={paramAction.id}
 					action={paramAction}
 					onCancel={() => setParamAction(null)}
-					onSubmit={(values, stageOnly) => {
+					handoff={promptHandoff(paneId)}
+					onSubmit={(values, stageOnly, handedOff) => {
 						const result = firePromptAction(
 							paneId,
 							paramAction.body,
@@ -772,6 +779,7 @@ export function TerminalSlot({
 							{ stageOnly, actionId: paramAction.id },
 						);
 						if (result.ok) {
+							addHandedOffToTray(paneId, handedOff);
 							setParamAction(null);
 							return null;
 						}

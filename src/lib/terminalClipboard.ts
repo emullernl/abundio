@@ -28,7 +28,7 @@ export async function pasteIntoTerminal(paneId: string): Promise<void> {
 	}
 	// No text: an image-only clipboard goes to an Agent as its own paste
 	// keystroke (**Smart image paste**). In a plain shell nothing happens.
-	await smartImagePaste(managed.ptyId, (data) =>
+	await smartImagePaste(paneId, managed.ptyId, (data) =>
 		managed.term.input(data, true),
 	);
 }

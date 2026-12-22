@@ -1,6 +1,7 @@
 // The **Paste tray** (docs/plans/paste-tray.md): which pastes add a
 // **Pasted image**, and when the tray empties.
 
+import { useImageHandoffStore } from "../stores/imageHandoffStore";
 import { usePasteTrayStore } from "../stores/pasteTrayStore";
 import {
 	type StatusSnapshot,
@@ -8,7 +9,9 @@ import {
 	usePtyActivityStore,
 } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { handoffTargetForPane } from "./imageHandoff";
 import { clipboardImage } from "./ipc";
+import { handoffToTerminal } from "./terminalImageHandoff";
 
 /** The Agent's paste keystroke (Ctrl+V). Agents that read a clipboard image
  *  (Claude Code, Gemini CLI) do so when they receive it. */
@@ -36,10 +39,29 @@ export function noteTypedCtrlV(ptyId: string): void {
 	void notePastedImage(ptyId);
 }
 
+/** The pane showing `ptyId`, if this Window knows it. */
+function paneOfPty(ptyId: string): string | null {
+	const map = usePtyActivityStore.getState().panePtyMap;
+	for (const [paneId, id] of Object.entries(map)) {
+		if (id === ptyId) return paneId;
+	}
+	return null;
+}
+
+/** Whether `ptyId`'s Agent cannot read this computer's clipboard (a remote
+ *  Host or a container, `imageHandoff.ts`). */
+function isHandoffPty(ptyId: string): boolean {
+	const paneId = paneOfPty(ptyId);
+	return paneId !== null && handoffTargetForPane(paneId) !== null;
+}
+
 /** The clipboard was just pasted into `ptyId`'s Agent: add its image to the
- *  tray, if there is one and the tray is on. Never throws. */
+ *  tray, if there is one and the tray is on. Never for an Agent on a remote
+ *  Host or in a container: it never sees this computer's clipboard, and its
+ *  hand-off adds its own thumbnail. Never throws. */
 export async function notePastedImage(ptyId: string): Promise<void> {
 	if (!useSettingsStore.getState().pasteTray || !isAgentPty(ptyId)) return;
+	if (isHandoffPty(ptyId)) return;
 	try {
 		const image = await clipboardImage.peek();
 		if (image && useSettingsStore.getState().pasteTray && isAgentPty(ptyId)) {
@@ -58,6 +80,8 @@ export async function notePastedImage(ptyId: string): Promise<void> {
 export function startPasteTray(): () => void {
 	const offStatus = subscribeStatusChange(({ ptyId, prev, next }) => {
 		if (clearsTray(prev, next)) usePasteTrayStore.getState().clear(ptyId);
+		// A failed image hand-off's message goes when the pane moves on.
+		useImageHandoffStore.getState().clearErrorsOfPty(ptyId);
 	});
 	const offRemoved = usePtyActivityStore.subscribe((s) => {
 		const { trays, clear } = usePasteTrayStore.getState();
@@ -82,12 +106,16 @@ export function shouldSmartPaste(
 	return agentMode && settingOn && isImagePaste;
 }
 
-/** **Smart image paste**: the paste shortcut was pressed in `ptyId`. If the
- *  clipboard holds only an image, send the Agent its paste keystroke through
- *  `send`, a typed-input path: the input bookkeeping matches a keystroke, and
- *  the typed Ctrl+V adds the image to the tray afterwards, so the paste never
- *  waits on thumbnails. True when it sent. Never throws. */
+/** **Smart image paste**: the paste shortcut was pressed in `paneId`, whose
+ *  PTY is `ptyId`. If the clipboard holds only an image, send the Agent its
+ *  paste keystroke through `send`, a typed-input path: the input bookkeeping
+ *  matches a keystroke, and the typed Ctrl+V adds the image to the tray
+ *  afterwards, so the paste never waits on thumbnails. An Agent on a remote
+ *  Host or in a container gets the image handed off instead, and its path
+ *  typed once it is saved there (`terminalImageHandoff.ts`). True when it
+ *  sent or started the hand-off. Never throws. */
 export async function smartImagePaste(
+	paneId: string,
 	ptyId: string,
 	send: (data: string) => void,
 ): Promise<boolean> {
@@ -109,6 +137,11 @@ export async function smartImagePaste(
 		)
 	) {
 		return false;
+	}
+	const target = handoffTargetForPane(paneId);
+	if (target) {
+		void handoffToTerminal(paneId, target, { source: "clipboard" }, "paste");
+		return true;
 	}
 	send(CTRL_V);
 	return true;

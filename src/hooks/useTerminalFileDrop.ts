@@ -24,10 +24,12 @@ import {
 } from "../lib/fileOpenDrop";
 import { droppedPathKinds, openDroppedFiles } from "../lib/fileOpenDropActions";
 import { focusPaneForInput } from "../lib/fleetFocus";
+import { handoffTargetForPane } from "../lib/imageHandoff";
 import { clipboardImage, pty, shells } from "../lib/ipc";
 import { collectPaneIds, parseTabLayout } from "../lib/paneTree";
 import { CTRL_V, notePastedImage } from "../lib/pasteTray";
 import { isWindows } from "../lib/platform";
+import { handoffToTerminal } from "../lib/terminalImageHandoff";
 import { getTerminal } from "../lib/terminalManager";
 import { isOrchestrator } from "../lib/workspaceKind";
 import { useProfileStore } from "../stores/profileStore";
@@ -252,7 +254,9 @@ function highlight(physX: number, physY: number, count: number): void {
  * (mode-aware: raw for agents, shell-quoted for plain shells), via bracketed
  * paste so nothing executes. Smart image drop: a single image dropped onto an
  * agent-mode pane (with the setting on) is placed on the clipboard as PNG and
- * the agent gets a Ctrl+V, so it ingests the image as if pasted. See
+ * the agent gets a Ctrl+V, so it ingests the image as if pasted; for an Agent
+ * on a remote Host or in a container it is handed over and its saved path
+ * typed instead (`terminalImageHandoff.ts`). See
  * `docs/plans/terminal-file-drop.md`.
  */
 export function useTerminalFileDrop(): void {
@@ -374,6 +378,19 @@ async function insertDroppedPaths(
 		paths.length === 1 &&
 		isImagePath(paths[0])
 	) {
+		// An Agent on a remote Host or in a container cannot read this
+		// computer's clipboard or open its path: hand the image over instead.
+		// A failed hand-off shows why and never falls back to the local path.
+		const target = handoffTargetForPane(paneId);
+		if (target) {
+			await handoffToTerminal(
+				paneId,
+				target,
+				{ source: "path", path: paths[0] },
+				"drop",
+			);
+			return;
+		}
 		try {
 			await clipboardImage.setFromPath(paths[0]);
 			pty.write(ptyId, CTRL_V);

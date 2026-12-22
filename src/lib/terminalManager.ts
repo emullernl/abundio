@@ -1683,7 +1683,9 @@ export async function createTerminal(
 			managed.ptyId &&
 			!managed.restoring
 		) {
-			void smartImagePaste(managed.ptyId, (data) => term.input(data, true));
+			void smartImagePaste(paneId, managed.ptyId, (data) =>
+				term.input(data, true),
+			);
 			return true;
 		}
 		if (alternateScreen) return true;

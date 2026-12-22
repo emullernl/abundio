@@ -2146,6 +2146,32 @@ export const clipboardImage = {
 	isImagePaste: () => invoke<boolean>("clipboard_is_image_paste"),
 };
 
+/** What an image hand-off reads: the clipboard, or one dropped file. */
+export type HandoffSource =
+	| { source: "clipboard" }
+	| { source: "path"; path: string };
+
+/** A finished hand-off: the path the Agent sees, and the tray preview. */
+export interface ImageHandoff {
+	path: string;
+	preview: PastedImage;
+}
+
+export const pastedImages = {
+	/** **Remote and container image hand-off**: read and prepare an image on
+	 *  this computer and save it on `workspaceId`'s Host (or in its container),
+	 *  answering with the path the Agent sees there. `host` is how
+	 *  `host_call` names a backend: none for the Window's own, a Joined
+	 *  Host's id. The image bytes stay in Rust. Rejects with an
+	 *  `E_PASTED_IMAGE_*` code (`pastedImageErrors.ts`). */
+	handoff: (workspaceId: string, host: string | null, from: HandoffSource) =>
+		invoke<ImageHandoff>("pasted_image_handoff", {
+			workspaceId,
+			...(host ? { host } : {}),
+			...from,
+		}),
+};
+
 /** A clipboard image as `clipboard_image_peek` returns it. */
 export interface PastedImage {
 	/** Base64 PNG, at most 160 px on its longest side. */
