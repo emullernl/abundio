@@ -273,6 +273,8 @@ const ptyOutputHub = (() => {
 	return {
 		open,
 		resyncs: (ptyId: string) => resyncs.get(ptyId) ?? 0,
+		/** The PTY is gone for good: nobody asks about it again. */
+		forget: (ptyId: string) => resyncs.delete(ptyId),
 		async listen(
 			ptyId: string,
 			cb: (data: Uint8Array) => void,
@@ -611,7 +613,10 @@ export const pty = {
 	clear: (paneId: string, redraw: boolean) =>
 		invoke<string | null>("pty_clear", { paneId, redraw }),
 
-	kill: (ptyId: string) => invoke<void>("pty_kill", { ptyId }),
+	kill: (ptyId: string) => {
+		ptyOutputHub.forget(ptyId);
+		return invoke<void>("pty_kill", { ptyId });
+	},
 	/** Which of these PTYs still run where the Window's backend is: on a
 	 *  Host, those a Window reattaches to instead of starting afresh. */
 	alive: (ptyIds: string[]) => invoke<string[]>("pty_alive", { ptyIds }),

@@ -72,6 +72,8 @@ describe("PTY output channel", () => {
 		channels[0].onmessage(frame("a", [...RESYNC_MARK]));
 		expect(pty.resyncCount("a")).toBe(2);
 		expect(pty.resyncCount("b")).toBe(1);
+		await pty.kill("a");
+		expect(pty.resyncCount("a")).toBe(0);
 	});
 
 	it("retries the subscription after a failure", async () => {

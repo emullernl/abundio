@@ -645,6 +645,14 @@ mod tests {
         assert_eq!(s.read(false, None), vec!["kept!"]);
     }
 
+    /// As xterm.js does, an erased page takes the background in use.
+    #[test]
+    fn an_erased_page_keeps_the_programs_background() {
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        let s = screen(20, 4, "old\x1b[44m\x1b[2J");
+        assert_eq!(s.term.grid()[Line(3)][Column(5)].bg, Color::Named(NamedColor::Blue));
+    }
+
     /// `apt` keeps its progress bar on the last row this way.
     #[test]
     fn a_snapshot_keeps_the_scroll_region() {

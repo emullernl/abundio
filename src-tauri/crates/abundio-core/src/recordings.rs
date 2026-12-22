@@ -81,14 +81,19 @@ impl Recordings {
         self.dir.clone().unwrap_or_else(crate::app_paths::pty_logs_dir)
     }
 
-    fn file(&self, pane: &str, kind: &str) -> PathBuf {
-        self.dir().join(format!("{pane}.{kind}"))
+    /// A pane id comes from a Window or a connected app, so it must be a plain
+    /// file name: anything else could reach outside the folder.
+    fn file(&self, pane: &str, kind: &str) -> Result<PathBuf, AbundioError> {
+        if pane.is_empty() || pane.contains(['/', '\\', ':', '\0']) || pane.contains("..") {
+            return Err(AbundioError::NotFound(format!("Pane not found: {pane}")));
+        }
+        Ok(self.dir().join(format!("{pane}.{kind}")))
     }
 
     /// The recording a new PTY of `pane` adds its output to.
     pub fn open(&self, pane: &str) -> Recording {
-        let path = self.file(pane, "log");
-        let recording = Recording(Arc::new(Mutex::new(open_log(&path))));
+        let log = self.file(pane, "log").ok().and_then(|path| open_log(&path));
+        let recording = Recording(Arc::new(Mutex::new(log)));
         self.current.insert(pane.to_string(), recording.clone());
         recording
     }
@@ -120,12 +125,12 @@ impl Recordings {
     /// least deleted. An error means old text is still on disk.
     pub fn replace(&self, pane: &str, recording: &Recording, bytes: &[u8]) -> Result<(), AbundioError> {
         self.cleared.insert(pane.to_string(), Instant::now());
-        let path = self.file(pane, "log");
+        let path = self.file(pane, "log")?;
         let replaced = {
             let mut open = recording.lock();
             // Closed first: Windows does not replace a file that is open.
             let was_open = open.take().is_some();
-            let new = self.file(pane, "log.new");
+            let new = self.file(pane, "log.new")?;
             let replaced = fs::create_dir_all(self.dir())
                 .and_then(|()| fs::write(&new, bytes))
                 .and_then(|()| fs::rename(&new, &path))
@@ -145,14 +150,14 @@ impl Recordings {
     }
 
     fn remove_picture(&self, pane: &str) -> Result<(), AbundioError> {
-        remove(&self.file(pane, "snapshot"))?;
-        remove(&self.file(pane, "mark"))?;
+        remove(&self.file(pane, "snapshot")?)?;
+        remove(&self.file(pane, "mark")?)?;
         Ok(())
     }
 
     /// The recording, as base64.
     pub fn read_log(&self, pane: &str) -> Result<Option<String>, AbundioError> {
-        let path = self.file(pane, "log");
+        let path = self.file(pane, "log")?;
         if !path.exists() {
             return Ok(None);
         }
@@ -179,9 +184,9 @@ impl Recordings {
             return Ok(());
         }
         fs::create_dir_all(self.dir())?;
-        let log_len = fs::metadata(self.file(pane, "log")).map(|m| m.len()).unwrap_or(0);
-        fs::write(self.file(pane, "snapshot"), data.as_bytes())?;
-        fs::write(self.file(pane, "mark"), log_len.to_string())?;
+        let log_len = fs::metadata(self.file(pane, "log")?).map(|m| m.len()).unwrap_or(0);
+        fs::write(self.file(pane, "snapshot")?, data.as_bytes())?;
+        fs::write(self.file(pane, "mark")?, log_len.to_string())?;
         // Cleared while it was being written.
         if self.just_cleared(pane) {
             self.remove_picture(pane)?;
@@ -195,7 +200,7 @@ impl Recordings {
     /// none, or when the recording was cut short since and the picture's
     /// place in it is lost: the recording alone is then the better restore.
     pub fn read_snapshot(&self, pane: &str) -> Result<Option<String>, AbundioError> {
-        let path = self.file(pane, "snapshot");
+        let path = self.file(pane, "snapshot")?;
         if !path.exists() {
             return Ok(None);
         }
@@ -203,8 +208,8 @@ impl Recordings {
         if data.is_empty() {
             return Ok(None);
         }
-        let mark = fs::read_to_string(self.file(pane, "mark")).ok().and_then(|m| m.trim().parse::<u64>().ok());
-        let log = self.file(pane, "log");
+        let mark = fs::read_to_string(self.file(pane, "mark")?).ok().and_then(|m| m.trim().parse::<u64>().ok());
+        let log = self.file(pane, "log")?;
         let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
         // A shell's last words after the app quit are a second or so later.
         let stale = match (modified(&path), modified(&log)) {
@@ -216,7 +221,7 @@ impl Recordings {
 
     /// Delete everything saved of a pane.
     pub fn delete_log(&self, pane: &str) -> Result<(), AbundioError> {
-        remove(&self.file(pane, "log"))?;
+        remove(&self.file(pane, "log")?)?;
         self.remove_picture(pane)
     }
 
@@ -291,7 +296,7 @@ mod tests {
     use super::*;
 
     fn text(r: &Recordings, pane: &str) -> Option<String> {
-        fs::read_to_string(r.file(pane, "log")).ok()
+        fs::read_to_string(r.file(pane, "log").unwrap()).ok()
     }
 
     #[test]
@@ -300,8 +305,8 @@ mod tests {
         let r = Recordings::in_dir(dir.path(), LATE_PICTURE);
         let rec = r.open("p");
         rec.append(b"secret");
-        fs::write(r.file("p", "snapshot"), "secret").unwrap();
-        fs::write(r.file("p", "mark"), "6").unwrap();
+        fs::write(r.file("p", "snapshot").unwrap(), "secret").unwrap();
+        fs::write(r.file("p", "mark").unwrap(), "6").unwrap();
         r.replace("p", &rec, b"$ ").unwrap();
         rec.append(b"new");
         assert_eq!(text(&r, "p").as_deref(), Some("$ new"));
@@ -345,12 +350,26 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_id_never_reaches_outside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Recordings::in_dir(&dir.path().join("logs"), LATE_PICTURE);
+        let outside = dir.path().join("x.log");
+        fs::write(&outside, "kept").unwrap();
+        for id in ["../x", "..\\x", "", "/x", "c:x", dir.path().join("x").to_str().unwrap()] {
+            assert!(r.delete_log(id).is_err(), "{id:?}");
+            assert!(r.write_snapshot(id, "s").is_err() && r.read_log(id).is_err() && r.start_fresh(id).is_err());
+            r.open(id).append(b"no");
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "kept");
+    }
+
+    #[test]
     fn text_that_cannot_be_removed_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let r = Recordings::in_dir(dir.path(), LATE_PICTURE);
         // A folder where the recording should be: neither replaced nor deleted.
-        fs::create_dir(r.file("p", "log")).unwrap();
-        fs::write(r.file("p", "log").join("x"), "").unwrap();
+        fs::create_dir(r.file("p", "log").unwrap()).unwrap();
+        fs::write(r.file("p", "log").unwrap().join("x"), "").unwrap();
         assert!(r.replace("p", &Recording::default(), b"$ ").is_err());
     }
 

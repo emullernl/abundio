@@ -1925,12 +1925,17 @@ async function initPty(
 	const { term, serializeAddon } = managed;
 	// Cleared after its recording was read, with nobody here listening yet:
 	// what was read still holds the old text. Read again until it is current.
-	while (
+	for (
+		let reads = 0;
 		managed.ptyId &&
 		managed.restoreData &&
-		pty.resyncCount(managed.ptyId) !== managed.restoreResyncs
+		pty.resyncCount(managed.ptyId) !== managed.restoreResyncs;
+		reads++
 	) {
-		await loadScrollback(paneId, managed);
+		// Not readable (the Host is gone), or its screen keeps being sent anew:
+		// start with nothing rather than with text that was cleared.
+		managed.restoreData = null;
+		if (reads < 3) await loadScrollback(paneId, managed).catch(() => {});
 	}
 	let currentPtyId = managed.ptyId;
 	const isNewPty = !currentPtyId;

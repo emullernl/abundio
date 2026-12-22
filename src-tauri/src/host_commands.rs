@@ -217,3 +217,26 @@ pub async fn host_connect(
 pub fn host_bind(app: AppHandle, window: Window, host: Option<String>) {
     router(&app).bind(window.label(), host.as_deref());
 }
+
+#[cfg(test)]
+mod remote_error_tests {
+    use super::*;
+    use crate::host_router::CallError;
+
+    /// The Window tells these apart by their words (`isNotConnectedError` and
+    /// `isNoAnswerError` in `src/stores/hostLinkStore.ts`, whose test has the
+    /// same sentences): change both together.
+    #[test]
+    fn the_words_the_window_matches_on() {
+        for (error, words) in [
+            (CallError::NotConnected("box".into()), "Channel error: not connected to box"),
+            (
+                CallError::ConnectionLost,
+                "Channel error: the connection to the Host was lost; the action may have happened, so check before retrying",
+            ),
+            (CallError::TimedOut, "Channel error: the Host did not answer in time"),
+        ] {
+            assert_eq!(remote_error(error).to_string(), words);
+        }
+    }
+}

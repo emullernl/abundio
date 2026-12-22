@@ -201,6 +201,25 @@ describe("Clear and Reset Terminal (ADR-0099)", () => {
 		teardownTerminal("c-6");
 	});
 
+	it("still starts, without the old text, when it cannot be read again", async () => {
+		h.readLog.mockImplementationOnce(() => Promise.resolve(bytes("secret")));
+		h.readLog.mockRejectedValue("not connected to box");
+		const el = document.createElement("div");
+		document.body.appendChild(el);
+		const managed = await createTerminal("c-8", "running", "/w", el, {
+			fontSize: 14,
+			fontFamily: "monospace",
+			theme,
+			scrollback: 100,
+		});
+		h.resyncs.current = 1;
+		ensurePtySpawned("c-8");
+		await vi.waitFor(() => expect(h.output.has("running")).toBe(true));
+		await vi.waitFor(() => expect(managed.ready).toBe(true));
+		expect(text(managed)).toBe("");
+		teardownTerminal("c-8");
+	});
+
 	it("reads the recording again when the pane was cleared since", async () => {
 		h.readLog.mockImplementationOnce(() => Promise.resolve(bytes("secret")));
 		h.readLog.mockImplementation(() => Promise.resolve(bytes("$ ")));
