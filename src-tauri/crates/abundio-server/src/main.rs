@@ -257,6 +257,7 @@ struct ServerHost {
     pending: abundio_core::control_protocol::PendingRequests,
     waits: abundio_core::control_protocol::WaitGraph,
     containers: abundio_core::container::Containers,
+    holders: abundio_core::workspace_holders::WorkspaceHolders,
 }
 
 impl ServerHost {
@@ -274,6 +275,7 @@ impl ServerHost {
                 env: Some(&self.env),
                 hook_env: Some(self.hook_env.clone()),
                 containers: &self.containers,
+                holders: &self.holders,
                 events: &self.events,
                 clients: &self.clients,
                 files: &self.files,
@@ -576,6 +578,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         pending: Default::default(),
         waits: Default::default(),
         containers,
+        holders: Default::default(),
     });
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
@@ -586,6 +589,9 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         let (status, gone_host) = (status.clone(), host.clone());
         let gone: serve::ClientGone = Arc::new(move |c: &ClientId| {
             status.release_client(c.as_str());
+            // Going away is not closing (ADR-0097): it no longer has its
+            // Workspaces open, and nothing stops, its containers included.
+            gone_host.holders.drop_client(c.as_str());
             gone_host.ptys.sizes.forget_client(c.as_str());
             gone_host.clients.profiles.lock().unwrap().remove(c.as_str());
         });

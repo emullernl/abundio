@@ -84,6 +84,7 @@ pub mod status_store;
 pub mod title_status;
 pub mod turn_tokens;
 pub mod workspace_folders;
+pub mod workspace_holders;
 pub mod workspace_store;
 pub mod worktree_commands;
 pub mod worktree_removals;

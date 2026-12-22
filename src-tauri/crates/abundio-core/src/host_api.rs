@@ -64,6 +64,9 @@ pub struct Host<'a> {
     pub waits: &'a crate::control_protocol::WaitGraph,
     /// This Host's **Container workspaces** (ADR-0071).
     pub containers: &'a crate::container::Containers,
+    /// Which connected Clients have each Workspace open (ADR-0097): the last
+    /// one to close it ends its terminals and stops its container.
+    pub holders: &'a crate::workspace_holders::WorkspaceHolders,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -354,10 +357,21 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             for row in rows {
                 host.containers.remove_row(row);
             }
+            // Its terminals end with it, whoever had it open (ADR-0097), as a
+            // worktree removal's do (`worktree_removals::finish`).
+            host.holders.forget_workspace(&id);
+            end_ptys_of(host, &id);
             if let Some(profile_id) = profile_id {
                 workspaces_changed(host, client, &profile_id);
             }
             json(())?
+        }
+        // **Close workspace** (ADR-0097): what the Window's warning needs to
+        // know first, then the close itself, decided again under the lock.
+        "workspace_close_check" => json(close_check(host, client, &a!(c, raw, { id: String }).id))?,
+        "workspace_close" => {
+            let a = a!(c, raw, { id: String, forget: bool });
+            json(close_workspace(host, client, &a.id, a.forget))?
         }
         // ── Container workspaces (ADR-0071) ──
         "container_get" => json(host.containers.info(&a!(c, raw, { workspace_id: String }).workspace_id))?,
@@ -368,13 +382,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "container_prepare" => {
             let ws = a!(c, raw, { workspace_id: String }).workspace_id;
             let info = host.containers.prepare(&ws)?;
-            host.containers.held_by(client.as_str(), &ws);
+            host.holders.hold(client.as_str(), &ws);
             json(info)?
         }
         // Stops only once no other Window has it open.
         "container_stop" => {
             let ws = a!(c, raw, { workspace_id: String }).workspace_id;
-            if host.containers.released_by(client.as_str(), &ws) {
+            if host.holders.release(client.as_str(), &ws, |c| host.clients.is_alive(&ClientId::from(c))) {
                 host.containers.stop(&ws);
             }
             Value::Null
@@ -487,8 +501,13 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let a = a!(c, raw, { profile_id: String, id: Option<String> });
             json(host.workspaces.set_restore_active(&a.profile_id, a.id.as_deref())?)?
         }
+        // Every way into Opened passes here (`markWorkspaceOpened`), so this
+        // is where a Client is put on the Workspace's holders (ADR-0097).
         "workspace_set_restore_opened" => {
             let a = a!(c, raw, { id: String, opened: bool });
+            if a.opened {
+                host.holders.hold(client.as_str(), &a.id);
+            }
             json(host.workspaces.set_restore_opened(&a.id, a.opened)?)?
         }
         // ── Files ──
@@ -998,6 +1017,11 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         // left the Profile (none): its panes here become ordinary.
         "control_owner_gone" => {
             let a = a!(c, raw, { owner: Option<String> });
+            // No owner: the Client left the Profile, which closes nothing
+            // (ADR-0097); it no longer has its Workspaces open.
+            if a.owner.is_none() {
+                host.holders.drop_client(client.as_str());
+            }
             json(crate::control_host::owner_gone(host, client, a.owner.as_deref()))?
         }
         "control_cancel" => {
@@ -1011,6 +1035,101 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         _ => return Ok(None),
     };
     Ok(Some(out))
+}
+
+/// One live PTY of a Workspace and its status, for the close warning
+/// (`workspace_close_check`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosePty {
+    pub pty_id: String,
+    /// `None`: the Host has no status for it (yet).
+    pub state: Option<crate::status_machine::DotState>,
+    pub mode: Option<crate::status_machine::Mode>,
+    pub shell_command_running: bool,
+}
+
+/// What closing a Workspace would do, asked before the Window warns
+/// (ADR-0097): whether another connected Client has it open (then nothing
+/// stops, and there is nothing to warn about) and the status of each of its
+/// live PTYs, from the Host's own status store, since a Window has none for
+/// panes it never showed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseCheck {
+    pub open_elsewhere: bool,
+    pub ptys: Vec<ClosePty>,
+}
+
+fn alive_test<'h>(host: &'h Host) -> impl Fn(&str) -> bool + 'h {
+    move |c: &str| host.clients.is_alive(&ClientId::from(c))
+}
+
+fn close_check(host: &Host, client: &ClientId, workspace_id: &str) -> CloseCheck {
+    let ids: std::collections::HashSet<String> = [workspace_id.to_string()].into();
+    let mut ptys: Vec<ClosePty> = host
+        .ptys
+        .ptys_of_workspaces(&ids)
+        .into_iter()
+        .filter(|id| host.ptys.is_live(id))
+        .map(|pty_id| {
+            let view = host.status.view(&pty_id);
+            ClosePty {
+                state: view.as_ref().map(|v| v.state),
+                mode: view.as_ref().map(|v| v.mode),
+                shell_command_running: view.is_some_and(|v| v.shell_command_running),
+                pty_id,
+            }
+        })
+        .collect();
+    ptys.sort_by(|a, b| a.pty_id.cmp(&b.pty_id));
+    CloseCheck { open_elsewhere: host.holders.open_elsewhere(client.as_str(), workspace_id, alive_test(host)), ptys }
+}
+
+/// End every PTY started in `workspace_id`. Each status goes first, so the
+/// end raises no Error status and no notification in any Window.
+fn end_ptys_of(host: &Host, workspace_id: &str) {
+    let ids: std::collections::HashSet<String> = [workspace_id.to_string()].into();
+    for pty_id in host.ptys.ptys_of_workspaces(&ids) {
+        host.status.remove(&pty_id);
+        let _ = host.ptys.kill(&pty_id);
+    }
+}
+
+/// What a close did: `ended` (the caller was the last connected Client) or
+/// `kept` (another still has it open, so nothing stopped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloseAnswer {
+    Ended,
+    Kept,
+}
+
+/// **Close workspace** for `client` (ADR-0097), in one step under the
+/// holders' lock: the caller leaves the list; if another connected Client
+/// is still on it, nothing else changes. Otherwise every PTY of the
+/// Workspace ends, it leaves the restore list when `forget` (a Profile
+/// switch keeps it there), and its container stops, after the lock, since
+/// that waits on Docker. A Workspace that is gone (a worktree removal ran
+/// first) closes with nothing to end.
+pub fn close_workspace(host: &Host, client: &ClientId, workspace_id: &str, forget: bool) -> CloseAnswer {
+    let outcome = host.holders.close(client.as_str(), workspace_id, alive_test(host), || {
+        end_ptys_of(host, workspace_id);
+        if forget {
+            if let Err(e) = host.workspaces.set_restore_opened(workspace_id, false) {
+                log::warn!("[close] cannot take {workspace_id} off its restore list: {e}");
+            }
+        }
+    });
+    match outcome {
+        crate::workspace_holders::CloseOutcome::Kept => CloseAnswer::Kept,
+        crate::workspace_holders::CloseOutcome::Ended => {
+            if host.containers.info(workspace_id).enabled {
+                host.containers.stop(workspace_id);
+            }
+            CloseAnswer::Ended
+        }
+    }
 }
 
 /// The Environment Bundle commands (ADR-0024). Plaintext still crosses only
@@ -1289,6 +1408,7 @@ mod tests {
         pending: crate::control_protocol::PendingRequests,
         waits: crate::control_protocol::WaitGraph,
             containers: crate::container::Containers,
+        holders: crate::workspace_holders::WorkspaceHolders,
 }
 
     const PID: &str = "00000000-0000-0000-0000-000000000001";
@@ -1331,6 +1451,7 @@ mod tests {
             pending: Default::default(),
             waits: Default::default(),
             containers,
+            holders: Default::default(),
         }
     }
 
@@ -1359,6 +1480,7 @@ mod tests {
         pending: &w.pending,
         waits: &w.waits,
         containers: &w.containers,
+        holders: &w.holders,
     }
     }
 
