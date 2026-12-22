@@ -40,3 +40,7 @@ keep-alive path.
   this session need no handling — they have no tracker, no `panePtyMap` entry, and
   `loadWorkspaces`' `clearPtyIds` already blanked their layout ptyId. A dev-only assertion
   warns if the invariant is ever broken, rather than reconciling with a runtime sweep.
+
+## Update: terminals on a Host
+
+"Panes never rendered this session need no handling" holds only on this computer, where no PTY outlives the app. On a Host, `loadWorkspaces` keeps the ptyId of every PTY still running, so a pane never shown can have a live PTY with no tracker and no `panePtyMap` entry. Closing a Workspace therefore ends its PTYs on the Host, by Workspace, and closing a Tab or pane falls back to the layout's `node.ptyId` when neither the mounted instance nor `panePtyMap` has one. The order stays: an id from those two wins, since the layout is written later. When the Host keeps the PTYs because another Client has the Workspace open, the panes are detached instead of torn down.
