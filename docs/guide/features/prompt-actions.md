@@ -50,7 +50,7 @@ For each parameter you choose a type:
 - **number**: checked before sending.
 - **choice**: one of a fixed list you write, such as `low, medium, high`.
 - **toggle**: on or off. You write the wording to insert for each state, rather than "true" or "false".
-- **attachment**: one or more files, picked with a file picker or pasted from the clipboard (including a copied image). The file's path goes into the prompt. For an agent on a [remote Host](remote-hosts.md) or in a [container](containers.md), **Paste from clipboard** copies the image there and attaches its location there (the button reads **Sending image…** meanwhile); copied files cannot be attached that way. The image's thumbnail appears at the bottom of the pane once the action is sent.
+- **attachment**: one or more files, picked with a file picker or pasted from the clipboard (including a copied image). The file's path goes into the prompt. For an agent on a [remote Host](remote-hosts.md) or in a [container](containers.md), **Paste from clipboard** and **Choose file…** copy the image there and attach its location there (the button reads **Sending image…** meanwhile); only images can be attached that way, not copied or chosen files of other kinds. The image's thumbnail appears at the bottom of the pane once the action is sent.
 
 A parameter can have a default value. Parameters are required unless you untick **Required** (a toggle is never required). An optional parameter left empty drops out of the prompt, together with the space around it.
 

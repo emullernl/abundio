@@ -205,6 +205,29 @@ describe("smartImagePaste for an Agent on a remote Host or in a container", () =
 		expect(await smartImagePaste("pane1", "p1", typed)).toBe(false);
 		expect(handoffToTerminal).not.toHaveBeenCalled();
 	});
+	it("a typed Ctrl+V hands the clipboard image off too", async () => {
+		isImagePaste.mockResolvedValue(true);
+		noteTypedCtrlV("p1");
+		await vi.waitFor(() =>
+			expect(handoffToTerminal).toHaveBeenCalledWith(
+				"pane1",
+				target,
+				{ source: "clipboard" },
+				"paste",
+			),
+		);
+		expect(peek).not.toHaveBeenCalled();
+	});
+	it("a typed Ctrl+V with no image alone, or the setting off, sends nothing", async () => {
+		isImagePaste.mockResolvedValue(false);
+		noteTypedCtrlV("p1");
+		useSettingsStore.setState({ smartImageDrop: false });
+		isImagePaste.mockResolvedValue(true);
+		noteTypedCtrlV("p1");
+		await new Promise((r) => setTimeout(r, 0));
+		expect(handoffToTerminal).not.toHaveBeenCalled();
+		useSettingsStore.setState({ smartImageDrop: true });
+	});
 	it("a typed Ctrl+V adds no local thumbnail there", async () => {
 		await notePastedImage("p1");
 		expect(peek).not.toHaveBeenCalled();

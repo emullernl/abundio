@@ -175,11 +175,12 @@ pub fn sweep() {
 /// `$1`: parents made owner-only, nothing rewritten (a reused file is
 /// touched, so the sweep after it keeps it), a temporary file of
 /// this process renamed into place (and removed if that fails), then the
-/// folder swept of files older than fourteen days, best-effort.
+/// folder swept of files older than fourteen days, best-effort (`find`
+/// rounds an age down to whole days, so `+13` is "14 days or more").
 pub const CONTAINER_SCRIPT: &str = "umask 077; d=$(dirname \"$1\"); mkdir -p \"$d\" || exit 1; \
 if [ -e \"$1\" ]; then cat > /dev/null; touch \"$1\"; else t=\"$1.abundio-tmp.$$\"; \
 if cat > \"$t\" && mv -f \"$t\" \"$1\"; then :; else rm -f \"$t\"; exit 1; fi; fi; \
-find \"$d\" -maxdepth 1 -type f -mtime +14 -exec rm -f {} + 2>/dev/null; exit 0";
+find \"$d\" -maxdepth 1 -type f -mtime +13 -exec rm -f {} + 2>/dev/null; exit 0";
 
 /// The container user's home as the probe printed it: empty means the
 /// image's default; anything not absolute is refused.

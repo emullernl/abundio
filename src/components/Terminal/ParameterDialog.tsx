@@ -22,7 +22,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { CornerDownLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
-import type { ImageHandoff, PastedImage } from "../../lib/ipc";
+import type { HandoffSource, ImageHandoff, PastedImage } from "../../lib/ipc";
 import { isMac } from "../../lib/platform";
 import {
 	allFilled,
@@ -57,7 +57,7 @@ interface ParameterDialogProps {
 	onCancel: () => void;
 	/** For a Workspace on a remote Host or in a container: how an
 	 *  attachment's Paste from clipboard hands the image over. */
-	handoff?: () => Promise<ImageHandoff>;
+	handoff?: (from: HandoffSource) => Promise<ImageHandoff>;
 }
 
 /** The previews of `handedOff` whose paths are still attached. Pure. */
@@ -328,7 +328,7 @@ interface FieldProps {
 	value: ParamValue;
 	inputRef: (el: HTMLElement | null) => void;
 	onChange: (v: ParamValue) => void;
-	handoff?: () => Promise<ImageHandoff>;
+	handoff?: (from: HandoffSource) => Promise<ImageHandoff>;
 	onHandedOff?: (path: string, preview: PastedImage) => void;
 }
 

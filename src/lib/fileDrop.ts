@@ -6,7 +6,7 @@
  *  excluded (not raster). The Rust side decodes png/jpeg/gif/webp/bmp/tiff; the
  *  rarer formats here (heic/heif/avif) may fail to decode and fall back to a
  *  path insert — that's intentional and handled by the caller. */
-const IMAGE_EXTENSIONS = new Set([
+export const IMAGE_EXTENSIONS = [
 	"png",
 	"jpg",
 	"jpeg",
@@ -18,14 +18,15 @@ const IMAGE_EXTENSIONS = new Set([
 	"heic",
 	"heif",
 	"avif",
-]);
+];
+const IMAGE_EXTENSION_SET = new Set(IMAGE_EXTENSIONS);
 
 export function isImagePath(path: string): boolean {
 	const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
 	const name = slash >= 0 ? path.slice(slash + 1) : path;
 	const dot = name.lastIndexOf(".");
 	if (dot <= 0) return false; // no extension, or dotfile with no extension
-	return IMAGE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+	return IMAGE_EXTENSION_SET.has(name.slice(dot + 1).toLowerCase());
 }
 
 export type DropMode = "shell" | "agent";

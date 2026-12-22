@@ -68,6 +68,8 @@ export function terminalHandoffMessage(err: unknown): string {
 
 export const COPIED_FILES_MESSAGE =
 	"Copied files cannot be attached to a remote or container Workspace. Paste an image instead.";
+export const NOT_AN_IMAGE_MESSAGE =
+	"Only images can be attached to a remote or container Workspace.";
 export const NO_CLIPBOARD_CONTENT_MESSAGE =
 	"There is no image or file on the clipboard";
 

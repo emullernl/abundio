@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../../lib/ipc", () => ({
 	promptAttachments: { fromClipboard: vi.fn() },
 }));
+const openDialog = vi.fn();
+vi.mock("../../../lib/desktop", () => ({
+	openDialog: (...a: unknown[]) => openDialog(...a),
+}));
 
+import type { HandoffSource } from "../../../lib/ipc";
 import { promptAttachments } from "../../../lib/ipc";
 import { AttachmentField } from "../AttachmentField";
 
@@ -97,7 +102,9 @@ describe("AttachmentField — hand-off to a remote Host or container", () => {
 	const PREVIEW = { thumb: "t", full: "f", width: 4, height: 2 };
 
 	function renderWith(
-		handoff: () => Promise<{ path: string; preview: typeof PREVIEW }>,
+		handoff: (
+			from: HandoffSource,
+		) => Promise<{ path: string; preview: typeof PREVIEW }>,
 		onHandedOff = vi.fn(),
 	) {
 		const onChange = vi.fn();
@@ -114,6 +121,52 @@ describe("AttachmentField — hand-off to a remote Host or container", () => {
 		});
 		return { onChange, onHandedOff };
 	}
+
+	function chooseButton(): HTMLButtonElement {
+		const btn = Array.from(container.querySelectorAll("button")).find((b) =>
+			b.textContent?.includes("Choose file"),
+		);
+		if (!btn) throw new Error("no Choose file button");
+		return btn;
+	}
+
+	it("hands picked images off and attaches where the Host saved them", async () => {
+		openDialog.mockResolvedValue(["/local/a.png", "/local/b.jpg"]);
+		const handoff = vi
+			.fn()
+			.mockImplementation(async (from: { path: string }) => ({
+				path: `/host/${from.path.split("/").pop()}.png`,
+				preview: PREVIEW,
+			}));
+		const { onChange, onHandedOff } = renderWith(handoff);
+		await act(async () => {
+			chooseButton().click();
+		});
+		expect(openDialog.mock.calls[0][0].filters[0].extensions).toContain("png");
+		expect(handoff).toHaveBeenCalledWith({
+			source: "path",
+			path: "/local/a.png",
+		});
+		expect(onChange).toHaveBeenCalledWith([
+			"/host/a.png.png",
+			"/host/b.jpg.png",
+		]);
+		expect(onHandedOff).toHaveBeenCalledTimes(2);
+	});
+
+	it("refuses a picked file that is not an image", async () => {
+		openDialog.mockResolvedValue(["/local/notes.txt"]);
+		const handoff = vi.fn();
+		const { onChange } = renderWith(handoff);
+		await act(async () => {
+			chooseButton().click();
+		});
+		expect(handoff).not.toHaveBeenCalled();
+		expect(onChange).not.toHaveBeenCalled();
+		expect(container.textContent).toContain(
+			"Only images can be attached to a remote or container Workspace.",
+		);
+	});
 
 	it("attaches the path on the Host, not the local clipboard route", async () => {
 		const handoff = vi.fn().mockResolvedValue({

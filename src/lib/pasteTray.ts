@@ -34,9 +34,36 @@ export function isAgentPty(ptyId: string): boolean {
 }
 
 /** A Ctrl+V reached `ptyId` through typed input (the byte goes to the PTY
- *  untouched): the user's own, or one **Smart image paste** sent. */
+ *  untouched): the user's own, or one **Smart image paste** sent. For an
+ *  Agent on a remote Host or in a container it starts the image hand-off. */
 export function noteTypedCtrlV(ptyId: string): void {
+	const paneId = paneOfPty(ptyId);
+	const target = paneId ? handoffTargetForPane(paneId) : null;
+	if (paneId && target) {
+		void handOffTypedCtrlV(paneId, ptyId, target);
+		return;
+	}
 	void notePastedImage(ptyId);
+}
+
+/** A Ctrl+V typed into a remote or container Agent (common on Windows and
+ *  Linux, where the paste shortcut is Ctrl+Shift+V): the byte has gone to an
+ *  Agent that finds no image on its own clipboard, so hand this computer's
+ *  image off as the paste shortcut would. Only when the clipboard holds an
+ *  image alone, Smart image paste is on and the pane is an Agent's. */
+async function handOffTypedCtrlV(
+	paneId: string,
+	ptyId: string,
+	target: NonNullable<ReturnType<typeof handoffTargetForPane>>,
+): Promise<void> {
+	if (!isAgentPty(ptyId) || !useSettingsStore.getState().smartImageDrop) return;
+	try {
+		if (!(await clipboardImage.isImagePaste())) return;
+	} catch (err) {
+		console.warn("[pasteTray] could not read the clipboard:", err);
+		return;
+	}
+	await handoffToTerminal(paneId, target, { source: "clipboard" }, "paste");
 }
 
 /** The pane showing `ptyId`, if this Window knows it. */

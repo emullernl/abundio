@@ -42,7 +42,10 @@ describe("promptHandoff", () => {
 		target.mockReturnValue({ workspaceId: "w", host: "h" });
 		handoff.mockResolvedValue({ path: "/x.png", preview: P });
 		const run = promptHandoff("pane");
-		expect(await run?.()).toEqual({ path: "/x.png", preview: P });
+		expect(await run?.({ source: "clipboard" })).toEqual({
+			path: "/x.png",
+			preview: P,
+		});
 		expect(handoff).toHaveBeenCalledWith("w", "h", { source: "clipboard" });
 	});
 });
