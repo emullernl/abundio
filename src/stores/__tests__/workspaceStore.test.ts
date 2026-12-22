@@ -227,6 +227,70 @@ describe("workspaceStore", () => {
 			expect(out.removedIds).toEqual(["gone"]);
 			expect(out.activeWorkspaceId).toBeNull();
 		});
+
+		it("back on a Host, takes each pane's Agent into the Tabs it keeps, and only that", () => {
+			const term = (id: string, more: object) => ({
+				type: "terminal",
+				id,
+				...more,
+			});
+			const tab = (first: object, second: object) =>
+				makeTab({
+					layoutJson: JSON.stringify({
+						type: "split",
+						id: "s",
+						direction: "vertical",
+						ratio: 0.3,
+						first,
+						second,
+					}),
+				});
+			const mine = makeWorkspace({
+				id: "a",
+				tabs: [
+					tab(
+						term("p1", {
+							ptyId: "one",
+							agentId: "claude",
+							agentSessionId: "s1",
+							agentHandle: "Claude",
+						}),
+						term("p2", { ptyId: "two", agentId: "codex", cwd: "/mine" }),
+					),
+				],
+			});
+			const fresh = makeWorkspace({
+				id: "a",
+				tabs: [
+					tab(
+						term("p1", {
+							ptyId: "",
+							agentId: "claude",
+							agentSessionId: "s2",
+							agentHandle: "Claude",
+						}),
+						term("p2", { ptyId: "", cwd: "/theirs" }),
+					),
+				],
+			});
+			const state = { workspaces: [mine], activeWorkspaceId: "a" };
+			const kept = mergeRemoteWorkspaces(state, [fresh], true);
+			expect(kept.workspaces[0].tabs).toEqual(mine.tabs);
+			// One whose layout came in since the list was read has newer.
+			const newer = mergeRemoteWorkspaces(state, [fresh], true, () => false);
+			expect(newer.workspaces[0].tabs).toEqual(mine.tabs);
+			const out = mergeRemoteWorkspaces(state, [fresh], true, () => true);
+			const layout = JSON.parse(out.workspaces[0].tabs[0].layoutJson);
+			expect(layout.first).toEqual(
+				term("p1", {
+					ptyId: "one",
+					agentId: "claude",
+					agentSessionId: "s2",
+					agentHandle: "Claude",
+				}),
+			);
+			expect(layout.second).toEqual(term("p2", { ptyId: "two", cwd: "/mine" }));
+		});
 	});
 
 	describe("loadWorkspaces", () => {

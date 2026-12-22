@@ -1257,13 +1257,19 @@ pub fn apply_from_rust(
     ops: &[crate::layout_ops::LayoutOp],
 ) -> Result<crate::layout_store::LayoutState, AbundioError> {
     let applied = host.layouts.apply(host.workspaces, tab_id, ops, &|id| host.ptys.is_live(id))?;
-    if applied.changed {
-        let profiles = host.clients.profiles();
-        for client in crate::layout_store::broadcast_targets(&profiles, &applied.profile_id, &ClientId(String::new())) {
-            host.events.to_client(&client, "layout-changed", &applied.state);
-        }
-    }
+    send_layout_changed(host, &applied);
     Ok(applied.state)
+}
+
+/// Tell every Window of the Profile of a layout edit Rust made itself.
+pub fn send_layout_changed(host: &Host<'_>, applied: &crate::layout_store::Applied) {
+    if !applied.changed {
+        return;
+    }
+    let profiles = host.clients.profiles();
+    for client in crate::layout_store::broadcast_targets(&profiles, &applied.profile_id, &ClientId(String::new())) {
+        host.events.to_client(&client, "layout-changed", &applied.state);
+    }
 }
 
 /// The Host's live state, as Agent control reads and writes it.

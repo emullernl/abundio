@@ -417,7 +417,18 @@ export function initAgentTurnTracker(): void {
 	// arrives in-band — no inline trackPtyExit, and no ordering race against the
 	// activity-state flip. See docs/plans/status-machine.md.
 	unsubscribers.push(
-		subscribeStatusChange(({ ptyId, prev, next, cause }) => {
+		subscribeStatusChange(({ ptyId, prev, next, cause, attached }) => {
+			// Already so when this Window came (back): no Turn starts now, but one
+			// still open from before it went away goes on or ends.
+			if (attached) {
+				const open = openTurns.get(ptyId);
+				if (!open) return;
+				// Others may have started and ended meanwhile: its tokens cannot
+				// be told apart from theirs (ADR-0093).
+				open.tokenSpan = null;
+				void noteState(ptyId, next.state);
+				return;
+			}
 			const isAgent =
 				next.detectionMode === "agent" ||
 				prev.detectionMode === "agent" ||

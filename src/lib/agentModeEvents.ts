@@ -24,11 +24,13 @@ export function applyAgentExit(
 	statusFromHost = false,
 ): void {
 	const store = usePtyActivityStore.getState();
-	if (!store.agentPtyIds.has(ptyId)) return;
+	const ran = store.agentPtyIds.has(ptyId);
 	// Where Rust read the end itself (shell integration), only the Window's
-	// bookkeeping is left; the status arrives from Rust.
+	// bookkeeping is left; the status arrives from Rust. Noted also when no
+	// Agent was known here: Rust's answer about one may still be on its way.
 	if (statusFromHost) store.noteAgentExitFromHost(ptyId);
-	else store.clearAgentPty(ptyId);
+	else if (ran) store.clearAgentPty(ptyId);
+	if (!ran) return;
 	useWorkspaceStore.getState().stampAgentOnPane(paneId, undefined);
 }
 

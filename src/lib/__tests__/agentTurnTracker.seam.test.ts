@@ -21,6 +21,7 @@ import {
 	__resetAgentTurnTrackerForTests,
 	initAgentTurnTracker,
 	noteState,
+	noteTurnStart,
 } from "../agentTurnTracker";
 import { type AgentTurnRecord, git, telemetry } from "../ipc";
 import type { WorkspaceWithTabs } from "../types";
@@ -501,5 +502,64 @@ describe("which Turn starts a Turn took in, for its tokens (ADR-0093)", () => {
 		store().applyHookEvent("ptyT", "active", true);
 		store().applyHookEvent("ptyT", "ready");
 		await vi.waitFor(() => expect(spans()).toEqual([undefined]));
+	});
+});
+
+describe("a status taken on a reconnect (ABUNDIO-63)", () => {
+	beforeEach(() => {
+		__resetAgentTurnTrackerForTests();
+		useProfileStore.setState({ activeProfileId: PROFILE });
+		useWorkspaceStore.setState({
+			workspaces: [makeWorkspace("wa", "pane-a", "pty-a")],
+		});
+		vi.spyOn(git, "snapshotWorktree").mockResolvedValue(null as never);
+		register("pty-a", "pane-a", "claude", "active", true);
+		initAgentTurnTracker();
+	});
+	afterEach(() => {
+		__resetAgentTurnTrackerForTests();
+		vi.restoreAllMocks();
+	});
+
+	const taken = (from: "idle" | "active", to: "active" | "ready") =>
+		__emitStatusChangeForTests({
+			ptyId: "pty-a",
+			prev: { state: from, detectionMode: "agent", hookDriven: true },
+			next: { state: to, detectionMode: "agent", hookDriven: true },
+			cause: {
+				kind: "hook",
+				transition: to === "active" ? "working" : "ready",
+				now: 5,
+				startsTurn: to === "active",
+			},
+			attached: true,
+		});
+
+	it("starts no Turn", () => {
+		taken("idle", "active");
+		expect(__openTurnCountForTests()).toBe(0);
+	});
+
+	it("does not measure the tokens of one it was away from", async () => {
+		const record = vi
+			.spyOn(telemetry, "recordTurn")
+			.mockResolvedValue(undefined as never);
+		noteTurnStart("pty-a", 5);
+		// Another began while away: the same status, but not the same Turn.
+		taken("active", "active");
+		void noteState("pty-a", "ready");
+		await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
+		expect(JSON.stringify(record.mock.calls[0])).not.toContain("lastStart");
+	});
+
+	it("still ends the one open since before", async () => {
+		const record = vi
+			.spyOn(telemetry, "recordTurn")
+			.mockResolvedValue(undefined as never);
+		void noteState("pty-a", "active");
+		expect(__openTurnCountForTests()).toBe(1);
+		taken("active", "ready");
+		expect(__openTurnCountForTests()).toBe(0);
+		await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
 	});
 });

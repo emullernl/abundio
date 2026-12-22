@@ -51,7 +51,16 @@ export interface StatusUpdate {
 	 *  the Window has not heard of yet is no sign of a wrong prediction. */
 	hostSeq?: number | null;
 	hostCause?: StatusEvent | null;
+	/** Only in the answer to `init`: which Agent the PTY runs. */
+	agent?: HostPaneAgent;
 }
+
+/** What Rust knows of the Agent in a PTY (`PaneAgent`): nothing, one that
+ *  runs (`agentId` null while it is not known which), or one that exited. */
+export type HostPaneAgent =
+	| { state: "unknown" }
+	| { state: "running"; agentId: string | null; sessionId: string | null }
+	| { state: "exited" };
 
 export type StatusOp =
 	| { op: "init"; ptyId: string; mode: StatusMode | null }
@@ -76,7 +85,12 @@ function ipc(): Promise<typeof import("./ipc")> {
 	return import("./ipc");
 }
 
-type UpdateHandler = (update: StatusUpdate, fromScan: boolean) => void;
+/** `init`: the op this update answers, for the answer to an `init`. */
+type UpdateHandler = (
+	update: StatusUpdate,
+	fromScan: boolean,
+	init?: StatusOp,
+) => void;
 
 let handler: UpdateHandler | null = null;
 let queue: StatusOp[] = [];
@@ -118,7 +132,7 @@ export function onStatusUpdate(fn: UpdateHandler): void {
 		.catch((e) => console.warn("[status] cannot hear Rust's idle scan", e));
 }
 
-type CapturedOp = StatusOp | { op: "tick"; now: number };
+export type CapturedOp = StatusOp | { op: "tick"; now: number };
 
 let capture: ((op: CapturedOp) => void) | null = null;
 
@@ -175,7 +189,13 @@ async function flush(): Promise<void> {
 					settled.add(op.ptyId);
 				}
 			}
-			for (const u of updates) handler?.(u, false);
+			// Rust answers `init`s in order, though not one it knows nothing
+			// for: paired by PTY.
+			const inits = batch.filter((op) => op.op === "init");
+			for (const u of updates) {
+				const at = u.agent ? inits.findIndex((op) => op.ptyId === u.ptyId) : -1;
+				handler?.(u, false, at < 0 ? undefined : inits.splice(at, 1)[0]);
+			}
 			// A change that changed nothing in Rust has no answer: what was
 			// held back while it was in flight must not wait for one.
 			for (const ptyId of settled) {

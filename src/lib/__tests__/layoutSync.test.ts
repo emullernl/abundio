@@ -63,6 +63,7 @@ import {
 	hasPendingLayoutOps,
 	onLayoutFromRust,
 	receiveLayoutChanged,
+	resumeLayout,
 } from "../layoutSync";
 
 const pane = (id: string, extra: object = {}) => ({
@@ -165,6 +166,35 @@ describe("layout sync", () => {
 		void commitLayout("t", j(pane("a", { cwd: "/mine" })));
 		receiveLayoutChanged(theirs(10, "/later"));
 		expect(taken).toHaveLength(1);
+	});
+
+	it("takes an edit Rust made first, not heard of yet, without calling it a correction", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		await commitLayout("t", j(split(pane("a"), pane("b"))));
+		// Rust saved b's Agent; its broadcast is still on its way.
+		const e = rust.tabs.get("t");
+		if (!e) throw new Error("no tab");
+		e.layout = split(pane("a"), pane("b", { agentId: "claude" }));
+		e.version += 1;
+		await commitLayout("t", j(split(pane("a", { cwd: "/x" }), pane("b"))));
+		expect(JSON.parse(taken[0].layoutJson).second.agentId).toBe("claude");
+		expect(warn).not.toHaveBeenCalled();
+		warn.mockRestore();
+	});
+
+	it("carries nothing taken on a reconnect in its next edit, whatever the version", async () => {
+		await commitLayout("t", j(pane("a", { agentId: "claude" })));
+		// The Host restarted (versions start again) and has another Agent.
+		rust.tabs.set("t", {
+			layout: pane("a", { agentId: "codex" }),
+			version: 1,
+		});
+		resumeLayout("t", (l) => ({ ...l, agentId: "codex" }) as typeof l);
+		await commitLayout("t", j(pane("a", { agentId: "codex", cwd: "/x" })));
+		expect(rust.calls[1].ops).toEqual([
+			{ op: "patch", id: "a", set: { cwd: "/x" }, unset: [] },
+		]);
+		expect(taken).toEqual([]);
 	});
 
 	it("takes an edit made elsewhere during its own without calling it a correction", async () => {

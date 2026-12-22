@@ -99,7 +99,9 @@ describe("recoverJoinedWorkspace (phase 10: a joined Host came back)", () => {
 			expect.anything(),
 		);
 		expect(resync).toHaveBeenCalledWith(["live-pty"]);
-		expect(initPty).toHaveBeenCalledWith("live-pty");
+		expect(initPty).toHaveBeenCalledWith("live-pty", undefined, {
+			back: true,
+		});
 	});
 
 	it("leaves alone a pane started since the Host went away", async () => {

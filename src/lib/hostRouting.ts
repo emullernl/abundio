@@ -242,6 +242,19 @@ export function joinSettledAnswers(
 	return out;
 }
 
+/** As `joinSettledAnswers`, for a call that must still fail when no backend
+ *  answered (`status_apply`: an answer lost to another Host being offline
+ *  would leave a pane without its Agent). */
+export function joinAnyAnswers(
+	results: PromiseSettledResult<unknown>[],
+): unknown[] {
+	const failed = results.find((r) => r.status === "rejected");
+	if (failed && results.every((r) => r.status === "rejected")) {
+		throw failed.reason;
+	}
+	return joinSettledAnswers(results);
+}
+
 /** For tests: forget everything joined, and what was warned about. */
 export function resetRouting(): void {
 	warned.clear();

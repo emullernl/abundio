@@ -92,6 +92,8 @@ pub struct SpawnContext {
     pub workspace_id: String,
     /// Main-worktree Workspace this pane inherits from, if any.
     pub inherit_from: Option<String>,
+    /// The pane it was started for (the spawn's `log_id`).
+    pub pane: Option<String>,
 }
 
 /// Told when a PTY ends: its id and exit code (`None` when killed).
@@ -220,6 +222,42 @@ impl PtyManager {
         let pty_id = spawn()?;
         self.pane_ptys.insert(pane.to_string(), pty_id.clone());
         Ok(PaneSpawn::Spawned(pty_id))
+    }
+
+    /// Run `f` with the pane a PTY was started for and its Workspace, while
+    /// that PTY still runs and is still the pane's own: the pane's lock is
+    /// held, so no restart comes between (one under way is waited for).
+    /// `None`, and nothing run, otherwise. `f` must not start or wait for a
+    /// PTY of that pane.
+    pub fn with_current_pane<R>(&self, pty_id: &str, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
+        let SpawnContext { workspace_id, pane, .. } = self.spawn_context(pty_id)?;
+        let pane = pane?;
+        let lock = self.pane_locks.get(&pane)?.clone();
+        let result = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let current = self.pane_ptys.get(&pane).is_some_and(|id| id.as_str() == pty_id);
+            (current && self.is_live(pty_id)).then(|| f(&workspace_id, &pane))
+        };
+        drop(lock);
+        // Killed meanwhile: `kill` left the lock because it was in use here.
+        if !self.pane_ptys.contains_key(&pane) {
+            self.pane_locks.remove_if(&pane, |_, lock| Arc::strong_count(lock) == 1);
+        }
+        result
+    }
+
+    /// A running PTY of `pane` with no process behind it.
+    #[cfg(test)]
+    pub(crate) fn start_for_test(&self, pty_id: &str, workspace_id: &str, pane: &str) {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
+        self.entries.insert(pty_id.into(), PtyEntry { tx, alive: Arc::new(AtomicBool::new(true)), screen });
+        self.spawn_contexts.insert(
+            pty_id.into(),
+            SpawnContext { workspace_id: workspace_id.into(), inherit_from: None, pane: Some(pane.into()) },
+        );
+        self.pane_locks.entry(pane.into()).or_default();
+        self.pane_ptys.insert(pane.into(), pty_id.into());
     }
 
     /// Keep `lines` of scrollback in every PTY's screen, now and from now on.
@@ -606,6 +644,7 @@ impl PtyManager {
                 SpawnContext {
                     workspace_id: ws.to_string(),
                     inherit_from: inherit_from_workspace_id.map(|s| s.to_string()),
+                    pane: log_id.map(str::to_string),
                 },
             );
         }

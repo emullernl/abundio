@@ -591,6 +591,10 @@ fn no_profile_windows_open(app: &AppHandle<Wry>) -> bool {
         .all(|label| !window_management::is_profile_window_label(label))
 }
 
+/// Set as soon as the app starts to quit (`pane_agent_saver`).
+#[derive(Default)]
+struct AppStopping(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
 /// Quit-time work shared by every **Quit route**: snapshot the full set of open
 /// Windows to `windows.json`, then apply any staged update. The single body all
 /// three routes run — `perform_quit` (menu quit) calls it directly, and the run
@@ -609,6 +613,10 @@ fn no_profile_windows_open(app: &AppHandle<Wry>) -> bool {
 /// the flag already took the staged bytes, and a re-attempt within the same quit
 /// would face identical conditions.
 fn on_app_exit(app: &AppHandle<Wry>) {
+    // First: the Agents end with the app, and must be remembered.
+    if let Some(stopping) = app.try_state::<AppStopping>() {
+        stopping.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let already_handled = app
         .try_state::<profile_store::QuittingFlag>()
         .map(|f| {
@@ -1379,6 +1387,19 @@ pub fn run() {
             app.manage(agent_hooks::StartupProvisionGuard::default());
             app.manage(agent_skills::SkillStartupGuard::default());
             app.manage(agent_names::HandleReservations::default());
+            // Which Agent each pane runs, saved here as it changes, as an
+            // Abundio server does. Last: it reaches everything above.
+            {
+                let stopping = AppStopping::default();
+                let handle = app.handle().clone();
+                abundio_core::pane_agent_saver::start(
+                    app.state::<std::sync::Arc<status_store::StatusStore>>().inner().clone(),
+                    abundio_core::pane_agent_saver::FORGET_DELAY,
+                    stopping.0.clone(),
+                    Box::new(move |f| host_commands::with_host(&handle, |h| f(h))),
+                );
+                app.manage(stopping);
+            }
 
             // Restore windows from windows.json. The tauri.conf-spawned main
             // window is already mounting; we seed its profile from the

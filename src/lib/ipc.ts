@@ -17,6 +17,7 @@ import { isDemoMode } from "./demo";
 import { mockInvoke } from "./demo/mockInvoke";
 import { mockListen } from "./demo/mockListen";
 import {
+	joinAnyAnswers,
 	joinSettledAnswers,
 	mergeAnswers,
 	type RoutedCall,
@@ -109,6 +110,11 @@ function invoke<T>(...[cmd, args]: Call): Promise<T> {
 		if (cmd === "git_workspaces_summary") {
 			return Promise.allSettled(calls.map(run)).then(
 				(results) => joinSettledAnswers(results) as T,
+			);
+		}
+		if (cmd === "status_apply") {
+			return Promise.allSettled(calls.map(run)).then(
+				(results) => joinAnyAnswers(results) as T,
 			);
 		}
 		return Promise.all(calls.map(run)).then((a) => mergeAnswers(a) as T);

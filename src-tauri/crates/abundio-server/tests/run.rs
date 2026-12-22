@@ -1484,3 +1484,125 @@ fn removing_a_workspace_ends_its_terminals() {
     until("the removed Workspace's terminal still runs", 10, || running(&b, "desk", &[&pty]).is_empty());
     t.stop();
 }
+
+/// ABUNDIO-63: the Host tells an app that connects which Agent a terminal
+/// runs, saves what changes while none is connected, and a stop makes no
+/// pane forget its Agent. The Agents are stand-ins, typed by their path.
+#[test]
+fn a_host_remembers_what_agents_did_with_no_app_connected() {
+    use abundio_core::host_client::{HostClient, HostProcess};
+    let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Says which conversation it is in as a real one's hook does, then does
+    // what the file `go` asks: move to another one, or quit.
+    let script = format!(
+        r#"#!/bin/sh
+me=$(basename "$0")
+say() {{ printf '{{"session_id":"%s"}}' "$1" | "{}/hooks/abundio-hook.sh" UserPromptSubmit "$me"; }}
+say "first-$me"
+while :; do
+  if [ -f go ]; then
+    next=$(cat go)
+    rm go
+    if [ "$next" = quit ]; then exit 0; fi
+    say "$next"
+  fi
+  sleep 0.1
+done
+"#,
+        dir.path().display()
+    );
+    for agent in ["claude", "codex"] {
+        let path = folder.path().join(agent);
+        std::fs::write(&path, &script).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let go = |what: &str| {
+        std::fs::write(folder.path().join("go.new"), what).unwrap();
+        std::fs::rename(folder.path().join("go.new"), folder.path().join("go")).unwrap();
+        until("the stand-in did not take the order", 20, || !folder.path().join("go").exists());
+    };
+    let connect = || HostProcess::spawn(connect_command(dir.path()), std::sync::Arc::new(Quiet)).unwrap();
+    // What an attaching Window is told.
+    let told = |app: &HostClient, w: &str| {
+        let ops = serde_json::json!({ "ops": [{ "op": "init", "ptyId": "pty-1", "mode": null }] });
+        close_call(app, w, "status_apply", ops)[0]["agent"].clone()
+    };
+    let runs = |agent: &str, session: &str| serde_json::json!({ "state": "running", "agentId": agent, "sessionId": session });
+    // What the pane's saved layout remembers.
+    let saved = |app: &HostClient, w: &str| {
+        let list = close_call(app, w, "workspace_list", serde_json::json!({ "profileId": CLOSE_PROFILE }));
+        let pane: serde_json::Value = serde_json::from_str(list[0]["tabs"][0]["layoutJson"].as_str().unwrap()).unwrap();
+        [pane["agentId"].as_str().map(String::from), pane["agentSessionId"].as_str().map(String::from)]
+    };
+    let both = |agent: &str, session: &str| [Some(agent.to_string()), Some(session.to_string())];
+
+    let mut first = server(dir.path());
+    let mut log = log_lines(first.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    {
+        let (app, _connection) = connect();
+        let mut settings = close_call(&app, "one", "host_settings_get", serde_json::json!({}));
+        for agent in ["claude", "codex"] {
+            settings["agentSwitches"][agent] = true.into();
+        }
+        close_call(&app, "one", "host_settings_set", serde_json::json!({ "settings": settings }));
+        let ws = close_call(
+            &app,
+            "one",
+            "workspace_create",
+            serde_json::json!({ "name": "R", "rootFolder": folder.path(), "profileId": CLOSE_PROFILE }),
+        );
+        let pane: serde_json::Value = serde_json::from_str(ws["tabs"][0]["layoutJson"].as_str().unwrap()).unwrap();
+        close_call(
+            &app,
+            "one",
+            "pty_spawn",
+            serde_json::json!({
+                "cwd": folder.path(), "cols": 80, "rows": 24, "ptyId": "pty-1", "shell": "/bin/bash",
+                "workspaceId": ws["id"], "logId": pane["id"],
+            }),
+        );
+        told(&app, "one");
+        // The second line waits in the terminal until the first one ends.
+        close_call(&app, "one", "pty_write", serde_json::json!({ "ptyId": "pty-1", "data": "./claude\r./codex\r" }));
+        until("the first Agent was never seen", 30, || told(&app, "one") == runs("claude", "first-claude"));
+        until("the first Agent was not saved", 10, || saved(&app, "one") == both("claude", "first-claude"));
+    }
+
+    // A new conversation with no app connected.
+    go("second");
+    {
+        let (app, _connection) = connect();
+        until("the new conversation was not told", 20, || told(&app, "two") == runs("claude", "second"));
+        until("the new conversation was not saved", 10, || saved(&app, "two") == both("claude", "second"));
+    }
+
+    // Another Agent.
+    go("quit");
+    {
+        let (app, _connection) = connect();
+        until("the other Agent was not told", 20, || told(&app, "three") == runs("codex", "first-codex"));
+        until("the other Agent was not saved", 10, || saved(&app, "three") == both("codex", "first-codex"));
+    }
+
+    // An exit.
+    go("quit");
+    let (app, connection) = connect();
+    until("the exit was not told", 20, || told(&app, "four") == serde_json::json!({ "state": "exited" }));
+    until("the exit was not saved", 10, || saved(&app, "four") == [None, None]);
+
+    // Its Agent ends as the server is told to stop: it is not forgotten.
+    close_call(&app, "four", "pty_write", serde_json::json!({ "ptyId": "pty-1", "data": "./claude\r" }));
+    until("the last Agent was not saved", 30, || saved(&app, "four") == both("claude", "first-claude"));
+    go("quit");
+    until("the last Agent did not end", 20, || told(&app, "four") == serde_json::json!({ "state": "exited" }));
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(first.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert!(first.wait().unwrap().success());
+    drop((app, connection));
+
+    let mut second = server(dir.path());
+    let mut log = log_lines(second.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let (app, _connection) = connect();
+    assert_eq!(saved(&app, "five"), both("claude", "first-claude"));
+}

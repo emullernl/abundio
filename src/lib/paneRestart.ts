@@ -228,7 +228,7 @@ export async function recoverJoinedWorkspace(
 	const live = panes.filter((p) => alive.has(p.ptyId)).map((p) => p.ptyId);
 	if (live.length > 0) {
 		const act = usePtyActivityStore.getState();
-		for (const id of live) act.initPty(id);
+		for (const id of live) act.initPty(id, undefined, { back: true });
 		await api.resync(live).catch(() => {});
 	}
 	return { restarted, resynced: live.length };

@@ -26,10 +26,12 @@ import { noteKept } from "../lib/keptWorkspaces";
 import {
 	commitLayout,
 	forgetLayout,
+	heardLayoutVersion,
 	isRustLayoutAuthority,
 	onLayoutFromRust,
 	onSharedFromRust,
 	onTabsFromRust,
+	resumeLayout,
 	type TabsChanged,
 } from "../lib/layoutSync";
 import { isOrchestratorPane } from "../lib/orchestrator";
@@ -49,6 +51,7 @@ import {
 	setAgentId,
 	setAgentSessionId,
 	setCwd,
+	takeAgents,
 } from "../lib/paneTree";
 import { workspaceForPath } from "../lib/pathOwner";
 import { setPendingAgent, setPendingTask } from "../lib/pendingAgentRegistry";
@@ -617,6 +620,46 @@ async function alivePtys(
 	}
 }
 
+/** `tabs`, those `takes` holds for with each pane's Agent, session and handle
+ *  as `fresh` has them. */
+function tabsWithAgentsOf(
+	tabs: Tab[],
+	fresh: WorkspaceWithTabs,
+	takes: (tabId: string) => boolean,
+): Tab[] {
+	const panes = terminalsOf(fresh);
+	return tabs.map((t) => {
+		if (!takes(t.id)) return t;
+		const layout = parseTabLayout(t.layoutJson);
+		const next = layout && takeAgents(layout, panes);
+		return next === layout ? t : { ...t, layoutJson: JSON.stringify(next) };
+	});
+}
+
+/** Every terminal pane of a Workspace, by its id. */
+function terminalsOf(
+	ws: WorkspaceWithTabs,
+): Map<string, Extract<PaneNode, { type: "terminal" }>> {
+	return new Map(
+		ws.tabs.flatMap((t) => {
+			const layout = parseTabLayout(t.layoutJson);
+			return (layout ? terminalNodes(layout) : []).map((n) => [n.id, n]);
+		}),
+	);
+}
+
+/** The layout versions this Window has heard of a Host's Tabs. */
+export function heardJoinedLayouts(
+	hostId: string,
+): Map<string, number | undefined> {
+	return new Map(
+		useWorkspaceStore
+			.getState()
+			.workspaces.filter((w) => w.joined?.hostId === hostId)
+			.flatMap((w) => w.tabs.map((t) => [t.id, heardLayoutVersion(t.id)])),
+	);
+}
+
 /**
  * The Profile's Workspaces as another Window left them (phase 9,
  * `workspaces-changed`): `fresh` is the list as Rust has it now. A Workspace
@@ -630,13 +673,22 @@ export function mergeRemoteWorkspaces(
 	/** `fresh` is ready as it is (`prepareLoadedWorkspaces`: a Joined
 	 *  profile's, whose running panes keep their PTYs). */
 	prepared = false,
+	/** This Window was away from their Host: the Tabs it keeps for which this
+	 *  holds take each pane's Agent, session and handle from `fresh`, which
+	 *  may have changed meanwhile. */
+	back: ((tabId: string) => boolean) | null = null,
 ): Pick<WorkspaceState, "workspaces" | "activeWorkspaceId"> & {
 	removedIds: string[];
 } {
 	const mine = new Map(state.workspaces.map((w) => [w.id, w]));
 	const workspaces = fresh.map((w) => {
 		const have = mine.get(w.id);
-		if (have) return { ...w, tabs: have.tabs };
+		if (have) {
+			return {
+				...w,
+				tabs: back ? tabsWithAgentsOf(have.tabs, w, back) : have.tabs,
+			};
+		}
 		if (prepared) return w;
 		return {
 			...w,
@@ -2504,10 +2556,15 @@ function dropWorkspacesLocally(ids: string[]): void {
  * of panes no longer running already cleared), or `null` to drop them all
  * (Leave). One the Window already has keeps its Tabs (`tabs-changed` and
  * `layout-changed` bring the Host's); one gone is dropped (phase 10).
+ * `back` (`heardJoinedLayouts`, from before the list was asked for): this
+ * Window was away from the Host, so those Tabs take what their panes' Agents
+ * did meanwhile, without an edit: a Tab's first edit is sent whole, and would
+ * undo what others changed there. A Tab whose layout came in since has newer.
  */
 export function setJoinedWorkspaces(
 	hostId: string,
 	fresh: WorkspaceWithTabs[] | null,
+	back?: Map<string, number | undefined>,
 ): void {
 	const all = useWorkspaceStore.getState();
 	const mine = all.workspaces.filter((w) => w.joined?.hostId === hostId);
@@ -2515,6 +2572,8 @@ export function setJoinedWorkspaces(
 	// Only a Workspace Opened here keeps the Tabs it shows; the rest (the
 	// rows cached while the Host was away, too) take the Host's.
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds;
+	const takes = (tabId: string) =>
+		back?.get(tabId) === heardLayoutVersion(tabId);
 	const merged = mergeRemoteWorkspaces(
 		{
 			workspaces: mine.filter((w) => opened.has(w.id)),
@@ -2522,7 +2581,18 @@ export function setJoinedWorkspaces(
 		},
 		(fresh ?? []).map((w) => ({ ...w, joined: { hostId } })),
 		true,
+		back ? takes : null,
 	);
+	if (back) {
+		for (const w of fresh ?? []) {
+			const panes = terminalsOf(w);
+			const mineNow = mine.find((m) => m.id === w.id);
+			for (const t of mineNow?.tabs ?? []) {
+				if (!takes(t.id)) continue;
+				resumeLayout(t.id, (layout) => takeAgents(layout, panes));
+			}
+		}
+	}
 	const kept = new Set((fresh ?? []).map((w) => w.id));
 	const removedIds = mine.map((w) => w.id).filter((id) => !kept.has(id));
 	dropWorkspacesLocally(removedIds);

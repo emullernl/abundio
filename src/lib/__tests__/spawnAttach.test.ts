@@ -43,8 +43,13 @@ vi.mock("../ipc", async (orig) => {
 	};
 });
 
+import {
+	applyRustUpdate,
+	usePtyActivityStore,
+} from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { setPendingAgent, setPendingTask } from "../pendingAgentRegistry";
+import { __captureStatusOpsForTests, type CapturedOp } from "../statusSync";
 import {
 	attachNotice,
 	createTerminal,
@@ -120,6 +125,48 @@ describe("one PTY per pane, the Window's side (ADR-0096)", () => {
 			expect.any(Number),
 		);
 		teardownTerminal("pane-a");
+	});
+
+	it("asks which Agent runs in the PTY it attaches to and shows it (ABUNDIO-63)", async () => {
+		const ops: CapturedOp[] = [];
+		__captureStatusOpsForTests((op) => ops.push(op));
+		spawn.mockImplementation(() => Promise.resolve("running-agent"));
+		await mount("pane-i");
+		await vi.waitFor(() =>
+			expect(ops).toContainEqual({
+				op: "init",
+				ptyId: "running-agent",
+				mode: null,
+			}),
+		);
+		__captureStatusOpsForTests(null);
+		applyRustUpdate(
+			{
+				ptyId: "running-agent",
+				seq: 1,
+				view: {
+					state: "idle",
+					mode: "agent",
+					hookDriven: true,
+					shellCommandRunning: false,
+					workingSince: null,
+					lastActivityAt: null,
+					activeSubagents: [],
+					stopHeldForSubagents: false,
+					preErrorState: null,
+					titleHeld: false,
+				},
+				change: null,
+				agent: { state: "running", agentId: "codex", sessionId: "s1" },
+			},
+			false,
+		);
+		const s = usePtyActivityStore.getState();
+		expect(s.agentPtyIds.has("running-agent")).toBe(true);
+		expect(s.detectedAgentIds["running-agent"]).toBe("codex");
+		expect(s.activities["running-agent"].detectionMode).toBe("agent");
+		expect(write).not.toHaveBeenCalled();
+		teardownTerminal("pane-i");
 	});
 
 	it("a restart names the PTY it replaces", async () => {

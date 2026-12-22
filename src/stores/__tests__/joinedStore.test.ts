@@ -384,7 +384,9 @@ describe("joinedStore (phase 10)", () => {
 	const awayFromHost = async (
 		restoreSet: () => Promise<unknown>,
 		missing: () => Promise<unknown> = () => Promise.resolve([]),
+		after = [workspace("a", "pa"), workspace("b", "pb")],
 	) => {
+		let onHost = [workspace("a", "pa"), workspace("b", "pb")];
 		vi.mocked(joinedApi.join).mockResolvedValue(undefined as never);
 		vi.mocked(joinedApi.list).mockResolvedValue([
 			{
@@ -402,7 +404,7 @@ describe("joinedStore (phase 10)", () => {
 			command: string,
 		) =>
 			command === "workspace_list"
-				? Promise.resolve([workspace("a", "pa"), workspace("b", "pb")])
+				? Promise.resolve(onHost)
 				: command === "host_settings_get"
 					? Promise.resolve(hostSettings)
 					: command === "workspace_restore_set"
@@ -426,6 +428,7 @@ describe("joinedStore (phase 10)", () => {
 			expect(useJoinedStore.getState().links.box?.state).toBe("offline"),
 		);
 		opened = restoreSet;
+		onHost = after;
 		vi.mocked(workspacesApi.setRestoreOpened).mockClear();
 		handlers.get("host-connected")?.({ payload: { host: "box" } });
 		await vi.waitFor(() =>
@@ -453,6 +456,33 @@ describe("joinedStore (phase 10)", () => {
 		);
 		expect(workspacesApi.setRestoreOpened).not.toHaveBeenCalledWith(
 			"a",
+			expect.anything(),
+		);
+	});
+
+	it("back on the Host, takes the Agent a pane got meanwhile, without an edit (ABUNDIO-63)", async () => {
+		await awayFromHost(
+			() => Promise.resolve({ opened: ["a", "b"], active: null }),
+			undefined,
+			[
+				workspace("a", "pa", { agentId: "claude", agentSessionId: "s2" }),
+				workspace("b", "pb"),
+			],
+		);
+		const pane = (id: string) =>
+			JSON.parse(
+				useWorkspaceStore.getState().workspaces.find((w) => w.id === id)
+					?.tabs[0].layoutJson ?? "{}",
+			);
+		expect(pane("a")).toMatchObject({
+			ptyId: "pa",
+			agentId: "claude",
+			agentSessionId: "s2",
+		});
+		expect(pane("b").agentId).toBeUndefined();
+		expect(joinedApi.callOn).not.toHaveBeenCalledWith(
+			"box",
+			"layout_apply",
 			expect.anything(),
 		);
 	});

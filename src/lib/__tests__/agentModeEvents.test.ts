@@ -45,6 +45,19 @@ describe("applyAgentExit", () => {
 		expect(stampAgentOnPane).toHaveBeenCalledWith(PANE, undefined);
 	});
 
+	it("clears the saved Agent of one learnt from Rust on a reconnect", () => {
+		const s = usePtyActivityStore.getState();
+		s.initPty(PTY);
+		s.noteAgentFromHost(PTY, "copilot");
+
+		applyAgentExit(PTY, PANE, true);
+
+		expect(usePtyActivityStore.getState().detectedAgentIds[PTY]).toBe(
+			undefined,
+		);
+		expect(stampAgentOnPane).toHaveBeenCalledWith(PANE, undefined);
+	});
+
 	it("is a no-op for a shell-mode PTY", () => {
 		usePtyActivityStore.getState().initPty(PTY);
 

@@ -44,3 +44,13 @@ The work has shipped. The Agents' hook, title and session id rules, and what a P
 - for the browser demo and the tests, which have no Rust: the store's own idle scan and output heuristic, and saving layouts whole.
 
 Where both sides run the same rules, a shared fixture holds them equal (`statusParity`, `statusShadowStore`, `shellIntegration`, `layoutOps`).
+
+## Update: which Agent a pane runs (ABUNDIO-63)
+
+A Window used to learn a pane's Agent only from events it saw itself, and it alone saved the Agent and its session id to the layout. After a reconnect it knew that a pane was in agent mode but not which Agent it ran, and whatever changed while no Window was connected was never saved.
+
+Rust is now the authority for this too. It tells an attaching Window which Agent a PTY runs and its latest session id, and it saves both to the pane's layout as they change, with or without a Window. The Window still predicts the same edits.
+
+Rust forgets a pane's Agent only on a known exit, a short while after it, and only if the PTY still runs, no Agent has started in it since and the backend is not stopping. When a server stops or its machine reboots, the Agents end too and their shells may report it; without this guard they would be forgotten and would not come back.
+
+We considered letting the returning Window save what changed. It is a smaller change, but if the server restarts before a Window returns, the old Agent or conversation comes back.
