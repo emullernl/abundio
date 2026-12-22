@@ -211,6 +211,10 @@ export interface PtySpawnOptions {
 		fallback?: string;
 		fallbackWithinSecs?: number;
 	};
+	/** The pane's PTY this spawn replaces (a deliberate restart). Without
+	 *  it, a pane that already runs a PTY gets that one's id back, and the
+	 *  caller attaches to it (ADR-0096). */
+	replacesPtyId?: string;
 }
 
 /** Read one PTY output message off the Window's channel: a byte with the pty
@@ -561,7 +565,9 @@ export const layoutApi = {
 
 export const pty = {
 	/** Spawn a PTY. Takes an options object rather than positional arguments —
-	 *  there are eleven of them and almost all are optional. */
+	 *  there are eleven of them and almost all are optional. Resolves the
+	 *  pane's PTY: the one asked for, or (ADR-0096) the one the pane
+	 *  (`logId`) already runs, which the caller must use instead. */
 	spawn: (options: PtySpawnOptions) =>
 		invoke<string>("pty_spawn", { ...options }),
 

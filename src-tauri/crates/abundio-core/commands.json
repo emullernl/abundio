@@ -81,7 +81,7 @@
 		"host_call": { "args": { "command": true, "args": true, "host?": true }, "demo": "inert", "note": "The door to the handler commands." }
 	},
 	"handler": {
-		"pty_spawn": { "args": { "cwd": true, "cols": true, "rows": true, "command?": true, "shell?": true, "logId?": true, "ptyId?": true, "workspaceName?": true, "windowLabel?": true, "workspaceId?": true, "inheritFromWorkspaceId?": true, "task?": true }, "route": { "by": "workspace", "arg": "workspaceId", "or": { "by": "path", "arg": "cwd" } }, "blocks": true, "demo": "answer", "note": "A spawn without a Workspace goes by its folder." },
+		"pty_spawn": { "args": { "cwd": true, "cols": true, "rows": true, "command?": true, "shell?": true, "logId?": true, "ptyId?": true, "workspaceName?": true, "windowLabel?": true, "workspaceId?": true, "inheritFromWorkspaceId?": true, "task?": true, "replacesPtyId?": true }, "route": { "by": "workspace", "arg": "workspaceId", "or": { "by": "path", "arg": "cwd" } }, "blocks": true, "demo": "answer", "note": "A spawn without a Workspace goes by its folder." },
 		"pty_write": { "args": { "ptyId": true, "data": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "answer" },
 		"pty_resize": { "args": { "ptyId": true, "cols": true, "rows": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "inert" },
 		"pty_kill": { "args": { "ptyId": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "inert" },

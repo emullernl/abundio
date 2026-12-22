@@ -142,6 +142,28 @@ pub struct PtyManager {
     output_listeners: Arc<OutputListeners>,
     /// Each Client's size for each PTY: the last to act sizes it (phase 9).
     pub sizes: crate::pty_sizes::PtySizes,
+    /// Pane (a spawn's `log_id`) → the PTY last started for it. A pane has
+    /// at most one running PTY (ADR-0096); see [`PtyManager::spawn_once`].
+    pane_ptys: DashMap<String, String>,
+    /// One lock per pane, held over "does it run one? else start one".
+    pane_locks: DashMap<String, Arc<Mutex<()>>>,
+}
+
+/// What [`PtyManager::spawn_once`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneSpawn {
+    /// Started this PTY.
+    Spawned(String),
+    /// Started nothing: the pane already runs this PTY.
+    Attached(String),
+}
+
+impl PaneSpawn {
+    pub fn pty_id(&self) -> &str {
+        match self {
+            PaneSpawn::Spawned(id) | PaneSpawn::Attached(id) => id,
+        }
+    }
 }
 
 impl PtyManager {
@@ -155,7 +177,49 @@ impl PtyManager {
             output_listeners: Arc::default(),
             scrollback: AtomicUsize::new(crate::screen::DEFAULT_SCROLLBACK),
             sizes: Default::default(),
+            pane_ptys: DashMap::new(),
+            pane_locks: DashMap::new(),
         }
+    }
+
+    /// Start a pane's PTY at most once (ADR-0096). Every Client showing a
+    /// Profile starts its panes by itself (after an Abundio server restart,
+    /// all at once), so the check and the start are one step, under a lock
+    /// of that pane's own:
+    ///
+    /// - the pane runs a PTY that is not `replaces`: start nothing, and the
+    ///   caller attaches to that one;
+    /// - it runs `replaces` (a deliberate restart): kill it, then start;
+    /// - it runs none (never started, exited or killed): start.
+    ///
+    /// `spawn` starts the PTY; it runs only when this call starts one, so
+    /// whatever it does after the start (killing it again for a Client that
+    /// went away) never touches a PTY someone else started. Without a `pane`
+    /// nothing is checked. Different panes never wait for each other, and a
+    /// failed start leaves the pane free.
+    pub fn spawn_once(
+        &self,
+        pane: Option<&str>,
+        replaces: Option<&str>,
+        spawn: impl FnOnce() -> Result<String, AbundioError>,
+    ) -> Result<PaneSpawn, AbundioError> {
+        let Some(pane) = pane else { return spawn().map(PaneSpawn::Spawned) };
+        let lock = self.pane_locks.entry(pane.to_string()).or_default().clone();
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let running = self.pane_ptys.get(pane).map(|id| id.clone()).filter(|id| self.is_live(id));
+        // An exited PTY is forgotten here; a killed one already was (`kill`).
+        if running.is_none() {
+            self.pane_ptys.remove(pane);
+        }
+        if let Some(running) = running {
+            if replaces != Some(running.as_str()) {
+                return Ok(PaneSpawn::Attached(running));
+            }
+            self.kill(&running)?;
+        }
+        let pty_id = spawn()?;
+        self.pane_ptys.insert(pane.to_string(), pty_id.clone());
+        Ok(PaneSpawn::Spawned(pty_id))
     }
 
     /// Keep `lines` of scrollback in every PTY's screen, now and from now on.
@@ -687,7 +751,22 @@ impl PtyManager {
         self.spawn_contexts.remove(pty_id);
         self.owner_windows.remove(pty_id);
         self.control_tokens.revoke_pty(pty_id);
+        self.forget_pane_of(pty_id);
         Ok(())
+    }
+
+    /// Forget the pane a killed PTY ran for, and that pane's lock when no
+    /// spawn holds it, so a long-running server does not keep an entry for
+    /// every pane it ever started. A spawn holds a clone of the lock while it
+    /// runs, and `remove_if` checks the count under the map's own lock, so a
+    /// lock in use is never dropped.
+    fn forget_pane_of(&self, pty_id: &str) {
+        let panes: Vec<String> =
+            self.pane_ptys.iter().filter(|e| e.value() == pty_id).map(|e| e.key().clone()).collect();
+        for pane in panes {
+            self.pane_ptys.remove_if(&pane, |_, v| v == pty_id);
+            self.pane_locks.remove_if(&pane, |_, lock| Arc::strong_count(lock) == 1);
+        }
     }
 
     /// Be told whenever a PTY ends (exits or is killed), with its exit code,
@@ -2440,6 +2519,134 @@ mod container_prompt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A running PTY without a process: enough for `is_live`.
+    fn live_pty(m: &PtyManager, id: &str) -> Arc<AtomicBool> {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let alive = Arc::new(AtomicBool::new(true));
+        m.entries.insert(
+            id.to_string(),
+            PtyEntry { tx, alive: alive.clone(), screen: Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100))) },
+        );
+        alive
+    }
+
+    /// ADR-0096: two Clients starting one pane at once get one PTY, and
+    /// both its id.
+    #[test]
+    fn simultaneous_spawns_for_one_pane_start_one_pty() {
+        let m = Arc::new(PtyManager::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(std::sync::Barrier::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let (m, started, gate) = (m.clone(), started.clone(), gate.clone());
+                thread::spawn(move || {
+                    gate.wait();
+                    m.spawn_once(Some("pane-1"), None, || {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        // Slow, so the others arrive while it starts.
+                        thread::sleep(Duration::from_millis(50));
+                        let id = format!("pty-{i}");
+                        live_pty(&m, &id);
+                        Ok(id)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let outcomes: Vec<PaneSpawn> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let ids: HashSet<&str> = outcomes.iter().map(|o| o.pty_id()).collect();
+        assert_eq!(ids.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| matches!(o, PaneSpawn::Spawned(_))).count(), 1);
+    }
+
+    #[test]
+    fn replaces_pty_id_replaces_only_the_pty_it_names() {
+        let m = PtyManager::new();
+        let first = m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        assert_eq!(first, PaneSpawn::Spawned("a".into()));
+        // Naming another PTY (a stale one) replaces nothing.
+        let other = m.spawn_once(Some("pane-1"), Some("old"), || panic!("must not start")).unwrap();
+        assert_eq!(other, PaneSpawn::Attached("a".into()));
+        assert!(m.is_live("a"));
+        // Naming the running one kills it and starts anew.
+        let restart = m.spawn_once(Some("pane-1"), Some("a"), || { live_pty(&m, "b"); Ok("b".into()) }).unwrap();
+        assert_eq!(restart, PaneSpawn::Spawned("b".into()));
+        assert!(!m.is_live("a"));
+        // A second Window restarting it too, naming the old one, gets the new.
+        let late = m.spawn_once(Some("pane-1"), Some("a"), || panic!("must not start")).unwrap();
+        assert_eq!(late, PaneSpawn::Attached("b".into()));
+    }
+
+    #[test]
+    fn an_exited_or_killed_pty_does_not_block_a_spawn() {
+        let m = PtyManager::new();
+        let alive = live_pty(&m, "a");
+        m.spawn_once(Some("pane-1"), None, || Ok("a".into())).unwrap();
+        alive.store(false, Ordering::Relaxed);
+        let next = m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "b"); Ok("b".into()) }).unwrap();
+        assert_eq!(next, PaneSpawn::Spawned("b".into()));
+        m.kill("b").unwrap();
+        let after_kill = m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "c"); Ok("c".into()) }).unwrap();
+        assert_eq!(after_kill, PaneSpawn::Spawned("c".into()));
+    }
+
+    #[test]
+    fn panes_do_not_share_a_pty_and_a_spawn_without_a_pane_is_not_checked() {
+        let m = PtyManager::new();
+        m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        let other = m.spawn_once(Some("pane-2"), None, || { live_pty(&m, "b"); Ok("b".into()) }).unwrap();
+        assert_eq!(other, PaneSpawn::Spawned("b".into()));
+        let loose = m.spawn_once(None, None, || Ok("c".into())).unwrap();
+        assert_eq!(loose, PaneSpawn::Spawned("c".into()));
+    }
+
+    #[test]
+    fn a_failed_spawn_leaves_the_pane_free() {
+        let m = PtyManager::new();
+        let err = m.spawn_once(Some("pane-1"), None, || Err(AbundioError::Pty("no".into())));
+        assert!(err.is_err());
+        let next = m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        assert_eq!(next, PaneSpawn::Spawned("a".into()));
+    }
+
+    /// A server that runs for weeks keeps no entry for panes long gone.
+    #[test]
+    fn killed_and_exited_ptys_leave_no_pane_entries_behind() {
+        let m = PtyManager::new();
+        m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        m.kill("a").unwrap();
+        assert!(m.pane_ptys.is_empty());
+        assert!(m.pane_locks.is_empty());
+        let alive = live_pty(&m, "b");
+        m.spawn_once(Some("pane-2"), None, || Ok("b".into())).unwrap();
+        alive.store(false, Ordering::Relaxed);
+        // Its next spawn forgets the exited one and records the new one.
+        m.spawn_once(Some("pane-2"), None, || { live_pty(&m, "c"); Ok("c".into()) }).unwrap();
+        assert_eq!(m.pane_ptys.get("pane-2").map(|v| v.clone()), Some("c".to_string()));
+        // A restart's kill happens under the pane's lock: the lock stays.
+        m.spawn_once(Some("pane-2"), Some("c"), || { live_pty(&m, "d"); Ok("d".into()) }).unwrap();
+        assert_eq!(m.pane_ptys.get("pane-2").map(|v| v.clone()), Some("d".to_string()));
+    }
+
+    /// What `pty_spawn` does after a start (killing the PTY again for a
+    /// Client that went away) runs only for a PTY it started itself.
+    #[test]
+    fn a_gone_client_never_kills_a_pty_it_only_attached_to() {
+        let m = PtyManager::new();
+        m.spawn_once(Some("pane-1"), None, || { live_pty(&m, "a"); Ok("a".into()) }).unwrap();
+        let gone_client = |m: &PtyManager| {
+            m.spawn_once(Some("pane-1"), None, || {
+                live_pty(m, "b");
+                m.kill("b")?;
+                Ok("b".into())
+            })
+        };
+        assert_eq!(gone_client(&m).unwrap(), PaneSpawn::Attached("a".into()));
+        assert!(m.is_live("a"));
+    }
 
     #[test]
     fn a_panes_variables_never_change_the_docker_command() {

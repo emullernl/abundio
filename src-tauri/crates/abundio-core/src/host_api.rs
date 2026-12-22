@@ -1119,6 +1119,9 @@ struct SpawnArgs {
     // A **New task** launch (ADR-0042): the shell runs the Agent with the
     // Task prompt as a positional argument instead of a typed command.
     task: Option<crate::pty_manager::TaskLaunch>,
+    /// The pane's PTY this spawn replaces (a deliberate restart, ADR-0096):
+    /// without it, a pane that already runs a PTY gets that one back.
+    replaces_pty_id: Option<String>,
 }
 
 fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, AbundioError> {
@@ -1142,34 +1145,46 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
         Some(id) => host.containers.exec_target(id)?,
         None => None,
     };
-    let pty_id = host.ptys.spawn(
-        crate::pty_manager::SpawnDeps {
-            events: host.events.clone(),
-            hook_env: host.hook_env.clone(),
-            env_store: host.env,
-            container,
-        },
-        client.as_str(),
-        &cwd,
-        a.command.as_deref(),
-        shell,
-        a.cols,
-        a.rows,
-        a.log_id.as_deref(),
-        a.pty_id.as_deref(),
-        a.workspace_name.as_deref(),
-        a.window_label.as_deref(),
-        a.workspace_id.as_deref(),
-        a.inherit_from_workspace_id.as_deref(),
-        a.task.as_ref(),
-    )?;
-    // The spawning Client's view has this size.
-    host.ptys.sizes.resized(client.as_str(), &pty_id, (a.cols, a.rows));
-    // A spawn the Window sent just before it closed can land after its
-    // PTYs were killed with it: kill this one too if the Window is gone.
-    if !host.clients.is_alive(client) {
-        let _ = host.ptys.kill(&pty_id);
+    // A pane runs at most one PTY (ADR-0096): the frontend passes the pane
+    // id as `log_id`. When the pane already runs one, that id comes back and
+    // the caller attaches to it.
+    let outcome = host.ptys.spawn_once(a.log_id.as_deref(), a.replaces_pty_id.as_deref(), || {
+        let pty_id = host.ptys.spawn(
+            crate::pty_manager::SpawnDeps {
+                events: host.events.clone(),
+                hook_env: host.hook_env.clone(),
+                env_store: host.env,
+                container,
+            },
+            client.as_str(),
+            &cwd,
+            a.command.as_deref(),
+            shell,
+            a.cols,
+            a.rows,
+            a.log_id.as_deref(),
+            a.pty_id.as_deref(),
+            a.workspace_name.as_deref(),
+            a.window_label.as_deref(),
+            a.workspace_id.as_deref(),
+            a.inherit_from_workspace_id.as_deref(),
+            a.task.as_ref(),
+        )?;
+        // The spawning Client's view has this size.
+        host.ptys.sizes.resized(client.as_str(), &pty_id, (a.cols, a.rows));
+        // A spawn the Window sent just before it closed can land after its
+        // PTYs were killed with it: kill this one too if the Window is gone.
+        // Only a PTY this call started: one it attached to is someone else's.
+        if !host.clients.is_alive(client) {
+            let _ = host.ptys.kill(&pty_id);
+        }
+        Ok(pty_id)
+    })?;
+    // An attach leaves the size alone: the Window's reattach sends its own.
+    if let crate::pty_manager::PaneSpawn::Attached(id) = &outcome {
+        log::info!("pty_spawn: pane {:?} already runs {id}; not starting another", a.log_id);
     }
+    let pty_id = outcome.pty_id().to_string();
     Ok(pty_id)
 }
 

@@ -7,9 +7,13 @@ import {
 } from "../lib/ipc";
 import { parseTabLayout } from "../lib/paneTree";
 import { dropRemovedWorktreesOn } from "../lib/removedWorktrees";
-import type { WorkspaceWithTabs } from "../lib/types";
+import type { CodingAgent, WorkspaceWithTabs } from "../lib/types";
 import { isOrchestrator } from "../lib/workspaceKind";
-import { useHostAgentsStore } from "./hostAgentsStore";
+import {
+	agentsForHost,
+	readHostAgents,
+	stopStandInReread,
+} from "./hostAgentsStore";
 import { useMachineLoadStore } from "./machineLoadStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
 import { usePtyActivityStore } from "./ptyActivityStore";
@@ -62,6 +66,14 @@ interface JoinedState {
 	signIn: (hostId: string) => Promise<void>;
 }
 
+/** Whether a Host's change to its Workspace list is read at once. Not
+ *  while connecting: the connect reads the Host's Agent list first, then the
+ *  Workspaces as they are by then, and a read meanwhile would prepare them
+ *  without that list (ABUNDIO-53). */
+export function refreshesOnChange(link: JoinedLink | undefined): boolean {
+	return link?.state !== "connecting";
+}
+
 /** Whether a failed connect needs the user (`needs_sign_in` in Rust). */
 export function needsSignIn(reason: string): boolean {
 	const r = reason.toLowerCase();
@@ -86,6 +98,11 @@ const shown = (list: WorkspaceWithTabs[]) =>
 	list.filter((w) => !isOrchestrator(w));
 
 let listening = false;
+
+/** Host → its current connect attempt: a newer one, a Leave or a Profile
+ *  switch ends an older one's wait for the Agent list. */
+const attempts = new Map<string, number>();
+let attemptCount = 0;
 
 /** Host → the PTYs of its panes open here when it went away: what a
  *  reconnect recovers, once. A PTY started after (a pane restarted by the
@@ -170,8 +187,10 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 	const entryOf = (hostId: string) =>
 		get().entries.find((e) => e.hostId === hostId);
 
-	/** Read the joined Profile's Workspaces from its Host. */
-	const refresh = async (entry: JoinedEntry) => {
+	/** Read the joined Profile's Workspaces from its Host. `agents`: that
+	 *  Host's Agent list, which relaunch lines come from; by default the one
+	 *  last read (a refresh after the connect, which read it). */
+	const refresh = async (entry: JoinedEntry, agents?: CodingAgent[]) => {
 		const list = await joinedApi.callOn<WorkspaceWithTabs[]>(
 			entry.hostId,
 			"workspace_list",
@@ -189,7 +208,11 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			: [];
 		setJoinedWorkspaces(
 			entry.hostId,
-			prepareLoadedWorkspaces(shown(list), new Set(alive)),
+			prepareLoadedWorkspaces(
+				shown(list),
+				new Set(alive),
+				agents ?? agentsForHost(entry.hostId),
+			),
 		);
 		const now = Date.now();
 		set((s) => ({
@@ -208,15 +231,30 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 	};
 
 	const connect = async (entry: JoinedEntry, ask: boolean) => {
+		const attempt = ++attemptCount;
+		attempts.set(entry.hostId, attempt);
 		setLink(entry.hostId, { state: "connecting" });
 		try {
 			await joinedApi.join(entry.hostId, entry.remoteProfileId, ask);
-			// Its Agents are its own (Host settings, ADR-0064).
-			void useHostAgentsStore.getState().load(entry.hostId);
+			// Its Agents are its own (Host settings, ADR-0064), read before its
+			// Workspaces, whose relaunch lines come from them (ABUNDIO-53).
+			const current = () =>
+				attempts.get(entry.hostId) === attempt &&
+				entryOf(entry.hostId) !== undefined;
+			const agents = await readHostAgents(
+				entry.hostId,
+				() => current() && get().links[entry.hostId]?.state === "connecting",
+				undefined,
+				// The stand-in is read again while this connection holds.
+				() => current() && get().links[entry.hostId]?.state !== "offline",
+			);
+			// Lost, left or superseded: the link already says so, and the
+			// reconnect reads again.
+			if (!agents) return;
 			void import("../lib/promptActionsCopy").then((m) =>
 				m.copyHostPromptActionsOnce(entry.hostId).catch(() => {}),
 			);
-			await refresh(entry);
+			await refresh(entry, agents);
 			setLink(entry.hostId, { state: "online" });
 			// Worktrees removed there while this Window was away.
 			void dropRemovedWorktreesOn(entry.hostId, entry.remoteProfileId);
@@ -265,7 +303,9 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			const entry = get().entries.find(
 				(e) => e.hostId === hostId && e.remoteProfileId === profileId,
 			);
-			if (entry) void refresh(entry).catch(() => {});
+			if (entry && refreshesOnChange(get().links[entry.hostId])) {
+				void refresh(entry).catch(() => {});
+			}
 		});
 	};
 
@@ -278,7 +318,9 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			for (const e of get().entries) {
 				setJoinedWorkspaces(e.hostId, null);
 			}
+			for (const h of attempts.keys()) stopStandInReread(h);
 			set({ entries: [], links: {} });
+			attempts.clear();
 			restored.clear();
 			// Joining is a local Profile's (a remote Window shows one Host).
 			if (useProfileStore.getState().remote) return;
@@ -354,6 +396,8 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			// (ADR-0065), while the Window is still on that Host.
 			await joinedApi.callOn(hostId, "control_owner_gone", {}).catch(() => {});
 			await joinedApi.remove(fallbackProfileId(), hostId);
+			attempts.delete(hostId);
+			stopStandInReread(hostId);
 			setJoinedWorkspaces(hostId, null);
 			useMachineLoadStore.getState().clear(hostId);
 			set((s) => {

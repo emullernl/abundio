@@ -31,42 +31,113 @@ interface HostAgentsState {
 	byHost: Record<string, CodingAgent[]>;
 	/** Host id → its Host settings, as last read. */
 	settings: Record<string, HostSettings>;
-	/** Read a Host's settings (again). */
-	load: (hostId: string) => Promise<void>;
+	/** Hosts whose list in `byHost` is the stand-in (`readHostAgents`), not
+	 *  one read from them: the next good read replaces it. */
+	fallback: Record<string, true>;
+	/** Read a Host's settings (again). `true`: a valid list was read; `false`:
+	 *  the read failed or the answer was no Host settings record, and the
+	 *  list stays as it was. */
+	load: (hostId: string) => Promise<boolean>;
 }
 
 const EMPTY: CodingAgent[] = [];
 let listening = false;
 
+/** Whether this is a Host settings record (anything else: an older server,
+ *  an odd answer). */
+function isHostSettings(s: unknown): s is HostSettings {
+	const r = s as HostSettings | null;
+	return (
+		!!r &&
+		typeof r === "object" &&
+		typeof r.agentSwitches === "object" &&
+		r.agentSwitches !== null &&
+		Array.isArray(r.customAgents)
+	);
+}
+
 export const useHostAgentsStore = create<HostAgentsState>((set, get) => ({
 	byHost: {},
 	settings: {},
+	fallback: {},
 	load: async (hostId) => {
 		if (!listening) {
 			listening = true;
 			// Some Host's settings changed (the event names none): read each
 			// one this Window knows again.
 			void listen<HostSettings>("host-settings-changed", () => {
-				for (const h of Object.keys(get().settings)) void get().load(h);
+				const known = new Set([
+					...Object.keys(get().settings),
+					...Object.keys(get().fallback),
+				]);
+				for (const h of known) void get().load(h);
 			}).catch(() => {});
 		}
 		const s = await joinedApi
 			.callOn<HostSettings | null>(hostId, "host_settings_get", {})
 			.catch(() => null);
-		// Only a Host settings record: anything else (an older server, an odd
-		// answer) leaves the list as it was.
-		if (
-			!s ||
-			typeof s.agentSwitches !== "object" ||
-			!Array.isArray(s.customAgents)
-		)
-			return;
-		set((state) => ({
-			settings: { ...state.settings, [hostId]: s },
-			byHost: { ...state.byHost, [hostId]: agentsFromHostSettings(s) },
-		}));
+		if (!isHostSettings(s)) return false;
+		set((state) => {
+			const { [hostId]: _, ...fallback } = state.fallback;
+			return {
+				settings: { ...state.settings, [hostId]: s },
+				byHost: { ...state.byHost, [hostId]: agentsFromHostSettings(s) },
+				fallback,
+			};
+		});
+		return true;
 	},
 }));
+
+/** Waits between tries of `readHostAgents`, growing. */
+export const AGENT_LIST_RETRY_MS = [1_000, 3_000];
+
+/** Unreadable answers in a row from a connected Host before the stand-in. */
+export const AGENT_LIST_STRIKES = 3;
+
+/**
+ * A Host's Agent list, read before that Host's Workspaces are prepared, since
+ * their relaunch lines come from it (ABUNDIO-53). "Not read yet" is not
+ * "empty": until it is read nothing of that Host's starts.
+ *
+ * Tries again at growing intervals while `keepTrying()` holds (the Host is
+ * connected, and no newer load, Leave or Profile switch took over); once it
+ * does not, `null`: the caller stops, and the reconnect path reads again.
+ * After `AGENT_LIST_STRIKES` unreadable answers in a row from a Host still
+ * connected (damaged settings must not make the Profile unusable), the
+ * built-ins, every one switched off, with a warning: a remembered built-in
+ * still relaunches, a custom Agent does not. That stand-in is marked
+ * `fallback`, so a later good read replaces it.
+ */
+export async function readHostAgents(
+	hostId: string,
+	keepTrying: () => boolean,
+	retryMs: readonly number[] = AGENT_LIST_RETRY_MS,
+	/** While the stand-in is used, whether to keep reading again in the
+	 *  background (`rereadStandIn`); by default `keepTrying`. */
+	stillShown: () => boolean = keepTrying,
+): Promise<CodingAgent[] | null> {
+	for (let strike = 1; ; strike++) {
+		if (!keepTrying()) return null;
+		const ok = await useHostAgentsStore.getState().load(hostId);
+		if (ok) return useHostAgentsStore.getState().byHost[hostId] ?? EMPTY;
+		if (!keepTrying()) return null;
+		if (strike >= AGENT_LIST_STRIKES) {
+			console.warn(
+				`[agents] cannot read the Agent list of Host ${hostId}; going on with the built-ins, switched off`,
+			);
+			const standIn = BUILTIN_AGENTS.map((b) => ({ ...b, enabled: false }));
+			useHostAgentsStore.setState((state) => ({
+				byHost: { ...state.byHost, [hostId]: standIn },
+				fallback: { ...state.fallback, [hostId]: true },
+			}));
+			rereadStandIn(hostId, stillShown);
+			return standIn;
+		}
+		const wait = retryMs[Math.min(strike - 1, retryMs.length - 1)] ?? 0;
+		await new Promise((r) => setTimeout(r, wait));
+	}
+}
 
 /** The Host a Workspace is on, or `null` for this computer. */
 export function hostOfWorkspace(
@@ -166,4 +237,41 @@ export function useHostOfWorkspace(
 	);
 	const remoteHost = useProfileStore((s) => s.remote?.hostId ?? null);
 	return joinedHost ?? remoteHost;
+}
+
+/** How often a Host on the stand-in list is read again. */
+export const STAND_IN_REREAD_MS = 30_000;
+
+/** Host → its stand-in re-read timer. */
+const rereads = new Map<string, ReturnType<typeof setInterval>>();
+
+/** Stop reading a Host's settings again in the background (Leave, a
+ *  Profile switch, another load taking over). */
+export function stopStandInReread(hostId: string): void {
+	const timer = rereads.get(hostId);
+	if (timer !== undefined) clearInterval(timer);
+	rereads.delete(hostId);
+}
+
+/**
+ * A Host on the stand-in (`readHostAgents`) is read again every
+ * `STAND_IN_REREAD_MS` while `stillShown()` holds, so its real list (custom
+ * Agents, its switches) replaces the stand-in once its settings can be read.
+ * Stops on the first good read, or once `stillShown()` no longer holds.
+ */
+function rereadStandIn(hostId: string, stillShown: () => boolean): void {
+	stopStandInReread(hostId);
+	const timer = setInterval(() => {
+		if (!stillShown() || !useHostAgentsStore.getState().fallback[hostId]) {
+			stopStandInReread(hostId);
+			return;
+		}
+		void useHostAgentsStore
+			.getState()
+			.load(hostId)
+			.then((ok) => {
+				if (ok && rereads.get(hostId) === timer) stopStandInReread(hostId);
+			});
+	}, STAND_IN_REREAD_MS);
+	rereads.set(hostId, timer);
 }
