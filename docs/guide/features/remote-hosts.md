@@ -72,6 +72,16 @@ If the connection drops while the Window is open:
 - If ssh needs you (a password, or a host key to trust), the banner says **Sign in needed**, with **Sign in**.
 - Once connected again, the panes catch up on what they missed. If you have unsaved files, Abundio asks you to save them first and then **Reload**.
 
+### After the server restarts
+
+When the Abundio server on the Host stops (an update, a manual restart or a reboot of the Host), every terminal on it ends. The layouts are kept. When you next open the Profile, or the Window reconnects to it (a Joined profile too, on reconnect or when the app starts):
+
+- Each pane that ran an Agent starts that Agent again, resuming its conversation when **Resume the last session when agents relaunch** is on (Settings ▸ Agents) and the conversation is known. Agents in hidden Tabs come back too. Abundio first reads the Host's Agent list, so the Agents start the way that Host defines them; if the list cannot be read yet, it waits and tries again instead of opening plain shells.
+- A pane that ran a plain shell, or whose Agent you had quit, opens a fresh shell. Commands that ran in it are not started again.
+- An Agent stops where it was: a reply it was in the middle of is not continued, and it waits for you.
+
+Nothing starts while no app is connected. With several computers showing the Profile, each Agent starts only once, and all of them show that one terminal.
+
 ## Host settings
 
 Some settings belong to the machine, not to you: the Agent list (which Agents are on, and your custom Agents), whether Abundio writes its hooks and skill into the Agents, whether Agent control is on, the default shell, and terminal scrollback. These are **Host settings**. Every Profile on a Host shares them.
