@@ -180,7 +180,6 @@
 		"host_settings_get": { "route": { "by": "own" }, "blocks": false, "demo": "inert", "note": "The Window's own Host's (ADR-0064); a joined Host's are read and written on it explicitly (joinedApi.callOn)." },
 		"host_settings_set": { "args": { "settings": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert", "note": "See host_settings_get." },
 		"agent_control_enabled": { "route": { "by": "own" }, "blocks": false, "demo": "answer" },
-		"agent_control_pane_numbers": { "args": { "workspaceId": true, "paneIds": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": false, "demo": "answer" },
 		"agent_control_set_enabled": { "args": { "enabled": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"agent_handle_check": { "args": { "workspaceId": true, "paneId": true, "handle": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": false, "demo": "answer" },
 		"agent_handle_default": { "args": { "workspaceId": true, "paneId": true, "prefix?": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": false, "demo": "answer" },

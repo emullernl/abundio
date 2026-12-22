@@ -758,10 +758,6 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             let on = a!(c, raw, { enabled: bool }).enabled;
             json(host.workspaces.set_setting(crate::control_protocol::SETTING_KEY, if on { "1" } else { "0" })?)?
         }
-        "agent_control_pane_numbers" => {
-            let a = a!(c, raw, { workspace_id: String, pane_ids: Vec<String> });
-            json(host.workspaces.pane_numbers(&a.workspace_id, &a.pane_ids)?)?
-        }
 
         // ── Prompt actions ──
         // The Orchestrator's suggested questions, on this computer (Prompt

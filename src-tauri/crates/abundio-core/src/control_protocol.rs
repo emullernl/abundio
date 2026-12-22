@@ -1387,7 +1387,8 @@ Panes (only those of your own Workspace):
   abundio pane close <pane>               close a pane (never your own)
   abundio pane watch <pane> --match <regex> [-i] [--timeout <ms>]
                                           wait for a line of new output matching a
-                                          JavaScript regex; prints that line
+                                          regex (Rust syntax: no lookaround or
+                                          backreferences); prints that line
 ";
     const AGENT: &str = "\
 Agents:
@@ -1409,11 +1410,13 @@ Agents:
     const WORKSPACE: &str = "\
 Workspaces:
   abundio workspace list                  every Workspace of your Profile: name, folder,
-                                          branch, whether it is open, and its Agents
+                                          branch, whether it is open, and its Agents;
+                                          \"appConnected\" says whether an Abundio app
+                                          shows the Profile now
   abundio workspace close <name> [--force]
-                                          close another Workspace, as the sidebar's
-                                          Close does: its terminals stop, its row and
-                                          files stay. Refused while an Agent is working
+                                          close another Workspace in every Abundio
+                                          app: its terminals stop, its row and files
+                                          stay. Refused while an Agent is working
                                           or waiting, or a command runs, unless --force;
                                           always refused over unsaved edits
   abundio workspace add <folder> [--name <name>]
@@ -1446,7 +1449,8 @@ Workspaces:
 ";
     const YOU: &str = "\
 You and the user (Agents only, about your own pane):
-  abundio notify <message>                ask the user to come and look at your pane
+  abundio notify <message>                ask the user to come and look at your pane;
+                                          kept for them when no app is connected
   abundio progress <text> | --clear       a short line saying what you are doing
 ";
     const NOTES: &str = "\
@@ -1478,6 +1482,8 @@ Files (show the user a file of a Workspace):
                                           --commit the file as that commit changed it.
                                           Nothing moves the user's focus unless --focus:
                                           use it only when they asked to see the file.
+                                          The one command that needs a connected app:
+                                          with none it fails with no_app.
 ";
     const TAB: &str = "\
 Tabs:

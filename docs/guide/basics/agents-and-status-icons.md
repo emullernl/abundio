@@ -123,6 +123,6 @@ When a Workspace opens again, for example when you start Abundio, each agent it 
 - If that conversation no longer exists, the agent shows its own error and you start it again yourself.
 - Agents you added yourself always start fresh, because they do not tell Abundio which conversation they are in.
 - [New task](../features/new-task.md) never resumes: it always starts its agent fresh, with the new task.
-- Turn resuming off in **Settings ▸ Agents ▸ Resume the last session when agents relaunch**.
+- Turn resuming off in **Settings ▸ Agents ▸ Resume the last session when agents relaunch**. For agents on a [Host](../features/remote-hosts.md#host-settings), pick that Host in Settings first.
 
 An agent you quit yourself, so that the pane is back at the shell prompt, is not started again.

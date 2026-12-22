@@ -6,7 +6,6 @@ import {
 	handleKey,
 	isValidHandle,
 	normalizeHandle,
-	sameHandle,
 } from "../agentHandle";
 import { setAgentHandle, setAgentId } from "../paneTree";
 import type { PaneNode, Tab } from "../types";
@@ -37,10 +36,9 @@ describe("handle grammar", () => {
 	});
 
 	it("treats names that differ only in case, spaces or dashes as one", () => {
-		expect(sameHandle("Agent Two", "agent-two")).toBe(true);
-		expect(sameHandle("Agent Two", "AGENT  two")).toBe(true);
-		expect(sameHandle("Agent Two", "Agent Three")).toBe(false);
-		expect(sameHandle(undefined, "x")).toBe(false);
+		expect(handleKey("Agent Two")).toBe(handleKey("agent-two"));
+		expect(handleKey("Agent Two")).toBe(handleKey("AGENT  two"));
+		expect(handleKey("Agent Two")).not.toBe(handleKey("Agent Three"));
 	});
 });
 

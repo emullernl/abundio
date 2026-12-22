@@ -90,8 +90,8 @@ that is at its prompt.
 ### Waiting for output
 
 `abundio pane watch <pane> --match "<regex>"` waits for a line of output,
-printed after you call it, that matches (a JavaScript regex; `-i` ignores
-case), and prints it. Use it after `pane run` to wait for a dev server
+printed after you call it, that matches (a regex in Rust syntax, so no
+lookaround or backreferences; `-i` ignores case), and prints it. Use it after `pane run` to wait for a dev server
 ("ready in", "listening on") or a build to finish, instead of polling.
 
 ### In a worktree of its own
@@ -119,6 +119,15 @@ whole note. Write `**bold**`, `*italic*` and `~~strike~~` as `notes read`
 shows them, and indent two spaces to nest an item. Edit or rewrite only
 your own lines, unless the user asks you to change theirs.
 
+## When the user is away
+
+Your work does not need the user's Abundio app. On a Host (another machine)
+it may be closed, or its computer asleep: starting agents, worktrees,
+Workspaces and notes all work the same, and the user finds them when they
+are back. `"appConnected"` in `abundio workspace list` says whether an app
+shows your Profile now. Only `file open` needs one: `no_app` means nobody
+can see the file, so name it in an `abundio notify` instead and carry on.
+
 ## Reaching the user
 
 These act on your own pane only.
@@ -128,7 +137,9 @@ These act on your own pane only.
   `abundio progress --clear` when done.
 - `abundio notify "<message>"` marks your pane so the user comes and looks,
   and may show a desktop notification. Use it when you have finished
-  something they are waiting for, not for every step.
+  something they are waiting for, not for every step. With no app connected
+  (`"appConnected": false`) the mark is kept, and the user is told when
+  they are back; do not repeat it.
 - To ask the user something, use your own way of asking questions. Your
   pane then shows as waiting and the user is notified; if another agent
   started you, it will pass the question on.
@@ -160,18 +171,14 @@ Name them, and their agents, with that `@<host>` ending:
   agent there with `agent start --tab --workspace <name>@<host>`.
 - Agents on a Host can never reach yours; only you reach theirs.
 
-`abundio workspace close <name>` closes another Workspace, just as the user's
-Close does: its terminals and agents stop, and its row, folder and files
-stay. You can never close your own. It is refused while an agent there is
+`abundio workspace close <name>` closes another Workspace, in every Abundio
+app that shows it: its terminals and agents stop, and its row, folder and
+files stay. You can never close your own. It is refused while an agent there is
 working or waiting for the user, or a command is running; `--force` closes
 anyway, so use it only when the user asks. It is always refused while that
 Workspace has unsaved edits. Close a Workspace you made with `worktree new`
 once its helper's work is done, or one the user names; leave the rest open.
 
-- When another Abundio window has that Workspace open too, closing ends
-  nothing: its terminals keep running there, the answer says
-  `terminalsKept: true`, and it is not refused for live work. `--force`
-  never stops them either; they end when the last window closes it.
 - While the Workspace's Host is not connected, `workspace close`,
   `workspace remove` and `pane close` there are refused (`host_offline`):
   nothing was closed. Tell the user; do not retry in a loop.
@@ -203,8 +210,7 @@ list, as the user's Remove does: its terminals and agents stop, and no file
 or folder is ever deleted. Removing a repository's main folder also removes
 its worktree Workspaces. It is refused like `close`: never your own
 Workspace (nor a main folder one of whose worktrees is yours), always over
-unsaved edits, and over live work unless `--force`. Unlike `close`, removing
-stops its terminals even when another Abundio window has it open.
+unsaved edits, and over live work unless `--force`.
 
 - Remove only Workspaces you added, or ones the user asked you to remove.
   Use `--force` only when the user asks.

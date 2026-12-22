@@ -542,10 +542,6 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Agent control (ADR-0054) — no `abundio` calls arrive in the demo ──
 		case "agent_control_enabled":
 			return true;
-		case "agent_control_pane_numbers": {
-			const ids = (args.paneIds as string[] | undefined) ?? [];
-			return ids.map((id, i) => [id, i + 1]);
-		}
 		// No other Window in the demo: the local check is the whole answer.
 		case "agent_handle_check":
 			return { ok: true };

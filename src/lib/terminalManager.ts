@@ -1772,8 +1772,8 @@ export function ensurePtySpawned(paneId: string): void {
 }
 
 /**
- * Start a new pane's PTY even if nothing shows it: Agent control opens panes
- * in Tabs and Workspaces the user is not looking at (`lib/hiddenSpawn.ts`).
+ * Start a new pane's PTY even if nothing shows it: a Workspace that opens
+ * brings back its Agents in every Tab (`lib/hiddenSpawn.ts`).
  * It starts at `size` (the caller's grid is a fair guess); showing it later
  * resizes it. Returns a cancel.
  */

@@ -85,8 +85,9 @@ export default defineConfig(async () => ({
 			: undefined,
 		watch: {
 			// Cargo writes there all the time; the frontend imports only the
-			// command table (ADR-0089), and the folders on the way to it must
-			// stay watched too.
+			// files both languages read (the command table, ADR-0089, and the
+			// list of Agents, ADR-0100), and the folders on the way to them
+			// must stay watched too.
 			ignored: (path: string) =>
 				/[\\/]src-tauri([\\/]|$)/.test(path) &&
 				!SHARED_WITH_RUST.some((f) => `${f}/`.startsWith(`${path}/`)),

@@ -2714,14 +2714,6 @@ export const agentControl = {
 	setEnabled: (enabled: boolean) =>
 		invoke<void>("agent_control_set_enabled", { enabled }),
 
-	/** The **Pane number** of each pane, claiming new ones in the order
-	 *  given. Numbers are never reused within a Workspace. */
-	paneNumbers: (workspaceId: string, paneIds: string[]) =>
-		invoke<[string, number][]>("agent_control_pane_numbers", {
-			workspaceId,
-			paneIds,
-		}),
-
 	/** Whether `paneId` may take `handle`, checked against every layout of
 	 *  the Profile (ADR-0055). */
 	handleCheck: (workspaceId: string, paneId: string, handle: string) =>
