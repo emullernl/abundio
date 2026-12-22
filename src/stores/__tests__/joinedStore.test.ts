@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const workspace = (id: string, ptyId = "") => ({
+type Node = Record<string, unknown>;
+const workspace = (id: string, ptyId = "", node: Node = {}) => ({
 	id,
 	name: id,
 	rootFolder: `/home/dev/${id}`,
@@ -19,7 +20,12 @@ const workspace = (id: string, ptyId = "") => ({
 			id: `t-${id}`,
 			workspaceId: id,
 			name: "Tab",
-			layoutJson: JSON.stringify({ type: "terminal", id: `p-${id}`, ptyId }),
+			layoutJson: JSON.stringify({
+				type: "terminal",
+				id: `p-${id}`,
+				ptyId,
+				...node,
+			}),
 			position: 0,
 			createdAt: 0,
 			updatedAt: 0,
@@ -58,11 +64,34 @@ vi.mock("../../lib/ipc", () => ({
 import { joinedHostOfWorkspace, resetRouting } from "../../lib/hostRouting";
 import { joinedApi } from "../../lib/ipc";
 import { LOCAL_MACHINE } from "../../lib/machineLoad";
+import {
+	hasPendingAgent,
+	takePendingAgent,
+} from "../../lib/pendingAgentRegistry";
+import { useHostAgentsStore } from "../hostAgentsStore";
 import { needsSignIn, useJoinedStore } from "../joinedStore";
 import { useMachineLoadStore } from "../machineLoadStore";
 import { usePtyActivityStore } from "../ptyActivityStore";
 import { useSettingsStore } from "../settingsStore";
 import { useWorkspaceStore } from "../workspaceStore";
+
+/** The Host's settings: its own custom Agent "mine", started its way. */
+const hostSettings = {
+	agentSwitches: { claude: true },
+	customAgents: [
+		{
+			id: "mine",
+			name: "Mine",
+			command: "host-agent",
+			builtin: false,
+			enabled: true,
+		},
+	],
+	agentHooksEnabled: true,
+	agentSkillEnabled: true,
+	shellPath: null,
+	scrollback: null,
+};
 
 const joinedIds = () =>
 	useWorkspaceStore
@@ -78,6 +107,10 @@ describe("joinedStore (phase 10)", () => {
 		useJoinedStore.setState({ entries: [], links: {} });
 		useSettingsStore.setState({ reopenWorkspacesOnOpen: true });
 		usePtyActivityStore.setState({ openedWorkspaceIds: new Set() });
+		useHostAgentsStore.setState({ byHost: {}, settings: {}, fallback: {} });
+		for (const p of ["p-app", "p-old", "p-plain", "p-gone", "p-live"]) {
+			takePendingAgent(p);
+		}
 	});
 
 	it("shows the rows the Host last listed, then its own, reattaching to live panes", async () => {
@@ -104,8 +137,11 @@ describe("joinedStore (phase 10)", () => {
 					})
 				: command === "workspace_restore_set"
 					? Promise.resolve({ opened: ["app", "not-here"], active: "app" })
-					: Promise.resolve(["live-pty"])) as typeof joinedApi.callOn);
+					: command === "host_settings_get"
+						? Promise.resolve(hostSettings)
+						: Promise.resolve(["live-pty"])) as typeof joinedApi.callOn);
 		await useJoinedStore.getState().loadJoined();
+		await vi.waitFor(() => expect(answer).toBeDefined());
 		// Cached, while the Host has not answered: no PTY id kept.
 		expect(joinedIds()).toEqual(["old", "app"]);
 		const cached = useWorkspaceStore.getState().workspaces[0];
@@ -174,6 +210,142 @@ describe("joinedStore (phase 10)", () => {
 		expect(Object.keys(useMachineLoadStore.getState().samples)).toEqual([
 			LOCAL_MACHINE,
 		]);
+	});
+
+	/** A Joined profile whose Host's server restarted: its panes' PTYs are
+	 *  gone, and each remembered Agent comes back from the Host's list
+	 *  (ABUNDIO-53), whatever this computer's list says. */
+	const restartedHost = (
+		answerSettings: () => Promise<unknown>,
+		rows: { workspacesJson: string }[] = [],
+	) => {
+		vi.mocked(joinedApi.join).mockResolvedValue(undefined as never);
+		vi.mocked(joinedApi.list).mockResolvedValue([
+			{
+				hostId: "box",
+				remoteProfileId: "remote-p",
+				remoteProfileName: "Build",
+				workspacesJson: rows[0]?.workspacesJson ?? "[]",
+				lastSeenMs: 1,
+			},
+		]);
+		const list = [
+			workspace("app", "dead-pty", { agentId: "mine" }),
+			workspace("old", "dead-pty-2", {
+				agentId: "claude",
+				agentSessionId: "sess-9",
+			}),
+			workspace("plain", "dead-pty-3"),
+			workspace("gone", "dead-pty-4", { agentId: "not-there" }),
+			workspace("live", "live-pty", { agentId: "claude" }),
+		];
+		vi.mocked(joinedApi.callOn).mockImplementation(((
+			_h: string,
+			command: string,
+		) =>
+			command === "workspace_list"
+				? Promise.resolve(list)
+				: command === "host_settings_get"
+					? answerSettings()
+					: command === "pty_alive"
+						? Promise.resolve(["live-pty"])
+						: Promise.resolve(null)) as typeof joinedApi.callOn);
+	};
+
+	it("relaunches a restarted Host's Agents from its own list on app start", async () => {
+		// This computer has its own "mine", started another way, and no Claude.
+		useSettingsStore.setState({
+			resumeAgentSessions: true,
+			agents: [
+				{
+					id: "mine",
+					name: "Mine",
+					command: "local-agent",
+					builtin: false,
+					enabled: true,
+				},
+			],
+		});
+		let answer!: (v: unknown) => void;
+		restartedHost(
+			() =>
+				new Promise((r) => {
+					answer = r;
+				}),
+		);
+		await useJoinedStore.getState().loadJoined();
+		await vi.waitFor(() =>
+			expect(joinedApi.callOn).toHaveBeenCalledWith(
+				"box",
+				"host_settings_get",
+				{},
+			),
+		);
+		// The Workspaces wait for the Agent list.
+		expect(joinedApi.callOn).not.toHaveBeenCalledWith(
+			"box",
+			"workspace_list",
+			expect.anything(),
+		);
+		answer(hostSettings);
+		await vi.waitFor(() =>
+			expect(useJoinedStore.getState().links.box).toEqual({ state: "online" }),
+		);
+		expect(takePendingAgent("p-app")?.command).toBe("host-agent");
+		expect(takePendingAgent("p-old")?.command).toMatch(/^claude\b.*sess-9/);
+		expect(hasPendingAgent("p-plain")).toBe(false);
+		expect(hasPendingAgent("p-gone")).toBe(false);
+		expect(hasPendingAgent("p-live")).toBe(false);
+	});
+
+	it("uses the Host's list on a first join too", async () => {
+		useSettingsStore.setState({
+			agents: [
+				{
+					id: "mine",
+					name: "Mine",
+					command: "local-agent",
+					builtin: false,
+					enabled: true,
+				},
+			],
+		});
+		restartedHost(() => Promise.resolve(hostSettings));
+		vi.mocked(joinedApi.list).mockResolvedValue([]);
+		await useJoinedStore.getState().loadJoined();
+		await useJoinedStore
+			.getState()
+			.join("box", { id: "remote-p", name: "Build" });
+		expect(useJoinedStore.getState().links.box).toEqual({ state: "online" });
+		expect(takePendingAgent("p-app")?.command).toBe("host-agent");
+	});
+
+	it("loads nothing of a Host whose Agent list it lost the connection over", async () => {
+		restartedHost(async () => {
+			useJoinedStore.setState((s) => ({
+				links: {
+					...s.links,
+					box: { state: "offline", reason: "gone", signIn: false },
+				},
+			}));
+			throw new Error("not connected to box");
+		});
+		await useJoinedStore.getState().loadJoined();
+		await vi.waitFor(() =>
+			expect(joinedApi.callOn).toHaveBeenCalledWith(
+				"box",
+				"host_settings_get",
+				{},
+			),
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(joinedApi.callOn).not.toHaveBeenCalledWith(
+			"box",
+			"workspace_list",
+			expect.anything(),
+		);
+		expect(useJoinedStore.getState().links.box.state).toBe("offline");
+		expect(hasPendingAgent("p-app")).toBe(false);
 	});
 
 	it("knows which failures need the user", () => {

@@ -236,6 +236,7 @@ describe("on a Host", () => {
 			settings: {},
 			load: async (hostId) => {
 				reloaded.push(hostId);
+				return true;
 			},
 		});
 		reloaded.length = 0;

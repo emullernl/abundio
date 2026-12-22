@@ -78,6 +78,7 @@ import {
 } from "../lib/worktreeRemoval";
 import { stopContainerOnClose, useContainerStore } from "./containerStore";
 import { useExplorerStore } from "./explorerStore";
+import { agentsForHost } from "./hostAgentsStore";
 import { useNotesStore } from "./notesStore";
 import { useOrchestratorStore } from "./orchestratorStore";
 import { fallbackProfileId, useProfileStore } from "./profileStore";
@@ -236,7 +237,9 @@ interface WorkspaceState {
 	workspacesInitialized: boolean; // true after initial loadWorkspaces() completes
 
 	// Workspace actions
-	loadWorkspaces: () => Promise<void>;
+	/** `agents`: the Agent list relaunch lines come from (by default this
+	 *  Window's backend's, as the store has it). */
+	loadWorkspaces: (opts?: { agents?: CodingAgent[] }) => Promise<void>;
 	createWorkspace: (
 		name: string,
 		rootFolder: string,
@@ -523,12 +526,16 @@ export function clearPtyIds(
  * Workspaces as a backend listed them, ready for the Window: orphaned
  * preview panes pruned, PTY ids no longer running cleared (`alive` keeps the
  * rest, to reattach), and each pane that starts afresh seeded with its
- * Agent's relaunch line (by session id only, ADR-0060). `paneIds` collects
- * every pane id. Used for the Window's own Profile and each Joined one.
+ * Agent's relaunch line (by session id only, ADR-0060). `agents` is the
+ * Agent list of the backend the Workspaces come from (ADR-0064), passed in:
+ * they are not in the store yet, so nothing can look it up through them.
+ * `paneIds` collects every pane id. Used for the Window's own Profile and
+ * each Joined one.
  */
 export function prepareLoadedWorkspaces(
 	list: WorkspaceWithTabs[],
 	alive: ReadonlySet<string>,
+	agents: CodingAgent[],
 	paneIds: string[] = [],
 ): WorkspaceWithTabs[] {
 	const cleaned = list.map((s) => ({
@@ -550,7 +557,7 @@ export function prepareLoadedWorkspaces(
 		if (isOrchestrator(ws)) continue;
 		for (const t of ws.tabs) {
 			const layout = parseTabLayout(t.layoutJson);
-			if (layout) seedPendingAgentsForLayout(layout);
+			if (layout) seedPendingAgentsForLayout(layout, agents);
 		}
 	}
 	return cleaned;
@@ -627,11 +634,14 @@ export function mergeRemoteWorkspaces(
  * PTY — resuming its last session when it can (**Session resume**, ADR-0050).
  * Agents that no longer exist are skipped — the pane comes up as a plain shell.
  */
-function seedPendingAgentsForLayout(layout: PaneNode): void {
+function seedPendingAgentsForLayout(
+	layout: PaneNode,
+	agents?: CodingAgent[],
+): void {
 	for (const node of terminalNodes(layout)) {
 		// Still running (reattached): its Agent is running too.
 		if (node.ptyId) continue;
-		const command = relaunchCommandForPane(node);
+		const command = relaunchCommandForPane(node, agents);
 		if (!command) continue;
 		setPendingAgent(node.id, { command });
 	}
@@ -780,10 +790,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	searchPaneId: null,
 	workspacesInitialized: false,
 
-	loadWorkspaces: async () => {
+	loadWorkspaces: async (opts) => {
 		const profileId = fallbackProfileId();
 		const workspacesWithTabs = await workspacesApi.list(profileId);
 		const alive = await alivePtys(workspacesWithTabs);
+		// The Agents of this Window's backend: this computer's, or a remote
+		// Window's Host's, which `loadWindow` read first (ABUNDIO-53).
+		const agents =
+			opts?.agents ??
+			agentsForHost(useProfileStore.getState().remote?.hostId ?? null);
 		// Clear stale ptyIds from all tabs' layouts (keeping those still
 		// running, to reattach) and re-seed pending agents for any pane that
 		// starts afresh and remembers an agentId from a previous session.
@@ -791,6 +806,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		const cleaned = prepareLoadedWorkspaces(
 			workspacesWithTabs,
 			alive,
+			agents,
 			allPaneIds,
 		);
 
