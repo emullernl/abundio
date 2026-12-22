@@ -73,6 +73,14 @@ export function isNotConnectedError(e: unknown): boolean {
 	return /not connected to /.test(String(e));
 }
 
+/** The Host was asked, but whether it did it is not known: the connection was
+ *  lost, or it did not answer in time (`host_commands.rs`). */
+export function isNoAnswerError(e: unknown): boolean {
+	return /connection to the Host was lost|Host did not answer in time/.test(
+		String(e),
+	);
+}
+
 export const useHostLinkStore = create<{
 	link: HostLink;
 	apply: (event: HostLinkEvent) => void;

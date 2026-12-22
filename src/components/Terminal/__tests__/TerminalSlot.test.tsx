@@ -37,11 +37,20 @@ vi.mock("../../../lib/terminalManager", () => ({
 					},
 				}
 			: null,
-	resetTerminal: vi.fn(),
+	clearTerminal: (id: string) => clearTerminal(id),
+	resetTerminal: (id: string) => resetTerminal(id),
 	repaintTerminal: vi.fn(),
 	redrawProgram: vi.fn(),
 	getPaneRevision: () => 0,
 	subscribePaneRevision: () => () => {},
+}));
+const { clearTerminal, resetTerminal, unreachable } = vi.hoisted(() => ({
+	clearTerminal: vi.fn(),
+	resetTerminal: vi.fn(),
+	unreachable: { current: null as string | null },
+}));
+vi.mock("../../../lib/workspaceReach", () => ({
+	usePaneUnreachable: () => unreachable.current,
 }));
 // Capture the element TerminalSlot registers as the xterm screen target
 // (innerRef) so tests can dispatch clicks that land "inside the terminal" vs.
@@ -78,14 +87,22 @@ vi.mock("./DebugActivityMeter", () => ({ DebugActivityMeter: () => null }));
 vi.mock("../SearchBar", () => ({ SearchBar: () => null }));
 const { capturedMenuItems } = vi.hoisted(() => ({
 	capturedMenuItems: {
-		current: [] as { label?: string; onClick?: () => void }[],
+		current: [] as {
+			label?: string;
+			disabled?: boolean;
+			onClick?: () => void;
+		}[],
 	},
 }));
 vi.mock("../PaneContextMenu", () => ({
 	PaneContextMenu: ({
 		items,
 	}: {
-		items: { label?: string; onClick?: () => void }[];
+		items: {
+			label?: string;
+			disabled?: boolean;
+			onClick?: () => void;
+		}[];
 	}) => {
 		capturedMenuItems.current = items;
 		return null;
@@ -422,6 +439,32 @@ describe("TerminalSlot — a mouse-reporting app owns the mouse", () => {
 				);
 		});
 		expect(capturedMenuItems.current.length).toBeGreaterThan(0);
+	});
+
+	it("clears and resets from the menu", () => {
+		currentMouseTrackingMode = "none";
+		openMenuAt(10, 20);
+		const item = (label: string) =>
+			capturedMenuItems.current.find((i) => i.label === label);
+		expect(item("Clear Terminal")?.disabled).toBe(false);
+		item("Clear Terminal")?.onClick?.();
+		expect(clearTerminal).toHaveBeenCalledWith("pane-2");
+		item("Reset Terminal")?.onClick?.();
+		expect(resetTerminal).toHaveBeenCalledWith("pane-2");
+	});
+
+	it("offers neither while the Host is not connected, and says why", () => {
+		currentMouseTrackingMode = "none";
+		unreachable.current = "Not connected to box";
+		openMenuAt(10, 20);
+		unreachable.current = null;
+		for (const label of ["Clear Terminal", "Reset Terminal"]) {
+			expect(
+				capturedMenuItems.current.find(
+					(i) => i.label === `${label} (Not connected to box)`,
+				)?.disabled,
+			).toBe(true);
+		}
 	});
 
 	const forgetItem = () =>

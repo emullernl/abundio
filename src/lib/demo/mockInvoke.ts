@@ -10,6 +10,7 @@
  */
 import { commandEntry } from "../commands";
 import type { MarkdownView, OrchestratorFileTab } from "../ipc";
+import { RESYNC_MARK } from "../ptyResync";
 import type { PromptActionRow } from "../types";
 import * as fixtures from "./fixtures";
 import { publish } from "./mockBus";
@@ -506,7 +507,16 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			return undefined;
 		}
 		case "pty_redraw":
-			return true;
+			return undefined;
+		// As a Host does it (ADR-0099): the cleared screen in the pane's output.
+		case "pty_clear": {
+			const ptyId = demoPtyByPane.get(String(args.paneId ?? ""));
+			if (!ptyId) return null;
+			publish(`pty-output-${ptyId}`, {
+				data: encodeBase64(new TextDecoder().decode(RESYNC_MARK)),
+			});
+			return ptyId;
+		}
 		case "pty_read_screen":
 			return [];
 

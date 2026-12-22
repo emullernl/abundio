@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppLoader } from "./components/AppLoader";
+import { ClearFailureDialog } from "./components/ClearFailureDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ContainerPanel } from "./components/Container/ContainerPanel";
@@ -1692,6 +1693,7 @@ export function App() {
 					/>
 				))}
 			<PullDialogs />
+			<ClearFailureDialog />
 			{pendingProfileSwitch && (
 				<ConfirmDialog
 					title={`Switch to "${pendingProfileSwitch.targetProfileName}"?`}

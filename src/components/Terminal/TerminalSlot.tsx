@@ -45,6 +45,7 @@ import {
 	pasteIntoTerminal,
 } from "../../lib/terminalClipboard";
 import {
+	clearTerminal,
 	getPaneRevision,
 	getTerminal,
 	redrawProgram,
@@ -503,11 +504,11 @@ export function TerminalSlot({
 	}, [paneId]);
 
 	const handleClear = useCallback(() => {
-		getTerminal(paneId)?.term.clear();
+		void clearTerminal(paneId);
 	}, [paneId]);
 
 	const handleReset = useCallback(() => {
-		resetTerminal(paneId);
+		void resetTerminal(paneId);
 	}, [paneId]);
 
 	const isDragSource = useDragPaneStore(
@@ -557,8 +558,11 @@ export function TerminalSlot({
 	);
 
 	const keyOverrides = useKeybindingOverrides();
-	// Close Pane is off while the pane's backend is not connected (ADR-0097).
-	const closeUnreachable = usePaneUnreachable(paneId);
+	// Close Pane is off while the pane's backend is not connected (ADR-0097),
+	// and so are Clear and Reset, which happen there (ADR-0099).
+	const unreachable = usePaneUnreachable(paneId);
+	const withReason = (label: string) =>
+		unreachable ? `${label} (${unreachable})` : label;
 	const contextMenuItems: ContextMenuItem[] = [
 		{
 			label: "Copy",
@@ -577,8 +581,16 @@ export function TerminalSlot({
 			shortcut: shortcutLabelFor("search-in-terminal", keyOverrides),
 			onClick: () => toggleSearch(paneId),
 		},
-		{ label: "Clear Terminal", onClick: handleClear },
-		{ label: "Reset Terminal", onClick: handleReset },
+		{
+			label: withReason("Clear Terminal"),
+			disabled: unreachable !== null,
+			onClick: handleClear,
+		},
+		{
+			label: withReason("Reset Terminal"),
+			disabled: unreachable !== null,
+			onClick: handleReset,
+		},
 		{ separator: true },
 		{
 			label: "Agents",
@@ -635,11 +647,9 @@ export function TerminalSlot({
 			? []
 			: [
 					{
-						label: closeUnreachable
-							? `Close Pane (${closeUnreachable})`
-							: "Close Pane",
+						label: withReason("Close Pane"),
 						shortcut: shortcutLabelFor("close-pane", keyOverrides),
-						disabled: closeUnreachable !== null,
+						disabled: unreachable !== null,
 						onClick: onClose,
 					},
 				]),
