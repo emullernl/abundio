@@ -201,7 +201,7 @@
 		"container_set_enabled": { "args": { "workspaceId": true, "enabled": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
 		"container_prepare": { "args": { "workspaceId": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
 		"container_inherit": { "args": { "workspaceId": true, "fromWorkspaceId": true, "madeBy?": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
-		"pasted_image_save": { "args": { "workspaceId": true, "png": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "inert", "note": "Only the desktop's pasted_image_handoff calls it, never a Window." },
+		"pasted_image_save": { "args": { "workspaceId": true, "png": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "inert", "note": "Called by the desktop's pasted_image_handoff; the Window has no wrapper for it. It checks everything again, so a direct call does no harm." },
 		"container_reset": { "args": { "workspaceId": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
 		"container_restart": { "args": { "workspaceId": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
 		"container_set_shared_with": { "args": { "workspaceId": true, "ownerWorkspaceId?": true }, "route": { "by": "workspace", "arg": "workspaceId" }, "blocks": true, "demo": "answer" },
