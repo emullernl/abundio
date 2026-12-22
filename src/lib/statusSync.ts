@@ -189,7 +189,8 @@ async function flush(): Promise<void> {
 					settled.add(op.ptyId);
 				}
 			}
-			// Rust answers every `init`, in order.
+			// Rust answers `init`s in order, though not one it knows nothing
+			// for: paired by PTY.
 			const inits = batch.filter((op) => op.op === "init");
 			for (const u of updates) {
 				const at = u.agent ? inits.findIndex((op) => op.ptyId === u.ptyId) : -1;

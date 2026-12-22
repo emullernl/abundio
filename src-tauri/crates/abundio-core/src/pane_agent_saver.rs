@@ -12,6 +12,7 @@
 //! too, and their shells may report it: forgotten then, they would not come
 //! back.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use serde_json::{Map, Value};
 
 use crate::agent_names::ORCHESTRATOR_HANDLE;
 use crate::control_protocol::handle_key;
+use crate::error::AbundioError;
 use crate::host_api::Host;
 use crate::layout_ops::{self, LayoutOp};
 use crate::status_store::{PaneAgent, PaneAgentChange, StatusStore};
@@ -84,6 +86,9 @@ fn take(
         }
         PaneAgent::Running { agent_id: Some(agent), session_id } => {
             // Started again before its exit was saved: a new conversation.
+            // Not after the end of an Agent never named: a relaunch typed with
+            // a resume id can hear its shell's own first `command_end`, and
+            // the id saved then is the one being resumed.
             let restarted = exits.remove(&change.pty_id).is_some_and(|e| e.identified);
             let fresh = restarted && !stopping.load(Ordering::SeqCst);
             edit_pane(with_host, &change.pty_id, &|node| {
@@ -123,13 +128,27 @@ fn forget_due(
 fn edit_pane(with_host: &WithHost, pty_id: &str, edit: &dyn Fn(&Value) -> Option<LayoutOp>) {
     with_host(&mut |host| {
         let saved = host.ptys.with_current_pane(pty_id, |workspace, pane| {
-            let tabs = host.workspaces.list_tabs(workspace)?;
             let holds = |json: &str| {
                 serde_json::from_str::<Value>(json).is_ok_and(|l| layout_ops::terminal(&l, pane).is_some())
             };
-            let Some(tab) = tabs.iter().find(|t| holds(&t.layout_json)) else { return Ok(None) };
-            let ops = |layout: &Value| layout_ops::terminal(layout, pane).and_then(edit).into_iter().collect();
-            host.layouts.edit(host.workspaces, &tab.id, &ops, &|id| host.ptys.is_live(id)).map(Some)
+            let mut applied = None;
+            // The Tab is found before its layout is locked: a pane moved to
+            // another Tab in between is looked for once more.
+            for _ in 0..2 {
+                let tabs = host.workspaces.list_tabs(workspace)?;
+                let Some(tab) = tabs.iter().find(|t| holds(&t.layout_json)) else { continue };
+                let found = Cell::new(false);
+                let ops = |layout: &Value| {
+                    let node = layout_ops::terminal(layout, pane);
+                    found.set(node.is_some());
+                    node.and_then(edit).into_iter().collect()
+                };
+                applied = Some(host.layouts.edit(host.workspaces, &tab.id, &ops, &|id| host.ptys.is_live(id))?);
+                if found.get() {
+                    break;
+                }
+            }
+            Ok::<_, AbundioError>(applied)
         });
         // Sent once the pane's lock is free again.
         match saved {
