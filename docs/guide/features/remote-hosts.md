@@ -65,6 +65,8 @@ While the Host is not connected, has not sent numbers yet, or has sent none for 
 
 Closing the Window, quitting Abundio or losing the network does **not** stop anything on the Host. Agents keep working and their status keeps updating. When you open the Profile again, Abundio reattaches to the running terminals.
 
+Closing a Workspace is different: see [Closing a Workspace on a Host](#closing-a-workspace-on-a-host).
+
 If the connection drops while the Window is open:
 
 - Its panes dim and stop taking keystrokes (what you type is dropped, not saved for later).
@@ -81,6 +83,16 @@ When the Abundio server on the Host stops (an update, a manual restart or a rebo
 - An Agent stops where it was: a reply it was in the middle of is not continued, and it waits for you.
 
 Nothing starts while no app is connected. With several computers showing the Profile, each Agent starts only once, and all of them show that one terminal.
+
+## Closing a Workspace on a Host
+
+**Close Workspace** on a Host's Workspace stops every terminal and agent of that Workspace on the Host, also those in Tabs you never looked at in this Window. If one of them is working or running a command, Abundio asks first. Closing a Tab or a pane stops its terminals the same way, and **Remove Workspace…** stops all of them.
+
+When another Abundio window has the Workspace open too, on this computer or another one, closing it here stops nothing. It closes in this Window only, and a short notice says **Terminals keep running: <name> is also open in another Abundio window.** Abundio does not warn about busy agents then, since nothing stops; unsaved files are still asked about. The terminals stop when the last window that has the Workspace open closes it. Open it here again and its panes reattach to the running terminals; nothing starts a second time.
+
+A window that is not connected does not count: it neither keeps a Workspace's terminals running nor stops them by going away. When it reconnects, a Workspace that was closed elsewhere meanwhile shows as closed, and nothing starts again until you open it.
+
+While the Host is not connected (also while the banner says **Connected to <host> again**), you cannot close or remove its Workspaces, Tabs or panes: those menu items and buttons are greyed out and say **Not connected to <host>**. If a close fails on the way, the Workspace stays open and Abundio says why.
 
 ## Host settings
 

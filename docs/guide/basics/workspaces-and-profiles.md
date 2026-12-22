@@ -36,7 +36,7 @@ When a Workspace opens, every agent it remembers starts again in the same pane, 
 
 Right-click a Workspace in the left sidebar:
 
-- **Close Workspace** stops its terminals and agents. The Workspace stays in the list and remembers its layout; open it again and its agents come back. If an agent is working or a command is running, Abundio asks first.
+- **Close Workspace** stops its terminals and agents. The Workspace stays in the list and remembers its layout; open it again and its agents come back. If an agent is working or a command is running, Abundio asks first. A Workspace on a [Host](../features/remote-hosts.md#closing-a-workspace-on-a-host) that another Abundio window also has open keeps its terminals running; they stop when the last window closes it. While its Host is not connected, it cannot be closed or removed.
 - **Rename Workspace** changes the name shown in Abundio. The folder keeps its name.
 - **Workspace settings…** opens a dialog with the name, the [environment variables](../features/environment-variables.md), the [container](../features/containers.md) options and, for a git repository's main folder, the **Worktree setup commands** (commands run in every new worktree you add; see [Git changes and worktrees](../features/git-changes-and-worktrees.md)).
 - **Remove Workspace…** takes it off the list. No files or folders are deleted, but its Tabs, layout, notes and environment variables in Abundio are lost.

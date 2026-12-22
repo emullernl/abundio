@@ -168,6 +168,14 @@ anyway, so use it only when the user asks. It is always refused while that
 Workspace has unsaved edits. Close a Workspace you made with `worktree new`
 once its helper's work is done, or one the user names; leave the rest open.
 
+- When another Abundio window has that Workspace open too, closing ends
+  nothing: its terminals keep running there, the answer says
+  `terminalsKept: true`, and it is not refused for live work. `--force`
+  never stops them either; they end when the last window closes it.
+- While the Workspace's Host is not connected, `workspace close`,
+  `workspace remove` and `pane close` there are refused (`host_offline`):
+  nothing was closed. Tell the user; do not retry in a loop.
+
 ### Add and remove Workspaces
 
 `abundio workspace add <folder> [--name <name>]` adds a Workspace for a
@@ -195,7 +203,8 @@ list, as the user's Remove does: its terminals and agents stop, and no file
 or folder is ever deleted. Removing a repository's main folder also removes
 its worktree Workspaces. It is refused like `close`: never your own
 Workspace (nor a main folder one of whose worktrees is yours), always over
-unsaved edits, and over live work unless `--force`.
+unsaved edits, and over live work unless `--force`. Unlike `close`, removing
+stops its terminals even when another Abundio window has it open.
 
 - Remove only Workspaces you added, or ones the user asked you to remove.
   Use `--force` only when the user asks.

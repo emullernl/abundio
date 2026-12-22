@@ -50,7 +50,9 @@ Drag a pane by its title bar and drop it on the edge of another pane to place it
 
 ## Closing a pane
 
-Click the **×** in the pane's title bar, or press **Cmd+Shift+W** (macOS) / **Ctrl+Shift+W** (Windows/Linux). Abundio asks before it closes the pane, since closing a terminal ends whatever runs in it.
+Click the **×** in the pane's title bar, or press **Cmd+Shift+W** (macOS) / **Ctrl+Shift+W** (Windows/Linux). Abundio asks before it closes the pane, since closing a terminal ends whatever runs in it, and says so when an agent is still working or a command is running there.
+
+On a [Host](../features/remote-hosts.md#closing-a-workspace-on-a-host), closing a Tab or a pane ends its terminals there too, also ones this Window never showed. While the Host is not connected, panes and Tabs cannot be closed: the close buttons are greyed out and say **Not connected to <host>**.
 
 ## The pane title bar and menu
 
