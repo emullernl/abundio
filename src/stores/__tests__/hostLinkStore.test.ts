@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { type HostLink, isNotConnectedError, nextLink } from "../hostLinkStore";
+import {
+	type HostLink,
+	isNoAnswerError,
+	isNotConnectedError,
+	nextLink,
+} from "../hostLinkStore";
 
 const online: HostLink = { state: "online" };
 
@@ -59,5 +64,23 @@ describe("isNotConnectedError", () => {
 			isNotConnectedError("Channel error: not connected to 08963652-6511"),
 		).toBe(true);
 		expect(isNotConnectedError(new Error("Folder not found: /x"))).toBe(false);
+	});
+});
+
+// The sentences of `remote_error` (host_commands.rs), whose own test holds
+// them to these: change both together.
+describe("what a failed call to a Host says", () => {
+	it.each([
+		["Channel error: not connected to box", true, false],
+		[
+			"Channel error: the connection to the Host was lost; the action may have happened, so check before retrying",
+			false,
+			true,
+		],
+		["Channel error: the Host did not answer in time", false, true],
+		["IO error: disk full", false, false],
+	])("%s", (error, notConnected, noAnswer) => {
+		expect(isNotConnectedError(error)).toBe(notConnected);
+		expect(isNoAnswerError(error)).toBe(noAnswer);
 	});
 });

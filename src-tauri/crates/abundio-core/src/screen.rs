@@ -10,8 +10,13 @@
 //! blank rows at the end are dropped, and a suggestion (dim text after the
 //! cursor) is left out. Differences from xterm.js: `visible` is the screen
 //! itself (there is no user scroll position here); trailing spaces are always
-//! trimmed (a written space and an empty cell look the same); and clearing the
-//! screen moves its rows into scrollback instead of erasing them.
+//! trimmed (a written space and an empty cell look the same).
+//!
+//! "Erase the page" (`CSI 2 J`, what Ctrl+L sends) erases the visible rows in
+//! place, as xterm.js does. The emulator itself would move them into
+//! scrollback, where other Agents could still read them, so [`Screen::feed`]
+//! finds that sequence and does it instead. [`Screen::clear`] is **Clear
+//! Terminal** (ADR-0099).
 
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +25,8 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Processor, Timeout};
+use alacritty_terminal::vte::{Params, Parser, Perform};
 
 /// The scrollback when nothing else is said: the app's default setting.
 pub const DEFAULT_SCROLLBACK: usize = 50_000;
@@ -70,9 +76,51 @@ impl EventListener for Titles {
     }
 }
 
+/// Stops its parser right after an "erase the page" (`CSI 2 J`), and keeps
+/// the scroll region, which the emulator does not tell.
+struct ErasePage<'a> {
+    found: bool,
+    region: &'a mut Option<(u16, u16)>,
+}
+
+impl Perform for ErasePage<'_> {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore || !intermediates.is_empty() {
+            return;
+        }
+        let mut params = params.iter().map(|p| p.first().copied().unwrap_or(0));
+        let first = params.next().unwrap_or(0);
+        match action {
+            'J' => self.found = first == 2,
+            // DECSTBM. No bottom, or 0, is the last row.
+            'r' => {
+                let (top, bottom) = (first.max(1), params.next().unwrap_or(0));
+                *self.region = (top > 1 || bottom > 0).then_some((top, bottom));
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // RIS.
+        if intermediates.is_empty() && byte == b'c' {
+            *self.region = None;
+        }
+    }
+
+    fn terminated(&self) -> bool {
+        self.found
+    }
+}
+
 pub struct Screen {
     term: Term<Titles>,
     parser: Processor,
+    /// Reads the same bytes as `parser`, only to find where an "erase the
+    /// page" ends, also when it is split over two reads.
+    erase_finder: Parser,
+    /// The scroll region a program set (top and bottom row, from 1).
+    region: Option<(u16, u16)>,
     titles: Titles,
 }
 
@@ -90,17 +138,114 @@ impl Screen {
         Self {
             term: Term::new(config, &size, titles.clone()),
             parser: Processor::new(),
+            erase_finder: Parser::new(),
+            region: None,
             titles,
         }
     }
 
     /// Feed PTY output, in order: the titles it set, in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.parser.advance(&mut self.term, bytes);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let mut erase = ErasePage { found: false, region: &mut self.region };
+            let read = self.erase_finder.advance_until_terminated(&mut erase, rest);
+            let found = erase.found;
+            let (now, later) = rest.split_at(read);
+            rest = later;
+            if !found {
+                self.parser.advance(&mut self.term, now);
+                continue;
+            }
+            // All but the `J` that would carry it out.
+            self.parser.advance(&mut self.term, &now[..read - 1]);
+            self.end_synchronized_update();
+            // CAN: the emulator drops the sequence it is in the middle of.
+            self.parser.advance(&mut self.term, b"\x18");
+            self.erase_page();
+        }
         self.titles.0.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
     }
 
+    /// Carry out what the emulator holds back during a synchronized update
+    /// (`CSI ? 2026 h`), so nothing older is drawn after what comes next.
+    fn end_synchronized_update(&mut self) {
+        if self.parser.sync_timeout().pending_timeout() {
+            self.parser.stop_sync(&mut self.term);
+        }
+    }
+
+    /// Erase the visible rows where they are. Scrollback and the cursor stay.
+    fn erase_page(&mut self) {
+        let grid = self.term.grid_mut();
+        grid.reset_region(..);
+        // The last row of scrollback no longer continues on the page.
+        if grid.history_size() > 0 {
+            let last = Column(grid.columns() - 1);
+            grid[Line(-1)][last].flags.remove(Flags::WRAPLINE);
+        }
+    }
+
+    /// **Clear Terminal** (ADR-0099): remove the text and the scrollback, and
+    /// keep the modes the program set.
+    ///
+    /// On the main screen the line with the cursor stays, every row of it when
+    /// it is wrapped (the shell redraws a long command relative to them), and
+    /// moves to the top. On the alternate screen the page stays, since a
+    /// program that does not draw it again would leave a blank pane; the main
+    /// screen behind it is emptied, or its text would be back once the
+    /// program ends.
+    pub fn clear(&mut self) {
+        self.end_synchronized_update();
+        if self.is_alternate() {
+            // The main screen is only reachable by switching to it, and
+            // switching back empties the alternate one.
+            let page = self.term.grid().clone();
+            self.term.swap_alt();
+            self.term.grid_mut().reset();
+            self.term.swap_alt();
+            *self.term.grid_mut() = page;
+            return;
+        }
+        let grid = self.term.grid_mut();
+        let (lines, last) = (grid.screen_lines() as i32, Column(grid.columns() - 1));
+        let (mut cursor, mut saved) = (grid.cursor.clone(), grid.saved_cursor.clone());
+        let mut start = cursor.point.line;
+        while start > grid.topmost_line() && grid[Line(start.0 - 1)][last].flags.contains(Flags::WRAPLINE) {
+            start -= 1;
+        }
+        let mut end = cursor.point.line;
+        while end < grid.bottommost_line() && grid[end][last].flags.contains(Flags::WRAPLINE) {
+            end += 1;
+        }
+        let kept: Vec<_> = (start.0..=end.0).map(|line| grid[Line(line)].clone()).collect();
+        grid.reset();
+        // A line taller than the screen goes on in scrollback.
+        let above = (kept.len() as i32 - lines).max(0);
+        for (i, row) in kept.into_iter().enumerate() {
+            let i = i as i32;
+            if i >= lines {
+                grid.scroll_up(&(Line(0)..Line(lines)), 1);
+            }
+            grid[Line(i.min(lines - 1))] = row;
+        }
+        let up = start.0 + above;
+        cursor.point.line -= up;
+        saved.point.line = Line((saved.point.line.0 - up).clamp(0, lines - 1));
+        grid.cursor = cursor;
+        grid.saved_cursor = saved;
+    }
+
+    /// Whether a program uses the alternate screen (a full-screen program).
+    pub fn is_alternate(&self) -> bool {
+        self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    }
+
     pub fn resize(&mut self, columns: u16, lines: u16) {
+        // A new size ends a scroll region, here and in xterm.js.
+        if (self.term.columns(), self.term.screen_lines()) != (columns.max(1) as usize, lines.max(1) as usize) {
+            self.region = None;
+        }
         self.term.resize(Size {
             columns: columns.max(1) as usize,
             lines: lines.max(1) as usize,
@@ -129,7 +274,7 @@ impl Screen {
     /// The bytes that draw this screen again on a cleared terminal, for a
     /// Client that skipped ahead (phase 9, `screen_snapshot.rs`).
     pub fn snapshot(&self) -> Vec<u8> {
-        crate::screen_snapshot::snapshot(&self.term)
+        crate::screen_snapshot::snapshot(&self.term, self.region)
     }
 
     /// The text as drawn, for `abundio pane read`. `visible` limits it to the
@@ -396,10 +541,176 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_screen_keeps_the_old_rows_in_scrollback() {
-        let s = screen(10, 3, "old\r\nrows\x1b[2J\x1b[Hnew");
+    fn erasing_the_page_leaves_it_nowhere_and_keeps_what_was_scrolled_past() {
+        let s = screen(10, 3, "1\r\n2\r\nold\r\nrows\r\nhere\x1b[2J\x1b[Hnew");
         assert_eq!(s.read(true, None), vec!["new"]);
-        assert_eq!(s.read(false, None), vec!["old", "rows", "new"]);
+        assert_eq!(s.read(false, None), vec!["1", "2", "new"]);
+        let snapshot = String::from_utf8(s.snapshot()).unwrap();
+        assert!(!snapshot.contains("old") && !snapshot.contains("rows"), "{snapshot:?}");
+    }
+
+    /// Wherever it is split, however it is written, and twice in one read.
+    #[test]
+    fn an_erase_of_the_page_is_found_wherever_it_is_split() {
+        for input in ["old\x1b[H\x1b[2Jnew", "old\x1b[H\x1b[02Jnew", "old\x1b[2Jold\x1b[H\x1b[2Jnew"] {
+            for at in 0..=input.len() {
+                let mut s = Screen::new(10, 3, 100);
+                s.feed(&input.as_bytes()[..at]);
+                s.feed(&input.as_bytes()[at..]);
+                assert_eq!(s.read(false, None), vec!["new"], "{input:?} split at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_erases_and_scrolling_stay_as_they_were() {
+        // Erase the scrollback, and what `clear` sends on most systems.
+        assert_eq!(screen(10, 2, "1\r\n2\r\n3\x1b[3J").read(false, None), vec!["2", "3"]);
+        assert_eq!(screen(10, 2, "1\r\n2\r\n3\x1b[H\x1b[2J\x1b[3Jnew").read(false, None), vec!["new"]);
+        // Below and above the cursor.
+        assert_eq!(screen(10, 3, "1\r\n2\r\n3\x1b[2;1H\x1b[J").read(false, None), vec!["1"]);
+        assert_eq!(screen(10, 3, "1\r\n2\r\n3\x1b[1J").read(false, None), Vec::<String>::new());
+        // `CSI ? 2 J` and text that looks like it are something else.
+        assert_eq!(screen(10, 3, "a\x1b[?2J[2J").read(false, None), vec!["a[2J"]);
+    }
+
+    #[test]
+    fn an_erase_in_a_synchronized_update_comes_after_what_was_held_back() {
+        let s = screen(20, 4, "\x1b[?2026hold\x1b[2J\x1b[Hnew\x1b[?2026l more");
+        assert_eq!(s.read(false, None), vec!["new more"]);
+    }
+
+    #[test]
+    fn a_wrapped_line_does_not_go_on_from_scrollback_onto_an_erased_page() {
+        // "abcdefgh" is on two rows, the first of them scrolled past.
+        let s = screen(4, 2, "abcdefgh\r\nx\x1b[2J\x1b[Hnew");
+        assert_eq!(s.read(false, None), vec!["abcd", "new"]);
+    }
+
+    #[test]
+    fn a_clear_keeps_the_cursor_line_and_moves_it_to_the_top() {
+        let mut s = screen(20, 4, "1\r\n2\r\n3\r\n4\r\n5\r\n$ ls -l\x1b[2D");
+        s.clear();
+        assert_eq!(s.read(false, None), vec!["$ ls -l"]);
+        assert_eq!(s.term.grid().cursor.point.line, Line(0));
+        // Typing goes on where it was.
+        s.feed(b"X");
+        assert_eq!(s.read(false, None), vec!["$ ls Xl"]);
+        s.feed(b"\r\nout");
+        assert_eq!(s.read(false, None), vec!["$ ls Xl", "out"]);
+    }
+
+    #[test]
+    fn a_clear_keeps_every_row_of_a_wrapped_cursor_line() {
+        // The cursor is on the second of the line's three rows.
+        let mut s = screen(5, 4, "old\r\nold\r\n$ abcdefghijk\x1b[A");
+        s.clear();
+        assert_eq!(s.read(false, None), vec!["$ abcdefghijk"]);
+        assert_eq!(s.term.grid().cursor.point.line, Line(1));
+        // Taller than the screen: its start stays in scrollback.
+        let mut tall = screen(3, 2, "old\r\nabcdefghijk");
+        tall.clear();
+        assert_eq!(tall.read(false, None), vec!["abcdefghijk"]);
+        assert_eq!(tall.term.grid().cursor.point.line, Line(1));
+    }
+
+    #[test]
+    fn a_clear_on_the_alternate_screen_keeps_its_page_and_empties_the_one_behind() {
+        let mut s = screen(20, 4, "secret\r\nsecret 2\r\n\x1b[?1049h\x1b[2J\x1b[2;3Htui\x1b[?2004h");
+        s.clear();
+        assert_eq!(s.read(false, None), vec!["", "  tui"]);
+        assert!(s.is_alternate() && s.modes().bracketed_paste);
+        s.feed(b"!");
+        assert_eq!(s.read(false, None), vec!["", "  tui!"]);
+        s.feed(b"\x1b[?1049l$ ");
+        assert!(!s.is_alternate());
+        assert_eq!(s.read(false, None), vec!["$"]);
+    }
+
+    /// Output the emulator held back must not come out after the clear.
+    #[test]
+    fn a_clear_in_a_synchronized_update_leaves_nothing_held_back() {
+        let mut s = screen(20, 4, "\x1b[?2026hsecret\r\nnow");
+        s.clear();
+        s.feed(b"\x1b[?2026l");
+        assert_eq!(s.read(false, None), vec!["now"]);
+    }
+
+    #[test]
+    fn a_clear_in_the_middle_of_a_sequence_does_not_break_it() {
+        let mut s = screen(20, 4, "old\r\nkept\x1b[?20");
+        s.clear();
+        s.feed(b"04h!");
+        assert!(s.modes().bracketed_paste);
+        assert_eq!(s.read(false, None), vec!["kept!"]);
+    }
+
+    /// As xterm.js does, an erased page takes the background in use.
+    #[test]
+    fn an_erased_page_keeps_the_programs_background() {
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        let s = screen(20, 4, "old\x1b[44m\x1b[2J");
+        assert_eq!(s.term.grid()[Line(3)][Column(5)].bg, Color::Named(NamedColor::Blue));
+    }
+
+    /// `apt` keeps its progress bar on the last row this way.
+    #[test]
+    fn a_snapshot_keeps_the_scroll_region() {
+        use crate::screen_snapshot::RESYNC_MARK;
+        let draw = |a: &Screen| {
+            let mut b = screen(20, 4, "");
+            b.feed(&a.snapshot()[RESYNC_MARK.len()..]);
+            b
+        };
+        let bar = "\x1b7\x1b[4;1Hbar\x1b8";
+        let mut a = screen(20, 4, "old\r\n$ \x1b[1;");
+        a.feed(b"3r\x1b[2;3H");
+        a.clear();
+        let mut b = draw(&a);
+        for s in [&mut a, &mut b] {
+            s.feed(bar.as_bytes());
+            s.feed(b"1\r\n2\r\n3\r\n4");
+        }
+        assert_eq!(a.read(true, None), vec!["2", "3", "4", "bar"]);
+        assert_eq!(b.read(true, None), a.read(true, None));
+        // Ended by the program, by a reset or by a new size.
+        for end in ["\x1b[r", "\x1bc", "\x1b[0;0r"] {
+            let mut a = screen(20, 4, "\x1b[1;3r");
+            a.feed(end.as_bytes());
+            assert_eq!(a.region, None, "{end:?}");
+        }
+        a.resize(20, 4);
+        assert_eq!(a.region, Some((1, 3)));
+        a.resize(20, 5);
+        assert_eq!(a.region, None);
+    }
+
+    /// A cleared screen drawn on a smaller terminal keeps its line in view:
+    /// the snapshot does not write the blank rows below it.
+    #[test]
+    fn a_cleared_screens_snapshot_ends_at_its_last_line() {
+        use crate::screen_snapshot::RESYNC_MARK;
+        let mut a = screen(20, 30, "old\r\n$ ");
+        a.clear();
+        let mut b = Screen::new(20, 5, 100);
+        b.feed(&a.snapshot()[RESYNC_MARK.len()..]);
+        b.feed(b"x");
+        assert_eq!(b.read(true, None), vec!["$ x"]);
+    }
+
+    /// The cursor waits past the last column: the next character wraps.
+    #[test]
+    fn a_snapshot_keeps_a_wrap_that_is_due() {
+        use crate::screen_snapshot::RESYNC_MARK;
+        for text in ["12345", "123\u{4e16}"] {
+            let mut a = screen(5, 3, text);
+            let mut b = Screen::new(5, 3, 100);
+            b.feed(&a.snapshot()[RESYNC_MARK.len()..]);
+            a.feed(b"67");
+            b.feed(b"67");
+            assert_eq!(b.read(false, None), vec![format!("{text}67")]);
+            assert_eq!(a.read(false, None), b.read(false, None));
+        }
     }
 
     #[test]

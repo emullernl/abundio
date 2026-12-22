@@ -30,6 +30,8 @@ The modules below are listed together; which crate holds each is decided by whet
 
 
 - `pty_manager.rs` — Per-PTY dedicated OS threads with crossbeam channels. PTY types never cross async boundaries. Output goes to the `EventSink` (`event_sink.rs`), which sends it raw on each Window's PTY output channel.
+- `recordings.rs` — What is saved of each pane's terminal: the recording, the saved picture and its mark. `PtyManager::clear_pane` (**Clear Terminal**, ADR-0099) replaces them, clears the live screen and tells every Window in one step under the PTY's screen lock; the reader saves, draws and sends under that same lock. Nothing else may write a pane's recording.
+- `pty_redraw.rs` — Sizing a PTY and asking its program to draw again: `Redraw::Full` (one row less for 150 ms) after a clear, `Redraw::Gentle` (SIGWINCH, the resize only if nothing is printed) on focus and skip-ahead.
 - `app_paths.rs` — Every on-disk path, split into **shared** (`<data>/abundio/`: hook relay scripts, shims) and **epoch-versioned** (`<data>/abundio/v2/`: database, pty-logs, shell-integration, windows.json). Also does the one-time import of the previous epoch's database. See ADR-0025.
 - `workspace_store.rs` — SQLite CRUD for workspaces, layouts, tabs. DB at `~/Library/Application Support/abundio/v3/abundio.db` (data epoch `v3` since the remote-hosts work; the release in daily use stays on `v2`).
 - `workspace_folders.rs` — Which folder a Workspace may have: never one another Workspace of its Profile has, never an Orchestrator folder (another Profile's may share it; the New Workspace dialog says so). `folder_key` compares real paths. Enforced in `workspace_create` and a folder change in `workspace_update`; `workspace_folder_check` for the dialog.

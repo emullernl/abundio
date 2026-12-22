@@ -61,6 +61,21 @@ describe("PTY output channel", () => {
 		expect(a).toEqual([[1]]);
 	});
 
+	it("counts whole screens sent anew, also with nobody listening", async () => {
+		const { pty } = await import("../ipc");
+		const { RESYNC_MARK } = await import("../ptyResync");
+		await pty.openOutput();
+		expect(pty.resyncCount("a")).toBe(0);
+		channels[0].onmessage(frame("a", [...RESYNC_MARK, 1]));
+		channels[0].onmessage(frame("a", [2]));
+		channels[0].onmessage(frame("b", [...RESYNC_MARK]));
+		channels[0].onmessage(frame("a", [...RESYNC_MARK]));
+		expect(pty.resyncCount("a")).toBe(2);
+		expect(pty.resyncCount("b")).toBe(1);
+		await pty.kill("a");
+		expect(pty.resyncCount("a")).toBe(0);
+	});
+
 	it("retries the subscription after a failure", async () => {
 		invoke.mockImplementationOnce(() => Promise.reject(new Error("no")));
 		const { pty } = await import("../ipc");

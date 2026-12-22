@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,7 +6,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::thread;
 
-use base64::Engine;
 use crossbeam_channel::{self, Receiver, Sender};
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -16,9 +14,9 @@ use crate::error::AbundioError;
 use crate::event_sink::{Events, EventsExt};
 use crate::events::{PtyActivity, PtyStatus};
 use crate::process_monitor;
+use crate::pty_redraw::{Redraw, Sizer};
+use crate::recordings::{Recording, Recordings};
 use crate::shell_env;
-
-const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024; // 5 MB
 
 /// What a spawn needs from the rest of the app, passed in rather than looked
 /// up through Tauri state so the PTY manager works without Tauri (an Abundio
@@ -43,12 +41,13 @@ pub struct HookEnv {
 }
 
 /// Commands sent from the main thread to a PTY's dedicated thread.
-enum PtyCommand {
+pub(crate) enum PtyCommand {
     Write(Vec<u8>),
     Resize(u16, u16),
     /// Send SIGWINCH to the PTY's foreground process group without changing
-    /// its size, so the program running there redraws its screen.
-    Redraw,
+    /// its size, so the program running there redraws its screen (Unix; see
+    /// `pty_redraw.rs`).
+    Signal,
     Kill,
 }
 
@@ -59,6 +58,39 @@ struct PtyEntry {
     alive: Arc<AtomicBool>,
     /// The PTY's screen as text (ADR-0063), fed by its reader thread.
     screen: Arc<Mutex<crate::screen::Screen>>,
+    sizer: Arc<Sizer>,
+    /// Where its output goes.
+    events: Events,
+    /// What its output is saved to.
+    recording: Recording,
+}
+
+impl PtyEntry {
+    /// A PTY with no process behind it.
+    #[cfg(test)]
+    fn for_test(tx: Sender<PtyCommand>, alive: Arc<AtomicBool>) -> Self {
+        let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
+        PtyEntry {
+            sizer: Arc::new(Sizer::new(tx.clone(), alive.clone(), screen.clone(), 80, 24)),
+            tx,
+            alive,
+            screen,
+            events: Arc::new(crate::event_sink::RecordingSink::default()),
+            recording: Recording::default(),
+        }
+    }
+}
+
+/// What [`PtyManager::clear_pane`] did.
+#[derive(Debug)]
+pub struct ClearedPane {
+    /// The PTY whose screen was cleared, in every Window too. `None`: the
+    /// pane has none here, so only its saved text was removed.
+    pub pty_id: Option<String>,
+    /// A full-screen program runs in it (the alternate screen).
+    pub full_screen: bool,
+    /// Whether the saved text is gone. The screens are cleared either way.
+    pub saved: Result<(), AbundioError>,
 }
 
 /// A **New task** launch: the Agent's argv (the resolved Task prompt is one
@@ -115,6 +147,9 @@ pub type ProgressListener = Arc<dyn Fn(&str, crate::progress_status::Progress) +
 /// to it (the bytes).
 pub type BytesListener = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
+/// Told that a PTY's program was asked to draw its screen again.
+pub type RedrawListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What hears a PTY's output and input besides its Windows (see
 /// `on_title`, `on_shell`, `on_program_status`, `on_progress`, `on_output`, `on_input`). Set once, at startup.
 #[derive(Default)]
@@ -125,6 +160,7 @@ struct OutputListeners {
     progress: std::sync::OnceLock<ProgressListener>,
     output: std::sync::OnceLock<BytesListener>,
     input: std::sync::OnceLock<BytesListener>,
+    redraw: std::sync::OnceLock<RedrawListener>,
 }
 
 pub struct PtyManager {
@@ -149,6 +185,8 @@ pub struct PtyManager {
     pane_ptys: DashMap<String, String>,
     /// One lock per pane, held over "does it run one? else start one".
     pane_locks: DashMap<String, Arc<Mutex<()>>>,
+    /// What is saved of each pane's terminal.
+    pub recordings: Recordings,
 }
 
 /// What [`PtyManager::spawn_once`] did.
@@ -181,6 +219,7 @@ impl PtyManager {
             sizes: Default::default(),
             pane_ptys: DashMap::new(),
             pane_locks: DashMap::new(),
+            recordings: Recordings::default(),
         }
     }
 
@@ -250,8 +289,7 @@ impl PtyManager {
     #[cfg(test)]
     pub(crate) fn start_for_test(&self, pty_id: &str, workspace_id: &str, pane: &str) {
         let (tx, _rx) = crossbeam_channel::unbounded();
-        let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
-        self.entries.insert(pty_id.into(), PtyEntry { tx, alive: Arc::new(AtomicBool::new(true)), screen });
+        self.entries.insert(pty_id.into(), PtyEntry::for_test(tx, Arc::new(AtomicBool::new(true))));
         self.spawn_contexts.insert(
             pty_id.into(),
             SpawnContext { workspace_id: workspace_id.into(), inherit_from: None, pane: Some(pane.into()) },
@@ -284,6 +322,43 @@ impl PtyManager {
         let Ok(screen) = screen.lock() else { return false };
         send(screen.snapshot());
         true
+    }
+
+    /// **Clear Terminal** (ADR-0099): remove a pane's old text for good, from
+    /// its live screen, what is saved of it and every Window. The PTY's
+    /// reader saves, draws and sends each read of output under the lock of
+    /// its screen, so all of it is either before the clear in every copy, or
+    /// after it. No output listener hears of it: it is not the program's.
+    ///
+    /// The pane's PTY may have exited. Asking the program to draw again is
+    /// the caller's, who knows whether an Agent runs in it.
+    pub fn clear_pane(&self, pane: &str) -> ClearedPane {
+        let lock = self.pane_locks.entry(pane.to_string()).or_default().clone();
+        let cleared = {
+            // No restart of the pane comes between.
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let pty_id = self.pane_ptys.get(pane).map(|id| id.clone());
+            let entry = pty_id.as_ref().and_then(|id| {
+                self.entries.get(id).map(|e| (e.screen.clone(), e.events.clone(), e.recording.clone()))
+            });
+            match (pty_id, entry) {
+                (Some(pty_id), Some((screen, events, recording))) => {
+                    let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
+                    screen.clear();
+                    let drawn = screen.snapshot();
+                    let mark = crate::screen_snapshot::RESYNC_MARK.len();
+                    let saved = self.recordings.replace(pane, &recording, &drawn[mark..]);
+                    events.pty_output(&pty_id, &drawn);
+                    ClearedPane { pty_id: Some(pty_id), full_screen: screen.is_alternate(), saved }
+                }
+                _ => ClearedPane { pty_id: None, full_screen: false, saved: self.recordings.start_fresh(pane) },
+            }
+        };
+        drop(lock);
+        if !self.pane_ptys.contains_key(pane) {
+            self.pane_locks.remove_if(pane, |_, lock| Arc::strong_count(lock) == 1);
+        }
+        cleared
     }
 
     /// Which of `pty_ids` still run here: a Window loading its layouts
@@ -682,42 +757,38 @@ impl PtyManager {
             self.scrollback.load(Ordering::Relaxed),
         )));
 
+        let recording = log_id.map(|pane| self.recordings.open(pane)).unwrap_or_default();
+        let close_recording = log_id.map(|pane| self.recordings.closer(pane, &recording));
+        let sizer = Arc::new(Sizer::new(tx.clone(), alive.clone(), screen.clone(), cols, rows));
+        let events = deps.events;
         self.entries.insert(
             pty_id.clone(),
             PtyEntry {
                 tx,
                 alive: alive.clone(),
                 screen: screen.clone(),
+                sizer: sizer.clone(),
+                events: events.clone(),
+                recording: recording.clone(),
             },
         );
         self.owner_windows
             .insert(pty_id.clone(), owner_window.to_string());
 
-        // Open log file for PTY output persistence
-        let log_file = log_id.and_then(|id| {
-            let log_dir = Self::log_dir();
-            fs::create_dir_all(&log_dir).ok()?;
-            let log_path = log_dir.join(format!("{}.log", id));
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .ok()
-                .map(|f| (f, log_path))
-        });
-
         let id_clone = pty_id.clone();
         let master = pair.master;
 
         let tokens = self.control_tokens.clone();
-        let events = deps.events;
         let on_exit = self.exit_listener.clone();
         let on_output = self.output_listeners.clone();
         thread::spawn(move || {
             pty_thread(
-                id_clone, master, child, rx, alive, events, screen, log_file, shell_type, on_exit,
+                id_clone, master, child, rx, alive, events, screen, recording, sizer, shell_type, on_exit,
                 on_output,
             );
+            if let Some(close) = close_recording {
+                close();
+            }
             // The PTY is gone: its token must not outlive it (a background
             // process it left behind still has the token in its environment).
             if let Some(t) = control_token {
@@ -747,38 +818,23 @@ impl PtyManager {
             .entries
             .get(pty_id)
             .ok_or_else(|| AbundioError::NotFound(format!("PTY not found: {}", pty_id)))?;
-        if let Ok(mut screen) = entry.screen.lock() {
-            screen.resize(cols, rows);
-        }
-        entry
-            .tx
-            .send(PtyCommand::Resize(cols, rows))
-            .map_err(|e| AbundioError::Channel(e.to_string()))
+        entry.sizer.resize(cols, rows)
     }
 
-    /// Ask the program in the foreground of this PTY to redraw, at its current
-    /// size: SIGWINCH to its foreground process group, or — when there is no
-    /// group to signal — a one-row size nudge done by the PTY thread itself.
-    /// `true` means the redraw was queued. Returns `false` on Windows (ConPTY
-    /// has no SIGWINCH), where the caller nudges the size with a pause between
-    /// the two resizes instead.
-    ///
-    /// A same-size `resize` cannot do this: the kernel raises SIGWINCH only
-    /// when the window size actually changes, on macOS and Linux alike.
-    pub fn redraw(&self, pty_id: &str) -> Result<bool, AbundioError> {
+    /// Ask the program in this PTY to draw its screen again, at the size it
+    /// has. Returns at once; see `pty_redraw.rs`.
+    pub fn redraw(&self, pty_id: &str, how: Redraw) -> Result<(), AbundioError> {
         let entry = self
             .entries
             .get(pty_id)
             .ok_or_else(|| AbundioError::NotFound(format!("PTY not found: {}", pty_id)))?;
-        if cfg!(unix) {
-            entry
-                .tx
-                .send(PtyCommand::Redraw)
-                .map_err(|e| AbundioError::Channel(e.to_string()))?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let (listeners, id) = (self.output_listeners.clone(), pty_id.to_string());
+        entry.sizer.redraw(how, move || {
+            if let Some(listener) = listeners.redraw.get() {
+                listener(&id);
+            }
+        });
+        Ok(())
     }
 
     pub fn kill(&self, pty_id: &str) -> Result<(), AbundioError> {
@@ -854,6 +910,12 @@ impl PtyManager {
         let _ = self.output_listeners.input.set(listener);
     }
 
+    /// Be told whenever a PTY's program is about to be asked to draw its
+    /// screen again. Set once, at startup.
+    pub fn on_redraw(&self, listener: RedrawListener) {
+        let _ = self.output_listeners.redraw.set(listener);
+    }
+
     /// Kill every PTY (the server shutting down).
     pub fn kill_all(&self) {
         let ids: Vec<String> = self.entries.iter().map(|e| e.key().clone()).collect();
@@ -875,101 +937,6 @@ impl PtyManager {
         for pty_id in owned {
             let _ = self.kill(&pty_id);
         }
-    }
-
-    fn log_dir() -> PathBuf {
-        // Epoch-scoped: pane ids are carried over when a new epoch imports the
-        // previous database, so a shared directory would have two builds
-        // interleaving writes into the same `<paneId>.log`.
-        crate::app_paths::pty_logs_dir()
-    }
-
-    /// Read a PTY output log file, returning its contents as base64.
-    pub fn read_log(log_id: &str) -> Result<Option<String>, AbundioError> {
-        let log_path = Self::log_dir().join(format!("{}.log", log_id));
-        if !log_path.exists() {
-            return Ok(None);
-        }
-        let data = fs::read(&log_path)?;
-        if data.is_empty() {
-            return Ok(None);
-        }
-        let engine = base64::engine::general_purpose::STANDARD;
-        Ok(Some(engine.encode(&data)))
-    }
-
-    /// Write a serialized terminal snapshot (from xterm SerializeAddon), and
-    /// how long the pane's output log was then (`<pane>.mark`), so a restore
-    /// can add what the log gained after it.
-    pub fn write_snapshot(pane_id: &str, data: &str) -> Result<(), AbundioError> {
-        let dir = Self::log_dir();
-        fs::create_dir_all(&dir)?;
-        let log_len = fs::metadata(dir.join(format!("{}.log", pane_id))).map(|m| m.len()).unwrap_or(0);
-        fs::write(dir.join(format!("{}.snapshot", pane_id)), data.as_bytes())?;
-        fs::write(dir.join(format!("{}.mark", pane_id)), log_len.to_string())?;
-        Ok(())
-    }
-
-    /// Read a terminal snapshot, with the output its pane logged after it
-    /// was taken (a shell that kept running after the snapshot: a server that
-    /// stopped without the app quitting, an app that crashed). `None` when
-    /// there is none, or when the log was cut short since and the snapshot's
-    /// place in it is lost: the log alone is then the better restore.
-    pub fn read_snapshot(pane_id: &str) -> Result<Option<String>, AbundioError> {
-        let dir = Self::log_dir();
-        let path = dir.join(format!("{}.snapshot", pane_id));
-        if !path.exists() {
-            return Ok(None);
-        }
-        let data = fs::read_to_string(&path)?;
-        if data.is_empty() {
-            return Ok(None);
-        }
-        let mark = fs::read_to_string(dir.join(format!("{}.mark", pane_id)))
-            .ok()
-            .and_then(|m| m.trim().parse::<u64>().ok());
-        let log = dir.join(format!("{}.log", pane_id));
-        let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
-        // A shell's last words after the app quit are a second or so later.
-        let stale = match (modified(&path), modified(&log)) {
-            (Some(snap), Some(log)) => log.duration_since(snap).is_ok_and(|d| d > std::time::Duration::from_secs(5)),
-            _ => false,
-        };
-        Ok(snapshot_with_tail(data, &log, mark, stale))
-    }
-
-    /// Delete a PTY output log file and its snapshot.
-    pub fn delete_log(log_id: &str) -> Result<(), AbundioError> {
-        let log_dir = Self::log_dir();
-        let log_path = log_dir.join(format!("{}.log", log_id));
-        if log_path.exists() {
-            fs::remove_file(&log_path)?;
-        }
-        let snapshot_path = log_dir.join(format!("{}.snapshot", log_id));
-        if snapshot_path.exists() {
-            fs::remove_file(&snapshot_path)?;
-        }
-        let _ = fs::remove_file(log_dir.join(format!("{}.mark", log_id)));
-        Ok(())
-    }
-
-    /// Remove log and snapshot files that don't belong to any known pane ID.
-    pub fn cleanup_stale_logs(valid_pane_ids: &[String]) -> Result<(), AbundioError> {
-        let log_dir = Self::log_dir();
-        if !log_dir.exists() {
-            return Ok(());
-        }
-        let valid: HashSet<&str> = valid_pane_ids.iter().map(|s| s.as_str()).collect();
-        for entry in fs::read_dir(&log_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if !valid.contains(stem) {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -2226,7 +2193,8 @@ fn pty_thread(
     alive: Arc<AtomicBool>,
     events: Events,
     screen: Arc<Mutex<crate::screen::Screen>>,
-    log_file: Option<(File, PathBuf)>,
+    recording: Recording,
+    sizer: Arc<Sizer>,
     shell_type: ShellType,
     on_exit: Arc<std::sync::OnceLock<ExitListener>>,
     on_output: Arc<OutputListeners>,
@@ -2267,7 +2235,6 @@ fn pty_thread(
     // during interactive use the try_recv drain returns immediately so latency
     // is unaffected.
     let read_thread = thread::spawn(move || {
-        let mut log = log_file;
         let mut shell = crate::shell_integration::Parser::default();
         let mut program = crate::program_status::Parser::default();
         let mut progress = crate::progress_status::Parser::default();
@@ -2296,6 +2263,19 @@ fn pty_thread(
             }
         });
 
+        // Save the batch, draw it on the screen, then emit it as one message,
+        // all under the screen's lock: a skip-ahead snapshot (phase 9) and a
+        // clear (`clear_pane`) are taken under it too, so they are either
+        // before this batch or after it in every copy, never both.
+        let take = |batch: &[u8]| -> Vec<String> {
+            let mut screen = screen.lock();
+            recording.append(batch);
+            let titles = screen.as_mut().map(|s| s.feed(batch)).unwrap_or_default();
+            read_events.pty_output(&read_pty_id, batch);
+            sizer.note_output();
+            titles
+        };
+
         const MAX_ACCUM: usize = 16 * 1024; // 16 KB — rAF batching in the frontend handles burst coalescing
         let mut accum = Vec::with_capacity(MAX_ACCUM);
 
@@ -2307,7 +2287,6 @@ fn pty_thread(
             // Block until at least one chunk arrives (or channel closes)
             match chunk_rx.recv() {
                 Ok(chunk) => {
-                    append_to_log(&mut log, &chunk);
                     accum.extend_from_slice(&chunk);
                 }
                 Err(_) => break,
@@ -2317,49 +2296,23 @@ fn pty_thread(
             while accum.len() < MAX_ACCUM {
                 match chunk_rx.try_recv() {
                     Ok(chunk) => {
-                        append_to_log(&mut log, &chunk);
                         accum.extend_from_slice(&chunk);
                     }
                     Err(_) => break,
                 }
             }
 
-            // Keep the screen, then emit the coalesced batch as one message,
-            // under the screen's lock: a skip-ahead snapshot (phase 9) is
-            // taken under it too, so it is either before this batch or
-            // after it, never both.
-            let titles = match screen.lock() {
-                Ok(mut s) => {
-                    let titles = s.feed(&accum);
-                    read_events.pty_output(&read_pty_id, &accum);
-                    titles
-                }
-                Err(_) => {
-                    read_events.pty_output(&read_pty_id, &accum);
-                    Vec::new()
-                }
-            };
+            let titles = take(&accum);
             tell_listeners(&on_output, &mut shell, &mut program, &mut progress, &read_pty_id, &accum, titles);
             accum.clear();
         }
 
         // Flush any remaining data after channel close
         for chunk in chunk_rx.try_iter() {
-            append_to_log(&mut log, &chunk);
             accum.extend_from_slice(&chunk);
         }
         if !accum.is_empty() {
-            let titles = match screen.lock() {
-                Ok(mut s) => {
-                    let titles = s.feed(&accum);
-                    read_events.pty_output(&read_pty_id, &accum);
-                    titles
-                }
-                Err(_) => {
-                    read_events.pty_output(&read_pty_id, &accum);
-                    Vec::new()
-                }
-            };
+            let titles = take(&accum);
             tell_listeners(&on_output, &mut shell, &mut program, &mut progress, &read_pty_id, &accum, titles);
         }
 
@@ -2424,41 +2377,20 @@ fn pty_thread(
                     pixel_height: 0,
                 });
             }
-            Ok(PtyCommand::Redraw) => {
-                // Nothing to redraw once the child is gone — and checking
+            Ok(PtyCommand::Signal) => {
+                // Nothing to signal once the child is gone — and checking
                 // first means a pgid recycled after exit is never signalled.
-                if !alive.load(Ordering::Relaxed) {
-                    continue;
-                }
-                // The foreground process group of the terminal (tcgetpgrp):
-                // the agent, not the shell that launched it. Positive only:
-                // 0 would mean the caller's own group. An exited group yields
-                // ESRCH, which is ignored.
                 #[cfg(unix)]
-                let signalled = match master.process_group_leader() {
-                    Some(pgid) if pgid > 0 => nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(pgid),
-                        nix::sys::signal::Signal::SIGWINCH,
-                    )
-                    .is_ok(),
-                    _ => false,
-                };
-                #[cfg(not(unix))]
-                let signalled = false;
-                // No group to signal: nudge the size down a row and back.
-                // Each real change raises SIGWINCH, and the program reads the
-                // final size, so it redraws at the size it already had. This
-                // keeps `redraw()`'s `true` honest: the redraw was asked for
-                // either way.
-                if !signalled {
-                    if let Ok(size) = master.get_size() {
-                        if size.rows > 1 {
-                            let _ = master.resize(PtySize {
-                                rows: size.rows - 1,
-                                ..size
-                            });
-                            let _ = master.resize(size);
-                        }
+                if alive.load(Ordering::Relaxed) {
+                    // The foreground process group of the terminal
+                    // (tcgetpgrp): the agent, not the shell that launched it.
+                    // Positive only: 0 would mean the caller's own group. An
+                    // exited group yields ESRCH, which is ignored.
+                    if let Some(pgid) = master.process_group_leader().filter(|p| *p > 0) {
+                        let _ = nix::sys::signal::killpg(
+                            nix::unistd::Pid::from_raw(pgid),
+                            nix::sys::signal::Signal::SIGWINCH,
+                        );
                     }
                 }
             }
@@ -2484,54 +2416,6 @@ fn pty_thread(
 
     stop.store(true, Ordering::Relaxed);
     let _ = read_thread.join();
-}
-
-/// A snapshot plus what the log at `log` gained after `mark` (its length
-/// when the snapshot was taken). A snapshot from before marks existed is
-/// taken as it is unless the log was written well after it (`stale`), when
-/// the log alone is the better restore.
-fn snapshot_with_tail(snapshot: String, log: &Path, mark: Option<u64>, stale: bool) -> Option<String> {
-    let Some(mark) = mark else { return (!stale).then_some(snapshot) };
-    let Ok(bytes) = fs::read(log) else { return Some(snapshot) };
-    let len = bytes.len() as u64;
-    if len < mark {
-        // Cut short (`truncate_log_file`) after the snapshot.
-        return None;
-    }
-    if len == mark {
-        return Some(snapshot);
-    }
-    let mut out = snapshot;
-    out.push_str(&String::from_utf8_lossy(&bytes[mark as usize..]));
-    Some(out)
-}
-
-/// Append raw bytes to the log file and truncate if it exceeds the limit.
-fn append_to_log(log: &mut Option<(File, PathBuf)>, data: &[u8]) {
-    if let Some((ref mut file, ref path)) = log {
-        let _ = file.write_all(data);
-        if let Ok(meta) = file.metadata() {
-            if meta.len() > MAX_LOG_SIZE {
-                truncate_log_file(path, MAX_LOG_SIZE / 2);
-                if let Ok(f) = OpenOptions::new().append(true).open(path) {
-                    *file = f;
-                }
-            }
-        }
-    }
-}
-
-/// Truncate a log file by keeping only the last `keep_bytes` bytes.
-fn truncate_log_file(path: &Path, keep_bytes: u64) {
-    let Ok(data) = fs::read(path) else { return };
-    let len = data.len() as u64;
-    if len <= keep_bytes {
-        return;
-    }
-    let start = (len - keep_bytes) as usize;
-    if let Ok(mut file) = File::create(path) {
-        let _ = file.write_all(&data[start..]);
-    }
 }
 
 #[cfg(test)]
@@ -2565,7 +2449,7 @@ mod tests {
         let alive = Arc::new(AtomicBool::new(true));
         m.entries.insert(
             id.to_string(),
-            PtyEntry { tx, alive: alive.clone(), screen: Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100))) },
+            PtyEntry::for_test(tx, alive.clone()),
         );
         alive
     }
@@ -2596,7 +2480,7 @@ mod tests {
             .collect();
         let outcomes: Vec<PaneSpawn> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(started.load(Ordering::SeqCst), 1);
-        let ids: HashSet<&str> = outcomes.iter().map(|o| o.pty_id()).collect();
+        let ids: std::collections::HashSet<&str> = outcomes.iter().map(|o| o.pty_id()).collect();
         assert_eq!(ids.len(), 1, "{outcomes:?}");
         assert_eq!(outcomes.iter().filter(|o| matches!(o, PaneSpawn::Spawned(_))).count(), 1);
     }
@@ -2716,36 +2600,12 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "DOCKER_HOST" || a == "PATH"));
     }
 
-    #[test]
-    fn a_snapshot_is_restored_with_what_its_pane_logged_after_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("p.log");
-        fs::write(&log, b"old output\r\n").unwrap();
-        let mark = Some(12);
-        // Nothing since: the snapshot alone.
-        assert_eq!(snapshot_with_tail("SNAP".into(), &log, mark, false).as_deref(), Some("SNAP"));
-        // The shell went on after it (the server stopped, not the app).
-        fs::write(&log, b"old output\r\n$ ls\r\nfile\r\n").unwrap();
-        assert_eq!(snapshot_with_tail("SNAP".into(), &log, mark, false).as_deref(), Some("SNAP$ ls\r\nfile\r\n"));
-        // The log was cut short since: the snapshot's place in it is lost.
-        fs::write(&log, b"tail").unwrap();
-        assert_eq!(snapshot_with_tail("SNAP".into(), &log, mark, false), None);
-        // A snapshot from before marks, or with no log.
-        assert_eq!(snapshot_with_tail("SNAP".into(), &log, None, false).as_deref(), Some("SNAP"));
-        assert_eq!(snapshot_with_tail("SNAP".into(), &log, None, true), None);
-        assert_eq!(snapshot_with_tail("SNAP".into(), &dir.path().join("none.log"), mark, false).as_deref(), Some("SNAP"));
-    }
-
     /// Register a fake PTY owned by `window`; the receiver sees its commands.
     fn fake_pty(mgr: &PtyManager, id: &str, window: &str) -> Receiver<PtyCommand> {
         let (tx, rx) = crossbeam_channel::unbounded();
         mgr.entries.insert(
             id.to_string(),
-            PtyEntry {
-                tx,
-                alive: Arc::new(AtomicBool::new(true)),
-                screen: Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100))),
-            },
+            PtyEntry::for_test(tx, Arc::new(AtomicBool::new(true))),
         );
         mgr.owner_windows.insert(id.to_string(), window.to_string());
         rx
@@ -2773,7 +2633,7 @@ mod tests {
     fn redraw_unknown_pty_is_not_found() {
         let mgr = PtyManager::new();
         assert!(matches!(
-            mgr.redraw("no-such-pty"),
+            mgr.redraw("no-such-pty", Redraw::Gentle),
             Err(AbundioError::NotFound(_))
         ));
     }
@@ -2812,6 +2672,222 @@ mod tests {
 }
 
 /// A program that has already ended when its output is read.
+#[cfg(all(test, unix))]
+mod clear_tests {
+    use super::*;
+    use crate::event_sink::RecordingSink;
+    use crate::screen_snapshot::RESYNC_MARK;
+    use base64::Engine;
+
+    const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+    struct Pane {
+        dir: tempfile::TempDir,
+        ptys: PtyManager,
+        events: Arc<RecordingSink>,
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}");
+    }
+
+    impl Pane {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ptys = PtyManager::new();
+            ptys.recordings = Recordings::in_dir(&dir.path().join("logs"), Duration::from_secs(10));
+            Pane { dir, ptys, events: Arc::default() }
+        }
+
+        /// Run `script` as the pane's PTY.
+        fn start(&self, id: &str, script: &str, fresh: bool) {
+            let file = self.dir.path().join(format!("{id}.sh"));
+            fs::write(&file, script).unwrap();
+            let command = format!("/bin/sh {}", file.display());
+            self.ptys
+                .spawn_once(Some("pane"), None, || {
+                    if fresh {
+                        self.ptys.recordings.start_fresh("pane")?;
+                    }
+                    let deps =
+                        SpawnDeps { events: self.events.clone(), hook_env: None, env_store: None, container: None };
+                    let cwd = self.dir.path().to_str().unwrap();
+                    self.ptys.spawn(
+                        deps, "w", cwd, Some(&command), None, 40, 10, Some("pane"), Some(id), None, None, None, None,
+                        None,
+                    )
+                })
+                .unwrap();
+        }
+
+        fn log(&self) -> String {
+            let log = self.ptys.recordings.read_log("pane").unwrap().unwrap_or_default();
+            String::from_utf8_lossy(&B64.decode(log).unwrap()).into_owned()
+        }
+
+        fn screen(&self, id: &str) -> Vec<String> {
+            self.ptys.read_screen(id, false, None).unwrap()
+        }
+
+        /// What a Window that hears everything shows, and one that opens the
+        /// pane now and replays the recording.
+        fn windows(&self, id: &str) -> [Vec<String>; 2] {
+            let mut live = crate::screen::Screen::new(40, 10, 50_000);
+            for (_, name, payload) in self.events.sent.lock().unwrap().iter() {
+                if name != &format!("pty-output-{id}") {
+                    continue;
+                }
+                let bytes = B64.decode(payload["data"].as_str().unwrap()).unwrap();
+                match bytes.strip_prefix(RESYNC_MARK) {
+                    Some(drawn) => {
+                        live = crate::screen::Screen::new(40, 10, 50_000);
+                        live.feed(drawn);
+                    }
+                    None => drop(live.feed(&bytes)),
+                }
+            }
+            let mut reopened = crate::screen::Screen::new(40, 10, 50_000);
+            reopened.feed(self.log().as_bytes());
+            [live.read(false, None), reopened.read(false, None)]
+        }
+    }
+
+    /// One pane, every copy of its text: the old text is in none, and what is
+    /// printed after is in all.
+    #[test]
+    fn a_clear_removes_the_old_text_from_every_copy() {
+        let p = Pane::new();
+        p.start(
+            "a",
+            "printf 'secret\\nsecret 2\\n\\033[?2004h\\033[?1h\\033[?1000h$ typed'\nread x\nprintf 'new\\n'\nsleep 30\n",
+            false,
+        );
+        until("never printed", || p.screen("a").contains(&"$ typed".to_string()));
+        p.ptys.recordings.write_snapshot("pane", "secret").unwrap();
+        let cleared = p.ptys.clear_pane("pane");
+        assert_eq!(cleared.pty_id.as_deref(), Some("a"));
+        assert!(cleared.saved.is_ok() && !cleared.full_screen);
+        assert_eq!(p.screen("a"), vec!["$ typed"]);
+        assert_eq!(p.windows("a"), [vec!["$ typed"], vec!["$ typed"]]);
+        assert!(!p.log().contains("secret") && !p.log().contains("7771"), "{:?}", p.log());
+        assert_eq!(p.ptys.recordings.read_snapshot("pane").unwrap(), None);
+        // A Window that drew its picture before the clear reached it.
+        p.ptys.recordings.write_snapshot("pane", "secret").unwrap();
+        assert_eq!(p.ptys.recordings.read_snapshot("pane").unwrap(), None);
+        // The modes survive a replay.
+        for mode in ["\x1b[?2004h", "\x1b[?1h", "\x1b[?1000h"] {
+            assert!(p.log().contains(mode), "{mode:?}");
+        }
+        // The program goes on.
+        p.ptys.write("a", b"\n".to_vec()).unwrap();
+        until("nothing new", || p.screen("a").contains(&"new".to_string()));
+        let now = p.screen("a");
+        assert_eq!(p.windows("a"), [now.clone(), now]);
+        p.ptys.kill("a").unwrap();
+    }
+
+    /// Clears in the middle of a stream of numbered lines: afterwards every
+    /// copy holds the same lines, the last ones with none missing.
+    #[test]
+    fn output_around_a_clear_is_in_every_copy_or_in_none() {
+        let p = Pane::new();
+        p.start("a", "i=0\nwhile [ $i -lt 3000 ]; do i=$((i+1)); echo \"line $i\"; done\nread x\necho end\nsleep 30\n", false);
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(3));
+            p.ptys.clear_pane("pane");
+        }
+        // Printed after the last clear, however fast the lines came.
+        p.ptys.write("a", b"\n".to_vec()).unwrap();
+        until("never ended", || p.screen("a").last().is_some_and(|l| l == "end"));
+        let lines = p.screen("a");
+        assert_eq!(p.windows("a").map(|w| w.join("|")), [lines.join("|"), lines.join("|")]);
+        // The first may be the kept cursor line, cut in the middle.
+        let numbers: Vec<u32> =
+            lines.iter().skip(1).filter_map(|l| l.strip_prefix("line ")).map(|n| n.parse().unwrap()).collect();
+        assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1), "{numbers:?}");
+        p.ptys.kill("a").unwrap();
+    }
+
+    #[test]
+    fn an_exited_pane_and_one_with_no_pty_can_be_cleared() {
+        let p = Pane::new();
+        p.start("a", "printf 'secret\\nlast'\n", false);
+        until("never ended", || !p.ptys.is_live("a"));
+        assert_eq!(p.ptys.clear_pane("pane").pty_id.as_deref(), Some("a"));
+        assert_eq!(p.screen("a"), vec!["last"]);
+        assert_eq!(p.windows("a"), [vec!["last"], vec!["last"]]);
+
+        let none = Pane::new();
+        fs::create_dir_all(none.dir.path().join("logs")).unwrap();
+        fs::write(none.dir.path().join("logs/pane.log"), "secret").unwrap();
+        let cleared = none.ptys.clear_pane("pane");
+        assert!(cleared.pty_id.is_none() && cleared.saved.is_ok());
+        assert_eq!(none.log(), "");
+        assert!(none.ptys.pane_locks.is_empty(), "no lock left behind");
+    }
+
+    #[test]
+    fn a_clear_is_no_output_of_the_program() {
+        let p = Pane::new();
+        let heard = Arc::new(AtomicUsize::new(0));
+        let h = heard.clone();
+        p.ptys.on_output(Arc::new(move |_, _| {
+            h.fetch_add(1, Ordering::Relaxed);
+        }));
+        p.start("a", "echo old\nsleep 30\n", false);
+        until("never printed", || heard.load(Ordering::Relaxed) == 1);
+        p.ptys.clear_pane("pane");
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        p.ptys.kill("a").unwrap();
+    }
+
+    /// The old shell goes on printing after it is killed.
+    #[test]
+    fn a_reset_leaves_nothing_of_the_old_terminal() {
+        let p = Pane::new();
+        p.start("old", "trap 'echo late' HUP TERM\necho secret\nwhile :; do echo still; sleep 0.02; done\n", false);
+        until("never printed", || p.log().contains("still"));
+        p.ptys.kill("old").unwrap();
+        p.start("new", "echo fresh\nsleep 30\n", true);
+        until("never printed", || p.log().contains("fresh"));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(p.log(), "fresh\r\n");
+        // One that finds the pane running attaches, and removes nothing.
+        p.start("other", "echo no\n", true);
+        assert_eq!(p.log(), "fresh\r\n");
+        p.ptys.kill("new").unwrap();
+        until("the recording stayed open", || {
+            // An ordinary restart adds to what is there.
+            p.log() == "fresh\r\n"
+        });
+        p.start("again", "echo more\nsleep 30\n", false);
+        until("never printed", || p.log() == "fresh\r\nmore\r\n");
+        p.ptys.kill("again").unwrap();
+    }
+
+    /// A real program sees both sizes of a Full redraw, and none of a Gentle
+    /// one that it answers.
+    #[test]
+    fn a_program_sees_a_full_redraw_and_answers_a_gentle_one() {
+        let p = Pane::new();
+        p.start("a", "trap 'stty size' WINCH\necho up\nwhile :; do sleep 0.02; done\n", false);
+        until("never printed", || p.screen("a").contains(&"up".to_string()));
+        p.ptys.redraw("a", Redraw::Full).unwrap();
+        until("no full redraw", || p.screen("a") == ["up", "9 40", "10 40"]);
+        thread::sleep(Duration::from_millis(100));
+        p.ptys.redraw("a", Redraw::Gentle).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(p.screen("a"), ["up", "9 40", "10 40", "10 40"]);
+        p.ptys.kill("a").unwrap();
+    }
+}
+
 #[cfg(all(test, unix))]
 mod last_output_tests {
     use super::*;
@@ -2889,7 +2965,8 @@ mod last_output_tests {
     /// and the exit code.
     fn run(output: Slow) -> (Vec<String>, Option<u32>) {
         let screen = Arc::new(Mutex::new(crate::screen::Screen::new(80, 24, 100)));
-        let (_tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let alive = Arc::new(AtomicBool::new(true));
         let told = Arc::new(Mutex::new(None));
         let on_exit: Arc<std::sync::OnceLock<ExitListener>> = Arc::new(std::sync::OnceLock::new());
         let (seen, shown) = (told.clone(), screen.clone());
@@ -2901,10 +2978,11 @@ mod last_output_tests {
             Box::new(Master(Mutex::new(Some(output)))),
             Box::new(Ended),
             rx,
-            Arc::new(AtomicBool::new(true)),
+            alive.clone(),
             Arc::new(crate::event_sink::RecordingSink::default()),
-            screen,
-            None,
+            screen.clone(),
+            Recording::default(),
+            Arc::new(Sizer::new(tx, alive, screen, 80, 24)),
             ShellType::Zsh,
             on_exit,
             Arc::default(),

@@ -29,6 +29,7 @@ import type { HostSettings } from "./hostSettings";
 import type { LayoutOp } from "./layoutOps";
 import type { LayoutState } from "./layoutSync";
 import type { PdfPosition } from "./pdfView";
+import { resyncSnapshot } from "./ptyResync";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
 	AgentVersion,
@@ -221,6 +222,9 @@ export interface PtySpawnOptions {
 	 *  it, a pane that already runs a PTY gets that one's id back, and the
 	 *  caller attaches to it (ADR-0096). */
 	replacesPtyId?: string;
+	/** **Reset Terminal** (ADR-0099): start with nothing saved of the pane's
+	 *  old PTY. An attach removes nothing. */
+	freshLog?: boolean;
 }
 
 /** Read one PTY output message off the Window's channel: a byte with the pty
@@ -242,6 +246,9 @@ export function parsePtyOutputFrame(
  *  every listener; each frame goes to the listeners of its pty id. */
 const ptyOutputHub = (() => {
 	const listeners = new Map<string, Set<(data: Uint8Array) => void>>();
+	/** Per PTY, how often its whole screen was sent anew (`ptyResync.ts`),
+	 *  also while nobody here listened to it. */
+	const resyncs = new Map<string, number>();
 	let opened: Promise<void> | null = null;
 	const open = () => {
 		if (!opened) {
@@ -249,6 +256,9 @@ const ptyOutputHub = (() => {
 			channel.onmessage = (message) => {
 				const frame = parsePtyOutputFrame(message);
 				if (!frame) return;
+				if (resyncSnapshot(frame.data)) {
+					resyncs.set(frame.ptyId, (resyncs.get(frame.ptyId) ?? 0) + 1);
+				}
 				const set = listeners.get(frame.ptyId);
 				if (!set) return;
 				for (const cb of [...set]) cb(frame.data);
@@ -261,6 +271,10 @@ const ptyOutputHub = (() => {
 		return opened;
 	};
 	return {
+		open,
+		resyncs: (ptyId: string) => resyncs.get(ptyId) ?? 0,
+		/** The PTY is gone for good: nobody asks about it again. */
+		forget: (ptyId: string) => resyncs.delete(ptyId),
 		async listen(
 			ptyId: string,
 			cb: (data: Uint8Array) => void,
@@ -587,12 +601,22 @@ export const pty = {
 	resize: (ptyId: string, cols: number, rows: number) =>
 		invoke<void>("pty_resize", { ptyId, cols, rows }),
 
-	/** Ask the program in the PTY to redraw at its current size (SIGWINCH to
-	 *  the foreground process group). Resolves `false` where unsupported
-	 *  (Windows), so the caller can fall back to a size nudge. */
-	redraw: (ptyId: string) => invoke<boolean>("pty_redraw", { ptyId }),
+	/** Ask the program in the PTY to draw its screen again, at the size it
+	 *  has. Its Host does it (`pty_redraw.rs`); resolves once it is asked. */
+	redraw: (ptyId: string) => invoke<void>("pty_redraw", { ptyId }),
 
-	kill: (ptyId: string) => invoke<void>("pty_kill", { ptyId }),
+	/** **Clear Terminal** (ADR-0099): remove a pane's old text on its Host and
+	 *  in every Window, which hear it in the pane's output. Resolves the PTY
+	 *  that was cleared, `null` when the pane has none there. Rejects when
+	 *  saved text could not be removed. `redraw`: ask an Agent or a
+	 *  full-screen program to draw its screen again. */
+	clear: (paneId: string, redraw: boolean) =>
+		invoke<string | null>("pty_clear", { paneId, redraw }),
+
+	kill: (ptyId: string) => {
+		ptyOutputHub.forget(ptyId);
+		return invoke<void>("pty_kill", { ptyId });
+	},
 	/** Which of these PTYs still run where the Window's backend is: on a
 	 *  Host, those a Window reattaches to instead of starting afresh. */
 	alive: (ptyIds: string[]) => invoke<string[]>("pty_alive", { ptyIds }),
@@ -606,6 +630,15 @@ export const pty = {
 	/** Lines of scrollback every PTY's Rust screen keeps (the setting). */
 	setScrollback: (lines: number) =>
 		invoke<void>("pty_set_scrollback", { lines }),
+
+	/** Open the Window's output channel, so `resyncCount` misses nothing. */
+	openOutput: async (): Promise<void> => {
+		if (!isDemoMode()) await ptyOutputHub.open();
+	},
+
+	/** How often a PTY's whole screen was sent anew (a clear, skip-ahead),
+	 *  listened to or not: a recording read before that is out of date. */
+	resyncCount: (ptyId: string): number => ptyOutputHub.resyncs(ptyId),
 
 	/** Every chunk of the PTY's output, in order. Resolves once the listener
 	 *  is in place, so a caller that awaits it before spawning misses nothing. */

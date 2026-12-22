@@ -73,3 +73,7 @@ everything `initPty` does.
 - The layout's `node.ptyId` remains untrustworthy for "is this pane live": it is
   written back lazily. Live-pane resolution is
   `instance ?? panePtyMap`, never the layout.
+
+## Update: Reset also removes what was saved (ABUNDIO-64)
+
+A reset cleared only the screen. The new shell's output was added to the old recording, so the old text came back on a reattach. A reset now removes the pane's recording and saved picture too. This happens in the spawn, after the old PTY can no longer write to them, and only when the spawn really starts a PTY: one that attaches to a PTY another Window started (ADR-0096) removes nothing. A restart still keeps its scrollback.

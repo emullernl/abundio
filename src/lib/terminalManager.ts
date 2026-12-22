@@ -5,9 +5,10 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type ITerminalOptions, type ITheme, Terminal } from "@xterm/xterm";
+import { useClearFailureStore } from "../stores/clearFailureStore";
 import { useContainerStore } from "../stores/containerStore";
 import { agentsForPane, hostOfWorkspace } from "../stores/hostAgentsStore";
-import { isNotConnectedError } from "../stores/hostLinkStore";
+import { isNoAnswerError, isNotConnectedError } from "../stores/hostLinkStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import {
 	noteCancelCheckOutput,
@@ -113,6 +114,7 @@ import {
 	webglReconcilePlan,
 } from "./webglBudget";
 import { addWindowFocusListener } from "./windowFocus";
+import { paneUnreachable } from "./workspaceReach";
 import { inheritSourceWorkspaceId } from "./worktreeGrouping";
 import { createWriteBatcher, type WriteBatcher } from "./writeBatcher";
 
@@ -597,6 +599,9 @@ export interface ManagedTerminal {
 	 *  See the mouse hooks: getting this wrong drops the mouse for a program
 	 *  that never went anywhere. */
 	restoreIsLive: boolean;
+	/** `pty.resyncCount` when `restoreData` was read, to notice a clear that
+	 *  came between that and listening to the PTY. */
+	restoreResyncs: number;
 	/** True while replaying saved scrollback — suppresses forwarding xterm query responses to the PTY */
 	restoring: boolean;
 	/** True until the terminal receives its first focus — suppresses activity tracking during shell startup */
@@ -784,6 +789,18 @@ function installMouseReportingHooks(managed: ManagedTerminal): void {
 		}
 		if (changed) bumpPaneRevision(managed.paneId);
 		return handled;
+	});
+
+	// A full reset (RIS) ends every mode, so what the old modes were is no
+	// longer what the program wants: the screen of a clear or a skip-ahead
+	// starts with one, and sets those that are still on again.
+	term.parser.registerEscHandler({ final: "c" }, () => {
+		if (managed.restoring && !managed.restoreIsLive) return false;
+		if (managed.wantedMouseModes.size > 0) {
+			managed.wantedMouseModes.clear();
+			bumpPaneRevision(managed.paneId);
+		}
+		return false;
 	});
 
 	// DECRST is never swallowed — see MOUSE_MODES_OFF_SEQUENCE for why the
@@ -1599,6 +1616,7 @@ export async function createTerminal(
 		ptyId: initialPtyId,
 		cleanup: null,
 		restoreData: null,
+		restoreResyncs: 0,
 		restoreIsLive: false,
 		restoring: false,
 		suppressActivity: true,
@@ -1830,6 +1848,8 @@ async function loadScrollback(
 	// When reconnecting to a running PTY, prefer the log over the snapshot.
 	let restoreData: string | Uint8Array | null = null;
 	if (currentPtyId) {
+		await pty.openOutput().catch(() => {});
+		managed.restoreResyncs = pty.resyncCount(currentPtyId);
 		const [log, snapshot] = await Promise.all([
 			pty.readLog(paneId),
 			pty.readSnapshot(paneId),
@@ -1895,8 +1915,28 @@ function ownerSpawnContext(paneId: string): {
 	};
 }
 
-async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
+async function initPty(
+	paneId: string,
+	managed: ManagedTerminal,
+	cwd: string,
+	/** Reset Terminal: the new PTY starts with nothing saved of the old. */
+	freshLog = false,
+) {
 	const { term, serializeAddon } = managed;
+	// Cleared after its recording was read, with nobody here listening yet:
+	// what was read still holds the old text. Read again until it is current.
+	for (
+		let reads = 0;
+		managed.ptyId &&
+		managed.restoreData &&
+		pty.resyncCount(managed.ptyId) !== managed.restoreResyncs;
+		reads++
+	) {
+		// Not readable (the Host is gone), or its screen keeps being sent anew:
+		// start with nothing rather than with text that was cleared.
+		managed.restoreData = null;
+		if (reads < 3) await loadScrollback(paneId, managed).catch(() => {});
+	}
 	let currentPtyId = managed.ptyId;
 	const isNewPty = !currentPtyId;
 
@@ -2032,12 +2072,13 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 	const replacesPtyId = replaced?.ptyId;
 	const [unlistenOutput, unlistenActivity, unlistenStatus] = await Promise.all([
 		pty.onOutput(currentPtyId, (data) => {
-			// A remote pane's screen after this Window fell behind (phase 9
-			// skip-ahead): it replaces everything the terminal had.
+			// The pane was cleared (ADR-0099), or this Window fell behind a
+			// remote pane's output (phase 9 skip-ahead): its Host's screen
+			// replaces everything the terminal had.
 			const snapshot = resyncSnapshot(data);
 			if (snapshot) {
 				console.info(
-					`[skip-ahead] ${paneId}: drawing the Host's screen (${snapshot.length} bytes)`,
+					`[pty] ${paneId}: cleared or fell behind; drawing the Host's screen (${snapshot.length} bytes)`,
 				);
 				if (managed.startupBuffer) managed.startupBuffer.length = 0;
 				managed.restoreData = null;
@@ -2297,6 +2338,7 @@ async function initPty(paneId: string, managed: ManagedTerminal, cwd: string) {
 							...ownerSpawnContext(paneId),
 							windowLabel: currentWindowLabel(),
 							replacesPtyId,
+							freshLog: freshLog || undefined,
 						},
 						pendingTask,
 						managed,
@@ -2474,8 +2516,10 @@ async function attachToRunningPty(
 	managed.ptyId = runningPtyId;
 	bumpPaneRevision(paneId);
 	// What the running PTY printed so far, as a reattach replays it.
-	const log = await pty.readLog(paneId).catch(() => null);
-	if (log) managed.restoreData = log;
+	// Whatever was read before is not that PTY's, or older than a clear.
+	await pty.openOutput().catch(() => {});
+	managed.restoreResyncs = pty.resyncCount(runningPtyId);
+	managed.restoreData = await pty.readLog(paneId).catch(() => null);
 	managed.restoreIsLive = true;
 	await initPty(paneId, managed, cwd);
 	writePtyIdToLayout(paneId, runningPtyId);
@@ -2721,57 +2765,28 @@ export function repaintTerminal(paneId: string): void {
 
 /**
  * Ask the Agent running in a pane to redraw its own screen, at the size it
- * already has: SIGWINCH to the PTY's foreground process group (macOS/Linux).
- * `repaintTerminal` fixes what xterm drew; this fixes what the program drew,
- * which only it can repaint. Agent-mode panes only — a shell has nothing to
- * redraw and would only reprint its prompt line.
- *
- * Windows has no SIGWINCH, so there the size is nudged down a row and back:
- * two real size changes, two redraws, but the same end state.
+ * already has (`pty_redraw.rs` on its Host). `repaintTerminal` fixes what
+ * xterm drew; this fixes what the program drew, which only it can repaint.
+ * Agent-mode panes only — a shell has nothing to redraw and would only
+ * reprint its prompt line.
  */
 export function redrawProgram(paneId: string): void {
 	// Only after the terminal was moved, resized or unhidden — the moments a
 	// program's screen can go stale. A plain click between two visible panes
-	// asks nothing of the program; on Windows the fallback below is two real
-	// resizes, which every click would otherwise cost.
+	// asks nothing of the program: a redraw may cost it two real resizes.
 	if (!programRedrawNeeded.has(paneId)) return;
-	// One at a time per pane, so fast focus changes never interleave two
-	// fallback nudges.
-	if (programRedrawInFlight.has(paneId)) return;
 	const managed = instances.get(paneId);
 	const ptyId = managed?.ptyId;
 	if (!managed?.ready || !ptyId) return;
 	const activity = usePtyActivityStore.getState().activities[ptyId];
 	if (activity?.detectionMode !== "agent") return;
 	programRedrawNeeded.delete(paneId);
-	programRedrawInFlight.add(paneId);
-	void pty
-		.redraw(ptyId)
-		.then((signalled) => {
-			if (signalled) return;
-			const { cols, rows } = managed.term;
-			if (rows < 2) return;
-			return trackPtyResize(managed, () =>
-				pty.resize(ptyId, cols, rows - 1),
-			).then(
-				() =>
-					new Promise<void>((resolve) =>
-						setTimeout(() => {
-							// Back to whatever the terminal is now, in case it was
-							// refitted meanwhile.
-							void resizePtyToTerminal(managed).finally(resolve);
-						}, 50),
-					),
-			);
-		})
-		.catch(() => {})
-		.finally(() => programRedrawInFlight.delete(paneId));
+	void pty.redraw(ptyId).catch(() => {});
 }
 
 /** Panes whose terminal was moved, resized or unhidden since their program
  *  last redrew — see `redrawProgram`. */
 const programRedrawNeeded = new Set<string>();
-const programRedrawInFlight = new Set<string>();
 
 /** Note that a pane's terminal was moved into another container, resized, or
  *  shown again, so the next focus asks its program to redraw. */
@@ -2884,6 +2899,8 @@ export async function restartPanePty(
 		 *  `agentCommand`. */
 		task?: PendingTask;
 		preserveScrollback: boolean;
+		/** Reset Terminal: remove what is saved of the old PTY too. */
+		freshLog?: boolean;
 	},
 ): Promise<void> {
 	const managed = instances.get(paneId);
@@ -2962,7 +2979,7 @@ export async function restartPanePty(
 	// `settled` deliberately stays true: the pane is already projected and
 	// painted, and clearing it would make the flush wait for the safety timeout.
 
-	await initPty(paneId, managed, opts.cwd);
+	await initPty(paneId, managed, opts.cwd, opts.freshLog);
 }
 
 /**
@@ -2991,17 +3008,72 @@ export async function retryContainerRefusedPanes(
 	return waiting.length;
 }
 
-/** Reset a terminal: kill the current PTY and spawn a fresh one, clearing the
- *  screen. Delegates to `restartPanePty` so the two paths cannot drift. */
-export async function resetTerminal(paneId: string): Promise<void> {
-	if (!instances.has(paneId)) return;
+/**
+ * **Clear Terminal** (ADR-0099): remove a pane's old text for good, on its
+ * Host and in every Window. The Host does it and this Window clears when it
+ * hears so in the pane's output, like every other. Nothing happens while the
+ * Host is not connected. Resolves whether the Host answered that it did, also
+ * when saved text was left.
+ */
+export async function clearTerminal(
+	paneId: string,
+	{ redraw = true }: { redraw?: boolean } = {},
+): Promise<boolean> {
+	if (!instances.has(paneId) || paneUnreachable(paneId)) return false;
+	let cleared: string | null = null;
+	try {
+		cleared = await pty.clear(paneId, redraw);
+	} catch (e) {
+		console.warn(`[pty] ${paneId}: could not be cleared for good`, e);
+		const left = isNotConnectedError(e)
+			? "nothing"
+			: isNoAnswerError(e)
+				? "unknown"
+				: "saved";
+		useClearFailureStore.getState().show({ left, reason: String(e) });
+		return left === "saved";
+	}
+	// No PTY of the Host's is behind this terminal (its spawn was refused, or
+	// has not come yet), so no output will clear it.
+	const managed = instances.get(paneId);
+	if (managed && (!cleared || cleared !== managed.ptyId)) {
+		managed.restoreData = null;
+		managed.term.clear();
+	}
+	return true;
+}
 
+/** Reset a terminal: remove its old text everywhere, kill the current PTY and
+ *  spawn a fresh one. Delegates to `restartPanePty` so the two paths cannot
+ *  drift. */
+export async function resetTerminal(paneId: string): Promise<void> {
+	if (!instances.has(paneId) || resetting.has(paneId)) return;
+	resetting.add(paneId);
+	try {
+		// First, so the other Windows drop the old text too: a restart alone
+		// tells them nothing. The program is about to end, so no redraw.
+		if (!(await clearTerminal(paneId, { redraw: false }))) return;
+		if (!instances.has(paneId)) return;
+		await restartForReset(paneId);
+	} finally {
+		resetting.delete(paneId);
+	}
+}
+
+/** Panes whose reset is under way: a second click must not restart twice. */
+const resetting = new Set<string>();
+
+function restartForReset(paneId: string): Promise<void> {
 	// The pane's OWN workspace, not the active one — a reset triggered on a
 	// background pane would otherwise respawn it in the wrong folder.
 	const workspace = useWorkspaceStore.getState().findWorkspaceForPane(paneId);
 	const cwd = workspace?.rootFolder ?? ".";
 
-	await restartPanePty(paneId, { cwd, preserveScrollback: false });
+	return restartPanePty(paneId, {
+		cwd,
+		preserveScrollback: false,
+		freshLog: true,
+	});
 }
 
 /**

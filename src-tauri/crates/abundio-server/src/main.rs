@@ -541,7 +541,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             snapshot: Box::new(move |pty, send| shot.upgrade().is_some_and(|p| p.with_screen_snapshot(pty, send))),
             redraw: Box::new(move |pty| {
                 if let Some(ptys) = draw.upgrade() {
-                    let _ = ptys.redraw(pty);
+                    let _ = ptys.redraw(pty, abundio_core::pty_redraw::Redraw::Gentle);
                 }
             }),
         });

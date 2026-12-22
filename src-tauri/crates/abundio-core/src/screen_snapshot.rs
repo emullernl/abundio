@@ -8,10 +8,13 @@
 //! It starts with [`RESYNC_MARK`], which tells the Window to clear its
 //! terminal first and write the rest as it is (`terminalManager.ts`).
 //!
+//! **Clear Terminal** (ADR-0099) sends the cleared screen to every Window the
+//! same way, and starts the pane's new recording with it (without the mark).
+//!
 //! What it leaves out: the main screen's scrollback while a program uses the
-//! alternate screen (the emulator gives only the screen in use), a scroll
-//! region and the character sets. The server asks the program to redraw
-//! after sending one, which sets those again for a full-screen program.
+//! alternate screen (the emulator gives only the screen in use) and the
+//! character sets. The server asks the program to redraw after sending one,
+//! which sets those again for a full-screen program.
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -132,7 +135,8 @@ fn content_end<T>(term: &Term<T>, line: Line) -> usize {
 }
 
 /// The bytes that draw `term` again on a cleared terminal of its size.
-pub fn snapshot<T>(term: &Term<T>) -> Vec<u8> {
+/// `region` is its scroll region, when a program set one.
+pub fn snapshot<T>(term: &Term<T>, region: Option<(u16, u16)>) -> Vec<u8> {
     let grid = term.grid();
     let columns = grid.columns();
     let mode = *term.mode();
@@ -151,7 +155,14 @@ pub fn snapshot<T>(term: &Term<T>) -> Vec<u8> {
         // Scrollback, then the screen, as lines: the last screen row ends
         // up on the last row, the rows above it scroll into scrollback.
         let mut line = grid.topmost_line();
-        let bottom = grid.bottommost_line();
+        let mut bottom = grid.bottommost_line();
+        // With no scrollback the rows are in place from the top already: the
+        // blank ones at the end would only scroll a smaller terminal.
+        if line == Line(0) {
+            while bottom > grid.cursor.point.line && content_end(term, bottom) == 0 {
+                bottom -= 1;
+            }
+        }
         while line <= bottom {
             // A wrapped row is written whole, so the next one continues it.
             let end = if line < bottom && wraps(line) { columns } else { content_end(term, line) };
@@ -167,11 +178,31 @@ pub fn snapshot<T>(term: &Term<T>) -> Vec<u8> {
             line += 1;
         }
     }
-    // The pen the program was writing with, then the cursor.
+    // Setting the region moves the cursor, so it comes first.
+    if let Some((top, bottom)) = region {
+        let bottom = if bottom == 0 { grid.screen_lines() as u16 } else { bottom };
+        out.extend_from_slice(format!("\x1b[{top};{bottom}r").as_bytes());
+    }
+    // The cursor, then the pen the program was writing with.
     let cursor = &grid.cursor;
+    let mut at = cursor.point.column;
+    let r = &grid[cursor.point.line];
+    if cursor.input_needs_wrap && r[at].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        at -= 1;
+    }
+    out.extend_from_slice(format!("\x1b[{};{}H", cursor.point.line.0 + 1, at.0 + 1).as_bytes());
+    if cursor.input_needs_wrap {
+        // Past the last column: only writing that character again leaves the
+        // cursor there, so that the next one wraps.
+        let cell = &r[at];
+        Pen::of(cell).sgr(&mut out);
+        out.extend_from_slice(cell.c.encode_utf8(&mut [0; 4]).as_bytes());
+        for z in cell.zerowidth().unwrap_or(&[]) {
+            out.extend_from_slice(z.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
     let template = Pen { fg: cursor.template.fg, bg: cursor.template.bg, flags: cursor.template.flags & LOOK };
     template.sgr(&mut out);
-    out.extend_from_slice(format!("\x1b[{};{}H", cursor.point.line.0 + 1, cursor.point.column.0 + 1).as_bytes());
     // The modes it set.
     let set = |on: bool, code: &str, out: &mut Vec<u8>| {
         if on {

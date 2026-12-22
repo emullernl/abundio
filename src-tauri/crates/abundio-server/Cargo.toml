@@ -28,6 +28,8 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 signal-hook = "0.4"
 
 [dev-dependencies]
+# What a Host sends of a recording is base64.
+base64 = "0.22"
 tempfile = "3"
 
 [target.'cfg(unix)'.dev-dependencies]

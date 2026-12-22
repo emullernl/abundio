@@ -82,12 +82,13 @@
 		"host_call": { "args": { "command": true, "args": true, "host?": true }, "demo": "inert", "note": "The door to the handler commands." }
 	},
 	"handler": {
-		"pty_spawn": { "args": { "cwd": true, "cols": true, "rows": true, "command?": true, "shell?": true, "logId?": true, "ptyId?": true, "workspaceName?": true, "windowLabel?": true, "workspaceId?": true, "inheritFromWorkspaceId?": true, "task?": true, "replacesPtyId?": true }, "route": { "by": "workspace", "arg": "workspaceId", "or": { "by": "path", "arg": "cwd" } }, "blocks": true, "demo": "answer", "note": "A spawn without a Workspace goes by its folder." },
+		"pty_spawn": { "args": { "cwd": true, "cols": true, "rows": true, "command?": true, "shell?": true, "logId?": true, "ptyId?": true, "workspaceName?": true, "windowLabel?": true, "workspaceId?": true, "inheritFromWorkspaceId?": true, "task?": true, "replacesPtyId?": true, "freshLog?": true }, "route": { "by": "workspace", "arg": "workspaceId", "or": { "by": "path", "arg": "cwd" } }, "blocks": true, "demo": "answer", "note": "A spawn without a Workspace goes by its folder." },
 		"pty_write": { "args": { "ptyId": true, "data": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "answer" },
 		"pty_resize": { "args": { "ptyId": true, "cols": true, "rows": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "inert" },
 		"pty_kill": { "args": { "ptyId": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "inert" },
 		"pty_alive": { "args": { "ptyIds": true }, "route": { "split": "ptyIds", "by": "pty" }, "blocks": false, "demo": "inert" },
 		"pty_redraw": { "args": { "ptyId": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "answer" },
+		"pty_clear": { "args": { "paneId": true, "redraw": true }, "route": { "by": "pane", "arg": "paneId" }, "blocks": true, "demo": "answer", "note": "Clear Terminal (ADR-0099)." },
 		"pty_read_screen": { "args": { "ptyId": true, "visible": true, "lines?": true }, "route": { "by": "pty", "arg": "ptyId" }, "blocks": false, "demo": "answer" },
 		"pty_set_scrollback": { "args": { "lines": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"pty_read_log": { "args": { "logId": true }, "route": { "by": "pane", "arg": "logId" }, "blocks": false, "demo": "answer" },
