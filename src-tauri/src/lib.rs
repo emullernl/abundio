@@ -63,6 +63,8 @@ pub use abundio_core::owner_map;
 pub mod pr_poller;
 pub use abundio_core::process_monitor;
 pub use abundio_core::profile_store;
+pub use abundio_core::pasted_images;
+pub mod pasted_image_handoff;
 pub use abundio_core::prompt_actions;
 pub mod prompt_attachments;
 pub use abundio_core::joined_profiles;
@@ -1116,6 +1118,8 @@ pub fn run() {
             // (ADR-0038). Nothing owns their lifetime, so they are swept by age
             // at startup. Best-effort: this must never stop the app opening.
             prompt_attachments::sweep();
+            // The Pasted image cache on this Host, the same way.
+            pasted_images::sweep();
 
             // Active profile cache (set by the frontend after rehydrating its
             // settings store). Used by the menu rebuild.
@@ -1883,6 +1887,7 @@ pub fn run() {
             clipboard_image::set_clipboard_image_from_path,
             clipboard_image::clipboard_image_peek,
             clipboard_image::clipboard_is_image_paste,
+            pasted_image_handoff::pasted_image_handoff,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

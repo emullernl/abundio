@@ -400,6 +400,12 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             host.holders.hold(&host.clients.holder_key(client), &ws);
             json(info)?
         }
+        // The Pasted image cache (remote and container image hand-off): the
+        // Host picks the folder and name, never the Window.
+        "pasted_image_save" => {
+            let a = a!(c, raw, { workspace_id: String, png: String });
+            json(serde_json::json!({ "path": crate::pasted_images::save(host.containers, &a.workspace_id, &a.png)? }))?
+        }
         "container_reset" => json(host.containers.reset(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
         "container_restart" => json(host.containers.restart(&a!(c, raw, { workspace_id: String }).workspace_id)?)?,
         // **Shared containers** (ADR-0084): run in another Workspace's

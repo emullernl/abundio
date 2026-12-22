@@ -173,7 +173,7 @@ pub(crate) fn encode_png(img: &image::RgbaImage, max_side: u32) -> Result<Vec<u8
 /// Encode `img` at [`MAX_IMAGE_SIDE`], and once more at half that when the
 /// result is over `max_bytes`. The second result is returned whatever its size;
 /// [`save`] refuses it if it is still too large.
-fn png_within(img: &image::RgbaImage, max_bytes: usize) -> Result<Vec<u8>, AbundioError> {
+pub(crate) fn png_within(img: &image::RgbaImage, max_bytes: usize) -> Result<Vec<u8>, AbundioError> {
     let png = encode_png(img, MAX_IMAGE_SIDE)?;
     if png.len() <= max_bytes {
         return Ok(png);

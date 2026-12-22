@@ -27,7 +27,10 @@ pub async fn set_clipboard_image_from_path(path: String) -> Result<(), AbundioEr
         .map_err(|e| AbundioError::Clipboard(format!("task join failed: {e}")))?
 }
 
-fn set_clipboard_image_blocking(path: &str) -> Result<(), AbundioError> {
+/// Decode an image file, its format guessed from its bytes, with a bounded
+/// allocation. Shared by Smart image drop and the remote and container
+/// image hand-off (`pasted_image_handoff.rs`).
+pub(crate) fn decode_file_bounded(path: &str) -> Result<image::DynamicImage, AbundioError> {
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
     // Bound decode allocation so a multi-GB image or a "decompression bomb"
     // (tiny on disk, huge declared dimensions) can't OOM the app. ~256 MB pixel
@@ -35,9 +38,13 @@ fn set_clipboard_image_blocking(path: &str) -> Result<(), AbundioError> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader
+    reader
         .decode()
-        .map_err(|e| AbundioError::Clipboard(format!("decode failed: {e}")))?;
+        .map_err(|e| AbundioError::Clipboard(format!("decode failed: {e}")))
+}
+
+fn set_clipboard_image_blocking(path: &str) -> Result<(), AbundioError> {
+    let img = decode_file_bounded(path)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -137,11 +144,11 @@ pub struct PastedImage {
 /// The one clipboard rule for an image paste: an image, no text, no copied
 /// files. Text wins, and Finder/Explorer put a copied file's *icon* on the
 /// clipboard as a picture, which must never pass for the image.
-fn is_image_paste(has_text: bool, has_files: bool, has_image: bool) -> bool {
+pub(crate) fn is_image_paste(has_text: bool, has_files: bool, has_image: bool) -> bool {
     has_image && !has_text && !has_files
 }
 
-fn pasted_image(img: &image::RgbaImage) -> Result<PastedImage, AbundioError> {
+pub(crate) fn pasted_image(img: &image::RgbaImage) -> Result<PastedImage, AbundioError> {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
     let (width, height) = img.dimensions();
@@ -157,9 +164,9 @@ fn pasted_image(img: &image::RgbaImage) -> Result<PastedImage, AbundioError> {
 /// (`clipboard_thread::run_on`). Short for the check the paste waits on; long
 /// enough for the reads that decode an image.
 const CHECK_WAIT: Duration = Duration::from_secs(2);
-const READ_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(10);
 
-fn open_clipboard() -> Result<arboard::Clipboard, AbundioError> {
+pub(crate) fn open_clipboard() -> Result<arboard::Clipboard, AbundioError> {
     arboard::Clipboard::new()
         .map_err(|e| AbundioError::Clipboard(format!("clipboard open failed: {e}")))
 }
