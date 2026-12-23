@@ -3,9 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { hostProbeCommands } from "../../lib/hostProbeAgents";
 import {
 	checkedAgo,
+	confirmMessage,
 	hostSummary,
 	panesEndedBy,
-	restartMessage,
 	uninstallMessage,
 } from "../../lib/hostSetup";
 import {
@@ -35,6 +35,8 @@ const WORKING_LABELS: Record<string, string> = {
 	start: "Starting…",
 	service: "Restarting…",
 	unservice: "Removing the service…",
+	refresh: "Restarting…",
+	restart: "Restarting…",
 };
 
 /**
@@ -99,6 +101,7 @@ export function HostsSection() {
 		last: HostCheck;
 		action: string;
 		message: string;
+		title: string;
 	} | null>(null);
 	/** The Host whose Remove is asking how, and the uninstall waiting for
 	 *  its yes. */
@@ -108,13 +111,17 @@ export function HostsSection() {
 	);
 
 	const askAction = (host: HostEntry, last: HostCheck, action: string) => {
-		const panes = panesEndedBy(action, last);
-		if (panes > 0) {
+		const message = confirmMessage(action, host.name, last);
+		if (message) {
 			setConfirmRestart({
 				id: host.id,
 				last,
 				action,
-				message: restartMessage(action, host.name, panes),
+				message,
+				title:
+					panesEndedBy(action, last) > 0
+						? "End the running panes?"
+						: "Restart your background session?",
 			});
 		} else {
 			void runAction(host.id, last, action);
@@ -126,19 +133,24 @@ export function HostsSection() {
 		if (!label) return;
 		setWorking((w) => ({ ...w, [id]: label }));
 		try {
+			// Restarted as it runs now: a server without a service stays so.
+			const detached = action === "restart" && !last.probe.service;
+			const restart = action === "service" || action === "restart";
 			const result =
-				action === "unservice"
-					? await hostsApi.removeService(id, agentCommands(id))
-					: action === "start" || action === "service"
-						? await hostsApi.start(id, action === "service", agentCommands(id))
-						: await hostsApi.install(
-								id,
-								last.probe.os,
-								last.probe.arch,
-								agentCommands(id),
-								// Gzipped unless the Host has no gzip (phase 15).
-								last.probe.gzip !== false,
-							);
+				action === "refresh"
+					? await hostsApi.refreshLogin(id, agentCommands(id))
+					: action === "unservice" || detached
+						? await hostsApi.removeService(id, agentCommands(id))
+						: action === "start" || restart
+							? await hostsApi.start(id, restart, agentCommands(id))
+							: await hostsApi.install(
+									id,
+									last.probe.os,
+									last.probe.arch,
+									agentCommands(id),
+									// Gzipped unless the Host has no gzip (phase 15).
+									last.probe.gzip !== false,
+								);
 			setChecks((c) => ({ ...c, [id]: result }));
 		} catch (e) {
 			setChecks((c) => ({ ...c, [id]: { error: String(e) } }));
@@ -147,7 +159,12 @@ export function HostsSection() {
 		}
 	};
 
+	const workingRef = useRef(working);
+	workingRef.current = working;
 	const check = async (id: string) => {
+		// A check is a login on the Host, which a login refresh waits to be
+		// free of, and its answer would replace the action's.
+		if (workingRef.current[id] !== undefined) return;
 		setChecks((c) => ({ ...c, [id]: "checking" }));
 		const agents = agentCommands(id);
 		try {
@@ -233,7 +250,7 @@ export function HostsSection() {
 		<div className="flex flex-col gap-5 flex-1 min-h-0 overflow-y-auto">
 			{confirmRestart && (
 				<ConfirmDialog
-					title="End the running panes?"
+					title={confirmRestart.title}
 					message={confirmRestart.message}
 					confirmLabel="Restart the server"
 					confirmVariant="danger"
@@ -334,7 +351,9 @@ export function HostsSection() {
 										type="button"
 										className={`${secondaryButtonClass} rounded-md`}
 										style={{ fontSize: 12, height: 28, padding: "0 10px" }}
-										disabled={checks[h.id] === "checking"}
+										disabled={
+											checks[h.id] === "checking" || working[h.id] !== undefined
+										}
 										onClick={() => void check(h.id)}
 									>
 										{checks[h.id] === "checking" ? "Checking…" : "Check"}
@@ -531,13 +550,27 @@ function loadRemembered(): Remembered {
 	return { results: {}, at: {} };
 }
 
+/** A check as it is remembered: values of a Host's environment variables are
+ *  shown, never stored. */
+function withoutValues(r: HostCheck | { error: string }) {
+	if (!("items" in r)) return r;
+	return {
+		...r,
+		items: r.items.map((i) =>
+			i.id === "session" && i.fix?.includes("Login environment changed")
+				? { ...i, fix: "Check again to see what changed." }
+				: i,
+		),
+	};
+}
+
 function remember(
 	all: Record<string, HostCheck | { error: string } | "checking">,
 	at: Record<string, number>,
 ): void {
 	const results: Remembered["results"] = {};
 	for (const [id, r] of Object.entries(all))
-		if (r !== "checking") results[id] = r;
+		if (r !== "checking") results[id] = withoutValues(r);
 	try {
 		localStorage.setItem(REMEMBERED, JSON.stringify({ results, at }));
 	} catch {
