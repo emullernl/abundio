@@ -391,13 +391,13 @@ pub enum Request {
         preview: bool,
         commit: Option<String>,
     },
-    /// Set the caller's **Attention flag**.
     /// The **Run report** of the caller's own pane.
     #[serde(rename = "task.report", rename_all = "camelCase")]
     TaskReport {
         report: crate::repeating_store::Report,
         text: String,
     },
+    /// Set the caller's **Attention flag**.
     #[serde(rename = "notify", rename_all = "camelCase")]
     Notify { message: String },
     /// Set (`Some`) or clear the caller's **Progress line**.

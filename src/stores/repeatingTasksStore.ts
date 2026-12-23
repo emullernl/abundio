@@ -12,23 +12,29 @@ interface RepeatingTasksState {
 	bySource: Record<string, RepeatingTask[]>;
 	/** Why a backend's could not be read; what was read before stays. */
 	errors: Record<string, string>;
-	/** Runs into whose pane the user typed after they ended. */
-	typedRuns: ReadonlySet<number>;
+	/** Good Runs whose pane went on to something else: the user typed there, a
+	 *  new Turn started, or they ended before this Window first read them. */
+	overRuns: ReadonlySet<number>;
 	take: (source: string, tasks: RepeatingTask[]) => void;
 	fail: (source: string, error: string) => void;
 	drop: (source: string) => void;
-	/** The user typed into `paneId`. */
-	noteTyped: (paneId: string) => void;
+	/** The user typed into `paneId`, or a new Turn started there. */
+	noteNewTurn: (paneId: string) => void;
 }
 
 export const useRepeatingTasksStore = create<RepeatingTasksState>((set) => ({
 	bySource: {},
 	errors: {},
-	typedRuns: new Set(),
+	overRuns: new Set(),
 	take: (source, tasks) =>
 		set((s) => {
 			const { [source]: _, ...errors } = s.errors;
-			return { bySource: { ...s.bySource, [source]: tasks }, errors };
+			const read = { bySource: { ...s.bySource, [source]: tasks }, errors };
+			if (s.bySource[source]) return read;
+			const over = tasks.flatMap(({ lastRun }) =>
+				lastRun?.state === "good" ? [lastRun.id] : [],
+			);
+			return { ...read, overRuns: new Set([...s.overRuns, ...over]) };
 		}),
 	fail: (source, error) =>
 		set((s) => ({ errors: { ...s.errors, [source]: error } })),
@@ -38,13 +44,13 @@ export const useRepeatingTasksStore = create<RepeatingTasksState>((set) => ({
 			const { [source]: _e, ...errors } = s.errors;
 			return { bySource, errors };
 		}),
-	noteTyped: (paneId) =>
+	noteNewTurn: (paneId) =>
 		set((s) => {
 			for (const tasks of Object.values(s.bySource)) {
 				for (const { lastRun } of tasks) {
 					if (lastRun?.paneId !== paneId || lastRun.state !== "good") continue;
-					if (s.typedRuns.has(lastRun.id)) continue;
-					return { typedRuns: new Set([...s.typedRuns, lastRun.id]) };
+					if (s.overRuns.has(lastRun.id)) continue;
+					return { overRuns: new Set([...s.overRuns, lastRun.id]) };
 				}
 			}
 			return s;
@@ -53,12 +59,12 @@ export const useRepeatingTasksStore = create<RepeatingTasksState>((set) => ({
 
 /**
  * The panes whose finished Turn is no news: a Run goes on there, or one ended
- * well and the user has not typed there since (its Agent reports before its
- * last Turn ends). Waiting and Error still count, and a Run that ended any
+ * well and no new Turn came after it (its Agent reports before its last Turn
+ * ends). Waiting and Error still count, and a Run that ended any
  * other way does too.
  */
 export function quietPanes(
-	s: Pick<RepeatingTasksState, "bySource" | "typedRuns">,
+	s: Pick<RepeatingTasksState, "bySource" | "overRuns">,
 ): Set<string> {
 	const out = new Set<string>();
 	for (const tasks of Object.values(s.bySource)) {
@@ -66,7 +72,7 @@ export function quietPanes(
 			if (!lastRun?.paneId) continue;
 			if (
 				lastRun.state === "running" ||
-				(lastRun.state === "good" && !s.typedRuns.has(lastRun.id))
+				(lastRun.state === "good" && !s.overRuns.has(lastRun.id))
 			)
 				out.add(lastRun.paneId);
 		}

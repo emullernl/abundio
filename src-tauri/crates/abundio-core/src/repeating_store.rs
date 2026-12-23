@@ -450,6 +450,16 @@ impl WorkspaceStore {
         Ok(runs_where(&self.conn.lock().unwrap(), "task_id = ?1 ORDER BY id DESC", [task_id])?)
     }
 
+    /// The Run going on, which may have skipped times after it, else the
+    /// newest line; without its text, for a list of tasks is read often.
+    pub fn repeating_last_run(&self, task_id: &str) -> Result<Option<Run>, AbundioError> {
+        let columns = RUN_COLUMNS.replace("final_text", "NULL");
+        let sql = format!(
+            "SELECT {columns} FROM repeating_task_runs WHERE task_id = ?1 ORDER BY state = 'running' DESC, id DESC LIMIT 1"
+        );
+        Ok(self.conn.lock().unwrap().query_row(&sql, [task_id], run_of).optional()?)
+    }
+
     pub fn repeating_run(&self, id: i64) -> Result<Option<Run>, AbundioError> {
         Ok(get_run(&self.conn.lock().unwrap(), id)?)
     }
@@ -789,6 +799,7 @@ pub(crate) mod tests {
         let (s, ws) = store();
         let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
         let runs: Vec<Run> = (0..3).map(|i| run(&s, &id, RunState::Failed, i)).collect();
+        assert_eq!(s.repeating_last_run(&id).unwrap().unwrap(), Run { final_text: None, ..runs[2].clone() });
         let good = s.correct_repeating_run(runs[2].id, false, "it was done").unwrap().unwrap();
         assert_eq!((good.state, good.final_text.as_deref(), good.reason), (RunState::Good, Some("it was done"), None));
         assert_eq!(s.correct_repeating_run(runs[2].id, false, "again").unwrap(), None);

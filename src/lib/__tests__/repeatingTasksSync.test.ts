@@ -29,6 +29,7 @@ vi.mock("../paneLocation", () => ({
 
 import { useJoinedStore } from "../../stores/joinedStore";
 import { useProfileStore } from "../../stores/profileStore";
+import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import {
 	isQuietPane,
 	useRepeatingTasksStore,
@@ -61,7 +62,7 @@ beforeEach(() => {
 	useRepeatingTasksStore.setState({
 		bySource: {},
 		errors: {},
-		typedRuns: new Set(),
+		overRuns: new Set(),
 	});
 	useProfileStore.setState({ activeProfileId: "p", remote: null });
 	useJoinedStore.setState({ entries: [joined] });
@@ -143,6 +144,24 @@ describe("quiet Runs", () => {
 		store().take("", [taskIn("failed", "p2")]);
 		expect(isQuietPane("p2")).toBe(false);
 		stop();
+	});
+
+	it("ends with the pane's next Turn, whoever started it", () => {
+		const activity = usePtyActivityStore.getState();
+		usePtyActivityStore.setState({ panePtyMap: { p1: "pty" } });
+		activity.initPty("pty", "agent");
+		activity.applyHookEvent("pty", "active", true);
+		store().take("", [taskIn("running")]);
+		store().take("", [taskIn("good")]);
+		activity.applyHookEvent("pty", "ready", false);
+		expect(isQuietPane("p1")).toBe(true);
+		activity.applyHookEvent("pty", "active", true);
+		expect(isQuietPane("p1")).toBe(false);
+	});
+
+	it("does not cover a Run that ended before this Window read it", () => {
+		store().take("", [taskIn("good")]);
+		expect(isQuietPane("p1")).toBe(false);
 	});
 
 	it("leaves only the finished Turn out of the Attention count", () => {

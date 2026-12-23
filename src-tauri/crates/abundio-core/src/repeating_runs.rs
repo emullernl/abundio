@@ -577,7 +577,8 @@ impl Repeating {
         let pane = run.pane_id.as_deref().unwrap_or_default();
         let done = match launch(host, task, pane, target) {
             Ok(pty) => match store.repeating_run_started(run.id, &pty) {
-                // The user stopped it, or deleted the task, meanwhile.
+                // The user stopped it meanwhile. The Agent of a deleted
+                // task goes on as an ordinary one.
                 Ok(()) => match store.repeating_run(run.id) {
                     Ok(Some(now)) if now.state == RunState::Stopped => {
                         end_agent(host, task, pane, &pty);
@@ -941,10 +942,7 @@ pub fn list(host: &Host<'_>, profile_id: &str) -> Result<Vec<Listed>, AbundioErr
     let tasks = host.workspaces.repeating_tasks(Some(profile_id))?;
     let mut out = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let mut runs = host.workspaces.repeating_runs(&task.id)?;
-        // The Run going on may have skipped times after it.
-        let at = runs.iter().position(|r| r.state == RunState::Running).unwrap_or(0);
-        let last_run = (!runs.is_empty()).then(|| Run { final_text: None, ..runs.swap_remove(at) });
+        let last_run = host.workspaces.repeating_last_run(&task.id)?;
         let going_on = last_run.as_ref().filter(|r| r.state == RunState::Running);
         let view = going_on.and_then(|r| r.pty_id.as_deref()).and_then(|pty| host.status.view(pty));
         let waiting = view.is_some_and(|v| v.state == DotState::Waiting);

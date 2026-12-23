@@ -100,7 +100,7 @@ const sourceHost = (hostId: string | null) =>
 export function startRepeatingTasks(): () => void {
 	const unlisten = repeatingApi.onChanged(syncFrom);
 	const stopInput = onPaneInput((paneId) =>
-		useRepeatingTasksStore.getState().noteTyped(paneId),
+		useRepeatingTasksStore.getState().noteNewTurn(paneId),
 	);
 	// A Host this Profile left takes its tasks with it.
 	const stopJoined = useJoinedStore.subscribe((s, prev) => {

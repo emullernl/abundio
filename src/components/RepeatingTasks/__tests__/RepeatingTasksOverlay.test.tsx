@@ -65,7 +65,7 @@ describe("RepeatingTasksOverlay", () => {
 		useRepeatingTasksStore.setState({
 			bySource: {},
 			errors: {},
-			typedRuns: new Set(),
+			overRuns: new Set(),
 		});
 		useJoinedStore.setState({ entries: [], links: {} });
 		useWindowUiStore.setState({
