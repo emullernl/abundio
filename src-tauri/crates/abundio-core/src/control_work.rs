@@ -132,21 +132,30 @@ struct NewPane {
 }
 
 impl NewPane {
+    fn plain() -> Self {
+        NewPane { id: uuid::Uuid::new_v4().to_string(), fields: Map::new(), task: None, agent_id: None }
+    }
+
     fn shell(caller: &Caller) -> Self {
-        let mut fields = Map::new();
-        fields.insert("spawnedBy".into(), json!(caller.pane_id));
-        NewPane { id: uuid::Uuid::new_v4().to_string(), fields, task: None, agent_id: None }
+        let mut pane = NewPane::plain();
+        pane.fields.insert("spawnedBy".into(), json!(caller.pane_id));
+        pane
     }
 
     fn agent(caller: &Caller, agent_id: &str, argv: Vec<String>, handle: Option<&str>) -> Self {
         let mut pane = NewPane::shell(caller);
-        pane.fields.insert("agentId".into(), json!(agent_id));
         if let Some(h) = handle {
             pane.fields.insert("agentHandle".into(), json!(h));
         }
-        pane.task = Some(TaskLaunch { argv, setup: None, fallback: None, fallback_within_secs: None });
-        pane.agent_id = Some(agent_id.to_string());
+        pane.runs(agent_id, argv);
         pane
+    }
+
+    /// It starts `agent_id` with `argv`.
+    fn runs(&mut self, agent_id: &str, argv: Vec<String>) {
+        self.fields.insert("agentId".into(), json!(agent_id));
+        self.task = Some(TaskLaunch { argv, setup: None, fallback: None, fallback_within_secs: None });
+        self.agent_id = Some(agent_id.to_string());
     }
 
     fn node(&self) -> Value {
@@ -163,6 +172,149 @@ struct Placed {
     workspace_id: String,
     tab_id: String,
     pane_id: String,
+}
+
+/// Starts panes for one Profile, for an Agent's call or for a **Run** of a
+/// Repeating task (ADR-0103): one way to do it, with or without an app.
+pub(crate) struct Starter<'a> {
+    pub host: &'a Host<'a>,
+    pub profile_id: &'a str,
+    /// The Client the terminal counts as (`control_spawn::owner_label`).
+    pub owner: &'a str,
+    pub size: (u16, u16),
+    pub cancel: &'a Receiver<Value>,
+}
+
+impl Starter<'_> {
+    fn start(
+        &self,
+        workspace_id: &str,
+        pane: &NewPane,
+        typed: Option<String>,
+        replaces: Option<&str>,
+        place: impl FnOnce() -> Result<(), CtlError>,
+    ) -> Result<String, CtlError> {
+        spawn::await_container(self.host, workspace_id, CONTAINER_LIMIT, self.cancel)?;
+        spawn::start(
+            self.host,
+            Start {
+                workspace_id,
+                pane_id: &pane.id,
+                cwd: None,
+                size: self.size,
+                owner: self.owner,
+                task: pane.task.clone(),
+                agent_id: pane.agent_id.as_deref(),
+                typed,
+                replaces,
+            },
+            place,
+        )
+    }
+
+    fn open_tab(&self, workspace_id: &str, name: Option<&str>, pane: &NewPane) -> Result<Placed, CtlError> {
+        let store = self.host.workspaces;
+        let name = match name {
+            Some(n) => n.to_string(),
+            None => next_tab_name(&store.list_tabs(workspace_id)?.into_iter().map(|t| t.name).collect::<Vec<_>>()),
+        };
+        let tab_id = std::cell::RefCell::new(None::<String>);
+        let started = self.start(workspace_id, pane, None, None, || {
+            let tab = store.create_tab_with(workspace_id, &name, &pane.node().to_string())?;
+            *tab_id.borrow_mut() = Some(tab.id);
+            Ok(())
+        });
+        let tab_id = tab_id.into_inner();
+        let undo = |e: CtlError| {
+            if let Some(id) = &tab_id {
+                self.host.layouts.forget(id);
+                let _ = store.delete_tab(id);
+            }
+            e
+        };
+        let pty = started.map_err(undo)?;
+        let tab_id = tab_id.clone().ok_or_else(|| err("internal", "the new Tab has no pane"))?;
+        spawn::publish_pty(self.host, &tab_id, &pane.id, &pty)?;
+        tabs_changed(self.host, workspace_id, self.profile_id);
+        Ok(Placed { workspace_id: workspace_id.to_string(), tab_id, pane_id: pane.id.clone() })
+    }
+
+    /// `def` started as `argv` in a new background Tab called `name`, in the
+    /// pane `pane_id`. Its PTY.
+    pub fn agent_in_new_tab(
+        &self,
+        workspace_id: &str,
+        pane_id: &str,
+        name: &str,
+        def: &AgentDef,
+        argv: Vec<String>,
+    ) -> Result<String, CtlError> {
+        let mut pane = NewPane::plain();
+        pane.id = pane_id.to_string();
+        pane.runs(&def.id, argv);
+        let placed = self.open_tab(workspace_id, Some(name), &pane)?;
+        self.pty_of_named(&placed.workspace_id, &placed.pane_id, def)
+    }
+
+    /// `def` started as `argv` in `at`, in place of what runs there now, with
+    /// a fresh session. Its PTY.
+    pub fn agent_in_pane(
+        &self,
+        workspace_id: &str,
+        at: &Pane,
+        def: &AgentDef,
+        argv: Vec<String>,
+    ) -> Result<String, CtlError> {
+        let mut pane = NewPane::plain();
+        pane.id = at.id().to_string();
+        pane.runs(&def.id, argv);
+        let mut unset = vec!["agentSessionId".to_string()];
+        // Another Agent's name says the wrong thing.
+        if at.str("agentId") != Some(def.id.as_str()) {
+            unset.push("agentHandle".into());
+        }
+        let patch = LayoutOp::Patch { id: pane.id.clone(), set: pane.fields.clone(), unset };
+        let old = self.host.ptys.pty_of_pane(at.id());
+        let pty = self.start(workspace_id, &pane, None, old.as_deref(), || {
+            spawn::edit_quietly(self.host, &at.tab_id, &|_| vec![patch.clone()]).map(|_| ())
+        })?;
+        if let Some(old) = old.filter(|old| *old != pty) {
+            self.host.status.remove(&old);
+        }
+        spawn::publish_pty(self.host, &at.tab_id, at.id(), &pty)?;
+        self.pty_of_named(workspace_id, at.id(), def)
+    }
+
+    fn pty_of_named(&self, workspace_id: &str, pane_id: &str, def: &AgentDef) -> Result<String, CtlError> {
+        let pane = spawn::find_pane(self.host, workspace_id, pane_id)
+            .ok_or_else(|| err("not_found", "the new pane closed again"))?;
+        name_agent(self.host, workspace_id, &pane, def)?;
+        Ok(pane.pty_id().unwrap_or("").to_string())
+    }
+}
+
+fn tabs_changed(host: &Host<'_>, workspace_id: &str, profile_id: &str) {
+    crate::host_api::send_tabs_changed(
+        host.workspaces,
+        &host.clients.profiles(),
+        host.events,
+        None,
+        workspace_id,
+        profile_id,
+    );
+}
+
+/// Give a pane without a handle its **Default handle** (ADR-0055).
+fn name_agent(host: &Host<'_>, workspace_id: &str, pane: &Pane, def: &AgentDef) -> Result<(), CtlError> {
+    if pane.str("agentHandle").is_some() {
+        return Ok(());
+    }
+    let handle = host.handles.take_default(host.workspaces, workspace_id, pane.id(), def.prefix())?;
+    let mut set = Map::new();
+    set.insert("agentHandle".into(), json!(handle));
+    let op = LayoutOp::Patch { id: pane.id().to_string(), set, unset: vec![] };
+    apply_from_rust(host, &pane.tab_id, &[op])?;
+    Ok(())
 }
 
 struct AgentStart<'a> {
@@ -231,23 +383,11 @@ impl Work<'_> {
         typed: Option<String>,
         place: impl FnOnce() -> Result<(), CtlError>,
     ) -> Result<String, CtlError> {
-        let owner = self.owner()?;
-        spawn::await_container(self.host, workspace_id, CONTAINER_LIMIT, self.cancel)?;
-        let pty = spawn::start(
-            self.host,
-            Start {
-                workspace_id,
-                pane_id: &pane.id,
-                cwd: None,
-                size: self.size(),
-                owner: &owner,
-                task: pane.task.clone(),
-                agent_id: pane.agent_id.as_deref(),
-                typed,
-            },
-            place,
-        )?;
-        Ok(pty)
+        self.starter(&self.owner()?).start(workspace_id, pane, typed, None, place)
+    }
+
+    fn starter<'s>(&'s self, owner: &'s str) -> Starter<'s> {
+        Starter { host: self.host, profile_id: &self.profile_id, owner, size: self.size(), cancel: self.cancel }
     }
 
     /// A Tab at the end of the Tab bar with `pane` in it, running. The
@@ -257,41 +397,11 @@ impl Work<'_> {
     }
 
     fn open_tab_in(&self, workspace_id: &str, name: Option<&str>, pane: &NewPane) -> Result<Placed, CtlError> {
-        let store = self.host.workspaces;
-        let name = match name {
-            Some(n) => n.to_string(),
-            None => next_tab_name(&store.list_tabs(workspace_id)?.into_iter().map(|t| t.name).collect::<Vec<_>>()),
-        };
-        let tab_id = std::cell::RefCell::new(None::<String>);
-        let started = self.start(workspace_id, pane, None, || {
-            let tab = store.create_tab_with(workspace_id, &name, &pane.node().to_string())?;
-            *tab_id.borrow_mut() = Some(tab.id);
-            Ok(())
-        });
-        let tab_id = tab_id.into_inner();
-        let undo = |e: CtlError| {
-            if let Some(id) = &tab_id {
-                self.host.layouts.forget(id);
-                let _ = store.delete_tab(id);
-            }
-            e
-        };
-        let pty = started.map_err(undo)?;
-        let tab_id = tab_id.clone().ok_or_else(|| err("internal", "the new Tab has no pane"))?;
-        spawn::publish_pty(self.host, &tab_id, &pane.id, &pty)?;
-        self.tabs_changed(workspace_id);
-        Ok(Placed { workspace_id: workspace_id.to_string(), tab_id, pane_id: pane.id.clone() })
+        self.starter(&self.owner()?).open_tab(workspace_id, name, pane)
     }
 
     fn tabs_changed(&self, workspace_id: &str) {
-        crate::host_api::send_tabs_changed(
-            self.host.workspaces,
-            &self.host.clients.profiles(),
-            self.host.events,
-            None,
-            workspace_id,
-            &self.profile_id,
-        );
+        tabs_changed(self.host, workspace_id, &self.profile_id);
     }
 
     /// Split the caller's own pane.
@@ -405,22 +515,8 @@ impl Work<'_> {
         let node = spawn::find_pane(self.host, &pane.workspace_id, &pane.pane_id)
             .ok_or_else(|| err("not_found", "the new pane closed again"))?;
         spawn::await_agent(self.host, node.pty_id().unwrap_or(""), self.cancel)?;
-        self.name_agent(&pane.workspace_id, &node, def)?;
+        name_agent(self.host, &pane.workspace_id, &node, def)?;
         self.describe(pane)
-    }
-
-    /// Give a pane without a handle its **Default handle** (ADR-0055).
-    fn name_agent(&self, workspace_id: &str, pane: &Pane, def: &AgentDef) -> Result<(), CtlError> {
-        if pane.str("agentHandle").is_some() {
-            return Ok(());
-        }
-        let handle =
-            self.host.handles.take_default(self.host.workspaces, workspace_id, pane.id(), def.prefix())?;
-        let mut set = Map::new();
-        set.insert("agentHandle".into(), json!(handle));
-        let op = LayoutOp::Patch { id: pane.id().to_string(), set, unset: vec![] };
-        apply_from_rust(self.host, &pane.tab_id, &[op])?;
-        Ok(())
     }
 
     // ── Worktrees ──
@@ -812,7 +908,7 @@ impl Work<'_> {
 
 /// Close `pane` as the user would: its node goes (its Tab too when it was
 /// the last pane), its terminal ends, and panes it owned become ordinary.
-fn close_pane(host: &Host<'_>, workspace_id: &str, profile_id: &str, pane: &Pane) -> Result<(), CtlError> {
+pub(crate) fn close_pane(host: &Host<'_>, workspace_id: &str, profile_id: &str, pane: &Pane) -> Result<(), CtlError> {
     let is_live = |id: &str| host.ptys.is_live(id);
     let last = std::cell::Cell::new(false);
     let gone = std::cell::Cell::new(false);

@@ -948,6 +948,7 @@ impl BringBack {
             agent_id: task.is_some().then_some(def.id.as_str()),
             task,
             typed,
+            replaces: None,
         };
         let pty = spawn::start(host, start, || Ok(())).map_err(|e| e.message)?;
         if !is_open(host, p) || !self.is_planned(p) {

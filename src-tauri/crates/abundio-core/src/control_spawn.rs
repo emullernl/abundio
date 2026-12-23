@@ -79,6 +79,9 @@ pub struct Start<'a> {
     pub agent_id: Option<&'a str>,
     /// Typed at the prompt once the shell is up.
     pub typed: Option<String>,
+    /// The pane's PTY this start ends and takes the place of (a deliberate
+    /// restart, ADR-0096).
+    pub replaces: Option<&'a str>,
 }
 
 /// The main worktree's Workspace whose injected Environment Bundle one of its
@@ -126,7 +129,7 @@ pub fn start(host: &Host<'_>, s: Start<'_>, place: impl FnOnce() -> Result<(), C
     // Known up front, so its status is there before its first output is.
     let pty_id = uuid::Uuid::new_v4().to_string();
     let mut failed: Option<CtlError> = None;
-    let outcome = host.ptys.spawn_once(Some(s.pane_id), None, || {
+    let outcome = host.ptys.spawn_once(Some(s.pane_id), s.replaces, || {
         if let Err(e) = place() {
             let why = crate::error::AbundioError::InvalidOperation(e.message.clone());
             failed = Some(e);
@@ -416,6 +419,7 @@ fn relaunch_agents(host: &Host<'_>, workspace_id: &str, owner: &str, size: (u16,
             task: None,
             agent_id: None,
             typed: Some(crate::control_local::one_line(&def.relaunch_line(pane.str("agentSessionId"), resume))),
+            replaces: None,
         };
         let done = start(host, start_it, || Ok(()))
             .and_then(|pty| publish_pty(host, &pane.tab_id, pane.id(), &pty).map(|()| pty));
