@@ -695,6 +695,12 @@ impl PtyManager {
         };
 
         cmd.env("TERM", "xterm-256color");
+        // A server's own `$SHELL` may be the login shell from before the user
+        // changed it (ADR-0102).
+        #[cfg(unix)]
+        if container.is_none() && shell_env::uses_account_shell() {
+            cmd.env("SHELL", &shell);
+        }
         cmd.env("TERM_PROGRAM", "Abundio");
         // Where the wrapper rc files and the `abundio-env` helper live. The
         // wrappers prepend this to PATH after the user's rc so `abundio-env` is

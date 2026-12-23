@@ -61,6 +61,7 @@ pub mod host_router;
 pub mod host_setup;
 pub mod layout_ops;
 pub mod layout_store;
+pub mod login_session;
 pub mod migrations;
 pub mod orchestrator;
 pub mod owner_map;

@@ -24,6 +24,20 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+static ACCOUNT_SHELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on `default_shell` is the user's login shell in the account
+/// database, not `$SHELL`, and a pane's `$SHELL` is the shell it runs. For an
+/// Abundio server: its own `$SHELL` comes from a login that may be weeks old
+/// (ADR-0102). The desktop app keeps following its environment.
+pub fn use_account_shell() {
+    ACCOUNT_SHELL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn uses_account_shell() -> bool {
+    ACCOUNT_SHELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Returns the user's default shell.
 /// On Windows, prefers Git Bash (bash.exe) for shell integration support.
 pub fn default_shell() -> String {
@@ -60,6 +74,12 @@ pub fn default_shell() -> String {
         // Fallback to cmd.exe (no shell integration)
         env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
     } else {
+        #[cfg(unix)]
+        if uses_account_shell() {
+            if let Some(shell) = crate::login_session::account_shell() {
+                return shell;
+            }
+        }
         env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
     }
 }

@@ -1,6 +1,7 @@
 pub mod agent_control;
 mod user_guide;
 mod worktree_quit;
+mod refresh_quit;
 pub mod hosts;
 pub mod host_setup_commands;
 mod joined_commands;
@@ -677,8 +678,16 @@ fn windows_snapshot(
 }
 
 /// The custom Quit (`quit-app`, Cmd+Q). A worktree still being removed is
-/// asked about first (ADR-0068); then [`quit_checks`].
+/// asked about first (ADR-0068), and before it a Host whose server is being
+/// restarted (ADR-0102); then [`quit_checks`].
 pub(crate) fn request_quit(app: &AppHandle<Wry>) {
+    if refresh_quit::ask_first(app) {
+        return;
+    }
+    quit_after_refresh(app);
+}
+
+pub(crate) fn quit_after_refresh(app: &AppHandle<Wry>) {
     if worktree_quit::ask_first(app) {
         return;
     }
@@ -1852,6 +1861,7 @@ pub fn run() {
             joined_commands::host_join,
             joined_commands::host_attach,
             host_setup_commands::host_start,
+            host_setup_commands::host_refresh_login,
             host_setup_commands::host_uninstall,
             remote_windows::remote_profile_for_window,
             remote_windows::host_connect_saved,
