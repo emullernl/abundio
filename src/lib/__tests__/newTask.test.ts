@@ -14,6 +14,7 @@ import {
 	taskAgents,
 	taskSetupFailed,
 	visibleIssue,
+	withTargetPane,
 	workspaceAgentPanes,
 } from "../newTask";
 import type { PaneNode, Tab, WorkspaceWithTabs } from "../types";
@@ -234,5 +235,33 @@ describe("initialTaskWorkspaceId (ADR-0053)", () => {
 
 	it("elsewhere, with no picker, keeps the Missing folder so the dialog can say why", () => {
 		expect(initialTaskWorkspaceId("gone", false, ids, missing)).toBe("gone");
+	});
+});
+
+describe("withTargetPane", () => {
+	const w = ws([tab("1", { type: "terminal", id: "p1", ptyId: "" })]);
+	const running: AgentPane = {
+		paneId: "p2",
+		tabId: "2",
+		tabName: "Two",
+		agentId: "codex",
+		busy: null,
+	};
+
+	it("adds the edited task's pane when no Agent runs there now", () => {
+		const task = { targetPaneId: "p1", agentId: "claude" };
+		expect(withTargetPane([running], w, task).map((p) => p.paneId)).toEqual([
+			"p2",
+			"p1",
+		]);
+	});
+
+	it("adds nothing for a new task, a listed pane or one that is gone", () => {
+		const panes = [running];
+		for (const targetPaneId of [null, "p2", "closed"]) {
+			const task = { targetPaneId, agentId: "claude" };
+			expect(withTargetPane(panes, w, task)).toBe(panes);
+		}
+		expect(withTargetPane(panes, w, undefined)).toBe(panes);
 	});
 });

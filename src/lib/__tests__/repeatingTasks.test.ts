@@ -1,0 +1,218 @@
+import { describe, expect, it } from "vitest";
+import {
+	emptyRepeatForm,
+	limitsText,
+	nextText,
+	type RepeatForm,
+	type RepeatingRun,
+	type RepeatingTask,
+	readRepeatForm,
+	refusalText,
+	repeatFormOf,
+	runLengthText,
+	scheduleText,
+	taskMood,
+} from "../repeatingTasks";
+
+const NOW = new Date(2026, 11, 23, 12, 0).getTime();
+const ZONE = "Europe/Amsterdam";
+const form = (change: Partial<RepeatForm>): RepeatForm => ({
+	...emptyRepeatForm(ZONE),
+	...change,
+});
+const errorOf = (change: Partial<RepeatForm>) => {
+	const r = readRepeatForm(form(change), NOW);
+	return r.ok ? null : r.error;
+};
+const readOf = (change: Partial<RepeatForm>) => {
+	const r = readRepeatForm(form(change), NOW);
+	if (!r.ok) throw new Error(r.error);
+	return r.value;
+};
+
+const run = (change: Partial<RepeatingRun> = {}): RepeatingRun => ({
+	id: 1,
+	taskId: "t",
+	state: "good",
+	startedAt: NOW,
+	endedAt: NOW + 60_000,
+	reason: null,
+	finalText: null,
+	paneId: null,
+	...change,
+});
+const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
+	id: "t",
+	workspaceId: "w",
+	name: "Task",
+	input: "Do it",
+	prompt: "Do it",
+	agentId: "claude",
+	targetPaneId: null,
+	schedule: { kind: "interval", minutes: 60 },
+	maxRuns: null,
+	endsAt: null,
+	timeLimitMinutes: null,
+	state: "active",
+	stateReason: null,
+	nextAt: NOW + 5 * 60_000,
+	runsStarted: 1,
+	createdAt: NOW,
+	waiting: false,
+	held: false,
+	lastRun: null,
+	...change,
+});
+
+describe("readRepeatForm", () => {
+	it("reads the three schedules", () => {
+		expect(
+			readOf({ kind: "interval", every: "2", unit: "hours" }).schedule,
+		).toEqual({ kind: "interval", minutes: 120 });
+		expect(readOf({ kind: "backToBack" }).schedule).toEqual({
+			kind: "backToBack",
+			pauseMinutes: 0,
+		});
+		expect(
+			readOf({ kind: "times", days: [5, 0, 1], time: "9:05" }).schedule,
+		).toEqual({
+			kind: "times",
+			days: [0, 1, 5],
+			time: "09:05",
+			timeZone: ZONE,
+		});
+	});
+
+	it("refuses a wrong interval, pause, weekday or time", () => {
+		expect(errorOf({ kind: "interval", every: "0" })).toMatch(/1 minute/);
+		expect(errorOf({ kind: "interval", every: "0.5" })).toMatch(/number/);
+		expect(errorOf({ kind: "interval", every: "" })).toMatch(/number/);
+		expect(errorOf({ kind: "interval", every: "29", unit: "days" })).toMatch(
+			/4 weeks/,
+		);
+		expect(errorOf({ kind: "backToBack", pause: "-1" })).toMatch(/minutes/);
+		expect(errorOf({ kind: "times", days: [] })).toMatch(/weekday/);
+		expect(errorOf({ kind: "times", time: "25:00" })).toMatch(/HH:MM/);
+	});
+
+	it("reads the limits, and refuses an end in the past", () => {
+		const v = readOf({
+			kind: "backToBack",
+			maxRuns: "3",
+			timeLimit: "30",
+			endDate: "2026-12-24",
+		});
+		expect(v.maxRuns).toBe(3);
+		expect(v.timeLimitMinutes).toBe(30);
+		// A date alone means the end of that day.
+		expect(v.endsAt).toBe(new Date(2026, 11, 24, 23, 59).getTime());
+		const kind = "backToBack" as const;
+		expect(errorOf({ kind, endDate: "2026-12-22" })).toMatch(/past/);
+		expect(errorOf({ kind, endDate: "2026-12-23", endTime: "11:59" })).toMatch(
+			/past/,
+		);
+		expect(errorOf({ kind, endDate: "2027-04-31" })).toMatch(/date/);
+		expect(errorOf({ kind, endTime: "10:00" })).toMatch(/end date/);
+		expect(errorOf({ kind, maxRuns: "0" })).toMatch(/at least 1/);
+		expect(errorOf({ kind, timeLimit: "x" })).toMatch(/1 minute/);
+	});
+
+	it("shows a saved task as it was typed", () => {
+		const saved = {
+			...task(),
+			...readOf({
+				kind: "times",
+				days: [1, 3],
+				time: "08:30",
+				maxRuns: "4",
+				endDate: "2027-01-05",
+				endTime: "10:00",
+			}),
+		};
+		const again = readRepeatForm(repeatFormOf(saved), NOW);
+		expect(again).toEqual({
+			ok: true,
+			value: {
+				schedule: saved.schedule,
+				maxRuns: 4,
+				endsAt: saved.endsAt,
+				timeLimitMinutes: null,
+			},
+		});
+		const daily = repeatFormOf(
+			task({ schedule: { kind: "interval", minutes: 2880 } }),
+		);
+		expect([daily.every, daily.unit]).toEqual(["2", "days"]);
+	});
+});
+
+describe("texts", () => {
+	it("says a schedule", () => {
+		expect(scheduleText({ kind: "interval", minutes: 60 })).toBe("Every hour");
+		expect(scheduleText({ kind: "interval", minutes: 90 })).toBe(
+			"Every 90 minutes",
+		);
+		expect(scheduleText({ kind: "backToBack", pauseMinutes: 0 })).toBe(
+			"Back-to-back",
+		);
+		expect(scheduleText({ kind: "backToBack", pauseMinutes: 5 })).toBe(
+			"Back-to-back, 5 minutes apart",
+		);
+		const at = (days: number[], zone = ZONE) =>
+			scheduleText(
+				{ kind: "times", days, time: "09:00", timeZone: zone },
+				ZONE,
+			);
+		expect(at([1, 2, 3, 4, 5])).toBe("Weekdays at 09:00");
+		expect(at([0, 1, 2, 3, 4, 5, 6])).toBe("Every day at 09:00");
+		expect(at([0, 3])).toBe("Wed, Sun at 09:00");
+		expect(at([0, 6], "Asia/Tokyo")).toBe("Weekends at 09:00 (Asia/Tokyo)");
+	});
+
+	it("says when the next run comes, or why none does", () => {
+		expect(nextText(task(), NOW)).toBe("Next run in 5 min");
+		expect(nextText(task({ nextAt: NOW + 3 * 3_600_000 }), NOW)).toBe(
+			"Next run 15:00",
+		);
+		expect(nextText(task({ nextAt: NOW - 1 }), NOW)).toBe("Next run now");
+		expect(nextText(task({ nextAt: NOW - 1, held: true }), NOW)).toBe(
+			"Next run when its agent is free",
+		);
+		expect(nextText(task({ nextAt: null }), NOW)).toMatch(/when this one ends/);
+		expect(nextText(task({ state: "paused" }), NOW)).toBe("Paused by you");
+		expect(
+			nextText(
+				task({ state: "ended", stateReason: "All 5 runs are done" }),
+				NOW,
+			),
+		).toBe("All 5 runs are done");
+	});
+
+	it("says the limits, the mood and a run's length", () => {
+		expect(
+			limitsText(
+				task({ maxRuns: 10, runsStarted: 3, timeLimitMinutes: 45 }),
+				NOW,
+			),
+		).toBe("3 of 10 runs · at most 45 minutes per run");
+		expect(taskMood(task({ lastRun: run({ state: "running" }) }))).toBe(
+			"running",
+		);
+		expect(
+			taskMood(task({ waiting: true, lastRun: run({ state: "running" }) })),
+		).toBe("waiting");
+		expect(taskMood(task({ state: "paused", lastRun: run() }))).toBe("paused");
+		expect(runLengthText(run({ endedAt: NOW + 45_000 }), NOW)).toBe("45 s");
+		expect(runLengthText(run({ endedAt: NOW + 65 * 60_000 }), NOW)).toBe(
+			"1 h 5 min",
+		);
+		expect(runLengthText(run({ endedAt: null }), NOW + 120_000)).toBe("2 min");
+		expect(runLengthText(run({ state: "skipped" }), NOW)).toBe("");
+	});
+
+	it("shows a refusal without its prefix", () => {
+		expect(refusalText("Invalid operation: the end is in the past")).toBe(
+			"The end is in the past",
+		);
+	});
+});

@@ -32,6 +32,8 @@ You can add an optional note. It is added after the task.
 
 Click **Show prompt** to see exactly what the Agent will receive.
 
+Under **Repeat**, a described task can also run again and again: on an interval, at set times or back-to-back. It then runs in new Tabs or in an existing Agent, not in a new worktree. See [Repeating tasks](repeating-tasks.md).
+
 ## 2. Choose where it runs
 
 Under **Where**, pick one of three destinations:
@@ -56,7 +58,7 @@ Starting a task also needs zsh or bash as the terminal's shell.
 
 ## Good to know
 
-- The task is sent once. If the Agent is relaunched later (for example when the app starts again), the task is not sent again. When Abundio can resume the Agent's conversation, the task is already part of it.
+- A task that does not repeat is sent once. If the Agent is relaunched later (for example when the app starts again), the task is not sent again. When Abundio can resume the Agent's conversation, the task is already part of it.
 - The task is passed to the Agent directly when it starts, not typed into the terminal.
 - New task never offers a plain terminal; for that, open a new Tab or split a pane.
 

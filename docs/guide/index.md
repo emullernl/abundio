@@ -37,6 +37,7 @@ The building blocks you use every day.
 - [Search](features/search.md): search the text of every file in a Workspace.
 - [Notes](features/notes.md): a notes page for each Workspace.
 - [New task](features/new-task.md): hand a task or a GitHub issue to an agent.
+- [Repeating tasks](features/repeating-tasks.md): let an agent do the same task again and again.
 - [Prompt actions](features/prompt-actions.md): one-click prompts for your agents.
 - [Environment variables](features/environment-variables.md): secrets and settings for a Workspace's terminals.
 - [Navigator and command palette](features/navigator-and-command-palette.md): jump anywhere and run any command from the keyboard.

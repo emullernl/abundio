@@ -88,7 +88,7 @@ The **Overview bar** at the top of the Window counts agents and terminals in eac
 
 ## The attention count
 
-The **attention count** is the number of panes that need you: agents that are **Waiting** or **Ready**, anything in **Error**, and agents that asked for your attention themselves. It counts across every Window.
+The **attention count** is the number of panes that need you: agents that are **Waiting** or **Ready**, anything in **Error**, and agents that asked for your attention themselves. It counts across every Window. An agent that finishes a run of a [Repeating task](../features/repeating-tasks.md) does not count.
 
 Abundio shows it on its app icon: in the Dock on macOS, on each Window's taskbar button on Windows, and in the launcher on Linux desktops that support it (such as Ubuntu and KDE). Turn this off in **Settings ▸ Agents ▸ Show attention count on app icon**.
 

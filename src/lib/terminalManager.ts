@@ -17,7 +17,7 @@ import {
 	usePtyActivityStore,
 } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { recordThresholdHit } from "./activityGate";
@@ -1138,7 +1138,7 @@ setTimeout(() => {
 			state.focusedTileId !== prev.focusedTileId ||
 			state.fleetConsoleOpen !== prev.fleetConsoleOpen ||
 			state.orchestratorViewOpen !== prev.orchestratorViewOpen ||
-			state.statisticsOverlayOpen !== prev.statisticsOverlayOpen
+			viewCovered(state) !== viewCovered(prev)
 		) {
 			syncFocusFlags();
 		}
@@ -1164,7 +1164,7 @@ setTimeout(() => {
 		if (
 			state.fleetConsoleOpen === prev.fleetConsoleOpen &&
 			state.orchestratorViewOpen === prev.orchestratorViewOpen &&
-			state.statisticsOverlayOpen === prev.statisticsOverlayOpen &&
+			viewCovered(state) === viewCovered(prev) &&
 			state.spotlightTileId === prev.spotlightTileId
 		) {
 			return;
@@ -1314,7 +1314,7 @@ function computeWebglBudget(): Set<string> {
 
 	const ui = useWindowUiStore.getState();
 	const act = usePtyActivityStore.getState();
-	const fleetShowing = ui.fleetConsoleOpen && !ui.statisticsOverlayOpen;
+	const fleetShowing = ui.fleetConsoleOpen && !viewCovered(ui);
 	let fleetConsole: {
 		spotlightPaneId: string | null;
 		tilePaneIds: ReadonlySet<string>;
@@ -2893,6 +2893,91 @@ export async function setAllTerminalsFontFamily(
 	}
 }
 
+/** Make a mounted terminal ready for another PTY than the one it showed. */
+function forgetOldPty(
+	paneId: string,
+	managed: ManagedTerminal,
+	snapshot: string | Uint8Array | null,
+): void {
+	managed.term.reset();
+	// term.reset() clears xterm's own mouse modes, so drop our record of what the
+	// old program wanted alongside them — it describes a process that no longer
+	// exists, and leaving it would strand a mouse badge on the fresh shell.
+	// The pane's override in `paneMouseOverrides` deliberately survives: it is the
+	// user's decision about this pane, and a restart to pick up an Environment
+	// Bundle must not quietly revoke it. See ADR-0031.
+	managed.wantedMouseModes.clear();
+	// A sweep still queued when the reset lands would never run its completion
+	// callback, stranding the guard above zero — after which every DECRST the new
+	// program sends is mistaken for our own and the pane keeps a badge forever.
+	managed.sweepingMouseModes = 0;
+	managed.ptyId = "";
+	bumpPaneRevision(paneId);
+	managed.ready = false;
+	managed.suppressActivity = true;
+	managed.lastInputAt = 0;
+	managed.bytesSinceIdle = 0;
+	managed.lastOutputChunkAt = 0;
+	managed.restoreData = snapshot;
+	// A restart spawns a new PTY, so the parked scrollback describes the program
+	// that just died however fresh it is.
+	managed.restoreIsLive = false;
+	managed.restoring = false;
+	// These three are what the previous implementation missed. After the first
+	// spawn `flushStartupBuffer` sets startupBuffer to null and leaves
+	// startupFlushScheduled true, so without resetting them the output handler
+	// stops buffering and the flush early-returns — meaning neither the parked
+	// scrollback nor a pending agent command would ever be delivered.
+	managed.startupBuffer = [];
+	managed.startupFlushScheduled = false;
+	managed.startupShellReady = false;
+	managed.awaitingTaskStart = false;
+	managed.awaitingTypedAgentStart = false;
+	// `settled` deliberately stays true: the pane is already projected and
+	// painted, and clearing it would make the flush wait for the safety timeout.
+}
+
+/**
+ * Another PTY took the place of the one this Window shows in `paneId`: the
+ * backend started a Repeating task's Run there (ADR-0103), or another Window
+ * restarted the pane. Shown or hidden, the pane goes on with that one;
+ * nothing is started or killed. A pane that shows none yet attaches when it
+ * is first shown.
+ */
+export async function followReplacedPty(
+	paneId: string,
+	ptyId: string,
+	cwd: string,
+): Promise<void> {
+	const managed = instances.get(paneId);
+	const act = usePtyActivityStore.getState();
+	const oldPtyId = managed?.ptyId || act.panePtyMap[paneId] || "";
+	if (!ptyId || !oldPtyId || oldPtyId === ptyId) return;
+	managed?.cleanup?.();
+	stopBackgroundTracking(oldPtyId);
+	// Its backend forgot it already.
+	act.removePty(oldPtyId, { local: true });
+	act.removePane(paneId);
+	if (!managed || managed.deferredInit !== null) {
+		followHiddenPty(paneId, ptyId, cwd);
+		if (!managed) return;
+		managed.ptyId = ptyId;
+		bumpPaneRevision(paneId);
+		await loadScrollback(paneId, managed);
+		return;
+	}
+	managed.cleanup = null;
+	forgetOldPty(paneId, managed, null);
+	managed.startupBuffer = null;
+	managed.startupShellReady = true;
+	managed.ptyId = ptyId;
+	bumpPaneRevision(paneId);
+	await loadScrollback(paneId, managed);
+	// Replaced again, or closed, meanwhile.
+	if (managed.ptyId !== ptyId || instances.get(paneId) !== managed) return;
+	await initPty(paneId, managed, cwd);
+}
+
 /**
  * Restart a MOUNTED pane's PTY in place: kill the old shell and spawn a fresh
  * one that picks up the current workspace environment. The pane, its portal
@@ -2958,42 +3043,7 @@ export async function restartPanePty(
 		setPendingAgent(paneId, { commands: [opts.agentCommand] });
 	}
 
-	managed.term.reset();
-	// term.reset() clears xterm's own mouse modes, so drop our record of what the
-	// old program wanted alongside them — it describes a process that no longer
-	// exists, and leaving it would strand a mouse badge on the fresh shell.
-	// The pane's override in `paneMouseOverrides` deliberately survives: it is the
-	// user's decision about this pane, and a restart to pick up an Environment
-	// Bundle must not quietly revoke it. See ADR-0031.
-	managed.wantedMouseModes.clear();
-	// A sweep still queued when the reset lands would never run its completion
-	// callback, stranding the guard above zero — after which every DECRST the new
-	// program sends is mistaken for our own and the pane keeps a badge forever.
-	managed.sweepingMouseModes = 0;
-	managed.ptyId = "";
-	bumpPaneRevision(paneId);
-	managed.ready = false;
-	managed.suppressActivity = true;
-	managed.lastInputAt = 0;
-	managed.bytesSinceIdle = 0;
-	managed.lastOutputChunkAt = 0;
-	managed.restoreData = snapshot;
-	// A restart spawns a new PTY, so the parked scrollback describes the program
-	// that just died however fresh it is.
-	managed.restoreIsLive = false;
-	managed.restoring = false;
-	// These three are what the previous implementation missed. After the first
-	// spawn `flushStartupBuffer` sets startupBuffer to null and leaves
-	// startupFlushScheduled true, so without resetting them the output handler
-	// stops buffering and the flush early-returns — meaning neither the parked
-	// scrollback nor a pending agent command would ever be delivered.
-	managed.startupBuffer = [];
-	managed.startupFlushScheduled = false;
-	managed.startupShellReady = false;
-	managed.awaitingTaskStart = false;
-	managed.awaitingTypedAgentStart = false;
-	// `settled` deliberately stays true: the pane is already projected and
-	// painted, and clearing it would make the flush wait for the safety timeout.
+	forgetOldPty(paneId, managed, snapshot);
 
 	await initPty(paneId, managed, opts.cwd, opts.freshLog);
 }

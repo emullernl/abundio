@@ -825,6 +825,9 @@ export function applyTheme(theme: AppTheme) {
 	root.style.setProperty("--error", theme.ui.error);
 	root.style.setProperty("--warning", theme.ui.warning);
 	root.style.setProperty("--success", theme.ui.success);
+	// For what the browser draws itself, such as a date field's icon. Only a
+	// control that asks for it follows (`colorScheme: "var(--color-scheme)"`).
+	root.style.setProperty("--color-scheme", theme.variant);
 	// A card a shade darker than the sidebar (the Agents list's groups): a
 	// dark theme takes a lot of black for it to show, a light one very little.
 	root.style.setProperty("--sunken-card-bg", sunkenCardBg(theme.variant));

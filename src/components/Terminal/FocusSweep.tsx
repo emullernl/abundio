@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useFocusSweepStore, waitForSmoothFrames } from "../../lib/focusSweep";
-import { useWindowUiStore } from "../../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../../stores/windowUiStore";
 
 /**
  * The **Focus sweep** overlay for one Pane: a comet — bright head, fading tail
@@ -26,7 +26,7 @@ export const FocusSweep = memo(function FocusSweep({
 	// z-index is not contained by the workspace layer, so it would draw over the
 	// Console across the whole width of the hidden pane.
 	const fleetShowing = useWindowUiStore(
-		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
+		(s) => s.fleetConsoleOpen && !viewCovered(s),
 	);
 	if (!sweepSlotDraws(nonce, fleetShowing, inFleetTile)) return null;
 	return <SweepRun key={nonce} nonce={nonce} />;

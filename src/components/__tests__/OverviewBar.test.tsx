@@ -30,6 +30,8 @@ function baseProps(): OverviewBarProps {
 		prPollingEnabled: true,
 		showAgentWaiting: true,
 		statisticsOpen: false,
+		repeatingTasksOpen: false,
+		onToggleRepeatingTasks: () => {},
 		onToggleStatistics: () => {},
 		fleetConsoleOpen: false,
 		onToggleFleetConsole: () => {},

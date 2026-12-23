@@ -46,6 +46,7 @@ pub struct StatusStore {
     pane_agent_changes: std::sync::OnceLock<crossbeam_channel::Sender<PaneAgentChange>>,
     /// Where every change of what an Agent is at goes (`interrupted.rs`).
     work_signals: std::sync::OnceLock<crossbeam_channel::Sender<WorkSignal>>,
+    state_changes: std::sync::OnceLock<crossbeam_channel::Sender<StateChange>>,
     /// PTYs whose resume found nothing, so the plain start in its spawn
     /// script ran instead (the Orchestrator, ADR-0057).
     resume_failed: dashmap::DashSet<String>,
@@ -131,6 +132,15 @@ pub enum WorkEvent {
     /// too, so it is not believed at once.
     Ended,
     TurnStarted,
+}
+
+/// A PTY's status moved from one state to another, whoever caused it and
+/// whether or not a Window watches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateChange {
+    pub pty_id: String,
+    pub from: DotState,
+    pub to: DotState,
 }
 
 /// One PTY's [`PaneAgent`] changed.
@@ -320,8 +330,9 @@ impl StatusStore {
                 before.last_output_chunk_at = g.last_output_chunk_at;
             }
         }
-        let worked = work_in(&before);
+        let (worked, was) = (work_in(&before), before.state);
         let after = reduce(before, event, config);
+        self.state_change(pty_id, was, after.state);
         if output {
             self.gates.insert(
                 pty_id.to_string(),
@@ -353,6 +364,18 @@ impl StatusStore {
     /// starts. Sending never blocks: locks of the store may be held.
     pub fn on_work_signal(&self, signals: crossbeam_channel::Sender<WorkSignal>) {
         let _ = self.work_signals.set(signals);
+    }
+
+    /// Hear of every change of state, the idle scan's of a PTY no Window
+    /// watches included. Once, at startup. Sending never blocks.
+    pub fn on_state_change(&self, changes: crossbeam_channel::Sender<StateChange>) {
+        let _ = self.state_changes.set(changes);
+    }
+
+    fn state_change(&self, pty_id: &str, from: DotState, to: DotState) {
+        if let Some(tx) = self.state_changes.get().filter(|_| from != to) {
+            let _ = tx.send(StateChange { pty_id: pty_id.to_string(), from, to });
+        }
     }
 
     fn work_signal(&self, pty_id: &str, what: WorkEvent) {
@@ -395,6 +418,7 @@ impl StatusStore {
             }
             if after.state != before.state {
                 let changed = work_in(&before) != work_in(&after);
+                self.state_change(entry.key(), before.state, after.state);
                 *entry = after;
                 if changed {
                     self.work_signal(entry.key(), WorkEvent::Changed);

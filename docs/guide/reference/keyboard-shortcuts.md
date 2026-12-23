@@ -59,6 +59,7 @@ On Windows and Linux the split shortcuts use **Ctrl+Alt**. Some Linux window man
 | Toggle explorer panel | `Cmd+Shift+E` | `Ctrl+Shift+E` |
 | Toggle notes panel | `Cmd+Shift+K` | `Ctrl+Shift+K` |
 | Toggle statistics | `Cmd+Shift+S` | `Ctrl+Shift+S` |
+| Toggle repeating tasks | `Cmd+Shift+R` | `Ctrl+Shift+R` |
 | Toggle Orchestrator | `Cmd+Shift+O` | `Ctrl+Shift+O` |
 
 ## Fleet Console

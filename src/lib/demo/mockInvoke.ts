@@ -11,9 +11,11 @@
 import { commandEntry } from "../commands";
 import type { MarkdownView, OrchestratorFileTab } from "../ipc";
 import { RESYNC_MARK } from "../ptyResync";
+import type { RepeatingAction, RepeatingTaskInput } from "../repeatingTasks";
 import type { PromptActionRow } from "../types";
 import * as fixtures from "./fixtures";
 import { publish } from "./mockBus";
+import * as repeating from "./repeating";
 import { seedPaneActivity } from "./seed";
 import * as telemetry from "./telemetry";
 import { DEMO_FALLBACK, encodeBase64, TRANSCRIPTS } from "./transcripts";
@@ -190,8 +192,12 @@ const DEMO_PASTED_PNG =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 export function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
-	const result = dispatch(cmd, args ?? {});
-	return Promise.resolve(result as T);
+	try {
+		return Promise.resolve(dispatch(cmd, args ?? {}) as T);
+	} catch (e) {
+		// A refusal, as Rust answers one.
+		return Promise.reject(e);
+	}
 }
 
 function dispatch(cmd: string, args: Record<string, unknown>): unknown {
@@ -343,6 +349,25 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		}
 		case "note_get":
 			return { content: "", revision: 0 };
+		// ── Repeating tasks (ADR-0103) ──
+		case "repeating_tasks_list":
+			return repeating.list();
+		case "repeating_task_runs":
+			return repeating.runs(String(args.taskId));
+		case "repeating_task_create":
+			return repeating.create(
+				String(args.workspaceId),
+				args.task as RepeatingTaskInput,
+			);
+		case "repeating_task_update":
+			return repeating.update(
+				String(args.taskId),
+				args.task as RepeatingTaskInput,
+			);
+		case "repeating_task_act":
+			return repeating.act(String(args.taskId), args.action as RepeatingAction);
+		case "repeating_notices_claim":
+			return [];
 		case "agent_signals_list":
 			return [];
 

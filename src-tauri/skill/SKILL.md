@@ -132,6 +132,20 @@ If Abundio on that Host restarts while you work, it starts you again in this
 conversation, with or without an app, and may tell you to continue. Commands
 and subagents you had running are gone then: check what is done first.
 
+## When you are one run of a repeating task
+
+If your first prompt says that Abundio started you as a run of a repeating
+task, end by reporting it, from your own pane, once the work is over:
+
+- `abundio task done "<short summary>"`: this run is done. Abundio closes
+  your Tab after this turn, unless the user typed in it.
+- `abundio task done --last "<short summary>"`: done, and nothing is left for
+  a later run, so the repeating task ends.
+- `abundio task failed "<reason>"`: you could not do it.
+
+Without a report the run counts as failed. In any other pane these answer
+`no_run`; you cannot make or change repeating tasks yourself.
+
 ## Reaching the user
 
 These act on your own pane only.

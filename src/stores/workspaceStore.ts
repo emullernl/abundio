@@ -47,6 +47,7 @@ import {
 	insertBesideNode,
 	parseTabLayout,
 	pruneOrphanDerived,
+	replacedPtys,
 	setAgentHandle,
 	setAgentId,
 	setAgentSessionId,
@@ -61,7 +62,11 @@ import { dropRemovedWorktrees } from "../lib/removedWorktrees";
 import { relaunchCommandForPane, terminalNodes } from "../lib/sessionResume";
 import { PROFILE_CONTAINER } from "../lib/sharedContainer";
 import { FIRST_TAB_NAME, nextTabName } from "../lib/tabName";
-import { detachTerminal, teardownTerminal } from "../lib/terminalManager";
+import {
+	detachTerminal,
+	followReplacedPty,
+	teardownTerminal,
+} from "../lib/terminalManager";
 import type {
 	CodingAgent,
 	PaneNode,
@@ -2438,9 +2443,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 // Rust's layout, when it differs from what this Window predicted or another
 // Window changed it (ADR-0063).
 onLayoutFromRust((tabId, layoutJson) => {
+	const ws = useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
+	const before = ws?.tabs.find((t) => t.id === tabId)?.layoutJson ?? "";
 	useWorkspaceStore.setState((state) => ({
 		workspaces: updateTabInWorkspaces(state.workspaces, tabId, layoutJson),
 	}));
+	for (const p of replacedPtys(before, layoutJson)) {
+		void followReplacedPty(p.paneId, p.ptyId, p.cwd ?? ws?.rootFolder ?? "");
+	}
 });
 
 /** A Profile's Workspaces changed on their backend (`workspaces-changed`). */

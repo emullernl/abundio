@@ -65,6 +65,32 @@ export function workspaceAgentPanes(
 	return out;
 }
 
+/** `panes` plus the pane a **Repeating task** being changed runs in, when it
+ *  still exists but no Agent runs there now. */
+export function withTargetPane(
+	panes: AgentPane[],
+	ws: Pick<WorkspaceWithTabs, "tabs">,
+	task: { targetPaneId: string | null; agentId: string } | undefined,
+): AgentPane[] {
+	const paneId = task?.targetPaneId;
+	if (!task || !paneId || panes.some((p) => p.paneId === paneId)) return panes;
+	for (const tab of ws.tabs) {
+		const layout = parseTabLayout(tab.layoutJson);
+		if (!layout || !collectTerminalIds(layout).includes(paneId)) continue;
+		return [
+			...panes,
+			{
+				paneId,
+				tabId: tab.id,
+				tabName: tab.name,
+				agentId: task.agentId,
+				busy: null,
+			},
+		];
+	}
+	return panes;
+}
+
 /**
  * The pane **Restart agent** acts on without asking: the focused pane (or
  * Focused tile) if it runs an Agent, else the Workspace's only agent pane.

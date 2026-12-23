@@ -70,6 +70,20 @@ export function collectTerminals(
 	return [...collectTerminals(tree.first), ...collectTerminals(tree.second)];
 }
 
+/** The panes whose PTY another one replaced between two layouts of one Tab:
+ *  both layouts name a PTY, and not the same one. */
+export function replacedPtys(
+	before: string,
+	after: string,
+): { paneId: string; ptyId: string; cwd?: string }[] {
+	const [old, now] = [parseTabLayout(before), parseTabLayout(after)];
+	if (!old || !now) return [];
+	const had = new Map(collectTerminals(old).map((t) => [t.id, t.ptyId]));
+	return collectTerminals(now)
+		.filter((t) => t.ptyId && had.get(t.id) && had.get(t.id) !== t.ptyId)
+		.map((t) => ({ paneId: t.id, ptyId: t.ptyId, cwd: t.cwd }));
+}
+
 /**
  * Set the agentId on the terminal node with the given paneId.
  * Pass `undefined` to clear it. Returns a new tree with structural sharing.

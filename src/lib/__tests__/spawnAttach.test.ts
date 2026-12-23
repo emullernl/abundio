@@ -54,6 +54,7 @@ import {
 	attachNotice,
 	createTerminal,
 	ensurePtySpawned,
+	followReplacedPty,
 	getTerminal,
 	killUnmountedPanePty,
 	markSettled,
@@ -125,6 +126,29 @@ describe("one PTY per pane, the Window's side (ADR-0096)", () => {
 			expect.any(Number),
 		);
 		teardownTerminal("pane-a");
+	});
+
+	it("follows a PTY the backend put in place of the shown one (ADR-0103)", async () => {
+		spawn.mockImplementation((o: { ptyId: string }) =>
+			Promise.resolve(o.ptyId),
+		);
+		const managed = await mount("pane-r");
+		await vi.waitFor(() => expect(managed.ready).toBe(true));
+		const old = managed.ptyId;
+		await followReplacedPty("pane-r", "run-2", "/w");
+		expect(managed.ptyId).toBe("run-2");
+		expect(managed.ready).toBe(true);
+		const act = usePtyActivityStore.getState();
+		expect(act.panePtyMap["pane-r"]).toBe("run-2");
+		expect(act.activities[old]).toBeUndefined();
+		// Nothing started, nothing killed.
+		expect(spawn).toHaveBeenCalledTimes(1);
+		expect(kill).not.toHaveBeenCalled();
+		// The same one again changes nothing.
+		readLog.mockClear();
+		await followReplacedPty("pane-r", "run-2", "/w");
+		expect(readLog).not.toHaveBeenCalled();
+		teardownTerminal("pane-r");
 	});
 
 	it("types each queued command as a line of its own, in one write (ABUNDIO-60)", async () => {

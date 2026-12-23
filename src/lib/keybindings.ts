@@ -33,6 +33,7 @@ export type KeyAction =
 	| "toggle-markdown-preview"
 	| "open-markdown-window"
 	| "toggle-statistics-overlay"
+	| "toggle-repeating-tasks"
 	| "toggle-fleet-console"
 	| "toggle-orchestrator-view"
 	| "fleet-spotlight"
@@ -124,6 +125,7 @@ const WORKSPACE_GLOBAL_ACTIONS: Set<KeyAction> = new Set([
 	"toggle-right-sidebar-notes",
 	"toggle-markdown-preview",
 	"toggle-statistics-overlay",
+	"toggle-repeating-tasks",
 	"toggle-fleet-console",
 	"toggle-orchestrator-view",
 	"open-settings",
@@ -442,6 +444,13 @@ const DEFAULT_BINDINGS: KeyBinding[] = [
 		action: "toggle-statistics-overlay",
 	},
 	{
+		key: "r",
+		meta: isMac,
+		shift: true,
+		ctrl: !isMac,
+		action: "toggle-repeating-tasks",
+	},
+	{
 		key: "a",
 		meta: isMac,
 		shift: true,
@@ -615,6 +624,10 @@ export const ACTION_META: Record<KeyAction, ActionMeta> = {
 	},
 	"toggle-statistics-overlay": {
 		label: "Toggle statistics",
+		category: "Panels",
+	},
+	"toggle-repeating-tasks": {
+		label: "Toggle repeating tasks",
 		category: "Panels",
 	},
 	"toggle-fleet-console": {

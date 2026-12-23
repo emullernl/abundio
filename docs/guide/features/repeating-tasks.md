@@ -1,0 +1,91 @@
+---
+title: Repeating tasks
+description: Let an Agent do the same task again and again, on an interval, at set times or back-to-back, and see how every run went.
+sidebar:
+  order: 3.5
+---
+
+A **Repeating task** is a task that Abundio starts for you over and over: every two hours, each weekday morning, or again as soon as the last one is done. Each time it starts is a **run**: an Agent gets your task in a fresh session, does the work, and tells Abundio how it went.
+
+![The Repeating tasks overview](../images/repeating-tasks.png)
+
+## Make one
+
+1. Open [New task](new-task.md) (**Cmd+Shift+T** / **Ctrl+Shift+T**) and **Describe** the task. A GitHub issue cannot repeat.
+2. Under **Repeat**, choose when it runs:
+   - **On an interval**: every so many minutes, hours or days, counted from one start to the next. At least 1 minute, at most 4 weeks. The first run starts right away.
+   - **At set times**: on the weekdays you pick, at one time of day. The time is in the time zone of the computer you made the task on, also when it runs on a Host elsewhere.
+   - **Back-to-back**: the next run starts when the last one ends, after a pause if you fill one in. The first run starts right away.
+3. Set limits if you want them. All are optional:
+   - **Stop after (runs)**: the task ends after this many runs.
+   - **Stop on**: the task ends at this date and time. Without a time it ends at the end of that day.
+   - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
+4. Under **Where**, choose **New tab** (each run gets a Tab of its own, in the background) or **Existing agent** (each run replaces the session in that Agent's pane with a fresh one, and waits while that Agent is busy or you are typing there).
+5. Pick the Agent and click **Save and repeat**. The overview opens with your task in it.
+
+A run never takes your keyboard focus and never switches your view.
+
+:::caution[Permission prompts hold a run up]
+An Agent that asks for permission waits until you answer, also at night. Before you leave a task alone, allow what it needs in the Agent's own settings. Allow at least the command every run ends with, `abundio task`. In Claude Code, for example, add this to `.claude/settings.json` in the project:
+
+```json
+{ "permissions": { "allow": ["Bash(abundio task:*)"] } }
+```
+:::
+
+## How a run ends
+
+Abundio adds a short instruction to your task: the Agent must report the end of the run with one of these commands.
+
+| Command | What it means |
+| --- | --- |
+| `abundio task done "<summary>"` | The run went well. |
+| `abundio task done --last "<summary>"` | The run went well and nothing is left to do, so the task ends. |
+| `abundio task failed "<reason>"` | The Agent could not do it. |
+
+They work only in the pane of a run. **Show prompt** in the dialog shows your task without this instruction.
+
+A run ends in one of these ways:
+
+- **Good**: the Agent reported that it is done. The Tab made for the run closes, unless you typed in it.
+- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first, unless you typed something in its pane that may not be sent yet. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good.
+- **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
+- **Interrupted**: Abundio stopped during the run.
+- **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
+
+After three failed runs in a row the task pauses itself. It also pauses when its Agent is switched off or the pane it uses is closed.
+
+## The overview
+
+Open it with **Cmd+Shift+R** (macOS) / **Ctrl+Shift+R** (Windows/Linux), the button with two arrows at the right of the Overview bar, or **Repeating Tasks** in the Command palette. Close it with **Esc**.
+
+It lists every repeating task of the Profile's Workspaces, also those on [Hosts](remote-hosts.md) you have joined. For each task you see when the next run starts, how many runs there were and how the last one ended. Click **Runs** to see the last 50 runs, and click a run to read the Agent's own summary, or the end of its screen if it left none.
+
+With the buttons on a task you can:
+
+- **Go to agent**: jump to the pane of the current or last run, while it exists.
+- **Run now**: start a run at once, also of a paused task.
+- **Stop run**: end the run that is going on. Its pane stays.
+- **Pause** and **Resume**: a run that is going on finishes first when you pause.
+- **Edit**: change anything about the task. The change counts from the next run.
+- **Delete**: remove the task and its past runs. A run that is going on continues as an ordinary Agent.
+
+A task that has reached its number of runs or its end date can be resumed only after you raise that limit.
+
+## When you are told
+
+A run that goes well is silent: no notification, and no number on the app icon. You are told when:
+
+- an Agent asks you something during a run (the task then says **Waiting for you**)
+- a run fails
+- a task pauses itself
+- a task ends by itself
+
+## When tasks run
+
+A task runs where its Workspace's terminals run, and only while that Workspace is open:
+
+- **On this computer**, Abundio must be running and the computer awake.
+- **On a Host**, the Abundio server starts the runs, also when no computer is connected and after the server restarts. What you should know is kept until you connect again. See [Remote hosts](remote-hosts.md#repeating-tasks-on-a-host).
+
+The Agent must be able to take a task when it starts, and the terminal's shell must be zsh or bash, as for [New task](new-task.md#which-agents-can-take-a-task).

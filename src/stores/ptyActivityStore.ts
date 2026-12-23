@@ -40,6 +40,7 @@ import {
 } from "../lib/windowFocus";
 import { rememberOpened } from "../lib/workspaceRestore";
 import { currentNotificationTitle } from "./profileStore";
+import { isQuietPane, useRepeatingTasksStore } from "./repeatingTasksStore";
 import { useWorkspaceStore } from "./workspaceStore";
 
 // ── Constants ──
@@ -1313,6 +1314,13 @@ subscribeStatusChange(({ ptyId, prev, next, cause, attached }) => {
 	// be the first of two pings for one Turn — and the alarming one is the one
 	// the Agent handles itself. Turn failures still notify (ADR-0026).
 	if (cause.kind === "hook" && cause.transition === "errorMidTurn") return;
+	// A new Turn, whoever started it: what it ends in is news again.
+	if (next.state === "active" && prev.state !== "waiting") {
+		const { panePtyMap } = usePtyActivityStore.getState();
+		const paneId = getPtyToPaneMap(panePtyMap)[ptyId];
+		if (paneId) useRepeatingTasksStore.getState().noteNewTurn(paneId);
+		return;
+	}
 	if (
 		next.state !== "ready" &&
 		next.state !== "error" &&
@@ -1325,6 +1333,9 @@ subscribeStatusChange(({ ptyId, prev, next, cause, attached }) => {
 	const windowAwayLongEnough =
 		blurredMs !== null && blurredMs >= NOTIFICATION_BLUR_THRESHOLD_MS;
 	const paneId = getPtyToPaneMap(panePtyMap)[ptyId];
+
+	// A Repeating task's Run that goes well asks for nothing (ADR-0103).
+	if (next.state === "ready" && paneId && isQuietPane(paneId)) return;
 
 	// "waiting" (agent blocked on the user) notifies whenever the pane is not on
 	// screen — window blurred OR the pane is in a background tab/workspace.

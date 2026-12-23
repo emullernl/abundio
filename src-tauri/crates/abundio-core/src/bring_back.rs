@@ -463,6 +463,11 @@ impl BringBack {
 
     // ── What Clients ask ──
 
+    /// Whether the server is about to start `pane`'s Agent.
+    pub fn brings_back(&self, pane: &str) -> bool {
+        self.lock().panes.iter().any(|p| p.pane_id == pane)
+    }
+
     /// Wait until the server has started `pane`'s Agent, if it is about to.
     pub fn wait_for(&self, pane: &str) -> Waited {
         let until = Instant::now() + CLIENT_WAIT;
@@ -948,6 +953,7 @@ impl BringBack {
             agent_id: task.is_some().then_some(def.id.as_str()),
             task,
             typed,
+            replaces: None,
         };
         let pty = spawn::start(host, start, || Ok(())).map_err(|e| e.message)?;
         if !is_open(host, p) || !self.is_planned(p) {

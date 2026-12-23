@@ -75,6 +75,19 @@ describe("Fleet Console visibility and clicks", () => {
 		expect(isPaneVisible("pane-1")).toBe(true);
 	});
 
+	it("a view drawn over the panes hides them, and a click leaves it", () => {
+		useWindowUiStore.setState({ repeatingTasksOpen: true });
+		expect(isPaneVisible("pane-1")).toBe(false);
+		handleNotificationClick({
+			type: "pty",
+			workspaceId: "ws-1",
+			tabId: "tab-1",
+			paneId: "pane-1",
+		});
+		expect(useWindowUiStore.getState().repeatingTasksOpen).toBe(false);
+		expect(isPaneVisible("pane-1")).toBe(true);
+	});
+
 	it("in the console, only tiles count as visible", () => {
 		useWindowUiStore.setState({ fleetConsoleOpen: true });
 		expect(isPaneVisible("pane-1")).toBe(false);

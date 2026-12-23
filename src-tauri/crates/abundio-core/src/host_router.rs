@@ -336,6 +336,7 @@ const HOST_EVENTS: &[&str] = &[
     "agent-control-request",
     "agent-hook-applied",
     crate::control_signals::CHANGED_EVENT,
+    crate::repeating_runs::CHANGED_EVENT,
     "app-metrics",
     "container-changed",
     "profile-container-changed",
