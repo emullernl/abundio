@@ -86,6 +86,12 @@ pub struct FolderRow {
     pub kind: String,
 }
 
+/// A field that is there, `null` included: serde alone reads `null` as one
+/// left out.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceUpdate {
@@ -93,6 +99,8 @@ pub struct WorkspaceUpdate {
     pub root_folder: Option<String>,
     pub agent_presets_json: Option<String>,
     pub file_tabs_json: Option<String>,
+    /// `null` is Auto-detect; left out leaves it as it is.
+    #[serde(default, deserialize_with = "given")]
     pub base_branch: Option<Option<String>>,
     pub last_branch: Option<String>,
     pub worktree_setup_commands: Option<String>,
@@ -608,6 +616,25 @@ impl WorkspaceStore {
         conn.execute(&sql, param_refs.as_slice())?;
 
         Ok(())
+    }
+
+    /// Copy the **Base branch** of `from` (a repository's main worktree) to
+    /// `id`, a new worktree's Workspace of the same Profile. Never over one it
+    /// has, and nothing when `from` is on Auto-detect. The branch, when copied.
+    pub fn inherit_base_branch(&self, id: &str, from: &str) -> Result<Option<String>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "UPDATE workspaces SET updated_at = unixepoch(),
+                        base_branch = (SELECT base_branch FROM workspaces WHERE id = ?2)
+                 WHERE id = ?1 AND COALESCE(base_branch, '') = ''
+                   AND EXISTS (SELECT 1 FROM workspaces s WHERE s.id = ?2
+                               AND s.profile_id = workspaces.profile_id AND COALESCE(s.base_branch, '') <> '')
+                 RETURNING base_branch",
+                [id, from],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     // ── Orchestrator workspace (ADR-0057) ──
@@ -2032,6 +2059,43 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_worktree_copies_a_base_branch_once_and_only_within_its_profile() {
+        let store = test_store();
+        let make = |name: &str, profile: &str| store.create(name, &format!("/{name}"), profile).unwrap().workspace.id;
+        let set = |id: &str, base: Option<&str>| {
+            let to = serde_json::json!({ "baseBranch": base });
+            store.update(id, serde_json::from_value(to).unwrap()).unwrap();
+        };
+        let base = |id: &str| {
+            let all = store.list(DEFAULT_PID).unwrap();
+            all.into_iter().find(|w| w.workspace.id == id).unwrap().workspace.base_branch
+        };
+        let (main, linked) = (make("main", DEFAULT_PID), make("linked", DEFAULT_PID));
+        // Auto-detect, stored either way, gives nothing.
+        assert_eq!(store.inherit_base_branch(&linked, &main).unwrap(), None);
+        set(&main, Some(""));
+        assert_eq!(store.inherit_base_branch(&linked, &main).unwrap(), None);
+        assert_eq!(base(&linked), None);
+
+        set(&main, Some("develop"));
+        assert_eq!(store.inherit_base_branch(&linked, &main).unwrap().as_deref(), Some("develop"));
+        assert_eq!(base(&linked).as_deref(), Some("develop"));
+        set(&main, Some("release"));
+        assert_eq!(store.inherit_base_branch(&linked, &main).unwrap(), None);
+        assert_eq!(base(&linked).as_deref(), Some("develop"));
+
+        // Back on Auto-detect is saved, and is what the next one copies.
+        set(&linked, None);
+        assert_eq!(base(&linked), None);
+        store.update(&main, serde_json::from_value(serde_json::json!({ "name": "renamed" })).unwrap()).unwrap();
+        assert_eq!(base(&main).as_deref(), Some("release"), "an update that does not name it leaves it");
+
+        store.conn.lock().unwrap().execute("INSERT INTO profiles (id, name, position) VALUES ('p2', 'Two', 1)", []).unwrap();
+        let foreign = make("foreign", "p2");
+        assert_eq!(store.inherit_base_branch(&foreign, &main).unwrap(), None);
     }
 
     #[test]

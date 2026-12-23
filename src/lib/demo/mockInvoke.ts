@@ -409,6 +409,13 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// ── Worktrees (demo treats every repo as a lone main worktree) ──
 		case "list_repo_worktrees":
 			return [];
+		case "worktree_add":
+			return {
+				path: String(args.path ?? ""),
+				branch: String(args.branch ?? ""),
+				isPrimary: false,
+				exists: true,
+			};
 		case "worktree_dirty":
 			return false;
 		case "worktree_removals_list":

@@ -586,6 +586,8 @@ impl Work<'_> {
             }
             None => None,
         };
+        // Last, so a worktree that is taken back changes no Workspace it had.
+        inherit_base_branch(host, &id, primary_id);
         spawn::announce_open(host, &self.profile_id, &id)?;
         let now = host.workspaces.list_work(&self.profile_id)?.into_iter().find(|w| w.workspace.id == id);
         Ok((now.unwrap_or(ws), placed))
@@ -682,6 +684,11 @@ impl Work<'_> {
                 Ok(_) => {}
                 Err(e) => note = Some(format!("it runs on the host, not in the Profile container: {e}")),
             }
+        }
+        // A linked worktree compares against its main worktree's base branch,
+        // and so do its siblings, which take it from this one.
+        if let Some(main) = spawn::main_worktree(host, &id, &focal_text) {
+            inherit_base_branch(host, &id, &main);
         }
         // The repository's other worktrees come along, not opened (ADR-0017).
         let mut siblings = Vec::new();
@@ -938,7 +945,19 @@ fn add_sibling(host: &Host<'_>, profile_id: &str, folder: &str, from: &str) -> O
             return None;
         }
     }
+    inherit_base_branch(host, &ws.workspace.id, from);
     Some(ws.workspace.name)
+}
+
+/// A new worktree's Workspace takes the base branch of its repository's main
+/// one, once (`inheritBaseBranch` in the Window's store does the same).
+/// Failing leaves it on Auto-detect, which is no reason to lose the worktree.
+fn inherit_base_branch(host: &Host<'_>, id: &str, from: &str) {
+    match host.workspaces.inherit_base_branch(id, from) {
+        Ok(Some(base)) => host.git.set_base_branch(host.events.clone(), id, Some(base)),
+        Ok(None) => {}
+        Err(e) => log::warn!("[control] cannot save the base branch of {id}: {e}"),
+    }
 }
 
 fn add_error(e: crate::error::AbundioError) -> CtlError {

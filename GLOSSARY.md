@@ -200,6 +200,9 @@ _Avoid_: preferences, workspace config, settings panel (collides with **Settings
 **Worktree setup commands**: An ordered list of shell commands stored on a **main-worktree** Workspace's row and run in a newly created worktree's focal terminal immediately after an in-app **Add worktree** — and only then. A worktree created via the CLI and surfaced by live-sync is added unopened and runs nothing. The commands are sent as literal shell input (one line per command, the shell serializing them), ahead of any Agent chosen in the Add worktree dialog. Not a git "hook" and unrelated to **Agent hooks** or **Hook provisioning**.
 _Avoid_: worktree hook, setup hook, post-create hook, init script.
 
+**Base branch**: The branch a Workspace's git comparisons use as their target — the changed files against base, the **Commits** list ("ahead of"), the **Branch stat** and **Commit diff pane** diffs. Chosen per Workspace in the **Git changes tab** ("vs <branch>"), or **Auto-detect**, which takes the repository's default branch (`origin/HEAD`, else `main`, else `master`). Changing a Workspace's base branch never changes another Workspace's. A new **Linked worktree** copies the base branch of the Profile's Workspace bound to the repository's main working tree — whether added in Abundio, discovered from a worktree created outside Abundio, or added through New Workspace — and keeps it from then on, as its own to change. When the Profile has no such Workspace, the new Workspace starts on Auto-detect.
+_Avoid_: target branch (use base branch in code and UI), default branch (that is only what Auto-detect picks).
+
 **Pane**: A leaf slot within a Workspace tab. Panes form a recursive binary split tree (`PaneNode`). A Pane is one of: a **terminal pane** (holds a PTY), a **file pane** (holds an open file), or a **preview pane** (renders another pane's content).
 _Avoid_: panel, window, split
 

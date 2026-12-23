@@ -15,6 +15,7 @@ import {
 	agentControl as agentControlApi,
 	containersApi,
 	fileWindows,
+	git,
 	profileContainersApi,
 	pty,
 	tabs as tabsApi,
@@ -55,6 +56,7 @@ import {
 import { workspaceForPath } from "../lib/pathOwner";
 import { setPendingAgent, setPendingTask } from "../lib/pendingAgentRegistry";
 import { perfMark } from "../lib/perfMarks";
+import { folderKey } from "../lib/remoteFolders";
 import { dropRemovedWorktrees } from "../lib/removedWorktrees";
 import { relaunchCommandForPane, terminalNodes } from "../lib/sessionResume";
 import { PROFILE_CONTAINER } from "../lib/sharedContainer";
@@ -320,6 +322,9 @@ interface WorkspaceState {
 		/** The repository's Workspace it takes its container setting from:
 		 *  a Container workspace's worktree is one too (ABIO-16). */
 		inheritFrom?: string,
+		/** The Workspace it copies its **Base branch** from: `inheritFrom` when
+		 *  left out, `null` for none (Auto-detect). */
+		baseBranchFrom?: string | null,
 	) => Promise<WorkspaceWithTabs | null>;
 	/** Remove a Linked worktree in the background (ADR-0068): it becomes a
 	 *  **Removing worktree** at once and this Window leaves it for the set's
@@ -1170,6 +1175,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// other worktree as an unopened sibling. See ADR-0017.
 		let focalFolder = rootFolder;
 		let siblings: WorktreeEntry[] = [];
+		let baseBranchFrom: string | undefined;
 		// Worktree expansion stays this computer's for now (phase 10e).
 		if (!joined)
 			try {
@@ -1182,6 +1188,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 					if (focal) {
 						focalFolder = focal.path;
 						siblings = list.filter((e) => e.path !== focal.path);
+						const main = list.find((e) => e.isPrimary);
+						if (main && main.path !== focal.path) {
+							baseBranchFrom = workspaceIdAtRoot(
+								get().workspaces,
+								profileId,
+								main.path,
+							);
+						}
 					}
 				}
 			} catch {
@@ -1196,7 +1210,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		);
 		// A joined one is marked, and routed to its Host before anything else
 		// is asked about it.
-		const workspaceWithTabs = joined
+		let workspaceWithTabs = joined
 			? { ...created, joined: { hostId: joined.hostId } }
 			: created;
 		if (joined) setJoinedWorkspace(workspaceWithTabs.id, joined.hostId);
@@ -1242,13 +1256,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				}
 			}
 		}
+		workspaceWithTabs = await inheritBaseBranch(
+			workspaceWithTabs,
+			baseBranchFrom,
+		);
 		usePtyActivityStore.getState().markWorkspaceOpened(workspaceWithTabs.id);
 		const { firstTabId, firstPaneId } = seedFocalPane(workspaceWithTabs, {
 			agent,
 		});
 		const background = opts?.background ?? false;
 		set((state) => ({
-			workspaces: [...state.workspaces, workspaceWithTabs],
+			workspaces: withWorkspace(state.workspaces, workspaceWithTabs),
 			activeWorkspaceId: background
 				? state.activeWorkspaceId
 				: workspaceWithTabs.id,
@@ -1264,10 +1282,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		}));
 		useWorkspaceGitStore
 			.getState()
-			.fetch(workspaceWithTabs.id, focalFolder, null)
+			.fetch(workspaceWithTabs.id, focalFolder, workspaceWithTabs.baseBranch)
 			.catch(() => {});
 
 		// Add sibling worktrees as unopened Workspaces (deduped against existing).
+		// They take the base branch the focal one just got.
 		for (const e of siblings) {
 			await get().addDiscoveredWorktree(
 				basename(e.path),
@@ -1336,6 +1355,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Seed the focal pane first (unless it's somehow already open, where a
 		// pending command would never be consumed), then activate.
 		const hostId = opts?.joined?.hostId ?? null;
+		// It may still be adding it: then that one is used, not a second made.
+		if (!hostId) await discovering.get(entry.path)?.catch(() => {});
 		const existing = get().workspaces.find(
 			(w) =>
 				w.rootFolder === entry.path && (w.joined?.hostId ?? null) === hostId,
@@ -1353,6 +1374,24 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			if (!alreadyOpen || opts?.madeBy)
 				await inheritContainer(existing.id, opts);
 			if (alreadyOpen && opts?.madeBy) void startOpenContainer(existing.id);
+			const based = await inheritBaseBranch(existing, opts?.inheritFrom);
+			if (based !== existing) {
+				get().setWorkspaceBaseBranch(existing.id, based.baseBranch);
+				useWorkspaceGitStore
+					.getState()
+					.fetch(existing.id, entry.path, based.baseBranch)
+					.catch(() => {});
+				// A scheduler keeps the base branch it was started with; one not
+				// started yet reads the new one when the Workspace opens.
+				if (alreadyOpen) {
+					await git
+						.schedulerStop(existing.id)
+						.then(() =>
+							git.schedulerStart(existing.id, entry.path, based.baseBranch),
+						)
+						.catch((e) => console.warn("[git] cannot restart", e));
+				}
+			}
 			if (alreadyOpen && opts?.task && agent) {
 				// Its focal pane already has a PTY, so a seed would never be
 				// consumed and the task would vanish without a word. Start the
@@ -1380,7 +1419,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			} else {
 				get().beginWorkspaceSwitch(existing.id);
 			}
-			return existing;
+			return based;
 		}
 		const profileId = opts?.joined?.profileId ?? fallbackProfileId();
 		const made = await workspacesApi.create(
@@ -1390,7 +1429,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			hostId,
 		);
 		// A Joined profile's is marked and routed to its Host first.
-		const created = hostId ? { ...made, joined: { hostId } } : made;
+		let created = hostId ? { ...made, joined: { hostId } } : made;
 		if (hostId) setJoinedWorkspace(created.id, hostId);
 		// Before its first pane spawns, which opening it starts. A worktree that
 		// should be a container and cannot become one is not kept.
@@ -1400,6 +1439,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			await discardNewWorkspace(created.id);
 			throw e;
 		}
+		created = await inheritBaseBranch(created, opts?.inheritFrom);
 		usePtyActivityStore.getState().markWorkspaceOpened(created.id);
 		const { firstTabId, firstPaneId, tabName } = seedFocalPane(created, {
 			setupCommands,
@@ -1411,7 +1451,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				? withTabName(created, firstTabId, tabName)
 				: created;
 		set((state) => ({
-			workspaces: [...state.workspaces, ws],
+			workspaces: withWorkspace(state.workspaces, ws),
 			activeWorkspaceId: background ? state.activeWorkspaceId : ws.id,
 			activeTabByWorkspace: firstTabId
 				? { ...state.activeTabByWorkspace, [ws.id]: firstTabId }
@@ -1422,43 +1462,31 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		}));
 		useWorkspaceGitStore
 			.getState()
-			.fetch(ws.id, entry.path, null)
+			.fetch(ws.id, entry.path, ws.baseBranch)
 			.catch(() => {});
 		return ws;
 	},
 
-	addDiscoveredWorktree: async (name, rootFolder, inheritFrom) => {
+	addDiscoveredWorktree: async (
+		name,
+		rootFolder,
+		inheritFrom,
+		baseBranchFrom = inheritFrom,
+	) => {
 		// Dedup by folder — never create a second entry for the same worktree.
-		if (get().workspaces.some((w) => w.rootFolder === rootFolder)) {
+		if (
+			discovering.has(rootFolder) ||
+			get().workspaces.some((w) => w.rootFolder === rootFolder)
+		) {
 			return null;
 		}
-		const profileId = fallbackProfileId();
-		const ws = await workspacesApi.create(name, rootFolder, profileId);
-		// A worktree an Agent added inside a container is the container's
-		// too: never kept as a Host Workspace.
+		const adding = addDiscovered(name, rootFolder, inheritFrom, baseBranchFrom);
+		discovering.set(rootFolder, adding);
 		try {
-			await inheritContainer(ws.id, { inheritFrom });
-		} catch (e) {
-			console.warn("[container] discovered worktree not added", rootFolder, e);
-			await discardNewWorkspace(ws.id);
-			return null;
+			return await adding;
+		} finally {
+			discovering.delete(rootFolder);
 		}
-		// Unopened: not marked opened, not activated, no PTY, no agent. We still
-		// record the active tab so switching to it later renders the first tab —
-		// mirrors loadWorkspaces' default. Without this, activeTabByWorkspace[id]
-		// is undefined and no tab content shows until an app restart.
-		const firstTabId = ws.tabs[0]?.id;
-		set((state) => ({
-			workspaces: [...state.workspaces, ws],
-			activeTabByWorkspace: firstTabId
-				? { ...state.activeTabByWorkspace, [ws.id]: firstTabId }
-				: state.activeTabByWorkspace,
-		}));
-		useWorkspaceGitStore
-			.getState()
-			.fetch(ws.id, rootFolder, null)
-			.catch(() => {});
-		return ws;
 	},
 
 	removeWorktreeWorkspace: async (workspaceId, primaryCwd, worktreePath) => {
@@ -2490,6 +2518,109 @@ async function inheritContainer(
 			`The worktree's workspace could not be made a container (${String(e)}).`,
 		);
 	}
+}
+
+/** Discovered worktrees whose Workspace is being made, by folder: made on the
+ *  backend, not in the store yet. */
+const discovering = new Map<string, Promise<WorkspaceWithTabs | null>>();
+
+/** `list` with `ws`, in place of its own row when a reload of the list
+ *  brought that first. */
+function withWorkspace(
+	list: WorkspaceWithTabs[],
+	ws: WorkspaceWithTabs,
+): WorkspaceWithTabs[] {
+	return [...list.filter((w) => w.id !== ws.id), ws];
+}
+
+/** `addDiscoveredWorktree`, once its folder is known to be new. */
+async function addDiscovered(
+	name: string,
+	rootFolder: string,
+	inheritFrom: string | undefined,
+	baseBranchFrom: string | null | undefined,
+): Promise<WorkspaceWithTabs | null> {
+	const profileId = fallbackProfileId();
+	let ws = await workspacesApi.create(name, rootFolder, profileId);
+	// A worktree an Agent added inside a container is the container's
+	// too: never kept as a Host Workspace.
+	try {
+		await inheritContainer(ws.id, { inheritFrom });
+	} catch (e) {
+		console.warn("[container] discovered worktree not added", rootFolder, e);
+		await discardNewWorkspace(ws.id);
+		return null;
+	}
+	ws = await inheritBaseBranch(ws, baseBranchFrom);
+	// Unopened: not marked opened, not activated, no PTY, no agent. We still
+	// record the active tab so switching to it later renders the first tab —
+	// mirrors loadWorkspaces' default. Without this, activeTabByWorkspace[id]
+	// is undefined and no tab content shows until an app restart.
+	const firstTabId = ws.tabs[0]?.id;
+	useWorkspaceStore.setState((state) => ({
+		workspaces: withWorkspace(state.workspaces, ws),
+		activeTabByWorkspace: firstTabId
+			? { ...state.activeTabByWorkspace, [ws.id]: firstTabId }
+			: state.activeTabByWorkspace,
+	}));
+	useWorkspaceGitStore
+		.getState()
+		.fetch(ws.id, rootFolder, ws.baseBranch)
+		.catch(() => {});
+	return ws;
+}
+
+/** This computer's Workspace of `profileId` on the worktree at `root` (as git
+ *  spells it): by its folder, else by the worktree git found it in. */
+function workspaceIdAtRoot(
+	workspaces: WorkspaceWithTabs[],
+	profileId: string,
+	root: string,
+): string | undefined {
+	const key = folderKey(root);
+	const facts = useWorkspaceGitStore.getState().worktreeFacts;
+	const own = workWorkspaces(workspaces).filter(
+		(w) => !w.joined && w.profileId === profileId,
+	);
+	return (
+		own.find((w) => folderKey(w.rootFolder) === key) ??
+		own.find((w) => {
+			const found = facts[w.id]?.worktreeRoot;
+			return !!found && folderKey(found) === key;
+		})
+	)?.id;
+}
+
+/**
+ * `ws`, a worktree's new Workspace, with the **Base branch** of the Workspace
+ * `sourceId` (its repository's main worktree) saved on it: copied once, never
+ * over one it has, and only within one Profile of one backend. `ws` itself
+ * when there is nothing to copy, or when saving failed: it then stays on
+ * Auto-detect, which is no reason to lose the worktree.
+ */
+async function inheritBaseBranch(
+	ws: WorkspaceWithTabs,
+	sourceId: string | null | undefined,
+): Promise<WorkspaceWithTabs> {
+	if (ws.baseBranch || !sourceId) return ws;
+	const source = useWorkspaceStore
+		.getState()
+		.workspaces.find((w) => w.id === sourceId);
+	const baseBranch = source?.baseBranch;
+	if (
+		!baseBranch ||
+		source.profileId !== ws.profileId ||
+		source.joined?.hostId !== ws.joined?.hostId
+	) {
+		return ws;
+	}
+	try {
+		await workspacesApi.update(ws.id, { baseBranch });
+	} catch (e) {
+		console.warn("[worktree] cannot save the base branch", ws.rootFolder, e);
+		return ws;
+	}
+	return { ...ws, baseBranch };
 }
 
 /** Throws when `workspaceId` is open on the Host but `inheritContainer`

@@ -157,7 +157,7 @@
 		"git_fetch_upstream": { "args": { "cwd": true, "background?": true }, "route": { "by": "path", "arg": "cwd" }, "blocks": true, "demo": "answer" },
 		"git_pull_ff": { "args": { "cwd": true }, "route": { "by": "path", "arg": "cwd" }, "blocks": true, "demo": "answer" },
 		"list_repo_worktrees": { "args": { "cwd": true }, "route": { "by": "path", "arg": "cwd" }, "blocks": true, "demo": "answer" },
-		"worktree_add": { "args": { "primaryCwd": true, "branch": true, "path": true }, "route": { "by": "path", "arg": "primaryCwd" }, "blocks": true, "demo": "inert" },
+		"worktree_add": { "args": { "primaryCwd": true, "branch": true, "path": true }, "route": { "by": "path", "arg": "primaryCwd" }, "blocks": true, "demo": "answer" },
 		"worktree_remove": { "args": { "primaryCwd": true, "worktreePath": true, "workspaceId?": true }, "route": { "by": "path", "arg": "primaryCwd" }, "blocks": true, "demo": "inert" },
 		"worktree_removals_list": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
 		"worktrees_drop_removed": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "inert" },

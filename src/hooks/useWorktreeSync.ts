@@ -79,15 +79,18 @@ export async function reconcileRepo(commonDir: string): Promise<void> {
 
 	// addDiscoveredWorktree dedups by folder, so existing ones and our own
 	// in-app adds are no-ops. A new one takes its container setting from the
-	// repository's main worktree (ABIO-16).
+	// repository's main worktree (ABIO-16), or else another member; its base
+	// branch from the main worktree only.
 	const primary = probeOrder[0];
+	const main = facts[primary.id]?.isMainWorktree ? primary.id : null;
 	for (const entry of onDisk) {
 		if (!entry.exists) continue;
 		try {
 			await store.addDiscoveredWorktree(
 				basename(entry.path),
 				entry.path,
-				primary?.id,
+				primary.id,
+				main,
 			);
 		} catch (e) {
 			console.warn("[worktree] cannot add", entry.path, e);
