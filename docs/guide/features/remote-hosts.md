@@ -43,6 +43,23 @@ The server keeps running when you log out of the Host. To have it come back afte
 Terminals on a Mac Host have the limits of an SSH login. For example, the Keychain may be locked, and some folders need **Allow full disk access for remote users** in System Settings ▸ General ▸ Sharing ▸ Remote Login. The checklist explains this.
 :::
 
+### After you change your login on the Host
+
+Terminals and Agents on a Host have the login the server was started with. If your login on the Host changes later (you are added to a group such as `docker`, or you get another login shell, other limits or other variables in `/etc/environment`), a new SSH login has the change, but new terminals in Abundio do not.
+
+Click **Check** for the Host in **Settings ▸ Hosts**. If the server still uses an old login, the checklist says so and names every difference, for example **Missing group: docker**. It offers one of these:
+
+- **Restart with new login** starts the server again with your present login. The running panes end, as with every restart of the server, and Abundio asks first. If the server runs as a service on Linux, your background user session on the Host restarts too, which may stop other services of yours that run in it. This can take a minute; keep Abundio open until it is done, or the server stays stopped until you click **Start**.
+- **Restart server** appears when only your login shell changed. An ordinary restart is enough then.
+
+Sometimes Abundio cannot refresh the login itself. Nothing is stopped then, and the checklist says what to do:
+
+- **You have another login open on the Host** (Linux): a terminal, a desktop, or a program left running, such as `tmux`. Close it or restart the Host, then click **Check** and restart again.
+- **The Host does not let you restart your background session** (Linux): restart the Host, or run the command that the checklist shows, which needs administrator rights.
+- **The server starts when you log in on the Mac**: log out and back in on the Mac, or restart it, then click **Check** again. Logging out ends the panes that run there.
+
+Abundio looks at this only when you click **Check**.
+
 ## Open a Remote profile
 
 1. Choose **File ▸ Open Remote Profile…**.
