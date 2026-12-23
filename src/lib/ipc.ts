@@ -524,6 +524,11 @@ export const hostsApi = {
 			agents,
 			noService: true,
 		}),
+	/** Start the server again with the login its user has now (ADR-0102): new
+	 *  groups, limits and environment. Resolves with the new checklist, which
+	 *  says what to do by hand when that cannot be done from here. */
+	refreshLogin: (hostId: string, agents: string[]) =>
+		invoke<HostCheck>("host_refresh_login", { hostId, agents }),
 	/** Stop the server on a Host and delete ~/.abundio-server (phase 8d). */
 	uninstall: (hostId: string) => invoke<void>("host_uninstall", { hostId }),
 	/** The user's answer to an SSH prompt (`null`: cancelled). */
@@ -546,7 +551,15 @@ export interface HostCheckItem {
 	label: string;
 	state: "ok" | "warn" | "error" | "info";
 	fix: string | null;
-	action: "install" | "update" | "start" | "service" | "unservice" | null;
+	action:
+		| "install"
+		| "update"
+		| "start"
+		| "service"
+		| "unservice"
+		| "refresh"
+		| "restart"
+		| null;
 }
 
 /** What Host setup's probe found, and its checklist. */

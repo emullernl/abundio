@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use abundio_core::host_setup::{self, CheckItem, Probe};
+use abundio_core::host_router::{HostRouter, HostTarget};
 use serde::Serialize;
 use tauri::{AppHandle, Window};
 
@@ -42,10 +43,14 @@ pub async fn host_check(
         words.sort_unstable();
         words.dedup();
         let out = crate::remote_windows::with_ssh_mode(&app, &host.name, Some(&label), |mode| {
-            host_setup::run_script(host.target.shell(mode, &words), host_setup::PROBE_SCRIPT, STEP_LIMIT)
+            host_setup::run_script(host.target.shell(mode, &words), &host_setup::probe_script(), STEP_LIMIT)
         })
         .map_err(AbundioError::Channel)?;
-        let probe = host_setup::parse_probe(&out);
+        let mut probe = host_setup::parse_probe(&out);
+        // This computer as a test Host: no login of its own to compare.
+        if matches!(host.target, HostTarget::Direct { .. }) {
+            probe.session = None;
+        }
         let app_version = env!("CARGO_PKG_VERSION");
         let mut items = host_setup::checklist(&probe, app_version);
         if cfg!(debug_assertions) {
@@ -171,6 +176,65 @@ pub async fn host_start(
         log::info!("[host] started the server on {} ({})", host.name, probe.started.as_deref().unwrap_or(""));
         {
             use tauri::Emitter;
+            let _ = app.emit(SERVER_READY_EVENT, &host_id);
+        }
+        let app_version = env!("CARGO_PKG_VERSION");
+        Ok(HostCheck { items: host_setup::checklist(&probe, app_version), probe, app_version })
+    })
+    .await
+    .map_err(|e| AbundioError::InvalidOperation(e.to_string()))?
+}
+
+/// Start a Host's server again with the login its user has now (ADR-0102):
+/// from a fresh ssh, and with a systemd service in two, the user's old
+/// systemd manager ending in between. This app keeps away from the Host
+/// meanwhile, since its own connection is a login too. Answers with the new
+/// checklist, which says what to do by hand when the Host cannot be refreshed
+/// from here; nothing was stopped then.
+#[tauri::command]
+pub async fn host_refresh_login(
+    app: AppHandle,
+    window: Window,
+    host_id: String,
+    agents: Vec<String>,
+) -> Result<HostCheck, AbundioError> {
+    use tauri::{Emitter, Manager};
+    let host = crate::hosts::find(&host_id).ok_or_else(|| AbundioError::NotFound("that Host was removed".into()))?;
+    if matches!(host.target, HostTarget::Direct { .. }) {
+        return Err(AbundioError::InvalidOperation("only a Host reached with ssh has a login to refresh".into()));
+    }
+    let label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut words: Vec<&str> = agents.iter().filter_map(|a| host_setup::probe_word(a)).collect();
+        words.sort_unstable();
+        words.dedup();
+        let router = app.state::<std::sync::Arc<HostRouter>>().inner().clone();
+        let _running = crate::refresh_quit::Refreshing::start();
+        let away = router.pause(&host_id);
+        let ssh = |script: &str, args: &[&str]| {
+            crate::remote_windows::with_ssh_mode(&app, &host.name, Some(&label), |mode| {
+                host_setup::run_script(host.target.sh_c(mode, script, args), "", STEP_LIMIT)
+            })
+        };
+        let finish = host_setup::finish_refresh_then_probe();
+        let probe = host_setup::refresh_login(
+            || ssh(&host_setup::refresh_then_probe(), &words),
+            |manager, last| {
+                let mut args = vec![manager, if last { "yes" } else { "no" }];
+                args.extend(&words);
+                ssh(&finish, &args)
+            },
+            |pause| {
+                let text = "Waiting for the old login to end…";
+                let _ = app.emit_to(label.as_str(), PROGRESS_EVENT, serde_json::json!({ "hostId": host_id, "text": text }));
+                std::thread::sleep(pause);
+            },
+        )
+        .map_err(AbundioError::Channel)?;
+        // Its Windows may connect again, before they are told to.
+        drop(away);
+        log::info!("[host] login refresh on {}: {}", host.name, probe.refresh.as_deref().unwrap_or(""));
+        if probe.started.is_some() {
             let _ = app.emit(SERVER_READY_EVENT, &host_id);
         }
         let app_version = env!("CARGO_PKG_VERSION");

@@ -13,6 +13,8 @@ const ACTION_LABELS: Partial<
 	start: "Start",
 	service: "Set up as a service",
 	unservice: "Remove service",
+	refresh: "Restart with new login",
+	restart: "Restart server",
 };
 
 /**

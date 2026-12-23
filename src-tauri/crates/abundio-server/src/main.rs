@@ -45,6 +45,9 @@ enum Command {
     TurnTokens,
     /// Beside a Docker engine: the Container firewall's DNS resolver.
     Dns { dir: PathBuf, port: u16 },
+    /// Print this login's groups, shell, limits and environment beside the
+    /// running server's (`login_session`), for Host Check.
+    Session { data_dir: Option<PathBuf> },
     Version,
     Help,
 }
@@ -80,7 +83,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Dns { dir: dir.ok_or("dns needs --dir DIR")?, port })
         }
-        Some(cmd @ ("run" | "connect")) => {
+        Some(cmd @ ("run" | "connect" | "session")) => {
             let mut data_dir = None;
             let mut rest = args[1..].iter();
             while let Some(a) = rest.next() {
@@ -92,7 +95,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     other => return Err(format!("unknown option {other:?}")),
                 }
             }
-            Ok(if cmd == "run" { Command::Run { data_dir } } else { Command::Connect { data_dir } })
+            Ok(match cmd {
+                "run" => Command::Run { data_dir },
+                "connect" => Command::Connect { data_dir },
+                _ => Command::Session { data_dir },
+            })
         }
         Some(other) => Err(format!("unknown command {other:?}; try `abundio-server help`")),
     }
@@ -105,6 +112,9 @@ const HELP: &str = "abundio-server: Abundio on a Host with no window.
   abundio-server connect [--data-dir DIR]
                                         Carry stdin and stdout to the running server: what the
                                         desktop app runs over `ssh <host>`.
+  abundio-server session [--data-dir DIR]
+                                        Print this login's groups, shell, limits and login
+                                        environment, and those the server started with, as JSON.
   abundio-server version                Print the version.
   abundio-server ports                  In a container: print the listening TCP ports as a JSON
                                         line, {\"ports\":[3000]}, at start and on every change.
@@ -529,6 +539,13 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     env_crypto::use_key_file(key_file(&data_dir));
     let _lock = take_lock(&data_dir)?;
     log::info!("abundio-server {} with data in {}", env!("CARGO_PKG_VERSION"), data_dir.display());
+    #[cfg(unix)]
+    {
+        abundio_core::shell_env::use_account_shell();
+        if let Err(e) = abundio_core::login_session::save_snapshot(&data_dir) {
+            log::warn!("the login session cannot be saved, so Host Check cannot compare it: {e}");
+        }
+    }
     prepare_data_folder(&data_dir);
     // The Pasted image cache is a cache, swept by age at every start.
     abundio_core::pasted_images::sweep();
@@ -810,6 +827,27 @@ fn main() {
                 std::process::exit(5);
             }
         }
+        Command::Session { data_dir } => {
+            #[cfg(unix)]
+            {
+                let dir = data_dir.unwrap_or_else(|| {
+                    default_data_dir(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default())
+                });
+                match serde_json::to_string(&abundio_core::login_session::report(&dir)) {
+                    Ok(json) => println!("{json}"),
+                    Err(e) => {
+                        eprintln!("abundio-server session: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = data_dir;
+                eprintln!("abundio-server session: not on this system");
+                std::process::exit(1);
+            }
+        }
         Command::Connect { data_dir } => {
             let dir = data_dir.unwrap_or_else(|| {
                 default_data_dir(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default())
@@ -861,6 +899,10 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["connect", "--data-dir", "/d"])),
             Ok(Command::Connect { data_dir: Some(PathBuf::from("/d")) })
+        );
+        assert_eq!(
+            parse_args(&args(&["session", "--data-dir", "/d"])),
+            Ok(Command::Session { data_dir: Some(PathBuf::from("/d")) })
         );
         assert_eq!(
             parse_args(&args(&["run", "--data-dir", "/srv/a"])),

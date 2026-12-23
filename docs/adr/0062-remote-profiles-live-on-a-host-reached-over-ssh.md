@@ -47,3 +47,5 @@ We decided:
 ## Update: pasted image hand-off carries no protocol change
 
 Images handed to a remote Host or a container are sent by the new Host command `pasted_image_save` as a base64 PNG argument in the ordinary Host request. At the 25 MB cap the argument stays under the existing 64 MiB frame limit, so no new message type and no protocol version bump are needed; the app and server still update together under the exact-version handshake. A streaming upload, if image sizes later approach the frame limit, would be a protocol change.
+
+**Update (2026-12-23, ABUNDIO-61): a changed login on the Host needs more than a restart, [ADR-0102](0102-refreshing-a-stale-host-login-session.md).** A systemd user service gets its groups, limits and environment from the per-user manager, which keeps those of the login that started it. Host Check warns, and **Restart with new login** ends that manager (and the user's other services in it) by turning linger off and on in two ssh logins. A Mac's LaunchAgent needs the user to log out and back in on the Mac.

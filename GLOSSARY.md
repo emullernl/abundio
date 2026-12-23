@@ -51,6 +51,9 @@ _Avoid_: space, group, namespace, context
 **Host**: The machine where a Profile's Workspaces, PTYs and Agents live: this computer for a local Profile, a server for a **Remote profile**. A Profile's Host is fixed when the Profile is made. A server Host is a Linux machine or a Mac. Abundio installs the server on either and keeps it running: on a Mac it comes back when the user logs in there. A **Container workspace** runs on its Profile's Host like any other Workspace; the container is not a Host. An image pasted, dropped or attached for an Agent on a Host is saved in that Host's **Pasted image cache** (or inside its container's) and reaches the Agent as a path there.
 _Avoid_: server (for the machine), remote, box, machine
 
+**Host login session**: The groups, login shell, login limits and login environment that a **Host** gave the **Abundio server** when it started, inherited by every terminal and Agent it starts. It can differ from what a fresh SSH login has after the user's login settings on the Host change.
+_Avoid_: session (unqualified), server environment
+
 **Host settings**: The settings that belong to a **Host** rather than to the person using the app, because they describe that machine or what it does by itself: its Agent list (which Agents are on, and its custom Agents), whether Abundio writes its hooks and skill into the Agents there, whether Agent control is on, whether relaunched Agents resume their last session (**Session resume**), whether the Agents come back by themselves after its Abundio server restarts, its default shell and its terminal scrollback. Every Profile on a Host shares them, and so does every Client attached to it. A new Host's Agent list starts as the built-in Agents installed there. Appearance, fonts, the keymap, Prompt actions and the rest stay with this computer.
 _Avoid_: remote settings, server settings, per-profile settings
 

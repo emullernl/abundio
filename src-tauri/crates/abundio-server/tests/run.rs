@@ -223,6 +223,35 @@ fn prints_its_version() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("abundio-server "));
 }
 
+/// Host Check compares a login with the one the server started with.
+#[test]
+fn says_what_login_the_server_started_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let session = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_abundio-server"))
+            .args(["session", "--data-dir"])
+            .arg(dir.path())
+            // As `server` starts it: `/etc/environment` may name it.
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        serde_json::from_str::<abundio_core::login_session::Report>(&text).unwrap()
+    };
+    assert_eq!(session().snapshot, None);
+    let mut server = server(dir.path());
+    let mut lines = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut lines, "waiting for a Client");
+    let said = session();
+    let saved = said.snapshot.unwrap();
+    assert_eq!(saved.pid, server.id());
+    assert!(abundio_core::login_session::differences(&saved.facts, &said.fresh).lines.is_empty());
+    let mode = std::fs::metadata(dir.path().join("login-session.json")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 struct Quiet;
 
 impl abundio_core::host_client::HostListener for Quiet {
@@ -361,6 +390,38 @@ fn windows_on_a_host_get_its_answers_events_and_output() {
         data_dir: Some(dir.path().to_string_lossy().into_owned()),
     };
     routes_windows_to(target, dir.path());
+}
+
+/// A login refresh keeps this app away from the Host: its connection ends,
+/// nothing makes another, and its Windows are back by themselves after.
+#[test]
+fn a_paused_host_gets_no_connection_until_it_is_over() {
+    use abundio_core::host_router::{ConnectMode, HostRouter, HostTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let target = HostTarget::Direct {
+        server: env!("CARGO_BIN_EXE_abundio-server").into(),
+        data_dir: Some(dir.path().to_string_lossy().into_owned()),
+    };
+    let windows = std::sync::Arc::new(Windows::default());
+    let router = HostRouter::new(windows.clone());
+    router.set_backoff(vec![Duration::from_millis(50)]);
+    router.bind("w1", Some("box"));
+    router.connect("box", &target, &ConnectMode::Batch).unwrap();
+
+    let first = router.pause("box");
+    let second = router.pause("box");
+    assert!(!router.is_connected("box"));
+    assert!(windows.events.lock().unwrap().iter().any(|(w, e)| w == "w1" && e == "host-connection-lost"));
+    assert!(router.connect("box", &target, &ConnectMode::Batch).unwrap_err().contains("new login"));
+    router.retry_in_background("box", Duration::from_millis(1));
+    drop(first);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!router.is_connected("box"), "still kept away from by the second");
+    drop(second);
+    until("the Window did not get its Host back", 10, || router.is_connected("box"));
 }
 
 /// A server on `dir`, reached through `target`: answers, events and output

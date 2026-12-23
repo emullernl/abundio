@@ -64,6 +64,7 @@
 		"joined_profile_seen": { "args": { "profileId": true, "hostId": true, "remoteProfileName": true, "workspacesJson": true }, "demo": "inert" },
 		"joined_profiles_list": { "args": { "profileId": true }, "demo": "answer" },
 		"host_start": { "args": { "hostId": true, "restart": true, "agents": true, "noService?": true }, "demo": "inert" },
+		"host_refresh_login": { "args": { "hostId": true, "agents": true }, "demo": "inert" },
 		"host_uninstall": { "args": { "hostId": true }, "demo": "inert" },
 		"updater_check": { "args": { "refresh?": true }, "demo": "answer" },
 		"updater_download": { "demo": "inert" },

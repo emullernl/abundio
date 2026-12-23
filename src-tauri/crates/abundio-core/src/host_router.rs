@@ -65,7 +65,11 @@ impl HostTarget {
         match self {
             HostTarget::Ssh { destination } => {
                 let mut c = ssh(mode);
-                c.arg("--")
+                // It may use a connection the user shares, but starts none:
+                // one left behind in the background would hold up a login
+                // refresh (ADR-0102).
+                c.args(["-o", "ControlMaster=no"])
+                    .arg("--")
                     .arg(destination)
                     .arg(DEFAULT_SERVER)
                     .arg("connect");
@@ -92,7 +96,7 @@ impl HostTarget {
         let mut c = match self {
             HostTarget::Ssh { destination } => {
                 let mut c = ssh(mode);
-                c.arg("--").arg(destination).args(["sh", "-s", "--"]);
+                c.args(FRESH_LOGIN).arg("--").arg(destination).args(["env", OWN_LOGIN, "sh", "-s", "--"]);
                 c
             }
             HostTarget::Direct { .. } => {
@@ -115,13 +119,13 @@ impl HostTarget {
     pub fn sh_c(&self, mode: &ConnectMode, script: &str, args: &[&str]) -> Command {
         match self {
             HostTarget::Ssh { destination } => {
-                let mut line = format!("sh -c {} abundio-setup", crate::host_setup::shell_quote(script));
+                let mut line = format!("env {OWN_LOGIN} sh -c {} abundio-setup", crate::host_setup::shell_quote(script));
                 for a in args {
                     line.push(' ');
                     line.push_str(&crate::host_setup::shell_quote(a));
                 }
                 let mut c = ssh(mode);
-                c.arg("--").arg(destination).arg(line);
+                c.args(FRESH_LOGIN).arg("--").arg(destination).arg(line);
                 c
             }
             HostTarget::Direct { .. } => {
@@ -133,6 +137,19 @@ impl HostTarget {
         }
     }
 }
+
+/// Host setup's ssh calls never share a connection the user's ssh keeps open
+/// (`ControlMaster`): its login may be as old as the server's, and Host Check
+/// compares the server's with a new one (`login_session`).
+const FRESH_LOGIN: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
+
+/// Tells a Host setup script that it runs in such a login, whose leftovers it
+/// may end (`host_setup::TIDY`). Never for a `Direct` Host: that login is the
+/// user's own.
+const OWN_LOGIN: &str = "ABUNDIO_SETUP_LOGIN=own";
+
+/// Why there is no connection while a Host is kept away from.
+const PAUSED: &str = "its Abundio server is being started again with a new login";
 
 /// The server every ssh Host connects to: the one Host setup installs
 /// (phase 8c), relative to the home folder ssh starts in.
@@ -220,6 +237,8 @@ struct State {
     /// (`container_*` calls): the only ones whose ports it forwards.
     shown: HashMap<String, HashSet<String>>,
     generation: u64,
+    /// Hosts being kept away from (`pause`), by how many.
+    paused: HashMap<String, usize>,
 }
 
 /// Every Host connection of this desktop app, and which Window is on which.
@@ -237,6 +256,31 @@ pub struct HostRouter {
     /// sign-in): the PR poller refreshes a reconnected Host's PRs.
     connected_hooks: Mutex<Vec<Arc<dyn Fn(&str) + Send + Sync>>>,
     me: Weak<HostRouter>,
+}
+
+/// While it lives, this app keeps away from the Host (`HostRouter::pause`).
+pub struct Paused {
+    router: Arc<HostRouter>,
+    host: String,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        {
+            let mut s = self.router.state.lock().unwrap();
+            if let Some(n) = s.paused.get_mut(&self.host) {
+                *n -= 1;
+                if *n > 0 {
+                    return;
+                }
+            }
+            s.paused.remove(&self.host);
+        }
+        if !self.router.windows_on(&self.host).is_empty() {
+            let first = self.router.backoff.lock().unwrap()[0];
+            self.router.retry_in_background(&self.host, first);
+        }
+    }
 }
 
 /// How long a Port forward's connection waits for the Host to open its
@@ -494,6 +538,9 @@ impl HostRouter {
         let generation = {
             let mut s = self.state.lock().unwrap();
             s.targets.insert(host.to_string(), target.clone());
+            if s.paused.contains_key(host) {
+                return Err(PAUSED.into());
+            }
             if let Some(c) = s.connections.get(host) {
                 if !c.client.is_closed() {
                     return Ok(c.client.server_version.clone());
@@ -506,11 +553,16 @@ impl HostRouter {
         let (client, process) =
             HostProcess::spawn(target.command(mode), listener).map_err(|e| explain_connect_failure(&e))?;
         let version = client.server_version.clone();
-        self.state
-            .lock()
-            .unwrap()
-            .connections
-            .insert(host.to_string(), Connection { client, _process: process, generation });
+        {
+            let mut s = self.state.lock().unwrap();
+            // Paused while this one was connecting.
+            if s.paused.contains_key(host) {
+                drop(s);
+                drop(process);
+                return Err(PAUSED.into());
+            }
+            s.connections.insert(host.to_string(), Connection { client, _process: process, generation });
+        }
         log::info!("[host] connected to {host} (server {version})");
         for window in self.windows_on(host) {
             self.sink.emit_to(&window, CONNECTED_EVENT, serde_json::json!({ "host": host }));
@@ -520,6 +572,32 @@ impl HostRouter {
             hook(host);
         }
         Ok(version)
+    }
+
+    /// End the connection to `host` and make none, whoever asks, until the
+    /// answer is dropped; then its Windows connect again. For a login refresh
+    /// (`host_setup::refresh_login`), which every login of this app would hold
+    /// up.
+    pub fn pause(self: &Arc<Self>, host: &str) -> Paused {
+        let connection = {
+            let mut s = self.state.lock().unwrap();
+            *s.paused.entry(host.to_string()).or_default() += 1;
+            s.connections.remove(host)
+        };
+        let paused = Paused { router: self.clone(), host: host.to_string() };
+        // Ended here, so its listener finds it gone and says nothing.
+        if connection.is_some() {
+            drop(connection);
+            self.close_host_forwards(host);
+            for window in self.windows_on(host) {
+                self.sink.emit_to(
+                    &window,
+                    CONNECTION_LOST_EVENT,
+                    serde_json::json!({ "host": host, "reason": PAUSED }),
+                );
+            }
+        }
+        paused
     }
 
     /// Try `host` again in the background, first after `first_wait`, then
@@ -547,10 +625,15 @@ impl HostRouter {
                         router.state.lock().unwrap().retrying.remove(&host);
                         return;
                     }
+                    let paused = router.state.lock().unwrap().paused.contains_key(&host);
                     drop(router);
                     let now = std::time::Instant::now();
-                    if now >= until {
+                    if now >= until && !paused {
                         break;
+                    }
+                    if paused {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
                     }
                     std::thread::sleep((until - now).min(Duration::from_millis(200)));
                 }
@@ -838,6 +921,8 @@ mod tests {
                 "ServerAliveCountMax=3",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "ControlMaster=no",
                 "--",
                 "build-box",
                 ".abundio-server/current",
@@ -872,8 +957,15 @@ mod tests {
         let t = HostTarget::Ssh { destination: "build-box".into() };
         let c = t.shell(&ConnectMode::Batch, &["claude", "codex"]);
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[args.len() - 6..], ["build-box", "sh", "-s", "--", "claude", "codex"]);
+        assert_eq!(&args[args.len() - 8..], ["build-box", "env", OWN_LOGIN, "sh", "-s", "--", "claude", "codex"]);
+        // On this computer the login is the user's own: nothing in it is ended.
+        let here = HostTarget::Direct { server: "/x".into(), data_dir: None };
+        for c in [here.shell(&ConnectMode::Batch, &[]), here.sh_c(&ConnectMode::Batch, "true", &[])] {
+            assert!(!format!("{c:?}").contains("ABUNDIO_SETUP_LOGIN"));
+        }
         assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        // A login of its own: never a connection the user's ssh shares.
+        assert!(args.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
     }
 
     #[test]
@@ -881,7 +973,7 @@ mod tests {
         let t = HostTarget::Ssh { destination: "build-box".into() };
         let c = t.sh_c(&ConnectMode::Batch, "echo \"$1\"", &["it's"]);
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(&args[args.len() - 3..], ["--", "build-box", "sh -c 'echo \"$1\"' abundio-setup 'it'\\''s'"]);
+        assert_eq!(&args[args.len() - 3..], ["--", "build-box", "env ABUNDIO_SETUP_LOGIN=own sh -c 'echo \"$1\"' abundio-setup 'it'\\''s'"]);
         // What the Host's shell makes of that line.
         let out = std::process::Command::new("/bin/sh").args(["-c", &args[args.len() - 1]]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "it's\n");
