@@ -186,6 +186,7 @@ pub async fn host_request(
     command: String,
     args: Value,
 ) -> Result<Value, AbundioError> {
+    crate::host_commands::refuse_rust_only(&command)?;
     let label = window.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         router(&app)

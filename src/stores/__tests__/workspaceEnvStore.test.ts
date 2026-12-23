@@ -20,6 +20,8 @@ vi.mock("../../lib/ipc", () => ({
 		reveal: vi.fn(),
 		reorder: vi.fn(),
 		retryKey: vi.fn(),
+		exportToPath: vi.fn(),
+		exportToLocalPath: vi.fn(),
 	},
 }));
 
@@ -370,5 +372,32 @@ describe("workspaceEnvStore", () => {
 				.selectBundle(WS, null, "production");
 			expect(useWorkspaceEnvStore.getState().revealed).toBeNull();
 		});
+	});
+});
+
+describe("exports", () => {
+	it("exports a Host Workspace's bundle to this computer, naming its Host", async () => {
+		vi.mocked(env.exportToLocalPath).mockResolvedValue("/me/prod.env");
+		const store = useWorkspaceEnvStore.getState();
+		expect(
+			await store.exportBundleHere(WS, "prod", "App", "/me/prod.env", "h1"),
+		).toBeNull();
+		expect(env.exportToLocalPath).toHaveBeenCalledWith(
+			WS,
+			"prod",
+			"App",
+			"/me/prod.env",
+			"h1",
+		);
+		expect(env.exportToPath).not.toHaveBeenCalled();
+	});
+
+	it("returns and keeps the reason an export was refused", async () => {
+		vi.mocked(env.exportToPath).mockRejectedValue("Cannot export prod");
+		const store = useWorkspaceEnvStore.getState();
+		expect(await store.exportBundle(WS, "prod", "App", "/x")).toBe(
+			"Cannot export prod",
+		);
+		expect(useWorkspaceEnvStore.getState().error).toBe("Cannot export prod");
 	});
 });

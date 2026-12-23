@@ -1,6 +1,7 @@
 //! The `env_*` commands over the Environment Bundle store (`env_vars.rs`,
 //! ADR-0024). Plaintext still crosses IPC only one variable at a time
-//! (`env_vars_reveal`); an export resolves and writes in one step.
+//! (`env_vars_reveal`); an export resolves and writes in one step, or hands
+//! the text to the desktop's own Rust side (`env_export_text`).
 
 
 use crate::env_crypto;
@@ -166,14 +167,28 @@ pub fn env_export_to_path(
     workspace_name: String,
     path: String,
 ) -> Result<String, AbundioError> {
+    let text = zeroize::Zeroizing::new(env_export_text(store, workspace_id, bundle, workspace_name)?);
+    write_secret_file(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// One Bundle as `.env` text, with every value in plaintext.
+///
+/// Only for the desktop's `env_export_to_local_path`, which asks a Host for it
+/// from Rust and writes the file on this computer. The desktop refuses it from
+/// a Window, so the text never enters a webview (ADR-0048).
+pub fn env_export_text(
+    store: &EnvVarStore,
+    workspace_id: String,
+    bundle: String,
+    workspace_name: String,
+) -> Result<String, AbundioError> {
     let key = env_crypto::master_key()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let text = store.export_bundle(&key, &workspace_id, &bundle, &workspace_name, now)?;
-    write_secret_file(&path, text.as_bytes())?;
-    Ok(path)
+    store.export_bundle(&key, &workspace_id, &bundle, &workspace_name, now)
 }
 
 /// Drop the cached master key and report whether the credential store can be

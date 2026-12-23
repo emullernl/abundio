@@ -548,13 +548,13 @@ export function FolderBrowser({
 	);
 }
 
-const emptyStyle: React.CSSProperties = {
+export const emptyStyle: React.CSSProperties = {
 	padding: "10px 12px",
 	fontSize: 12,
 	color: "var(--fg-secondary)",
 };
 
-function IconButton({
+export function IconButton({
 	label,
 	disabled,
 	onClick,
@@ -581,7 +581,7 @@ function IconButton({
 }
 
 /** The inline name box New folder opens. Escape closes it alone. */
-function NewFolderRow({
+export function NewFolderRow({
 	onCreate,
 	onCancel,
 }: {

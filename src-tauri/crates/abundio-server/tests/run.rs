@@ -470,6 +470,57 @@ fn routes_windows_to(target: abundio_core::host_router::HostTarget, dir: &std::p
     assert!(list.to_string().contains(ws["id"].as_str().unwrap()), "{list}");
 }
 
+/// A Bundle on a Host, exported: written there, and as text for the app to
+/// write on the user's computer.
+#[test]
+fn a_host_exports_a_bundle_to_its_disk_and_as_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = server(dir.path());
+    let mut log = log_lines(server.stderr.take().unwrap());
+    wait_for(&mut log, "waiting for a Client");
+    let router = abundio_core::host_router::HostRouter::new(std::sync::Arc::new(Windows::default()));
+    let target = abundio_core::host_router::HostTarget::Direct {
+        server: env!("CARGO_BIN_EXE_abundio-server").into(),
+        data_dir: Some(dir.path().to_str().unwrap().into()),
+    };
+    router.connect("box", &target, &abundio_core::host_router::ConnectMode::Batch).unwrap();
+    router.bind("w1", Some("box"));
+    let call = |command: &str, args: serde_json::Value| router.call_on("box", "w1", command, args);
+
+    let folder = tempfile::tempdir().unwrap();
+    let ws = call(
+        "workspace_create",
+        serde_json::json!({
+            "name": "R", "rootFolder": folder.path(), "profileId": "00000000-0000-0000-0000-000000000001",
+        }),
+    )
+    .unwrap();
+    let id = &ws["id"];
+    call(
+        "env_vars_upsert",
+        serde_json::json!({ "workspaceId": id, "bundle": "prod", "name": "KEY", "value": "a b" }),
+    )
+    .unwrap();
+
+    let text = call("env_export_text", serde_json::json!({ "workspaceId": id, "bundle": "prod", "workspaceName": "R" })).unwrap();
+    let text = text.as_str().unwrap();
+    assert!(text.starts_with("# Abundio environment export — R / prod"), "{text}");
+    assert!(text.ends_with("KEY=\"a b\"\n"), "{text}");
+
+    let path = folder.path().join("prod.env");
+    call(
+        "env_export_to_path",
+        serde_json::json!({ "workspaceId": id, "bundle": "prod", "workspaceName": "R", "path": path }),
+    )
+    .unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().ends_with("KEY=\"a b\"\n"));
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A Bundle that is not there is an error, never an empty text.
+    assert!(call("env_export_text", serde_json::json!({ "workspaceId": id, "bundle": "nope", "workspaceName": "R" })).is_err());
+}
+
 /// What each Window of a `HostRouter` was told, with the payloads.
 #[derive(Default)]
 struct Told(std::sync::Mutex<Vec<(String, String, serde_json::Value)>>);

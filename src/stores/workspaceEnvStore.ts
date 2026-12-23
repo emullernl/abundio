@@ -116,6 +116,15 @@ interface WorkspaceEnvState {
 		workspaceName: string,
 		path: string,
 	) => Promise<string | null>;
+	/** `exportBundle` for a Workspace on the Host `hostId`, to a file on this
+	 *  computer. */
+	exportBundleHere: (
+		workspaceId: string,
+		bundle: string,
+		workspaceName: string,
+		path: string,
+		hostId: string,
+	) => Promise<string | null>;
 	remove: (
 		workspaceId: string,
 		inheritFrom: string | null,
@@ -155,6 +164,19 @@ interface WorkspaceEnvState {
 
 const message = (e: unknown): string =>
 	typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+
+/** An export's outcome: null when written, else why it was refused. Refused
+ *  exports (an unreadable row, a locked keychain) arrive with the names of
+ *  what blocked them, and nothing was written. The reason is returned rather
+ *  than only stored: the list that shows `error` is behind the dialog. */
+async function exported(
+	set: (state: { error: string | null }) => void,
+	writing: Promise<string>,
+): Promise<string | null> {
+	const reason = await writing.then(() => null, message);
+	set({ error: reason });
+	return reason;
+}
 
 export const useWorkspaceEnvStore = create<WorkspaceEnvState>((set, get) => ({
 	bundles: [],
@@ -296,21 +318,14 @@ export const useWorkspaceEnvStore = create<WorkspaceEnvState>((set, get) => ({
 		}
 	},
 
-	exportBundle: async (workspaceId, bundle, workspaceName, path) => {
-		try {
-			await env.exportToPath(workspaceId, bundle, workspaceName, path);
-			set({ error: null });
-			return null;
-		} catch (e) {
-			// Refused exports (an unreadable row, a locked keychain) arrive here
-			// with the names of what blocked them. Nothing was written. The
-			// reason is returned rather than only stored: the list that shows
-			// `error` is behind the export dialog.
-			const reason = message(e);
-			set({ error: reason });
-			return reason;
-		}
-	},
+	exportBundle: (workspaceId, bundle, workspaceName, path) =>
+		exported(set, env.exportToPath(workspaceId, bundle, workspaceName, path)),
+
+	exportBundleHere: (workspaceId, bundle, workspaceName, path, hostId) =>
+		exported(
+			set,
+			env.exportToLocalPath(workspaceId, bundle, workspaceName, path, hostId),
+		),
 
 	remove: async (workspaceId, inheritFrom, bundle, name) => {
 		try {

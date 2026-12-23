@@ -24,7 +24,7 @@ When a Workspace has an Injected bundle, the Status bar at the bottom of the Win
 1. Pick a Bundle in the row of Bundle names. A Workspace's first variable makes a Bundle called `default` for you.
 2. Type a **NAME** and a **value**, then click **Add variable**.
 
-Or click **Import…** to read the variables from a `.env` file.
+Or click **Import…** to read the variables from a `.env` file, or to paste its text. For a Workspace on a remote Host, see [Import and export on a remote Host](#import-and-export-on-a-remote-host).
 
 In the list, each variable shows its name and its size. Values stay hidden. For most values the first four characters are shown (`sk-l••••••••`), so you can spot a key pasted into the wrong Bundle. Click a variable (**Show and edit value**) to see and change its value. Only one value is shown at a time.
 
@@ -35,8 +35,24 @@ An empty value is allowed: the variable then exists, set to nothing.
 - **New bundle**: the **+** button at the end of the Bundle names.
 - **Rename**: click the selected Bundle's name again.
 - **Inject**: makes the selected Bundle the Injected bundle. Click **Injected** to turn it off again; the Workspace then has no Injected bundle and new terminals start with a plain environment.
-- **Export**: writes the Bundle's variables to a `.env` file.
+- **Export**: writes the Bundle's variables to a `.env` file that only your user can read. The file holds the values in plain text: do not commit it, and delete it when you are done.
 - **Delete**: removes the Bundle and its variables.
+
+## Import and export on a remote Host
+
+When the Workspace is on a [remote Host](remote-hosts.md), a `.env` file can be on your own computer or on the Host. Both dialogs ask which, and name the Host on the button:
+
+- **Export** offers **Save on this computer…** and **Save on \<Host\>…**.
+- **Import** offers **Choose on this computer…** and **Choose on \<Host\>…**. Pasting the text works too.
+
+**On this computer** uses your system's normal file dialog. **On the Host** opens Abundio's own file picker, in the Workspace folder:
+
+- Double-click a folder to open it, or type a path in the box at the top and press `Enter`. `~` is your home folder on the Host.
+- Hidden files, such as `.env`, are shown. Turn off **Show hidden** to hide them.
+- To import, click the file, then **Choose**.
+- To export, open a folder or make a new one, change the **File name** if you like (it starts as the Bundle's name with `.env`), then click **Save**. Abundio asks before it replaces a file.
+
+After an export, the dialog says where the file is and on which machine. If the Host is not connected, the dialog says so and nothing is written.
 
 ## Changes and running terminals
 
