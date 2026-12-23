@@ -285,7 +285,7 @@ describe("HostFilePicker, saving", () => {
 
 	it("does not save when it is closed while the name is being checked", async () => {
 		await open("new.env");
-		let answer: (kinds: Awaited<ReturnType<typeof kinds>>) => void = () => {};
+		let answer: (found: Awaited<ReturnType<typeof kinds>>) => void = () => {};
 		kinds.mockReturnValueOnce(
 			new Promise((resolve) => {
 				answer = resolve;
