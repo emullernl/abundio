@@ -5,19 +5,19 @@
 
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
-import { currentNotificationTitle } from "../../stores/profileStore";
 import {
 	subscribeStatusChange,
 	usePtyActivityStore,
 } from "../../stores/ptyActivityStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
-import { sendNotification } from "../desktop";
 import { targetPaneId } from "../fleetFocus";
 import { agentSignals, type PaneSignals } from "../ipc";
 import { isPaneVisible } from "../notificationRouter";
 import { onPaneInput } from "../paneInput";
 import { findPaneLocation } from "../paneLocation";
+import { popUp } from "../popUp";
+import { startRestartNews, tellOfRestart } from "../serverRestart";
 import {
 	addWindowFocusListener,
 	getWindowBlurredMs,
@@ -85,6 +85,8 @@ export function onSignals(now: PaneSignals): void {
 	const { paneId, flag } = now;
 	if (!flag || flag.id === before) return;
 	noteShown([flag.id]);
+	// Its server's: the restart is told of once, as a whole (ADR-0101).
+	if (flag.restart) return;
 	const at = Date.now();
 	const popup = notifyPopupAllowed({
 		lastPopupAt: lastPopupAt.get(paneId),
@@ -148,21 +150,19 @@ export async function syncSignals(
 	for (const s of list) store.take(s);
 	const shown = new Set(shownFlags());
 	const fresh = list.flatMap((s) =>
-		s.flag && !shown.has(s.flag.id) ? [{ ...s.flag, paneId: s.paneId }] : [],
+		s.flag && !s.flag.restart && !shown.has(s.flag.id)
+			? [{ ...s.flag, paneId: s.paneId }]
+			: [],
 	);
 	noteShown(fresh.map((f) => f.id));
 	const text = flagSummary(fresh);
-	if (!text) return;
-	if (fresh.length === 1) sendPanePopup(fresh[0].paneId, text);
-	else popUp(text, { type: "pty" });
-}
-
-function popUp(body: string, extra: Record<string, string>): void {
-	try {
-		sendNotification({ title: currentNotificationTitle(), body, extra });
-	} catch {
-		// Notifications may not be permitted
-	}
+	// One notification for these and for a restart of the Host.
+	const show = () => {
+		if (!text) return;
+		if (fresh.length === 1) sendPanePopup(fresh[0].paneId, text);
+		else popUp(text, { type: "pty" });
+	};
+	tellOfRestart(hostId, text ? { text, show } : null);
 }
 
 /** A desktop notification that takes the user to `paneId` when clicked. */
@@ -248,7 +248,10 @@ export function startSignalClearing(): () => void {
 			if (attached) return;
 			// A prompt reached it: it started a new turn.
 			if (next.state === "active" && prev.state !== "active") {
-				if (store().flags[paneId]) store().clearFlag(paneId);
+				const flag = store().flags[paneId];
+				// What its server says of the restart is for the user: the
+				// message to go on starts a Turn too.
+				if (flag && !flag.restart) store().clearFlag(paneId);
 			}
 		}),
 	];
@@ -262,7 +265,9 @@ export function startSignalClearing(): () => void {
 export function startSignals(): () => void {
 	const unlisten = agentSignals.onChanged(onSignals);
 	const stopClearing = startSignalClearing();
+	const stopNews = startRestartNews();
 	return () => {
+		stopNews();
 		stopClearing();
 		unlisten.then((fn) => fn()).catch(() => {});
 	};

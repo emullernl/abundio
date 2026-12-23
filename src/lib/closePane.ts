@@ -94,7 +94,7 @@ export async function closePaneNow(paneId: string): Promise<void> {
 		// The layout's ptyId stands in for a pane this Window never showed: on
 		// a Host its PTY can still run (ADR-0097).
 		teardownTerminal(paneId, node.ptyId);
-		useAgentSignalsStore.getState().clearPane(paneId);
+		useAgentSignalsStore.getState().clearPane(paneId, true);
 	} else if (node?.type === "file") {
 		useExplorerStore.getState().unregisterFilePane(paneId);
 		cascadePreviewId = findPreviewForSource(layout, paneId)?.id ?? null;

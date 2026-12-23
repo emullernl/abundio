@@ -2673,9 +2673,65 @@ export interface PaneSignals {
 		at: number;
 		/** The Agent, as the user knows it. */
 		by: string;
+		/** Its server put it there after it restarted (ADR-0101): it stays
+		 *  while the Agent starts or works, and pops no notification. */
+		restart?: boolean;
 	} | null;
 	progress: string | null;
 }
+
+/** A Workspace of a Host whose Agents did not start after its restart. */
+export interface RestartNotStarted {
+	workspaceId: string;
+	workspaceName: string;
+	profileId: string;
+	profileName: string;
+	agents: number;
+	why: string;
+}
+
+/** What the last restart of a Host's server did (`bring_back.rs`). */
+export interface ServerRestart {
+	id: string;
+	/** When it started again, epoch milliseconds, by the Host's clock. */
+	at: number;
+	/** `retrying`: only Workspaces that are not ready yet are left. */
+	phase: "starting" | "retrying" | "done";
+	cameBack: number;
+	continued: number;
+	needsYou: {
+		paneId: string;
+		workspaceId: string;
+		workspaceName: string;
+		profileId: string;
+		profileName: string;
+		name: string;
+		why: string;
+	}[];
+	notStarted: RestartNotStarted[];
+	retrying: RestartNotStarted[];
+	/** It crashed too often, and started nothing. */
+	crashLimit: boolean;
+	notified: boolean;
+}
+
+/** What a Host's last restart did, until one Client has shown it (ADR-0101).
+ *  `hostId`: a Joined profile's Host, or `null` for the Window's own. */
+export const serverRestart = {
+	get: (hostId: string | null) =>
+		onHost<ServerRestart | null>(hostId, "server_restart_get"),
+	/** Take it to show it: `null` when another Client did. */
+	claim: (hostId: string | null, id: string) =>
+		onHost<ServerRestart | null>(hostId, "server_restart_claim", { id }),
+	/** Whether this Client is the one to pop its desktop notification. */
+	notify: (hostId: string | null, id: string) =>
+		onHost<boolean>(hostId, "server_restart_notify", { id }),
+	/** It changed on the Host `fromHost`. */
+	onChanged: (cb: (fromHost: string | undefined) => void) =>
+		listenToThisWindow<{ fromHost?: string }>("server-restart-changed", (e) =>
+			cb(e.payload.fromHost),
+		),
+};
 
 export const agentSignals = {
 	/** Every flag and Progress line of a Profile's panes. `hostId`: a Joined

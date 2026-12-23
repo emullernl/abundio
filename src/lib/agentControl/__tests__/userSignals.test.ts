@@ -105,6 +105,63 @@ describe("notifyPopupAllowed", () => {
 	});
 });
 
+describe("what the server says after its restart (ADR-0101)", () => {
+	const restart = (paneId: string) =>
+		onSignals({
+			paneId,
+			workspaceId: "ws",
+			flag: {
+				id: `r-${paneId}`,
+				message: "Was working",
+				at: 1,
+				by: "Claude 1",
+				restart: true,
+			},
+			progress: null,
+		});
+
+	it("pops no notification, not when read later either", async () => {
+		h.visible = false;
+		restart("pane-r1");
+		expect(flags()["pane-r1"].restart).toBe(true);
+		h.listed = [
+			{
+				paneId: "pane-r2",
+				workspaceId: "ws",
+				flag: { ...flags()["pane-r1"], id: "r2" },
+				progress: null,
+			},
+		];
+		await syncSignals(null, "p");
+		expect(sent).toEqual([]);
+	});
+
+	it("stays while its Agent leaves, and goes when the pane closes", () => {
+		restart("pane-r1");
+		const store = useAgentSignalsStore.getState();
+		store.clearPane("pane-r1");
+		expect(flags()["pane-r1"]).toBeDefined();
+		store.clearPane("pane-r1", true);
+		expect(flags()["pane-r1"]).toBeUndefined();
+		expect(h.cleared).toHaveLength(1);
+	});
+
+	it("stays when a Turn starts, and goes when the user types", () => {
+		const stop = startSignalClearing();
+		usePtyActivityStore.setState({ panePtyMap: { "pane-r1": "pty-r1" } });
+		restart("pane-r1");
+		__emitStatusChangeForTests({
+			ptyId: "pty-r1",
+			prev: { detectionMode: "agent", state: "idle" },
+			next: { detectionMode: "agent", state: "active" },
+		} as unknown as StatusChange);
+		expect(flags()["pane-r1"]).toBeDefined();
+		notePaneInput("pane-r1");
+		expect(flags()["pane-r1"]).toBeUndefined();
+		stop();
+	});
+});
+
 describe("a flag raised", () => {
 	it("shows, and pops once while the user is away", () => {
 		h.visible = false;

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { seedWatchedFromInstalled } from "../../lib/agentSeeding";
-import { resumesSessions } from "../../lib/hostSettings";
+import { bringsAgentsBack, resumesSessions } from "../../lib/hostSettings";
 import type { AgentHookStatus } from "../../lib/ipc";
 import type { CodingAgent } from "../../lib/types";
 import { agentsFromHostSettings } from "../../stores/hostAgentsStore";
@@ -168,6 +168,13 @@ export function HostAgentsSection() {
 					style={{ marginBottom: 18 }}
 					label="Resume the last session when agents relaunch"
 					description={`When a workspace on ${hostName} opens, or its terminals restart for a changed environment, each agent comes back into the conversation it last had in that pane instead of starting fresh. New task never resumes.`}
+				/>
+				<ToggleRow
+					checked={bringsAgentsBack(settings)}
+					onChange={(v) => void change((s) => ({ ...s, bringAgentsBack: v }))}
+					style={{ marginBottom: 18 }}
+					label="Bring agents back after the server restarts"
+					description="Agents that were working continue by themselves. Works without an Abundio app connected."
 				/>
 				<SectionLabel>Agent Control</SectionLabel>
 				<ToggleRow
