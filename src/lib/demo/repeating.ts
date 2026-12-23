@@ -225,6 +225,7 @@ export function list(): RepeatingTask[] {
 		return {
 			...t,
 			waiting: t.waiting ?? false,
+			held: false,
 			lastRun: last ? { ...last, finalText: null } : null,
 		};
 	});

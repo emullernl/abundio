@@ -1,4 +1,4 @@
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { appWindow } from "./appWindow";
 import { isDemoMode } from "./demo";
@@ -41,6 +41,8 @@ export { findPaneLocation } from "./paneLocation";
  * needs a notification.
  */
 export function isPaneVisible(paneId: string): boolean {
+	// Statistics or the Repeating tasks overview is drawn over every pane.
+	if (viewCovered(useWindowUiStore.getState())) return false;
 	if (fleetConsoleShowing()) return isFleetTileOnScreen(paneId);
 	const loc = findPaneLocation(paneId);
 	if (!loc) return false;

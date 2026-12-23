@@ -351,7 +351,12 @@ export const useWindowUiStore = create<WindowUiState>()(
 						: { orchestratorViewOpen: false },
 				),
 			showWorkspaceView: () =>
-				set({ fleetConsoleOpen: false, orchestratorViewOpen: false }),
+				set({
+					fleetConsoleOpen: false,
+					orchestratorViewOpen: false,
+					statisticsOverlayOpen: false,
+					repeatingTasksOpen: false,
+				}),
 			orchestratorTopRatio: ORCHESTRATOR_TOP_DEFAULT,
 			orchestratorTopCollapsed: false,
 			setOrchestratorTopRatio: (ratio) =>

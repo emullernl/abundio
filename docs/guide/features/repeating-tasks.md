@@ -48,7 +48,7 @@ They work only in the pane of a run. **Show prompt** in the dialog shows your ta
 A run ends in one of these ways:
 
 - **Good**: the Agent reported that it is done. The Tab made for the run closes, unless you typed in it.
-- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good.
+- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first, unless you typed something in its pane that may not be sent yet. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good.
 - **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
 - **Interrupted**: Abundio stopped during the run.
 - **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.

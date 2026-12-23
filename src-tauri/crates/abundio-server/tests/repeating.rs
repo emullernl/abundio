@@ -178,7 +178,7 @@ impl Setup {
             .arg(self.dir.path())
             .env("HOME", self.dir.path().join("home"))
             .env("FAKE_CLAUDE", self.work.path().join("claude"))
-            .env("ABUNDIO_TEST_REPEATING", "tick=100,quiet=2000,turn_end=4000,gone=500,error=500,minute=1500,typing=1500")
+            .env("ABUNDIO_TEST_REPEATING", "tick=100,quiet=2000,turn_end=4000,gone=500,error=500,minute=1500,typing=1500,closed=500")
             .env("PATH", format!("{}:{}", self.work.path().join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env_remove("XDG_CONFIG_HOME")
             .stdout(Stdio::null())

@@ -38,6 +38,7 @@ const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	runsStarted: 0,
 	createdAt: 0,
 	waiting: false,
+	held: false,
 	lastRun: null,
 	...change,
 });

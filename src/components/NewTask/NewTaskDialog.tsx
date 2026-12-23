@@ -392,10 +392,16 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 				setError(refusalText(e));
 				return;
 			}
+			// Its Runs need the Workspace open, as a new Tab does.
+			const activity = usePtyActivityStore.getState();
+			if (!edited && !activity.openedWorkspaceIds.has(ws.id))
+				activity.markWorkspaceOpened(ws.id);
 			close();
 			useWindowUiStore.getState().setRepeatingTasksOpen(true);
 			return;
 		}
+		// What starts now is not to be hidden behind the overview.
+		useWindowUiStore.getState().setRepeatingTasksOpen(false);
 
 		if (effectiveDestination === "restart" && restartPane) {
 			if (restartPane.busy && !confirmBusy) {

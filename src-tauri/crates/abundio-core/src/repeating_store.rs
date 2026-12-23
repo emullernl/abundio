@@ -268,13 +268,20 @@ fn set_state(conn: &Connection, id: &str, state: TaskState, reason: Option<&str>
     Ok(())
 }
 
-fn set_notice(conn: &Connection, id: &str, text: Option<&str>, pane: Option<&str>) -> rusqlite::Result<()> {
+fn set_notice(conn: &Connection, id: &str, text: Option<&str>, run: Option<&Run>) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE repeating_tasks SET notice = ?2, notice_pane_id = ?3 WHERE id = ?1",
-        params![id, text, pane],
+        "UPDATE repeating_tasks SET notice = ?2, notice_pane_id = ?3, notice_run_id = ?4 WHERE id = ?1",
+        params![id, text, run.and_then(|r| r.pane_id.as_deref()), run.map(|r| r.id)],
     )?;
     Ok(())
 }
+
+fn set_question(conn: &Connection, id: &str, pane: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute("UPDATE repeating_tasks SET question_pane_id = ?2 WHERE id = ?1", params![id, pane])?;
+    Ok(())
+}
+
+const NOTHING_LEFT: &str = "The agent said nothing is left to do";
 
 /// Why a task whose limits are reached can start no more Runs.
 fn limit_reached(task: &Task, now: i64) -> Option<String> {
@@ -405,11 +412,10 @@ impl WorkspaceStore {
             };
             set_state(c, id, TaskState::Active, None)?;
             c.execute(
-                "UPDATE repeating_tasks SET next_at = ?2, failures_from = ?3, notice = NULL, notice_pane_id = NULL
-                 WHERE id = ?1",
+                "UPDATE repeating_tasks SET next_at = ?2, failures_from = ?3 WHERE id = ?1",
                 params![id, next, now],
             )?;
-            Ok(())
+            Ok(set_notice(c, id, None, None)?)
         })
     }
 
@@ -475,6 +481,9 @@ impl WorkspaceStore {
             let Some(current) = get_task(c, &task.id)? else { return Ok(None) };
             if due.is_some() && (current.state != TaskState::Active || current.next_at != due) {
                 return Ok(None);
+            }
+            if let Some(why) = limit_reached(&current, now) {
+                return Err(AbundioError::InvalidOperation(format!("{why}. Edit the task first")));
             }
             if !runs_where(c, "task_id = ?1 AND state = 'running'", [&task.id])?.is_empty() {
                 return Ok(None);
@@ -581,15 +590,13 @@ impl WorkspaceStore {
             )?;
             let task = get_task(c, &run.task_id)?.ok_or_else(gone)?;
             let name = &task.input.name;
-            let pane = run.pane_id.as_deref();
             let mut notice = (state == RunState::Failed)
                 .then(|| format!("{name}: a run failed. {}", reason.unwrap_or_default()).trim_end().to_string());
-            // Told of while it ran, and answered or over by now.
-            set_notice(c, &task.id, None, None)?;
+            // Answered or over by now. What an earlier Run left to tell stays.
+            set_question(c, &task.id, None)?;
             if state == RunState::Good && run.report == Some(Report::Last) && task.state != TaskState::Ended {
-                let why = "The agent said nothing is left to do";
-                set_state(c, &task.id, TaskState::Ended, Some(why))?;
-                notice = Some(format!("{name} ended: {why}"));
+                set_state(c, &task.id, TaskState::Ended, Some(NOTHING_LEFT))?;
+                notice = Some(format!("{name} ended: {NOTHING_LEFT}"));
             } else if task.state == TaskState::Active {
                 if let Some(why) = limit_reached(&task, now) {
                     set_state(c, &task.id, TaskState::Ended, Some(&why))?;
@@ -604,7 +611,7 @@ impl WorkspaceStore {
                 }
             }
             if let Some(text) = notice {
-                set_notice(c, &task.id, Some(&text), pane)?;
+                set_notice(c, &task.id, Some(&text), Some(&run))?;
             }
             prune(c, &task.id)?;
             Ok(get_run(c, run_id)?)
@@ -621,9 +628,23 @@ impl WorkspaceStore {
                 "UPDATE repeating_task_runs SET state = 'good', reason = NULL, report = ?2, final_text = ?3 WHERE id = ?1",
                 params![run_id, word(if last { Report::Last } else { Report::Done }), kept_text(text)],
             )?;
-            if last {
-                let why = "The agent said nothing is left to do";
-                set_state(c, &run.task_id, TaskState::Ended, Some(why))?;
+            let task = get_task(c, &run.task_id)?.ok_or_else(gone)?;
+            if last && task.state != TaskState::Ended {
+                set_state(c, &task.id, TaskState::Ended, Some(NOTHING_LEFT))?;
+                set_notice(c, &task.id, Some(&format!("{} ended: {NOTHING_LEFT}", task.input.name)), Some(&run))?;
+                return Ok(get_run(c, run_id)?);
+            }
+            // Not told yet that it failed: no need any more.
+            let about: Option<i64> =
+                c.query_row("SELECT notice_run_id FROM repeating_tasks WHERE id = ?1", [&task.id], |r| r.get(0))?;
+            if about == Some(run_id) {
+                let why = task.state_reason.as_deref().unwrap_or_default();
+                match task.state {
+                    TaskState::Ended => set_notice(c, &task.id, Some(&format!("{} ended: {why}", task.input.name)), Some(&run))?,
+                    // It paused itself after this Run, and still is.
+                    TaskState::Paused if !why.is_empty() => {}
+                    _ => set_notice(c, &task.id, None, None)?,
+                }
             }
             Ok(get_run(c, run_id)?)
         })
@@ -634,11 +655,7 @@ impl WorkspaceStore {
     /// The Agent of `task_id`'s Run asks something and no app is there to
     /// show it; `None`: no longer.
     pub fn set_repeating_question(&self, task_id: &str, pane_id: Option<&str>) -> Result<(), AbundioError> {
-        self.repeating(|c| {
-            let Some(task) = get_task(c, task_id)? else { return Ok(()) };
-            let text = pane_id.map(|_| format!("{}: the agent asks you something", task.input.name));
-            Ok(set_notice(c, task_id, text.as_deref(), pane_id)?)
-        })
+        self.repeating(|c| Ok(set_question(c, task_id, pane_id)?))
     }
 
     /// Take what the Profile's user must be told: the first Client to ask
@@ -647,9 +664,15 @@ impl WorkspaceStore {
         self.repeating(|c| {
             let notices = {
                 let mut stmt = c.prepare(
-                    "SELECT t.id, t.workspace_id, t.notice_pane_id, t.notice FROM repeating_tasks t
-                     JOIN workspaces w ON w.id = t.workspace_id
-                     WHERE w.profile_id = ?1 AND t.notice IS NOT NULL ORDER BY t.created_at, t.id",
+                    "SELECT t.id, t.workspace_id, t.notice_pane_id, t.notice, t.created_at AS made, 0 AS asks
+                     FROM repeating_tasks t JOIN workspaces w ON w.id = t.workspace_id
+                     WHERE w.profile_id = ?1 AND t.notice IS NOT NULL
+                     UNION ALL
+                     SELECT t.id, t.workspace_id, t.question_pane_id, t.name || ': the agent asks you something',
+                         t.created_at, 1
+                     FROM repeating_tasks t JOIN workspaces w ON w.id = t.workspace_id
+                     WHERE w.profile_id = ?1 AND t.question_pane_id IS NOT NULL
+                     ORDER BY made, 1, asks",
                 )?;
                 let rows = stmt.query_map([profile_id], |r| {
                     Ok(Notice { task_id: r.get(0)?, workspace_id: r.get(1)?, pane_id: r.get(2)?, text: r.get(3)? })
@@ -658,6 +681,7 @@ impl WorkspaceStore {
             };
             for n in &notices {
                 set_notice(c, &n.task_id, None, None)?;
+                set_question(c, &n.task_id, None)?;
             }
             Ok(notices)
         })
@@ -770,6 +794,40 @@ pub(crate) mod tests {
         assert_eq!(s.correct_repeating_run(runs[2].id, false, "again").unwrap(), None);
         assert_eq!(s.repeating_task(&id).unwrap().unwrap().state, TaskState::Paused);
         assert_eq!(failures(&s.conn.lock().unwrap(), &id).unwrap(), 0);
+        assert_eq!(s.take_repeating_notices(PROFILE).unwrap().len(), 1, "it is still paused");
+    }
+
+    #[test]
+    fn what_is_left_to_tell_outlives_good_runs_and_follows_a_correction() {
+        let (s, ws) = store();
+        let texts = |s: &WorkspaceStore| -> Vec<String> {
+            s.take_repeating_notices(PROFILE).unwrap().into_iter().map(|n| n.text).collect()
+        };
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        run(&s, &id, RunState::Failed, 1);
+        s.set_repeating_question(&id, Some("p")).unwrap();
+        assert_eq!(texts(&s).len(), 2, "a question hides no failure");
+        run(&s, &id, RunState::Failed, 2);
+        run(&s, &id, RunState::Good, 3);
+        assert_eq!(texts(&s), ["Check the tests: a run failed. why"]);
+        // Corrected before anyone was told: nothing to say, or that it ended.
+        let failed = run(&s, &id, RunState::Failed, 4);
+        s.correct_repeating_run(failed.id, false, "done").unwrap().unwrap();
+        assert_eq!(texts(&s), [""; 0]);
+        let failed = run(&s, &id, RunState::Failed, 5);
+        s.correct_repeating_run(failed.id, true, "done").unwrap().unwrap();
+        assert_eq!(texts(&s), [format!("Check the tests ended: {NOTHING_LEFT}")]);
+    }
+
+    #[test]
+    fn run_now_keeps_to_the_limits() {
+        let (s, ws) = store();
+        let task = s.create_repeating_task(&TaskInput { max_runs: Some(1), ..input(&ws, EVERY_10) }, 0).unwrap();
+        let going_on = s.claim_repeating_run(&task, None, "p", 1, 1).unwrap().unwrap();
+        s.pause_repeating_task(&task.id).unwrap();
+        s.end_repeating_run(going_on.id, RunState::Good, None, None, 2).unwrap();
+        let refused = s.claim_repeating_run(&task, None, "p", 1, 3).unwrap_err();
+        assert!(refused.to_string().contains("Edit the task first"), "{refused}");
     }
 
     #[test]

@@ -190,6 +190,7 @@ impl Starter<'_> {
         &self,
         workspace_id: &str,
         pane: &NewPane,
+        cwd: Option<&str>,
         typed: Option<String>,
         replaces: Option<&str>,
         place: impl FnOnce() -> Result<(), CtlError>,
@@ -200,7 +201,7 @@ impl Starter<'_> {
             Start {
                 workspace_id,
                 pane_id: &pane.id,
-                cwd: None,
+                cwd,
                 size: self.size,
                 owner: self.owner,
                 task: pane.task.clone(),
@@ -219,7 +220,7 @@ impl Starter<'_> {
             None => next_tab_name(&store.list_tabs(workspace_id)?.into_iter().map(|t| t.name).collect::<Vec<_>>()),
         };
         let tab_id = std::cell::RefCell::new(None::<String>);
-        let started = self.start(workspace_id, pane, None, None, || {
+        let started = self.start(workspace_id, pane, None, None, None, || {
             let tab = store.create_tab_with(workspace_id, &name, &pane.node().to_string())?;
             *tab_id.borrow_mut() = Some(tab.id);
             Ok(())
@@ -275,7 +276,7 @@ impl Starter<'_> {
         }
         let patch = LayoutOp::Patch { id: pane.id.clone(), set: pane.fields.clone(), unset };
         let old = self.host.ptys.pty_of_pane(at.id());
-        let pty = self.start(workspace_id, &pane, None, old.as_deref(), || {
+        let pty = self.start(workspace_id, &pane, at.str("cwd"), None, old.as_deref(), || {
             spawn::edit_quietly(self.host, &at.tab_id, &|_| vec![patch.clone()]).map(|_| ())
         })?;
         if let Some(old) = old.filter(|old| *old != pty) {
@@ -383,7 +384,7 @@ impl Work<'_> {
         typed: Option<String>,
         place: impl FnOnce() -> Result<(), CtlError>,
     ) -> Result<String, CtlError> {
-        self.starter(&self.owner()?).start(workspace_id, pane, typed, None, place)
+        self.starter(&self.owner()?).start(workspace_id, pane, None, typed, None, place)
     }
 
     fn starter<'s>(&'s self, owner: &'s str) -> Starter<'s> {

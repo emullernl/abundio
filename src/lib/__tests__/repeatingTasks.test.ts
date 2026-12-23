@@ -59,6 +59,7 @@ const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	runsStarted: 1,
 	createdAt: NOW,
 	waiting: false,
+	held: false,
 	lastRun: null,
 	...change,
 });
@@ -174,6 +175,9 @@ describe("texts", () => {
 			"Next run 15:00",
 		);
 		expect(nextText(task({ nextAt: NOW - 1 }), NOW)).toBe("Next run now");
+		expect(nextText(task({ nextAt: NOW - 1, held: true }), NOW)).toBe(
+			"Next run when its agent is free",
+		);
 		expect(nextText(task({ nextAt: null }), NOW)).toMatch(/when this one ends/);
 		expect(nextText(task({ state: "paused" }), NOW)).toBe("Paused by you");
 		expect(

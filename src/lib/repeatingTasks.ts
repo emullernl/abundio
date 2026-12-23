@@ -53,6 +53,8 @@ export interface RepeatingTask extends RepeatingTaskInput {
 	createdAt: number;
 	/** Its current Run's Agent asks the user something. */
 	waiting: boolean;
+	/** It is due, and the existing Agent it uses is not free yet. */
+	held: boolean;
 	/** The Run going on, else the newest one, without its final text. */
 	lastRun: RepeatingRun | null;
 }
@@ -338,6 +340,7 @@ export function nextText(task: RepeatingTask, now: number): string {
 		return (
 			task.stateReason ?? (task.state === "paused" ? "Paused by you" : "Ended")
 		);
+	if (task.held) return "Next run when its agent is free";
 	if (task.nextAt === null) return "Next run when this one ends";
 	const left = task.nextAt - now;
 	if (left <= 30_000) return "Next run now";

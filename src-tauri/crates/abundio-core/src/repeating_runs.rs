@@ -44,6 +44,9 @@ pub struct Timing {
     pub tick: i64,
     /// Due longer ago than this is too late, and skipped.
     pub late: i64,
+    /// A Run of a Workspace not open here is skipped after this: it may be
+    /// opening, or be open in another Abundio on the same data.
+    pub closed: i64,
     /// An Agent whose user typed this recently is not free.
     pub typing: i64,
     /// So quiet for so long, a Run without a report is reminded, then fails.
@@ -64,6 +67,7 @@ impl Default for Timing {
         Timing {
             tick: 1000,
             late: 60_000,
+            closed: 60_000,
             typing: 60_000,
             quiet: 120_000,
             turn_end: 30_000,
@@ -84,6 +88,7 @@ impl Timing {
             match name.trim() {
                 "tick" => t.tick = ms,
                 "late" => t.late = ms,
+                "closed" => t.closed = ms,
                 "typing" => t.typing = ms,
                 "quiet" => t.quiet = ms,
                 "turn_end" => t.turn_end = ms,
@@ -106,6 +111,8 @@ struct State {
     /// Failed Runs whose Agent said later that it was done: their panes
     /// close once the Turn ends, as after any good Run.
     corrected: Vec<(Run, i64)>,
+    /// When other processes' Runs were last looked at.
+    others_at: i64,
 }
 
 /// The Repeating tasks of one backend.
@@ -180,6 +187,8 @@ struct Seen {
     subagents: bool,
     /// The last output or typing.
     active_at: Option<i64>,
+    /// When the user last typed in it.
+    typed_at: Option<i64>,
     reported: bool,
 }
 
@@ -207,6 +216,8 @@ struct Follow {
     /// tells of, and nothing is typed into that.
     worked: bool,
     cancelled: bool,
+    /// When its Turn started; `None` until the next look after it did.
+    turn_from: Option<i64>,
     quiet_from: Option<i64>,
     reminded: bool,
     reported_at: Option<i64>,
@@ -214,7 +225,12 @@ struct Follow {
     error_at: Option<i64>,
     /// The user was told that it asks something.
     asked: bool,
+    /// It asks something, as the overview was last told.
+    waits: bool,
 }
+
+/// Looks missed in a row that mean the computer was asleep.
+const ASLEEP_TICKS: i64 = 10;
 
 impl Follow {
     /// A change of state the status store told of, which the next look at the
@@ -225,6 +241,9 @@ impl Follow {
             Working | Waiting => {
                 self.worked = true;
                 self.cancelled = false;
+                if !matches!(from, Working | Waiting) {
+                    self.turn_from = None;
+                }
             }
             // A finished Turn is Ready first; the user looking at it makes
             // that Idle.
@@ -235,7 +254,15 @@ impl Follow {
     }
 
     fn step(&mut self, seen: Seen, limit: Option<i64>, now: i64, t: &Timing) -> Step {
-        let passed = now - self.last_seen.replace(now).unwrap_or(now);
+        let mut passed = now - self.last_seen.replace(now).unwrap_or(now);
+        // The computer slept, and the Agent with it: that time does not count.
+        if passed > ASLEEP_TICKS * t.tick {
+            passed = 0;
+            for since in [&mut self.quiet_from, &mut self.reported_at, &mut self.gone_at, &mut self.error_at] {
+                *since = since.map(|_| now);
+            }
+        }
+        let turn_from = *self.turn_from.get_or_insert(now);
         let Some(state) = seen.state.filter(|_| seen.agent) else {
             let since = *self.gone_at.get_or_insert(now);
             return match now - since >= t.gone {
@@ -281,7 +308,9 @@ impl Follow {
             Step::Fail(NO_REPORT)
         } else {
             self.reminded = true;
-            if self.worked {
+            // What the user typed since the Turn started may be a message not
+            // sent yet, which the reminder would send.
+            if self.worked && seen.typed_at.is_none_or(|at| at < turn_from) {
                 Step::Remind
             } else {
                 Step::Wait
@@ -366,19 +395,26 @@ pub fn recover(host: &Host<'_>, alone: bool) {
         Vec::new()
     });
     let own = std::process::id();
+    settle(host, runs.into_iter().filter(|r| alone || r.process_id == own || !is_abundio(r.process_id)));
+}
+
+/// End Runs whose process is gone.
+fn settle(host: &Host<'_>, runs: impl Iterator<Item = Run>) {
     for run in runs {
-        if !alone && run.process_id != own && is_abundio(run.process_id) {
-            continue;
-        }
         let (state, reason) = match run.report {
             Some(report) => reported(report, &run),
             None => (RunState::Interrupted, Some("Abundio stopped during this run".to_string())),
         };
         if let Err(e) = host.workspaces.end_repeating_run(run.id, state, reason.as_deref(), None, now_ms()) {
             log::warn!("[repeating] run {}: {e}", run.id);
+        } else if let Ok(Some(task)) = host.workspaces.repeating_task(&run.task_id) {
+            changed(host, &task);
         }
     }
 }
+
+/// How often other processes' Runs are looked at.
+const OTHERS_EVERY: i64 = 30_000;
 
 fn is_abundio(process_id: u32) -> bool {
     use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -456,7 +492,10 @@ impl Repeating {
             changed(host, task);
             return Ok(());
         }
-        let Some(due) = task.next_at.filter(|due| *due <= now) else { return Ok(()) };
+        let Some(due) = task.next_at.filter(|due| *due <= now) else {
+            self.lock().waiting.remove(&task.id);
+            return Ok(());
+        };
         let skip = |reason: &str| -> Result<(), AbundioError> {
             self.lock().waiting.remove(&task.id);
             store.skip_repeating_run(&task.id, due, reason, now)?;
@@ -466,11 +505,11 @@ impl Repeating {
         if store.running_repeating_runs()?.iter().any(|r| r.task_id == task.id) {
             return skip(BUSY);
         }
+        if let Err(e) = place(host, task) {
+            return if e == CLOSED && now - due < self.timing.closed { Ok(()) } else { skip(&e) };
+        }
         if now - due > self.timing.late && !self.lock().waiting.contains(&task.id) {
             return skip(LATE);
-        }
-        if let Err(e) = place(host, task) {
-            return skip(&e);
         }
         let target = match can_run(host, &task.input) {
             Ok(target) => target,
@@ -489,7 +528,6 @@ impl Repeating {
                 return Ok(());
             }
         }
-        self.lock().waiting.remove(&task.id);
         self.claim(host, task, Some(due), target, now)?;
         Ok(())
     }
@@ -525,6 +563,7 @@ impl Repeating {
         let pane_id = target.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |p| p.id().to_string());
         let claimed = host.workspaces.claim_repeating_run(task, due, &pane_id, std::process::id(), now)?;
         let Some(run) = claimed else { return Ok(false) };
+        self.lock().waiting.remove(&task.id);
         log::info!("[repeating] {} starts run {}", task.id, run.id);
         changed(host, task);
         let Some(any_host) = self.any_host.get().cloned() else { return Ok(true) };
@@ -578,6 +617,11 @@ impl Repeating {
     fn follow_runs(&self, host: &Host<'_>, watch: &mut Watch, now: i64) -> Result<(), AbundioError> {
         let own = std::process::id();
         let mut runs = host.workspaces.running_repeating_runs()?;
+        // Another Abundio on this data may have ended without settling its own.
+        if runs.iter().any(|r| r.process_id != own) && now - self.lock().others_at >= OTHERS_EVERY {
+            self.lock().others_at = now;
+            settle(host, runs.iter().filter(|r| r.process_id != own && !is_abundio(r.process_id)).cloned());
+        }
         runs.retain(|r| r.process_id == own && r.pty_id.is_some());
         watch.follow(&runs);
         for run in runs {
@@ -598,9 +642,14 @@ impl Repeating {
             mid_turn_error: view.as_ref().is_some_and(|v| v.state == DotState::Error && v.pre_error_state.is_some()),
             subagents: view.as_ref().is_some_and(|v| !v.active_subagents.is_empty()),
             active_at: view.as_ref().and_then(|v| v.last_activity_at).max(self.typed_at(pty)),
+            typed_at: self.typed_at(pty),
             reported: run.report.is_some(),
         };
-        self.ask(host, task, pane, follow, seen.state == Some(DotState::Waiting));
+        let waits = seen.state == Some(DotState::Waiting);
+        self.ask(host, task, pane, follow, waits);
+        if std::mem::replace(&mut follow.waits, waits) != waits {
+            changed(host, task);
+        }
         let limit = task.input.time_limit_minutes.map(|m| i64::from(m) * self.timing.minute);
         let step = follow.step(seen, limit, now, &self.timing);
         // Its terminal ended with this backend: that is no one's failure, and
@@ -880,8 +929,10 @@ fn sentence(text: &str) -> String {
 pub struct Listed {
     #[serde(flatten)]
     pub task: Task,
-    /// It is due and its Agent is not free yet.
+    /// The Agent of its Run going on asks the user something.
     pub waiting: bool,
+    /// It is due, and the existing Agent it uses is not free yet.
+    pub held: bool,
     /// Its newest line: the Run going on, or how the last one ended.
     pub last_run: Option<Run>,
 }
@@ -894,7 +945,11 @@ pub fn list(host: &Host<'_>, profile_id: &str) -> Result<Vec<Listed>, AbundioErr
         // The Run going on may have skipped times after it.
         let at = runs.iter().position(|r| r.state == RunState::Running).unwrap_or(0);
         let last_run = (!runs.is_empty()).then(|| Run { final_text: None, ..runs.swap_remove(at) });
-        out.push(Listed { waiting: host.repeating.lock().waiting.contains(&task.id), task, last_run });
+        let going_on = last_run.as_ref().filter(|r| r.state == RunState::Running);
+        let view = going_on.and_then(|r| r.pty_id.as_deref()).and_then(|pty| host.status.view(pty));
+        let waiting = view.is_some_and(|v| v.state == DotState::Waiting);
+        let held = host.repeating.lock().waiting.contains(&task.id);
+        out.push(Listed { task, waiting, held, last_run });
     }
     Ok(out)
 }
@@ -1006,6 +1061,7 @@ mod tests {
     const T: Timing = Timing {
         tick: 1000,
         late: 60_000,
+        closed: 60_000,
         typing: 60_000,
         quiet: 120_000,
         turn_end: 30_000,
@@ -1015,7 +1071,7 @@ mod tests {
     };
 
     fn seen(state: DotState) -> Seen {
-        Seen { state: Some(state), agent: true, mid_turn_error: false, subagents: false, active_at: None, reported: false }
+        Seen { state: Some(state), agent: true, mid_turn_error: false, subagents: false, active_at: None, typed_at: None, reported: false }
     }
 
     /// Look every second from `from` to `to`; the first step that is not
@@ -1041,6 +1097,33 @@ mod tests {
         assert_eq!(until(&mut f, seen(Waiting), 601, 9000), None);
         let printed = Seen { active_at: Some(9_100_000), ..seen(Ready) };
         assert_eq!(until(&mut f, printed, 9001, 9400), Some((Step::Remind, 9220)));
+    }
+
+    #[test]
+    fn sleep_is_not_working_time_nor_quiet_time() {
+        let mut f = Follow::default();
+        let hour = Some(3_600_000);
+        assert_eq!(f.step(seen(Working), hour, 0, &T), Step::Wait);
+        assert_eq!(f.step(seen(Working), hour, 28_800_000, &T), Step::Wait);
+        assert_eq!(f.worked_ms, 0);
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, seen(Ready), 0, 60), None);
+        assert_eq!(until(&mut f, seen(Ready), 28_800, 29_000), Some((Step::Remind, 28_920)));
+    }
+
+    #[test]
+    fn a_message_the_user_may_not_have_sent_is_not_sent_for_them() {
+        let mut f = Follow::default();
+        f.changed(Idle, Working);
+        assert_eq!(until(&mut f, seen(Working), 0, 10), None);
+        f.changed(Working, Ready);
+        let typed = Seen { typed_at: Some(15_000), active_at: Some(15_000), ..seen(Ready) };
+        assert_eq!(until(&mut f, typed, 11, 900), Some((Step::Fail(NO_REPORT), 255)));
+        // Sent: what it typed before the Turn is no draft.
+        let mut f = Follow::default();
+        f.changed(Idle, Working);
+        assert_eq!(until(&mut f, Seen { typed_at: Some(15_000), ..seen(Working) }, 16, 20), None);
+        assert_eq!(until(&mut f, Seen { typed_at: Some(15_000), ..seen(Ready) }, 21, 900), Some((Step::Remind, 141)));
     }
 
     #[test]
@@ -1172,7 +1255,9 @@ mod tests {
 
         // The Window that had it open closed it.
         w.holders.forget_workspace(&ws);
-        w.repeating.start_due(&host, 10).unwrap();
+        w.repeating.start_due(&host, 59_999).unwrap();
+        assert_eq!(states(&w, &task.id), [], "it may be open elsewhere, or be opening");
+        w.repeating.start_due(&host, 60_000).unwrap();
         assert_eq!(states(&w, &task.id), [(RunState::Skipped, CLOSED.to_string())]);
         assert_eq!(next(), 3_600_000);
         // Late: the computer slept.
@@ -1249,13 +1334,13 @@ mod tests {
             c.execute("UPDATE repeating_tasks SET next_at = ?2 + created_at WHERE id = ?1", rusqlite::params![t.id, typed]).unwrap();
         }
         w.repeating.start_due(&host, typed + 10).unwrap();
-        assert!(list(&host, PROFILE).unwrap().iter().all(|t| t.waiting));
+        assert!(list(&host, PROFILE).unwrap().iter().all(|t| t.held && !t.waiting));
         // The user is done; the wait was longer than late allows.
         w.repeating.start_due(&host, typed + 70_000).unwrap();
         assert_eq!(states(&w, &first.id)[0].0, RunState::Running);
         assert_ne!(states(&w, &later.id)[0].0, RunState::Running);
         let all = list(&host, PROFILE).unwrap();
-        assert_eq!(all.iter().filter(|t| t.waiting).map(|t| t.task.id.as_str()).collect::<Vec<_>>(), [later.id.as_str()]);
+        assert_eq!(all.iter().filter(|t| t.held).map(|t| t.task.id.as_str()).collect::<Vec<_>>(), [later.id.as_str()]);
         assert!(act(&host, &ws, &later.id, Action::RunNow).is_err(), "taken");
     }
 
@@ -1310,5 +1395,10 @@ mod tests {
         assert_eq!(states(&w, &ids[0])[0].0, RunState::Interrupted);
         assert_eq!(states(&w, &ids[1])[0].0, RunState::Good);
         assert_eq!(w.workspaces.take_repeating_notices(PROFILE).unwrap(), [], "not a failure");
+        // Also one that ends while this process goes on.
+        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+        w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
+        w.repeating.follow_runs(&host, &mut Watch::default(), OTHERS_EVERY).unwrap();
+        assert_eq!(states(&w, &task.id)[0].0, RunState::Interrupted);
     }
 }

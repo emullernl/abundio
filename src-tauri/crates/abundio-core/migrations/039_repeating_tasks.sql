@@ -26,6 +26,10 @@ CREATE TABLE repeating_tasks (
     -- What the user must still be told, until a Client takes it.
     notice TEXT,
     notice_pane_id TEXT,
+    -- The Run it is about.
+    notice_run_id INTEGER,
+    -- The pane whose Agent asks something, with no Client there to show it.
+    question_pane_id TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX idx_repeating_tasks_workspace ON repeating_tasks(workspace_id);
