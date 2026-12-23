@@ -7,6 +7,9 @@ interface PendingAgent {
 	/** Typed in this order. One, the Agent's launch line, except in a new
 	 *  worktree, whose **Worktree setup commands** go before it. */
 	commands: string[];
+	/** Set when no Agent's line is among them (a new worktree's setup commands
+	 *  with **New Terminal**): the pane stays a plain shell's. */
+	noAgent?: true;
 }
 
 const pending = new Map<string, PendingAgent>();

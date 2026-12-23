@@ -523,7 +523,10 @@ function seedFocalPane(
 			opts.task.onSeeded?.(firstPaneId);
 			tabName = opts.task.tabName;
 		} else if (firstPaneId && commands.length > 0) {
-			setPendingAgent(firstPaneId, { commands });
+			setPendingAgent(
+				firstPaneId,
+				agentCmd ? { commands } : { commands, noAgent: true },
+			);
 		}
 		if (opts.agent && firstPaneId) {
 			const stamped = setAgentId(layout, firstPaneId, opts.agent.id);

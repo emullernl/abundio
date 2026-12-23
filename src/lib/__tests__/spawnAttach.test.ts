@@ -142,7 +142,31 @@ describe("one PTY per pane, the Window's side (ADR-0096)", () => {
 		expect(write.mock.calls).toEqual([
 			[managed.ptyId, "pnpm install\rls\rclaude\r"],
 		]);
+		expect(usePtyActivityStore.getState().agentPtyIds).toContain(managed.ptyId);
+		expect(managed.awaitingTypedAgentStart).toBe(true);
 		teardownTerminal("pane-q");
+	});
+
+	it("leaves the pane a plain shell's when only setup commands are typed (ABUNDIO-60)", async () => {
+		spawn.mockImplementation((o: { ptyId: string }) =>
+			Promise.resolve(o.ptyId),
+		);
+		setPendingAgent("pane-s", {
+			commands: ["pnpm install", "ls"],
+			noAgent: true,
+		});
+		const managed = await mount("pane-s");
+		await vi.waitFor(() => expect(managed.ready).toBe(true));
+		managed.startupBuffer?.push(new TextEncoder().encode("$ "));
+		managed.startupShellReady = true;
+		markSettled("pane-s");
+		await vi.waitFor(() => expect(write).toHaveBeenCalled());
+		expect(write.mock.calls).toEqual([[managed.ptyId, "pnpm install\rls\r"]]);
+		expect(usePtyActivityStore.getState().agentPtyIds).not.toContain(
+			managed.ptyId,
+		);
+		expect(managed.awaitingTypedAgentStart).toBe(false);
+		teardownTerminal("pane-s");
 	});
 
 	it("asks which Agent runs in the PTY it attaches to and shows it (ABUNDIO-63)", async () => {

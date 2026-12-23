@@ -1783,6 +1783,7 @@ describe("workspaceStore", () => {
 			// its PTY spawns — the bug was this being silently skipped.
 			expect(takePendingAgent("pane-1")).toEqual({
 				commands: ["npm install", "npm run dev"],
+				noAgent: true,
 			});
 		});
 

@@ -2606,12 +2606,15 @@ function flushStartupBuffer(managed: ManagedTerminal): void {
 	// If this pane was launched with an agent, type the agent command (after
 	// a new worktree's setup commands) into the live shell now that the prompt
 	// is visible. Mirrors the pattern used by CommandPalette to launch agents
-	// into an existing terminal.
+	// into an existing terminal. Setup commands alone start no Agent, so they
+	// leave the pane a plain shell's.
 	const pendingAgent = takePendingAgent(managed.paneId);
 	if (pendingAgent && managed.ptyId) {
 		pty.write(managed.ptyId, typedLines(pendingAgent.commands)).catch(() => {});
-		usePtyActivityStore.getState().setAgentPty(managed.ptyId);
-		managed.awaitingTypedAgentStart = true;
+		if (!pendingAgent.noAgent) {
+			usePtyActivityStore.getState().setAgentPty(managed.ptyId);
+			managed.awaitingTypedAgentStart = true;
+		}
 	}
 }
 
