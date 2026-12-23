@@ -478,7 +478,7 @@ function findFocalWorktree(
 }
 
 /**
- * Seed the focal terminal pane's pending command: the primary's setup commands
+ * Seed the focal terminal pane's pending commands: the primary's setup commands
  * (one per line) followed by the chosen agent's launch command. The shell
  * serializes them, so setup runs first and the agent starts after. Also stamps
  * the agent id into the layout so it survives restarts. Returns the focal tab
@@ -510,9 +510,7 @@ function seedFocalPane(
 		const agentCmd = opts.agent
 			? [opts.agent.command, ...(opts.agent.args ?? [])].join(" ")
 			: null;
-		const combined = [...setupLines, ...(agentCmd ? [agentCmd] : [])].join(
-			"\n",
-		);
+		const commands = [...setupLines, ...(agentCmd ? [agentCmd] : [])];
 		if (firstPaneId && opts.task) {
 			setPendingTask(firstPaneId, {
 				argv: opts.task.argv,
@@ -524,8 +522,8 @@ function seedFocalPane(
 				.catch((err) => console.error("[newTask] tab rename failed:", err));
 			opts.task.onSeeded?.(firstPaneId);
 			tabName = opts.task.tabName;
-		} else if (firstPaneId && combined) {
-			setPendingAgent(firstPaneId, { command: combined });
+		} else if (firstPaneId && commands.length > 0) {
+			setPendingAgent(firstPaneId, { commands });
 		}
 		if (opts.agent && firstPaneId) {
 			const stamped = setAgentId(layout, firstPaneId, opts.agent.id);
@@ -903,7 +901,7 @@ function seedPendingAgentsForLayout(
 		if (node.ptyId) continue;
 		const command = relaunchCommandForPane(node, agents, resume);
 		if (!command) continue;
-		setPendingAgent(node.id, { command });
+		setPendingAgent(node.id, { commands: [command] });
 	}
 }
 
@@ -1828,7 +1826,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 					opts.task.onSeeded?.(terminalFocus);
 				} else {
 					setPendingAgent(terminalFocus, {
-						command: [agent.command, ...(agent.args ?? [])].join(" "),
+						commands: [[agent.command, ...(agent.args ?? [])].join(" ")],
 					});
 				}
 				// Persist the agent identity into the layout so it survives restarts.

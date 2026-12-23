@@ -21,3 +21,14 @@ export function oneLine(text: string): string {
 export function typedLine(text: string): string {
 	return `${oneLine(text)}\r`;
 }
+
+/**
+ * The bytes to type several commands, each on its own line with its own Enter.
+ * The shell runs them one after another. A line with nothing in it is left out.
+ */
+export function typedLines(lines: readonly string[]): string {
+	return lines
+		.filter((line) => oneLine(line))
+		.map(typedLine)
+		.join("");
+}

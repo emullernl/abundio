@@ -139,8 +139,8 @@ describe("TerminalPool", () => {
 					{ id: "codex", enabled: false },
 				] as CodingAgent[],
 			});
-			setPendingAgent("agent", { command: "claude" });
-			setPendingAgent("off", { command: "codex" });
+			setPendingAgent("agent", { commands: ["claude"] });
+			setPendingAgent("off", { commands: ["codex"] });
 			useWorkspaceStore.setState({
 				workspaces: [workspace],
 				activeWorkspaceId: "w",

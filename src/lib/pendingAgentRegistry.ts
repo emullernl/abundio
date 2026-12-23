@@ -1,10 +1,12 @@
 // Tracks commands that should be typed into a pane's shell after its PTY
-// spawns. Seeded by workspaceStore (createTab / createWorkspace) when the user
+// spawns, each on a line of its own. Seeded by workspaceStore (createTab / createWorkspace) when the user
 // launches a new terminal with an agent, and drained by terminalManager once
 // the shell startup buffer has flushed.
 
 interface PendingAgent {
-	command: string;
+	/** Typed in this order. One, the Agent's launch line, except in a new
+	 *  worktree, whose **Worktree setup commands** go before it. */
+	commands: string[];
 }
 
 const pending = new Map<string, PendingAgent>();
