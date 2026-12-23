@@ -133,7 +133,8 @@ export function HostsSection() {
 		if (!label) return;
 		setWorking((w) => ({ ...w, [id]: label }));
 		try {
-			// Restarted as it runs now: a server without a service stays so.
+			// Restarted as it runs now: a server without a service stays so
+			// (`removeService` finds none to remove, and starts it detached).
 			const detached = action === "restart" && !last.probe.service;
 			const restart = action === "service" || action === "restart";
 			const result =

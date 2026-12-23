@@ -96,6 +96,8 @@ own_login="${ABUNDIO_SETUP_LOGIN:-}"
 unset ABUNDIO_SETUP_LOGIN
 tidy() {
   [ "$own_login" = own ] || return 0
+  # Started here without the service after all (`START_SCRIPT`).
+  [ "${how:-}" != detached ] || return 0
   [ -f "$HOME/.config/systemd/user/abundio-server.service" ] || return 0
   own=$(sed -n 's/.*session-\([^.]*\)\.scope.*/\1/p' /proc/self/cgroup 2>/dev/null | head -n 1)
   [ -n "$own" ] || return 0
@@ -367,6 +369,7 @@ const REFRESH_SCRIPT: &str = r#"
 unit="$HOME/.config/systemd/user/abundio-server.service"
 agent="$HOME/Library/LaunchAgents/dev.abundio.server.plist"
 uid=$(id -u)
+manager=$(systemctl show "user@$uid.service" -p InvocationID --value 2>/dev/null || true)
 mine=$(sed -n 's/.*session-\([^.]*\)\.scope.*/\1/p' /proc/self/cgroup 2>/dev/null | head -n 1)
 # What the user's other logins run, which keep the old manager alive. Not a
 # connection of an Abundio app, which ends with the server.
@@ -395,8 +398,9 @@ else
   while [ -n "$(others)" ] && [ "$n" -lt 3 ]; do sleep 1; n=$((n + 1)); done
   held=$(others | sort -u | head -n 5 | tr '\n' ' ')
   if [ -n "$held" ]; then outcome=sessions; printf 'ABUNDIO held_by=%s\n' "$held"
-  # On already; asked again to learn whether the user may change it.
-  elif ! loginctl --no-ask-password enable-linger "$(id -un)" >/dev/null 2>&1; then
+  # On already; asked again to learn whether the user may change it. And a
+  # manager that cannot be told from the next one cannot be waited for.
+  elif [ -z "$manager" ] || ! loginctl --no-ask-password enable-linger "$(id -un)" >/dev/null 2>&1; then
     outcome=refused
     # Restarting the Host, the way left, then gives this login's limits too.
     write_unit
@@ -404,7 +408,6 @@ else
   fi
 fi
 if [ -z "$outcome" ]; then
-  manager=$(systemctl show "user@$uid.service" -p InvocationID --value 2>/dev/null || true)
   # Said first: with it the second half can follow whatever happens below.
   printf 'ABUNDIO manager=%s\n' "$manager"
 @STOP@
@@ -1325,6 +1328,11 @@ echo "loginctl $*" >> "$HOME/log"
         assert!(unit.contains("ExecStart=") && unit.contains("WantedBy="), "{unit}");
         #[cfg(target_os = "linux")]
         assert!(unit.contains("LimitNOFILE="), "{unit}");
+        // Nor when its manager has no name to wait for.
+        std::fs::write(home.path().join("manager"), "").unwrap();
+        assert_eq!(sh(refresh_then_probe(), &[]).refresh.as_deref(), Some("refused"));
+        assert!(!done().contains(stop));
+        std::fs::write(home.path().join("manager"), "m1\n").unwrap();
         // Free to go: the server, its unit, then linger.
         let p = sh(refresh_then_probe(), &[]);
         assert_eq!((p.refresh.as_deref(), p.manager.as_deref()), (Some("ended"), Some("m1")));

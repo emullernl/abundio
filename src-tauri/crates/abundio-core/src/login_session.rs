@@ -47,6 +47,7 @@ pub struct Limits {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     pub shell: String,
+    /// Empty when they could not all be read; not compared then.
     pub groups: Vec<Group>,
     /// `None` on a Mac.
     pub limits: Option<Limits>,
@@ -167,23 +168,24 @@ pub fn account_shell() -> Option<String> {
 /// This process's group ids, as the kernel has them: never what the group
 /// database says now, which is what a stale session differs from.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn group_ids() -> Vec<u32> {
-    nix::unistd::getgroups().unwrap_or_default().into_iter().map(|g| g.as_raw()).collect()
+fn group_ids() -> Option<Vec<u32>> {
+    Some(nix::unistd::getgroups().ok()?.into_iter().map(|g| g.as_raw()).collect())
 }
 
-/// nix leaves `getgroups` out on a Mac.
+/// nix leaves `getgroups` out on a Mac. The system gives at most 16 there, and
+/// which ones may differ from login to login: a full list is no list.
 #[cfg(target_vendor = "apple")]
-fn group_ids() -> Vec<u32> {
+fn group_ids() -> Option<Vec<u32>> {
     use nix::libc;
     // SAFETY: a count of 0 writes nothing; the second call writes at most
     // the count it is given, into a buffer of that size.
     unsafe {
         let n = libc::getgroups(0, std::ptr::null_mut());
-        let Ok(len) = usize::try_from(n) else { return Vec::new() };
+        let len = usize::try_from(n).ok()?;
         let mut ids: Vec<libc::gid_t> = vec![0; len];
         let got = libc::getgroups(n, ids.as_mut_ptr());
-        ids.truncate(usize::try_from(got).unwrap_or(0));
-        ids
+        ids.truncate(usize::try_from(got).ok()?);
+        (ids.len() < 16).then_some(ids)
     }
 }
 
@@ -207,8 +209,8 @@ fn limits() -> Option<Limits> {
 #[cfg(unix)]
 pub fn current() -> Facts {
     use nix::unistd::{getgid, Gid, Group as Entry};
-    let mut ids = group_ids();
-    ids.push(getgid().as_raw());
+    // The primary group is not always among them.
+    let mut ids = group_ids().map_or_else(Vec::new, |ids| [ids, vec![getgid().as_raw()]].concat());
     ids.sort_unstable();
     ids.dedup();
     let groups = ids
@@ -256,7 +258,8 @@ pub fn report(data_dir: &Path) -> Report {
         std::fs::read(snapshot_path(data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let mut fresh = current();
     if let Some(s) = &mut snapshot {
-        // What the server was started with, as the kernel still has it.
+        // What the server was started with, as the kernel still has it. A Mac
+        // has no /proc, and records no login environment to settle.
         let started = std::fs::read(format!("/proc/{}/environ", s.pid)).unwrap_or_default();
         let then = |name: &str| {
             started.split(|b| *b == 0).find_map(|line| {
@@ -287,8 +290,10 @@ pub fn differences(server: &Facts, fresh: &Facts) -> Differences {
         out.sort();
         out
     };
-    lines.extend(only_in(fresh, server).iter().map(|g| format!("Missing group: {}", name(g))));
-    lines.extend(only_in(server, fresh).iter().map(|g| format!("Group no longer in: {}", name(g))));
+    if !server.groups.is_empty() && !fresh.groups.is_empty() {
+        lines.extend(only_in(fresh, server).iter().map(|g| format!("Missing group: {}", name(g))));
+        lines.extend(only_in(server, fresh).iter().map(|g| format!("Group no longer in: {}", name(g))));
+    }
     let shell = !server.shell.is_empty() && !fresh.shell.is_empty() && server.shell != fresh.shell;
     if shell {
         lines.push(format!("Login shell changed: {} → {}", server.shell, fresh.shell));
@@ -393,6 +398,7 @@ mod tests {
         let server = Facts { groups: vec![group(1000, "old-name")], ..facts() };
         assert!(differences(&server, &facts()).lines.is_empty());
         assert!(differences(&facts(), &Facts { limits: None, ..facts() }).lines.is_empty());
+        assert!(differences(&facts(), &Facts { groups: vec![], ..facts() }).lines.is_empty());
     }
 
     #[test]

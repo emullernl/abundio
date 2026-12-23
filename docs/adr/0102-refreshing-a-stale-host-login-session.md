@@ -25,5 +25,6 @@ logind ends the old user manager 10 seconds after the user's last login, and eve
 - A Linux service refresh ends the user's other systemd user services for a moment; enabled ones start again under the new user manager. Every running pane of the server ends as with any server restart.
 - While the refresh waits for logind the Host has no server. If the Host cannot be reached again after that, the server stays stopped until Check and Start. Quitting the app meanwhile does the same, so it asks first.
 - A Mac LaunchAgent login session is never refreshed automatically; logging out ends the server's panes until the next login.
+- macOS gives a process at most 16 of its groups, so groups are not compared for a Mac user who has that many.
 - Host Check runs only when the user clicks Check; nothing checks in the background or shows a banner in Remote profile windows.
 - Local Profiles are unaffected: the desktop app keeps taking its default shell from its own environment.

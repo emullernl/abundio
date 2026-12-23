@@ -232,6 +232,8 @@ fn says_what_login_the_server_started_with() {
         let out = Command::new(env!("CARGO_BIN_EXE_abundio-server"))
             .args(["session", "--data-dir"])
             .arg(dir.path())
+            // As `server` starts it: `/etc/environment` may name it.
+            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
         let text = String::from_utf8(out.stdout).unwrap();

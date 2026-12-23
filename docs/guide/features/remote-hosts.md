@@ -49,7 +49,7 @@ Terminals and Agents on a Host have the login the server was started with. If yo
 
 Click **Check** for the Host in **Settings ▸ Hosts**. If the server still uses an old login, the checklist says so and names every difference, for example **Missing group: docker**. It offers one of these:
 
-- **Restart with new login** starts the server again with your present login. The running panes end, as with every restart of the server, and Abundio asks first. If the server runs as a service on Linux, your background user session on the Host restarts too, which may stop other services of yours that run in it. This can take a minute; keep Abundio open until it is done, or the server stays stopped until you click **Start**.
+- **Restart with new login** starts the server again with your present login. The running panes end, as with every restart of the server, and Abundio asks first. If the server runs as a service on Linux, your background user session on the Host restarts too, which may stop other services of yours that run in it. This can take a minute; keep Abundio open until it is done, or the server stays stopped until you click **Start**. If ssh asks for a password, it asks again for each new login this needs, up to five times; cancelling one also leaves the server stopped.
 - **Restart server** appears when only your login shell changed. An ordinary restart is enough then.
 
 Sometimes Abundio cannot refresh the login itself. Nothing is stopped then, and the checklist says what to do:
