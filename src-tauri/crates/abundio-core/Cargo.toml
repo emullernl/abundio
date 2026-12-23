@@ -45,6 +45,8 @@ sha2 = "0.10"
 # Machine load (CPU + memory) for the status bar and a Host's apps; same
 # version and features as the desktop app (`src-tauri/Cargo.toml`).
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+# The set times of a Repeating task, in the time zone it was made in.
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", default-features = false, features = ["signal", "dir", "fs", "user", "resource"] }

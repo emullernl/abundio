@@ -598,6 +598,8 @@ enum Doer {
     Notes,
     /// `pane watch` (`pane_watch.rs`).
     Watch,
+    /// `task done` and `task failed` (`repeating_runs.rs`).
+    Task,
 }
 
 fn doer(request: &Request) -> Option<Doer> {
@@ -609,6 +611,7 @@ fn doer(request: &Request) -> Option<Doer> {
             Some(Doer::Notes)
         }
         Request::PaneWatch { .. } => Some(Doer::Watch),
+        Request::TaskReport { .. } => Some(Doer::Task),
         _ => None,
     }
 }
@@ -636,6 +639,10 @@ fn handle_on_host(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Req
                 .unwrap_or(Ok(Value::Null))
                 .map_err(ctl_error_answer),
             Doer::Notes => crate::notes_control::run(host, caller, &scope.workspace_id, request).map_err(ctl_error_answer),
+            Doer::Task => match request {
+                Request::TaskReport { report, text } => host.repeating.report(host, caller, *report, text).map_err(ctl_error_answer),
+                _ => Ok(Value::Null),
+            },
             Doer::Local | Doer::Watch => wait_or_read(host, caller, scope, request, &profile_id, &cancel),
         }
     })();
@@ -1010,7 +1017,8 @@ fn run_call(
     };
     let op = op_name(&request);
     let on = enabled(host.workspaces);
-    if !on {
+    // An Agent that reports its own Run controls no pane.
+    if !on && !matches!(request, Request::TaskReport { .. }) {
         return (
             error_answer(
                 403,

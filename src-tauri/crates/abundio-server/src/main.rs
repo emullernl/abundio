@@ -322,6 +322,7 @@ struct ServerHost {
     holders: abundio_core::workspace_holders::WorkspaceHolders,
     control: abundio_core::control_state::ControlState,
     bring_back: Arc<bring_back::BringBack>,
+    repeating: Arc<abundio_core::repeating_runs::Repeating>,
 }
 
 impl ServerHost {
@@ -350,6 +351,7 @@ impl ServerHost {
                 holders: &self.holders,
                 control: &self.control,
                 bring_back: Some(&self.bring_back),
+                repeating: &self.repeating,
                 events: &self.events,
                 clients,
                 files: &self.files,
@@ -557,6 +559,11 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         log::warn!("ABUNDIO_TEST_BRING_BACK is set, which is only for tests: {changed}");
     }
     let timing = bring_back::Timing::changed_by(&changed);
+    let changed = std::env::var("ABUNDIO_TEST_REPEATING").unwrap_or_default();
+    if !changed.is_empty() {
+        log::warn!("ABUNDIO_TEST_REPEATING is set, which is only for tests: {changed}");
+    }
+    let repeating_timing = abundio_core::repeating_runs::Timing::changed_by(&changed);
     let start = interrupted::begin_run(&workspaces, abundio_core::hook_apply::now_ms(), timing.crash_window)
         .unwrap_or_else(|e| {
             log::warn!("this start cannot be recorded: {e}");
@@ -682,6 +689,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         holders: Default::default(),
         control: Default::default(),
         bring_back: Arc::new(bring_back::BringBack::new(timing, stopping.clone())),
+        repeating: Arc::new(abundio_core::repeating_runs::Repeating::new(repeating_timing, stopping.clone())),
     });
     {
         // Before any terminal can start: which Agent each pane runs is saved
@@ -712,6 +720,9 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     bring_back::keep_alive_times(start.id, host.bring_back.timing.alive_every, stopping.clone(), any_host.clone());
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
+    // The Runs that went on when the last server ended (the data folder's lock
+    // says that it did): their Agents are brought back as any other.
+    host.with_host(|h| abundio_core::repeating_runs::recover(h, true));
     // Planned before a Client can ask for a pane, so none starts one its own
     // way.
     host.with_host(|h| host.bring_back.plan(h, &start));
@@ -733,7 +744,8 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         serve::listen(&socket_path(&data_dir), connections.clone(), host.clone().handler(), gone)?;
         log::info!("listening on {}", socket_path(&data_dir).display());
     }
-    bring_back::run(host.bring_back.clone(), any_host);
+    bring_back::run(host.bring_back.clone(), any_host.clone());
+    abundio_core::repeating_runs::start(&host.repeating, &status, any_host);
     log::info!(
         "{} Workspace(s) in this data folder; waiting for a Client",
         workspaces.count().unwrap_or(0)

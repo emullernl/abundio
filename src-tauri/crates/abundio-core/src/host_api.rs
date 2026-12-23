@@ -87,6 +87,8 @@ pub struct Host<'a> {
     /// Bringing the Agents back after this server restarted (ADR-0101);
     /// `None` in the desktop app, whose terminals live as long as it does.
     pub bring_back: Option<&'a crate::bring_back::BringBack>,
+    /// The **Repeating tasks** and their Runs (ADR-0103).
+    pub repeating: &'a std::sync::Arc<crate::repeating_runs::Repeating>,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -194,6 +196,7 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
                 host.ptys.resize(&a.pty_id, cols, rows)?;
             }
             host.control.note_input(client.as_str());
+            host.repeating.typed(&a.pty_id, &a.data);
             // As typed in xterm.js: UTF-8 text.
             json(host.ptys.write(&a.pty_id, a.data.into_bytes())?)?
         }
@@ -958,6 +961,28 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(host.pending.reply_from(client.as_str(), &a.id, a.reply))?
         }
         // ── Attention flags and Progress lines (ADR-0100) ──
+        "repeating_tasks_list" => {
+            json(crate::repeating_runs::list(host, &a!(c, raw, { profile_id: String }).profile_id)?)?
+        }
+        "repeating_task_runs" => {
+            let a = a!(c, raw, { workspace_id: String, task_id: String });
+            json(crate::repeating_runs::runs(host, &a.workspace_id, &a.task_id)?)?
+        }
+        "repeating_task_create" => {
+            let a = a!(c, raw, { workspace_id: String, task: crate::repeating_store::TaskInput });
+            json(crate::repeating_runs::create(host, &a.workspace_id, a.task)?)?
+        }
+        "repeating_task_update" => {
+            let a = a!(c, raw, { workspace_id: String, task_id: String, task: crate::repeating_store::TaskInput });
+            json(crate::repeating_runs::update(host, &a.workspace_id, &a.task_id, a.task)?)?
+        }
+        "repeating_task_act" => {
+            let a = a!(c, raw, { workspace_id: String, task_id: String, action: crate::repeating_runs::Action });
+            json(crate::repeating_runs::act(host, &a.workspace_id, &a.task_id, a.action)?)?
+        }
+        "repeating_notices_claim" => {
+            json(host.workspaces.take_repeating_notices(&a!(c, raw, { profile_id: String }).profile_id)?)?
+        }
         "agent_signals_list" => {
             json(crate::control_signals::list(host, &a!(c, raw, { profile_id: String }).profile_id))?
         }
@@ -1575,9 +1600,10 @@ pub(crate) mod tests {
         pending: crate::control_protocol::PendingRequests,
         waits: crate::control_protocol::WaitGraph,
         pub(crate) containers: crate::container::Containers,
-        holders: crate::workspace_holders::WorkspaceHolders,
+        pub(crate) holders: crate::workspace_holders::WorkspaceHolders,
         pub(crate) control: crate::control_state::ControlState,
         pub(crate) bring_back: Option<Arc<crate::bring_back::BringBack>>,
+        pub(crate) repeating: Arc<crate::repeating_runs::Repeating>,
 }
 
     impl World {
@@ -1629,6 +1655,7 @@ pub(crate) mod tests {
             holders: Default::default(),
             control: Default::default(),
             bring_back: None,
+            repeating: Default::default(),
         }
     }
 
@@ -1659,6 +1686,7 @@ pub(crate) mod tests {
         holders: &w.holders,
         control: &w.control,
         bring_back: w.bring_back.as_deref(),
+        repeating: &w.repeating,
     }
     }
 

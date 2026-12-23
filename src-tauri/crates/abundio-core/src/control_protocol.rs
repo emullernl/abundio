@@ -392,6 +392,12 @@ pub enum Request {
         commit: Option<String>,
     },
     /// Set the caller's **Attention flag**.
+    /// The **Run report** of the caller's own pane.
+    #[serde(rename = "task.report", rename_all = "camelCase")]
+    TaskReport {
+        report: crate::repeating_store::Report,
+        text: String,
+    },
     #[serde(rename = "notify", rename_all = "camelCase")]
     Notify { message: String },
     /// Set (`Some`) or clear the caller's **Progress line**.
@@ -683,7 +689,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     match (group, command) {
         (None, _) | (Some("help" | "--help" | "-h"), None) => Ok(Parsed::Help(help(None))),
         (Some("help"), Some(g)) => Ok(Parsed::Help(help(Some(g)))),
-        (Some(g @ ("pane" | "agent" | "tab" | "workspace" | "notes" | "worktree" | "file")), None | Some("--help" | "-h" | "help")) => {
+        (Some(g @ ("pane" | "agent" | "tab" | "workspace" | "notes" | "worktree" | "file" | "task")), None | Some("--help" | "-h" | "help")) => {
             Ok(Parsed::Help(help(Some(g))))
         }
         (Some("pane"), Some(c)) => parse_pane(c, rest).map(Parsed::Request),
@@ -744,6 +750,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         (Some("workspace"), Some(c)) => Err(format!(
             "unknown command `workspace {c}`; run `abundio help workspace`"
         )),
+        (Some("task"), Some(c)) => parse_task(c, rest).map(Parsed::Request),
         (Some("notify"), _) => parse_notify(&argv[1..]).map(Parsed::Request),
         (Some("progress"), _) => parse_progress(&argv[1..]).map(Parsed::Request),
         (Some("worktree"), Some("new")) => parse_worktree_new(rest).map(Parsed::Request),
@@ -1096,6 +1103,26 @@ pub fn wait_timeout(a: &Args) -> Result<Option<u64>, String> {
     match a.flags.get("--timeout").copied().flatten() {
         Some(v) => parse_timeout(v),
         None => Ok(Some(DEFAULT_WAIT_TIMEOUT_MS)),
+    }
+}
+
+pub fn parse_task(command: &str, rest: &[String]) -> Result<Request, String> {
+    use crate::repeating_store::Report;
+    match command {
+        "done" => {
+            let a = split_args(rest, &[], &["--last"])?;
+            expect_positionals(&a, 1, 1, "abundio task done [--last] <summary>")?;
+            Ok(Request::TaskReport {
+                report: if a.flags.contains_key("--last") { Report::Last } else { Report::Done },
+                text: multi_line("summary", a.positional[0])?,
+            })
+        }
+        "failed" => {
+            let a = split_args(rest, &[], &[])?;
+            expect_positionals(&a, 1, 1, "abundio task failed <reason>")?;
+            Ok(Request::TaskReport { report: Report::Failed, text: multi_line("reason", a.positional[0])? })
+        }
+        other => Err(format!("unknown command \"task {other}\"; use `abundio task done` or `abundio task failed`")),
     }
 }
 
@@ -1453,6 +1480,13 @@ You and the user (Agents only, about your own pane):
                                           kept for them when no app is connected
   abundio progress <text> | --clear       a short line saying what you are doing
 ";
+    const TASK: &str = "\
+Repeating tasks (only from the pane of a Run Abundio started, about that Run):
+  abundio task done <summary>             this Run is done; its Tab closes after your Turn
+  abundio task done --last <summary>      done, and nothing is left for a later Run: the
+                                          Repeating task ends
+  abundio task failed <reason>            this Run could not be done
+";
     const NOTES: &str = "\
 Notes (the Workspace's shared notes):
   abundio notes read                      the notes as text
@@ -1516,9 +1550,10 @@ gets a Tab of its own.
         Some("tab") => TAB.to_string(),
         Some("workspace" | "worktree") => WORKSPACE.to_string(),
         Some("notify" | "progress") => YOU.to_string(),
+        Some("task") => TASK.to_string(),
         Some("notes") => NOTES.to_string(),
         Some("file") => FILE.to_string(),
-        _ => format!("{HEAD}{PANE}\n{AGENT}\n{TAB}\n{WORKSPACE}\n{YOU}\n{NOTES}\n{FILE}"),
+        _ => format!("{HEAD}{PANE}\n{AGENT}\n{TAB}\n{WORKSPACE}\n{YOU}\n{TASK}\n{NOTES}\n{FILE}"),
     }
 }
 
@@ -1607,6 +1642,8 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::AgentWait { .. }
             | Request::NotesRead
             | Request::PaneWatch { .. }
+            // Saying it twice says the same.
+            | Request::TaskReport { .. }
     )
 }
 
@@ -1717,6 +1754,9 @@ pub fn refuse_workspace_flag(request: &Request, workspace: Option<&str>) -> Opti
             "usage",
             "name the worktree's Workspace as the argument: abundio worktree remove <name>",
         )),
+        (Request::TaskReport { .. }, Some(_)) => {
+            Some(error_answer(400, "usage", "a Run is reported from its own pane, without --workspace"))
+        }
         (Request::WorkspaceAdd { .. }, Some(_)) => Some(error_answer(
             400,
             "usage",
@@ -2470,6 +2510,16 @@ mod tests {
 
     #[test]
     fn notify_and_progress() {
+        use crate::repeating_store::Report;
+        let report = |report, text: &str| Request::TaskReport { report, text: text.into() };
+        assert_eq!(req(&["task", "done", "All green\n- two fixed"]), report(Report::Done, "All green\n- two fixed"));
+        assert_eq!(req(&["task", "done", "--last", "Nothing left"]), report(Report::Last, "Nothing left"));
+        assert_eq!(req(&["task", "done", "Nothing left", "--last"]), report(Report::Last, "Nothing left"));
+        assert_eq!(req(&["task", "failed", "No network"]), report(Report::Failed, "No network"));
+        assert!(!is_mutating(&report(Report::Done, "x")), "a retry says the same");
+        assert!(usage_err(&["task", "done"]).contains("abundio task done"));
+        assert!(usage_err(&["task", "failed", "  "]).contains("empty"));
+        assert!(usage_err(&["task", "stop"]).contains("unknown command"));
         assert_eq!(req(&["notify", " Tests are green "]), Request::Notify { message: "Tests are green".into() });
         assert!(usage_err(&["notify", &"x".repeat(NOTIFY_MAX + 1)]).contains("at most"));
         assert!(usage_err(&["notify", "a\nb"]).contains("one line"));
@@ -2583,6 +2633,7 @@ mod tests {
         for s in ["abundio notify", "abundio progress", "worktree new", "worktree remove", "notes append", "pane watch"] {
             assert!(all.contains(s), "{s}");
         }
+        assert!(matches!(parse_args(&argv(&["help", "task"])), Ok(Parsed::Help(t)) if t.contains("task done --last")));
         assert!(matches!(parse_args(&argv(&["help", "notify"])), Ok(Parsed::Help(t)) if t.contains("abundio progress")));
     }
 

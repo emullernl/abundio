@@ -1408,7 +1408,22 @@ pub fn run() {
                     stopping.0.clone(),
                     Box::new(move |f| host_commands::with_host(&handle, |h| f(h))),
                 );
+                let repeating = std::sync::Arc::new(abundio_core::repeating_runs::Repeating::new(
+                    Default::default(),
+                    stopping.0.clone(),
+                ));
                 app.manage(stopping);
+                app.manage(repeating.clone());
+                // Another build of the app may run on the same data.
+                host_commands::with_host(app.handle(), |h| abundio_core::repeating_runs::recover(h, false));
+                let handle = app.handle().clone();
+                abundio_core::repeating_runs::start(
+                    &repeating,
+                    &app.state::<std::sync::Arc<status_store::StatusStore>>(),
+                    std::sync::Arc::new(move |f| {
+                        host_commands::with_host(&handle, |h| f(h));
+                    }),
+                );
             }
 
             // Restore windows from windows.json. The tauri.conf-spawned main

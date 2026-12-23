@@ -463,6 +463,11 @@ impl BringBack {
 
     // ── What Clients ask ──
 
+    /// Whether the server is about to start `pane`'s Agent.
+    pub fn brings_back(&self, pane: &str) -> bool {
+        self.lock().panes.iter().any(|p| p.pane_id == pane)
+    }
+
     /// Wait until the server has started `pane`'s Agent, if it is about to.
     pub fn wait_for(&self, pane: &str) -> Waited {
         let until = Instant::now() + CLIENT_WAIT;

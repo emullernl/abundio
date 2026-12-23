@@ -668,6 +668,22 @@ fn write(live: &dyn Live, pty: &str, bytes: &str) -> Result<(), CtlError> {
     live.write(pty, bytes.as_bytes()).map_err(|_| not_loaded())
 }
 
+/// Type `text`, cleaned, into an Agent and send it.
+pub(crate) fn send_prompt(
+    live: &dyn Live,
+    effects: &dyn Effects,
+    pane_id: &str,
+    pty: &str,
+    text: &str,
+) -> Result<(), CtlError> {
+    let bracketed = live.input_modes(pty).is_some_and(|m| m.bracketed_paste);
+    let paste = paste_bytes(text, bracketed);
+    effects.input(pane_id, &paste);
+    write(live, pty, &paste)?;
+    effects.input(pane_id, "\r");
+    write(live, pty, "\r")
+}
+
 fn require_agent(f: &LiveFacts) -> Result<(), CtlError> {
     if f.exited || f.mode != Some(Mode::Agent) {
         return Err(err(
@@ -863,12 +879,7 @@ pub fn run(
                 let goal = WaitGoal { until: Until::Settled, need_working: true };
                 let started = Instant::now();
                 let first = wait_step(goal, WaitProgress::default(), snap(live, caller, workspace_id, pane.id()));
-                let bracketed = live.input_modes(pty).is_some_and(|m| m.bracketed_paste);
-                let paste = paste_bytes(&text, bracketed);
-                effects.input(pane.id(), &paste);
-                write(live, pty, &paste)?;
-                effects.input(pane.id(), "\r");
-                write(live, pty, "\r")?;
+                send_prompt(live, effects, pane.id(), pty, &text)?;
                 if !*wait {
                     return Ok(None);
                 }

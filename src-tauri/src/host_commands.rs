@@ -54,6 +54,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
     let containers = app.state::<crate::container::Containers>();
     let holders = app.state::<crate::workspace_holders::WorkspaceHolders>();
     let control = app.state::<crate::control_state::ControlState>();
+    let repeating = app.state::<std::sync::Arc<abundio_core::repeating_runs::Repeating>>();
     f(&Host {
         workspaces: &workspaces,
         profiles: &profiles,
@@ -80,6 +81,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         holders: &holders,
         control: &control,
         bring_back: None,
+        repeating: &repeating,
     })
 }
 
