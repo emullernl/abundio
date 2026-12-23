@@ -518,6 +518,43 @@ fn an_outdated_note_never_overwrites_an_agents() {
     assert!(text.contains("mine") && text.contains("theirs") && !text.contains("longer"), "{text}");
 }
 
+/// ABUNDIO-59.
+#[test]
+fn a_new_worktree_compares_against_the_main_ones_base_branch() {
+    let s = Setup::new();
+    let app = s.app("main", Box::new(|_| None));
+    let base = |name: &str| {
+        let row = app.workspaces().into_iter().find(|w| w["name"] == name);
+        row.unwrap_or_else(|| panic!("no Workspace {name}"))["baseBranch"].clone()
+    };
+    let set = |id: &str, to: Value| {
+        app.call("workspace_update", json!({ "id": id, "updates": { "baseBranch": to } }));
+    };
+    let new = |branch: &str| s.ok(&["worktree", "new", branch])["workspace"].as_str().unwrap().to_string();
+
+    let auto = new("auto");
+    assert_eq!(base(&auto), Value::Null);
+
+    set(&s.home, json!("develop"));
+    let one = new("one");
+    assert_eq!(base(&one), "develop");
+    assert_eq!(base(&auto), Value::Null, "one that was there already keeps its own");
+
+    // Asked from a linked worktree's Workspace, still the main one's.
+    let id = app.workspaces().into_iter().find(|w| w["name"] == one.as_str()).unwrap()["id"].clone();
+    set(id.as_str().unwrap(), json!("release"));
+    let two = s.ok(&["worktree", "new", "two", "--workspace", &one])["workspace"].as_str().unwrap().to_string();
+    assert_eq!(base(&two), "develop");
+
+    // Worktrees made with git, added by an Agent: the one named and the rest.
+    for name in ["by-hand", "beside"] {
+        let folder = s.repo.parent().unwrap().join(name);
+        git(&s.repo, &["worktree", "add", "-q", "-b", name, folder.to_str().unwrap()]);
+    }
+    s.ok(&["workspace", "add", s.repo.parent().unwrap().join("by-hand").to_str().unwrap()]);
+    assert_eq!((base("by-hand"), base("beside")), (json!("develop"), json!("develop")));
+}
+
 #[test]
 fn a_worktree_that_cannot_be_finished_leaves_nothing_behind() {
     let s = Setup::new();

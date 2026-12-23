@@ -11,10 +11,12 @@
 ///
 /// Lifecycle: started by `git_scheduler_start` (called from the frontend on
 /// workspace open), stopped by `git_scheduler_stop` (on workspace close).
-/// A baseBranch change is handled by stop+start with the new value — keeps
+/// A baseBranch change replaces the worker (stop+start, or `set_base_branch`
+/// when the Host itself changed it) — keeps
 /// the per-workspace state immutable for its lifetime, avoiding the need for
 /// internal mutex/setter complexity.
 use crossbeam_channel::{bounded, Receiver, Sender};
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 
 use crate::owner_map::OwnerMap;
@@ -88,9 +90,28 @@ impl GitScheduler {
         root_path: String,
         base_branch: Option<String>,
     ) {
-        use dashmap::mapref::entry::Entry;
         self.owners.claim(&workspace_id, owner);
-        let entry = self.entries.entry(workspace_id.clone());
+        self.launch(self.entries.entry(workspace_id), events, root_path, base_branch);
+    }
+
+    /// Give the running worker of `workspace_id`, if it has one, another base
+    /// branch, for every Window that holds it.
+    pub fn set_base_branch(&self, events: Events, workspace_id: &str, base_branch: Option<String>) {
+        let entry = self.entries.entry(workspace_id.to_string());
+        let Entry::Occupied(running) = &entry else { return };
+        let root_path = running.get().root_path.clone();
+        self.launch(entry, events, root_path, base_branch);
+    }
+
+    /// Start the worker of `entry`, replacing one with another base branch.
+    fn launch(
+        &self,
+        entry: Entry<'_, String, SchedulerEntry>,
+        events: Events,
+        root_path: String,
+        base_branch: Option<String>,
+    ) {
+        let workspace_id = entry.key().clone();
         if let Entry::Occupied(existing) = &entry {
             if existing.get().base_branch == base_branch {
                 return;
@@ -242,4 +263,28 @@ fn compute_bundle(
         commit_history: commits_res.ok(),
         upstream: crate::git_upstream::compute_upstream_sync(root_path).ok().flatten(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_base_branch_reaches_a_running_worker_only() {
+        let git = GitScheduler::new(Arc::default());
+        let events: Events = Arc::new(crate::event_sink::RecordingSink::default());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        git.set_base_branch(events.clone(), "ws", Some("develop".into()));
+        assert!(git.entries.is_empty(), "nothing runs for a Workspace nobody has open");
+
+        git.start(events.clone(), "window-a", "ws".into(), root.clone(), None);
+        git.set_base_branch(events, "ws", Some("develop".into()));
+        let now = git.entries.get("ws").map(|e| (e.base_branch.clone(), e.root_path.clone()));
+        assert_eq!(now, Some((Some("develop".to_string()), root)));
+
+        // It is still the Window's to stop.
+        git.stop("window-a", "ws");
+        assert!(git.entries.is_empty());
+    }
 }
