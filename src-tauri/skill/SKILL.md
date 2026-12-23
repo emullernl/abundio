@@ -128,6 +128,10 @@ are back. `"appConnected"` in `abundio workspace list` says whether an app
 shows your Profile now. Only `file open` needs one: `no_app` means nobody
 can see the file, so name it in an `abundio notify` instead and carry on.
 
+If Abundio on that Host restarts while you work, it starts you again in this
+conversation, with or without an app, and may tell you to continue. Commands
+and subagents you had running are gone then: check what is done first.
+
 ## Reaching the user
 
 These act on your own pane only.

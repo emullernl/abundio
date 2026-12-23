@@ -26,4 +26,4 @@ Three parts are deliberate and may look surprising:
 - What starting an Agent needs to know (its Task and resume arguments, its Handle prefix) is data that Rust and TypeScript both read.
 - `pane watch` uses Rust's regular expressions, which have no lookaround or backreferences.
 - Notes have a revision, so an outdated save is refused instead of replacing newer text.
-- After a server restart, Agents still come back only once a Client attaches (ADR-0096).
+- After a server restart, the server brings the Agents back itself; see ADR-0101.
