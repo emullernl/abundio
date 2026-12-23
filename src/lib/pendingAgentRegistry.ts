@@ -1,7 +1,7 @@
 // Tracks commands that should be typed into a pane's shell after its PTY
-// spawns, each on a line of its own. Seeded by workspaceStore (createTab / createWorkspace) when the user
-// launches a new terminal with an agent, and drained by terminalManager once
-// the shell startup buffer has flushed.
+// spawns, each on a line of its own. Seeded by workspaceStore (createTab /
+// createWorkspace) when the user launches a new terminal with an agent, and
+// drained by terminalManager once the shell startup buffer has flushed.
 
 interface PendingAgent {
 	/** Typed in this order. One, the Agent's launch line, except in a new

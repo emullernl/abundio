@@ -2139,7 +2139,9 @@ async function initPty(
 				disarmFilterResets(managed);
 			}
 			// A typed launch's command_start: from here on the output is the
-			// Agent's, so its clears and cursor-home moves pass through.
+			// Agent's, so its clears and cursor-home moves pass through. In a
+			// new worktree it is the first setup command's, not the Agent's:
+			// what that clears is the user's own doing.
 			if (
 				managed.awaitingTypedAgentStart &&
 				commands.some((c) => c.type === "command_start")
@@ -2602,8 +2604,9 @@ function flushStartupBuffer(managed: ManagedTerminal): void {
 	armFilterResets(managed, 1500);
 
 	// If this pane was launched with an agent, type the agent command (after
-	// a new worktree's setup commands) into the live shell now that the prompt is visible. Mirrors the pattern used
-	// by CommandPalette to launch agents into an existing terminal.
+	// a new worktree's setup commands) into the live shell now that the prompt
+	// is visible. Mirrors the pattern used by CommandPalette to launch agents
+	// into an existing terminal.
 	const pendingAgent = takePendingAgent(managed.paneId);
 	if (pendingAgent && managed.ptyId) {
 		pty.write(managed.ptyId, typedLines(pendingAgent.commands)).catch(() => {});

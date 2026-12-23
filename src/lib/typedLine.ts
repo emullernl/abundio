@@ -28,7 +28,8 @@ export function typedLine(text: string): string {
  */
 export function typedLines(lines: readonly string[]): string {
 	return lines
-		.filter((line) => oneLine(line))
-		.map(typedLine)
+		.map(oneLine)
+		.filter(Boolean)
+		.map((line) => `${line}\r`)
 		.join("");
 }
