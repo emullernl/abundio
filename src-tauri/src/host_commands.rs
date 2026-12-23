@@ -102,7 +102,7 @@ impl crate::host_router::WindowSink for RouterWindows {
     }
 }
 
-fn router(app: &AppHandle) -> std::sync::Arc<crate::host_router::HostRouter> {
+pub(crate) fn router(app: &AppHandle) -> std::sync::Arc<crate::host_router::HostRouter> {
     app.state::<std::sync::Arc<crate::host_router::HostRouter>>().inner().clone()
 }
 
@@ -126,6 +126,19 @@ pub(crate) fn remote_error(e: crate::host_router::CallError) -> AbundioError {
 /// user's, not a machine's: Host settings (ADR-0064) are each Host's own.
 const TO_EVERY_BACKEND: &[&str] = &["status_byte_threshold_set"];
 
+/// Host commands only this app's Rust side may send: their answer must never
+/// reach a webview. `env_export_text` returns a Bundle's whole plaintext
+/// (ADR-0048).
+const RUST_ONLY: &[&str] = &["env_export_text"];
+
+/// Refuse a `RUST_ONLY` command a Window asked for.
+pub(crate) fn refuse_rust_only(command: &str) -> Result<(), AbundioError> {
+    if RUST_ONLY.contains(&command) {
+        return Err(AbundioError::InvalidOperation(format!("{command} cannot be called from a Window")));
+    }
+    Ok(())
+}
+
 /// Run one host command for the calling Window: on its Host when it is on
 /// one (phase 7c), here otherwise. `host` sends it to another backend the
 /// Window shows (phase 10, a Joined profile's Workspace): a Host's id, or
@@ -138,6 +151,7 @@ pub async fn host_call(
     args: Value,
     host: Option<String>,
 ) -> Result<Value, AbundioError> {
+    refuse_rust_only(&command)?;
     let client = ClientId::from(window.label());
     let router = router(&app);
     let own = router.host_of(client.as_str());
@@ -217,6 +231,30 @@ pub async fn host_connect(
 #[tauri::command]
 pub fn host_bind(app: AppHandle, window: Window, host: Option<String>) {
     router(&app).bind(window.label(), host.as_deref());
+}
+
+#[cfg(test)]
+mod rust_only_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_cannot_ask_for_a_bundles_plaintext() {
+        assert!(refuse_rust_only("env_export_text").is_err());
+        assert!(refuse_rust_only("env_export_to_path").is_ok());
+        assert!(refuse_rust_only("env_list").is_ok());
+    }
+
+    /// Both commands that pass a Window's own command name on to a Host.
+    #[test]
+    fn both_doors_to_a_host_refuse_it() {
+        for (name, source) in [
+            ("pub async fn host_call(", include_str!("host_commands.rs")),
+            ("pub async fn host_request(", include_str!("remote_windows.rs")),
+        ] {
+            let body = source.split_once(name).unwrap().1.split_once("{\n").unwrap().1;
+            assert!(body.lines().next().unwrap().contains("refuse_rust_only(&command)?"), "{name}");
+        }
+    }
 }
 
 #[cfg(test)]

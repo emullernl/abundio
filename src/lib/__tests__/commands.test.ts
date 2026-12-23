@@ -90,10 +90,12 @@ describe("the command table", () => {
 			.map((e) => e.name);
 		// Rust sends these to a Host itself: Agent control (`control_forward.rs`),
 		// the PR poller (ADR-0095) and the image hand-off
-		// (`pasted_image_handoff.rs`).
+		// (`pasted_image_handoff.rs`). So does the export of a Host Workspace's
+		// Bundle (`env_export.rs`), whose text must never enter a webview.
 		expect(unused.sort()).toEqual([
 			"control_call",
 			"control_cancel",
+			"env_export_text",
 			"pasted_image_save",
 			"pr_host_fetch",
 			"pr_host_mark_read",

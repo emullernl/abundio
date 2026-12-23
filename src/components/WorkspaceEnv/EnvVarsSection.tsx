@@ -1,6 +1,7 @@
 import { AlertTriangle, Plus } from "lucide-react";
 import { useMemo, useState } from "react";
 import { injectionCost, isValidEnvName } from "../../lib/dotenvParse";
+import type { HostRef } from "../../lib/hostFiles";
 import { useWorkspaceEnvStore } from "../../stores/workspaceEnvStore";
 import { BundleTabs } from "./BundleTabs";
 import { EnvExportDialog } from "./EnvExportDialog";
@@ -20,6 +21,8 @@ interface Props {
 	workspaceFolder: string;
 	/** The Workspace's own name, written into an export's header comment. */
 	workspaceName: string;
+	/** The Host the Workspace is on; null on this computer. */
+	host: HostRef | null;
 	liveTerminalCount: number;
 	onApplyToRunning: () => void;
 	/** Jump to the Usage tab, where the `abundio-env` recipes live. */
@@ -32,6 +35,7 @@ export function EnvVarsSection({
 	inheritFromName,
 	workspaceFolder,
 	workspaceName,
+	host,
 	liveTerminalCount,
 	onApplyToRunning,
 	onShowUsage,
@@ -462,8 +466,18 @@ export function EnvVarsSection({
 					count={store.vars.filter((v) => !v.inherited).length}
 					inheritedCount={store.vars.filter((v) => v.inherited).length}
 					workspaceFolder={workspaceFolder}
+					host={host}
 					onExport={(path) =>
 						store.exportBundle(workspaceId, selected, workspaceName, path)
+					}
+					onExportHere={(path, hostId) =>
+						store.exportBundleHere(
+							workspaceId,
+							selected,
+							workspaceName,
+							path,
+							hostId,
+						)
 					}
 					onClose={() => setExporting(false)}
 				/>
@@ -474,6 +488,7 @@ export function EnvVarsSection({
 					bundle={selected}
 					existingNames={existingNames}
 					workspaceFolder={workspaceFolder}
+					host={host}
 					onClose={() => setImporting(false)}
 					onImport={async (entries) => {
 						const ok = await store.importMany(

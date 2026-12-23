@@ -724,6 +724,7 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 		// the same way a locked one would be — never a silent success that
 		// promises a file on disk.
 		case "env_export_to_path":
+		case "env_export_to_local_path":
 			throw "Export is unavailable in the demo.";
 
 		// File windows are real OS windows (ADR-0046); the browser demo has

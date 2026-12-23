@@ -1328,6 +1328,11 @@ fn env(host: &Host, c: &str, raw: Value) -> Result<Value, AbundioError> {
             let a = a!(c, raw, { workspace_id: String, bundle: String, workspace_name: String, path: String });
             json(ev::env_export_to_path(store, a.workspace_id, a.bundle, a.workspace_name, a.path)?)
         }
+        // Asked by the desktop's Rust only, never by a Window.
+        "env_export_text" => {
+            let a = a!(c, raw, { workspace_id: String, bundle: String, workspace_name: String });
+            json(ev::env_export_text(store, a.workspace_id, a.bundle, a.workspace_name)?)
+        }
         _ => Err(AbundioError::NotFound(format!("no host command {c}"))),
     }
 }

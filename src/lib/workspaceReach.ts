@@ -15,6 +15,7 @@ import { useHostLinkStore } from "../stores/hostLinkStore";
 import { type JoinedLink, useJoinedStore } from "../stores/joinedStore";
 import { useProfileStore } from "../stores/profileStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+import type { HostRef } from "./hostFiles";
 
 /** Why the backend is out of reach, as the user is told, or null. Pure. */
 export function unreachableReason(facts: {
@@ -58,6 +59,21 @@ export function workspaceUnreachable(
 		remote: remote ? { hostName: remote.hostName, online } : null,
 		joined: joinedFacts(ws?.joined?.hostId, links, entries),
 	});
+}
+
+/** The **Host** a Workspace is on: its Joined profile's, else the Window's own
+ *  in a **Remote profile**. Null: this computer. Never told from a path, which
+ *  may exist on both machines. */
+export function useWorkspaceHost(workspaceId: string): HostRef | null {
+	const remote = useProfileStore((s) => s.remote);
+	const joinedId = useWorkspaceStore(
+		(s) => s.workspaces.find((w) => w.id === workspaceId)?.joined?.hostId,
+	);
+	const joinedName = useJoinedStore(
+		(s) => s.entries.find((e) => e.hostId === joinedId)?.hostName,
+	);
+	if (joinedId) return { id: joinedId, name: joinedName ?? joinedId };
+	return remote ? { id: remote.hostId, name: remote.hostName } : null;
 }
 
 /** `workspaceUnreachable` for the Workspace holding a Tab. */

@@ -85,6 +85,7 @@ describe("EnvVarsSection", () => {
 					inheritFromWorkspaceId={null}
 					workspaceFolder="/tmp/ws"
 					workspaceName="proj"
+					host={null}
 					liveTerminalCount={0}
 					onApplyToRunning={() => {}}
 					onShowUsage={() => {}}
