@@ -204,7 +204,7 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 		expect(workspacesApi.list).not.toHaveBeenCalled();
 		answer(settingsWith({ claude: true }));
 		await loading;
-		const line = takePendingAgent("p-agent")?.command;
+		const line = takePendingAgent("p-agent")?.commands[0];
 		expect(line).toMatch(/^claude\b/);
 		expect(line).toContain("sess-1");
 		// A plain shell, a running pane and an Agent the Host does not have
@@ -223,7 +223,7 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 			resumeAgentSessions: false,
 		});
 		await loadWindow();
-		expect(takePendingAgent("p-agent")?.command).toBe("claude");
+		expect(takePendingAgent("p-agent")?.commands[0]).toBe("claude");
 	});
 
 	it("waits through failed reads, preparing nothing meanwhile, then relaunches", async () => {
@@ -240,7 +240,7 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 			await vi.advanceTimersByTimeAsync(5_000);
 			await loading;
 			expect(hostSettings).toHaveBeenCalledTimes(2);
-			expect(takePendingAgent("p-agent")?.command).toContain("sess-1");
+			expect(takePendingAgent("p-agent")?.commands[0]).toContain("sess-1");
 			expect(useHostAgentsStore.getState().fallback.box).toBeUndefined();
 		} finally {
 			vi.useRealTimers();
@@ -289,7 +289,7 @@ describe("loadWindow in a remote Window (ABUNDIO-53)", () => {
 			expect(list.every((a) => a.builtin && !a.enabled)).toBe(true);
 			expect(useHostAgentsStore.getState().fallback.box).toBe(true);
 			// A remembered built-in still relaunches.
-			expect(takePendingAgent("p-agent")?.command).toContain("sess-1");
+			expect(takePendingAgent("p-agent")?.commands[0]).toContain("sess-1");
 			// It is read again in the background: still unreadable, then
 			// good, which replaces the stand-in and ends the re-reads.
 			hostSettings

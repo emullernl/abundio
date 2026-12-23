@@ -18,7 +18,7 @@ describe("pending tasks", () => {
 
 	// The task's shell runs the Agent; a typed launch would start a second one.
 	it("clear a pending typed command for the same pane", () => {
-		setPendingAgent("p2", { command: "claude" });
+		setPendingAgent("p2", { commands: ["claude"] });
 		setPendingTask("p2", { argv: ["claude", "x"], agentId: "claude" });
 		expect(takePendingAgent("p2")).toBeUndefined();
 		expect(takePendingTask("p2")).toBeDefined();
@@ -26,8 +26,8 @@ describe("pending tasks", () => {
 
 	it("are cleared by a later typed seed for the same pane", () => {
 		setPendingTask("p3", { argv: ["claude", "x"], agentId: "claude" });
-		setPendingAgent("p3", { command: "claude" });
+		setPendingAgent("p3", { commands: ["claude"] });
 		expect(takePendingTask("p3")).toBeUndefined();
-		expect(takePendingAgent("p3")).toEqual({ command: "claude" });
+		expect(takePendingAgent("p3")).toEqual({ commands: ["claude"] });
 	});
 });

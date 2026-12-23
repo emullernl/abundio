@@ -80,7 +80,7 @@ describe("recoverKeptWorkspace (ADR-0097: reopening a Workspace whose terminals 
 		);
 		expect(layout.second.second.ptyId).toBe("");
 		expect(layout.first.ptyId).toBe("live-pty");
-		expect(takePendingAgent("p-gone")?.command).toMatch(/^claude\b.*sid-7/);
+		expect(takePendingAgent("p-gone")?.commands[0]).toMatch(/^claude\b.*sid-7/);
 	});
 
 	it("touches nothing when its backend cannot say which still run", async () => {

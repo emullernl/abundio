@@ -518,6 +518,22 @@ fn an_outdated_note_never_overwrites_an_agents() {
     assert!(text.contains("mine") && text.contains("theirs") && !text.contains("longer"), "{text}");
 }
 
+/// ABUNDIO-60.
+#[test]
+fn a_new_worktree_runs_each_setup_command_on_its_own() {
+    let s = Setup::new();
+    let app = s.app("main", Box::new(|_| None));
+    let setup = "echo one-$((1+1))\n\n  false\r\necho 'two  words' > made.txt; echo done-$((2+2))\n";
+    app.call("workspace_update", json!({ "id": s.home, "updates": { "worktreeSetupCommands": setup } }));
+    let made = s.ok(&["worktree", "new", "set-up"]);
+    let name = made["workspace"].as_str().unwrap();
+    let pane = s.ok(&["pane", "list", "--workspace", name])["panes"][0]["pane"].as_str().unwrap().to_string();
+    s.shows(&pane, name, "one-2");
+    s.shows(&pane, name, "done-4");
+    let file = Path::new(made["folder"].as_str().unwrap()).join("made.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "two  words\n");
+}
+
 /// ABUNDIO-59.
 #[test]
 fn a_new_worktree_compares_against_the_main_ones_base_branch() {

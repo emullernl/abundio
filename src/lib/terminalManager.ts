@@ -95,7 +95,7 @@ import {
 import { registerTerminalSettings } from "./terminalSettingsBridge";
 import { modifiedNavKeySequence } from "./terminalWordJump";
 import { terminalThemeFor } from "./themeUtils";
-import { typedLine } from "./typedLine";
+import { typedLines } from "./typedLine";
 import type { PaneNode } from "./types";
 import {
 	type BudgetTabs,
@@ -2139,7 +2139,9 @@ async function initPty(
 				disarmFilterResets(managed);
 			}
 			// A typed launch's command_start: from here on the output is the
-			// Agent's, so its clears and cursor-home moves pass through.
+			// Agent's, so its clears and cursor-home moves pass through. In a
+			// new worktree it is the first setup command's, not the Agent's:
+			// what that clears is the user's own doing.
 			if (
 				managed.awaitingTypedAgentStart &&
 				commands.some((c) => c.type === "command_start")
@@ -2601,14 +2603,18 @@ function flushStartupBuffer(managed: ManagedTerminal): void {
 	// Windows can arrive hundreds of ms later) slips past the filter.
 	armFilterResets(managed, 1500);
 
-	// If this pane was launched with an agent, type the agent command into
-	// the live shell now that the prompt is visible. Mirrors the pattern used
-	// by CommandPalette to launch agents into an existing terminal.
+	// If this pane was launched with an agent, type the agent command (after
+	// a new worktree's setup commands) into the live shell now that the prompt
+	// is visible. Mirrors the pattern used by CommandPalette to launch agents
+	// into an existing terminal. Setup commands alone start no Agent, so they
+	// leave the pane a plain shell's.
 	const pendingAgent = takePendingAgent(managed.paneId);
 	if (pendingAgent && managed.ptyId) {
-		pty.write(managed.ptyId, typedLine(pendingAgent.command)).catch(() => {});
-		usePtyActivityStore.getState().setAgentPty(managed.ptyId);
-		managed.awaitingTypedAgentStart = true;
+		pty.write(managed.ptyId, typedLines(pendingAgent.commands)).catch(() => {});
+		if (!pendingAgent.noAgent) {
+			usePtyActivityStore.getState().setAgentPty(managed.ptyId);
+			managed.awaitingTypedAgentStart = true;
+		}
 	}
 }
 
@@ -2949,7 +2955,7 @@ export async function restartPanePty(
 	if (opts.task) {
 		setPendingTask(paneId, opts.task);
 	} else if (opts.agentCommand) {
-		setPendingAgent(paneId, { command: opts.agentCommand });
+		setPendingAgent(paneId, { commands: [opts.agentCommand] });
 	}
 
 	managed.term.reset();

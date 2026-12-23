@@ -153,7 +153,7 @@ async function startAgentIn(
 	} else if (start.kind === "spawn") {
 		setPendingTask(target.paneId, start.task);
 	} else {
-		setPendingAgent(target.paneId, { command: start.command });
+		setPendingAgent(target.paneId, { commands: [start.command] });
 	}
 }
 

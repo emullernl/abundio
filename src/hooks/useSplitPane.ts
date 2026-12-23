@@ -81,7 +81,7 @@ export function useSplitPane() {
 
 			if (agent) {
 				setPendingAgent(newPaneId, {
-					command: [agent.command, ...(agent.args ?? [])].join(" "),
+					commands: [[agent.command, ...(agent.args ?? [])].join(" ")],
 				});
 			}
 		},

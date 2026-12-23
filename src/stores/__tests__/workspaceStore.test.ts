@@ -350,20 +350,20 @@ describe("workspaceStore", () => {
 				expect(layout.second.ptyId).toBe("");
 				expect(takePendingAgent("p1")).toBeUndefined();
 				expect(takePendingAgent("p2")).toEqual({
-					command: "claude --resume sid-2",
+					commands: ["claude --resume sid-2"],
 				});
 			});
 
 			it("resumes a pane's remembered session by id", async () => {
 				await load(agentPane("p1", { agentSessionId: "sid-1" }));
 				expect(takePendingAgent("p1")).toEqual({
-					command: "claude --resume sid-1",
+					commands: ["claude --resume sid-1"],
 				});
 			});
 
 			it("starts fresh with no id, even when the pane is alone in its folder", async () => {
 				await load(agentPane("p1"));
-				expect(takePendingAgent("p1")).toEqual({ command: "claude" });
+				expect(takePendingAgent("p1")).toEqual({ commands: ["claude"] });
 			});
 
 			it("resumes each pane by its own id when they share a folder", async () => {
@@ -373,14 +373,18 @@ describe("workspaceStore", () => {
 						agentPane("p2", { agentSessionId: "sid-2" }),
 					),
 				);
-				expect(takePendingAgent("p1")?.command).toBe("claude --resume sid-1");
-				expect(takePendingAgent("p2")?.command).toBe("claude --resume sid-2");
+				expect(takePendingAgent("p1")?.commands[0]).toBe(
+					"claude --resume sid-1",
+				);
+				expect(takePendingAgent("p2")?.commands[0]).toBe(
+					"claude --resume sid-2",
+				);
 			});
 
 			it("starts fresh when the setting is off", async () => {
 				useSettingsStore.setState({ resumeAgentSessions: false });
 				await load(agentPane("p1", { agentSessionId: "sid-1" }));
-				expect(takePendingAgent("p1")).toEqual({ command: "claude" });
+				expect(takePendingAgent("p1")).toEqual({ commands: ["claude"] });
 			});
 		});
 
@@ -1778,8 +1782,51 @@ describe("workspaceStore", () => {
 			// Its focal pane carries the configured setup commands so they run once
 			// its PTY spawns — the bug was this being silently skipped.
 			expect(takePendingAgent("pane-1")).toEqual({
-				command: "npm install\nnpm run dev",
+				commands: ["npm install", "npm run dev"],
+				noAgent: true,
 			});
+		});
+
+		it("queues each setup command, then the agent, as a line of its own", async () => {
+			useWorkspaceStore.setState({
+				workspaces: [
+					makeWorkspace({
+						id: "wt-1",
+						rootFolder: "/repo/feature",
+						tabs: [makeTab({ id: "wt-tab-1", workspaceId: "wt-1" })],
+					}),
+				],
+			});
+
+			await useWorkspaceStore
+				.getState()
+				.addWorktreeWorkspace(
+					entry,
+					"  npm install\r\n\n   \ncp '../a b/.env' .env  \n",
+					{ ...agent, args: ["--verbose"] },
+				);
+
+			expect(takePendingAgent("pane-1")).toEqual({
+				commands: ["npm install", "cp '../a b/.env' .env", "claude --verbose"],
+			});
+		});
+
+		it("queues nothing with no setup commands and no agent", async () => {
+			useWorkspaceStore.setState({
+				workspaces: [
+					makeWorkspace({
+						id: "wt-1",
+						rootFolder: "/repo/feature",
+						tabs: [makeTab({ id: "wt-tab-1", workspaceId: "wt-1" })],
+					}),
+				],
+			});
+
+			await useWorkspaceStore
+				.getState()
+				.addWorktreeWorkspace(entry, " \n", undefined);
+
+			expect(takePendingAgent("pane-1")).toBeUndefined();
 		});
 
 		it("seeds the chosen agent when the watcher already raced the entry in", async () => {
@@ -1809,7 +1856,7 @@ describe("workspaceStore", () => {
 			expect(result).toBe(discovered);
 			// No duplicate workspace created for the same folder.
 			expect(useWorkspaceStore.getState().workspaces).toHaveLength(1);
-			expect(takePendingAgent("wt-pane-1")).toEqual({ command: "claude" });
+			expect(takePendingAgent("wt-pane-1")).toEqual({ commands: ["claude"] });
 		});
 
 		it("does not re-seed an entry that is already open", async () => {
@@ -1861,7 +1908,7 @@ describe("workspaceStore", () => {
 
 			expect(result).toBe(created);
 			expect(useWorkspaceStore.getState().activeWorkspaceId).toBe("wt-2");
-			expect(takePendingAgent("new-pane-1")).toEqual({ command: "claude" });
+			expect(takePendingAgent("new-pane-1")).toEqual({ commands: ["claude"] });
 		});
 
 		// Its focal pane already runs, so a seed would never be consumed and the

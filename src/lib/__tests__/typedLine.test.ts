@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { oneLine, typedLine } from "../typedLine";
+import { oneLine, typedLine, typedLines } from "../typedLine";
 
 describe("typedLine", () => {
 	// LF reaches PowerShell through ConPTY as Ctrl+Enter ("insert a line"),
@@ -23,6 +23,23 @@ describe("typedLine", () => {
 
 	it("strips escape sequences' control bytes", () => {
 		expect(typedLine("a\x1b[201~b")).toBe("a [201~b\r");
+	});
+});
+
+describe("typedLines", () => {
+	it("presses Enter with CR after every line, in order", () => {
+		expect(typedLines(["pnpm install", "cp ../a/.env .env", "claude"])).toBe(
+			"pnpm install\rcp ../a/.env .env\rclaude\r",
+		);
+	});
+
+	it("keeps control characters inside a line from ending it", () => {
+		expect(typedLines(["a\nb\x1b[201~c", "d\re"])).toBe("a b [201~c\rd e\r");
+	});
+
+	it("leaves out lines with nothing in them", () => {
+		expect(typedLines(["", "ls", " \r\n\t"])).toBe("ls\r");
+		expect(typedLines([])).toBe("");
 	});
 });
 

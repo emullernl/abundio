@@ -305,8 +305,8 @@ describe("joinedStore (phase 10)", () => {
 		await vi.waitFor(() =>
 			expect(useJoinedStore.getState().links.box).toEqual({ state: "online" }),
 		);
-		expect(takePendingAgent("p-app")?.command).toBe("host-agent");
-		expect(takePendingAgent("p-old")?.command).toMatch(/^claude\b.*sess-9/);
+		expect(takePendingAgent("p-app")?.commands[0]).toBe("host-agent");
+		expect(takePendingAgent("p-old")?.commands[0]).toMatch(/^claude\b.*sess-9/);
 		expect(hasPendingAgent("p-plain")).toBe(false);
 		expect(hasPendingAgent("p-gone")).toBe(false);
 		expect(hasPendingAgent("p-live")).toBe(false);
@@ -331,7 +331,7 @@ describe("joinedStore (phase 10)", () => {
 			.getState()
 			.join("box", { id: "remote-p", name: "Build" });
 		expect(useJoinedStore.getState().links.box).toEqual({ state: "online" });
-		expect(takePendingAgent("p-app")?.command).toBe("host-agent");
+		expect(takePendingAgent("p-app")?.commands[0]).toBe("host-agent");
 	});
 
 	it("loads nothing of a Host whose Agent list it lost the connection over", async () => {

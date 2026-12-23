@@ -401,7 +401,7 @@ function restartUnmountedPane(
 		void store.updateLayout(tab.id, clearPtyId(layout, pane.paneId));
 	}
 
-	if (agentCommand) setPendingAgent(pane.paneId, { command: agentCommand });
+	if (agentCommand) setPendingAgent(pane.paneId, { commands: [agentCommand] });
 }
 
 /** Blank one pane's ptyId, leaving the rest of the tree untouched. */
