@@ -15,7 +15,7 @@ const DAY = 24 * HOUR;
 /** The samples are told from the moment the demo starts. */
 const START = Date.now();
 
-type Stored = Omit<RepeatingTask, "waiting" | "lastRun"> & {
+type Stored = Omit<RepeatingTask, "waiting" | "held" | "lastRun"> & {
 	waiting?: boolean;
 	runs: RepeatingRun[];
 };

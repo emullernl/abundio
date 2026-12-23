@@ -409,7 +409,7 @@ fn an_existing_agent_takes_every_run() {
 
     let task = s.task(&app, &ws, "done", json!({ "targetPaneId": id, "maxRuns": 2 }));
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(app.task(&task)["waiting"], true, "the user typed a moment ago");
+    assert_eq!(app.task(&task)["held"], true, "the user typed a moment ago");
     until("it never ended", || (app.task(&task)["state"] == "ended").then_some(()));
     assert_eq!(app.states(&task), ["good", "good"]);
     let tabs = app.tabs(&ws);
