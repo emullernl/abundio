@@ -106,6 +106,12 @@ The one thing an Agent cannot do then is show you a file, since there is no scre
 
 When an Agent closes a Workspace, it closes in every Abundio window, and its terminals stop. It cannot close or remove one while a connected window has unsaved text in it.
 
+### Repeating tasks on a Host
+
+A [Repeating task](repeating-tasks.md) of a Workspace on the Host runs there. The server starts its runs also when no Abundio app is connected, and goes on with them after it restarts. A run that was going on when the server stopped is **Interrupted**, and that Agent is not brought back; the next run starts at its own time. Runs missed while the server was down are skipped.
+
+When you are back, the Tabs of the runs are there, the overview has the history, and Abundio tells you once about each task that failed, paused, ended or asked you something.
+
 ### Unsaved text of a Workspace that closed
 
 If a Workspace is closed or removed on another computer or by an Agent while you have unsaved text in one of its files here, that text is not lost. Abundio shows **Unsaved text** with each file, and for each one you choose:

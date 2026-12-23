@@ -69,6 +69,7 @@ const SHOTS = [
 	{ name: "git-changes", actions: ["toggle-right-sidebar-git"] },
 	{ name: "navigator", actions: ["open-navigator"] },
 	{ name: "new-task", actions: ["new-task"] },
+	{ name: "repeating-tasks", actions: ["toggle-repeating-tasks"] },
 	// The overlay with a Statistics filter on: Claude Code only.
 	{
 		name: "statistics",
