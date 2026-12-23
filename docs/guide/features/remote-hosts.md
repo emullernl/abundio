@@ -108,7 +108,7 @@ When an Agent closes a Workspace, it closes in every Abundio window, and its ter
 
 ### Repeating tasks on a Host
 
-A [Repeating task](repeating-tasks.md) of a Workspace on the Host runs there. The server starts its runs also when no Abundio app is connected, and goes on with them after it restarts. A run that was going on when the server stopped is **Interrupted**, and that Agent is not brought back; the next run starts at its own time. Runs missed while the server was down are skipped.
+A [Repeating task](repeating-tasks.md) of a Workspace on the Host runs there. The server starts its runs also when no Abundio app is connected, and goes on with them after it restarts. A run that was going on when the server stopped is **Interrupted**. Its Agent is [brought back](#after-the-server-restarts) like any other, but no longer counts as a run; the next run starts at its own time. Runs missed while the server was down are skipped.
 
 When you are back, the Tabs of the runs are there, the overview has the history, and Abundio tells you once about each task that failed, paused, ended or asked you something.
 

@@ -298,6 +298,45 @@ struct Watch {
     follows: HashMap<i64, Follow>,
     /// The Runs followed, by terminal.
     by_pty: HashMap<String, i64>,
+    /// Changes of terminals no Run is known to have: an Agent can be at work
+    /// before its Run's terminal is written down.
+    early: Vec<(std::time::Instant, StateChange)>,
+}
+
+/// How long such a change may turn out to be a Run's.
+const EARLY: Duration = Duration::from_secs(10);
+
+impl Watch {
+    fn changed(&mut self, c: StateChange) -> bool {
+        let follow = self.by_pty.get(&c.pty_id).and_then(|id| self.follows.get_mut(id));
+        if let Some(follow) = follow {
+            follow.changed(c.from, c.to);
+            return true;
+        }
+        self.early.retain(|(at, _)| at.elapsed() < EARLY);
+        self.early.push((std::time::Instant::now(), c));
+        false
+    }
+
+    /// Follow exactly these Runs, a new one from its first change on.
+    fn follow(&mut self, runs: &[Run]) {
+        self.follows.retain(|id, _| runs.iter().any(|r| r.id == *id));
+        self.by_pty = runs.iter().filter_map(|r| Some((r.pty_id.clone()?, r.id))).collect();
+        for run in runs {
+            if self.follows.contains_key(&run.id) {
+                continue;
+            }
+            let mut follow = Follow::default();
+            self.early.retain(|(_, c)| {
+                let its = run.pty_id.as_deref() == Some(&*c.pty_id);
+                if its {
+                    follow.changed(c.from, c.to);
+                }
+                !its
+            });
+            self.follows.insert(run.id, follow);
+        }
+    }
 }
 
 /// Start looking after the Repeating tasks. Before any other terminal starts:
@@ -370,11 +409,7 @@ impl Repeating {
             let left = until.saturating_duration_since(std::time::Instant::now());
             match changes.recv_timeout(left) {
                 Ok(c) => {
-                    let follow = watch.by_pty.get(&c.pty_id).and_then(|id| watch.follows.get_mut(id));
-                    if let Some(follow) = follow {
-                        follow.changed(c.from, c.to);
-                        soon = true;
-                    }
+                    soon |= watch.changed(c);
                 }
                 Err(RecvTimeoutError::Timeout) => return,
                 Err(RecvTimeoutError::Disconnected) => return std::thread::sleep(left),
@@ -544,8 +579,7 @@ impl Repeating {
         let own = std::process::id();
         let mut runs = host.workspaces.running_repeating_runs()?;
         runs.retain(|r| r.process_id == own && r.pty_id.is_some());
-        watch.follows.retain(|id, _| runs.iter().any(|r| r.id == *id));
-        watch.by_pty = runs.iter().filter_map(|r| Some((r.pty_id.clone()?, r.id))).collect();
+        watch.follow(&runs);
         for run in runs {
             let Some(task) = host.workspaces.repeating_task(&run.task_id)? else { continue };
             let follow = watch.follows.entry(run.id).or_default();
@@ -1013,6 +1047,34 @@ mod tests {
     fn an_agent_that_never_worked_is_not_typed_into() {
         let mut f = Follow::default();
         assert_eq!(until(&mut f, seen(Idle), 0, 600), Some((Step::Fail(NO_REPORT), 240)));
+    }
+
+    #[test]
+    fn what_an_agent_did_before_its_run_was_known_counts() {
+        let run = |id, pty: &str| Run {
+            id,
+            task_id: "t".into(),
+            state: RunState::Running,
+            started_at: 0,
+            ended_at: None,
+            reason: None,
+            final_text: None,
+            pane_id: None,
+            pty_id: Some(pty.into()),
+            opened_tab: true,
+            report: None,
+            process_id: 1,
+        };
+        let change = |pty: &str, from, to| StateChange { pty_id: pty.into(), from, to };
+        let mut w = Watch::default();
+        assert!(!w.changed(change("a", Idle, Working)));
+        assert!(!w.changed(change("b", Idle, Working)));
+        w.follow(&[run(1, "a")]);
+        assert!(w.follows[&1].worked);
+        assert_eq!(w.early.len(), 1);
+        assert!(w.changed(change("a", Working, Ready)));
+        w.follow(&[run(2, "c")]);
+        assert!(!w.follows.contains_key(&1) && !w.follows[&2].worked);
     }
 
     #[test]

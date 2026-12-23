@@ -439,12 +439,17 @@ fn a_task_goes_on_after_the_server_restarts() {
     s.stop();
     s.start();
     until("no second run", || (s.logged("start work") == 2).then_some(()));
-    until("the first Agent stays away", || (s.logged("resumed") == 1).then_some(()));
+    until("the first Agent was not brought back", || (s.logged("resumed") == 1).then_some(()));
     let app = s.app();
     assert_eq!(app.states(&task), ["interrupted", "running"]);
     assert_eq!(app.notices(), [""; 0]);
     assert_eq!((app.task(&paused)["state"].clone(), app.states(&paused)), (json!("paused"), vec!["good".to_string()]));
-    // A closed Workspace starts nothing.
+    // A closed Workspace starts nothing; the Run that was due is skipped,
+    // maybe before the first look.
     app.call("workspace_close", json!({ "id": task.workspace, "forget": true }));
-    assert_eq!(app.run_in(&task, "stopped")["reason"], "The Workspace was closed");
+    let stopped = until("no stopped run", || app.runs(&task).into_iter().find(|r| r["state"] == "stopped"));
+    assert_eq!(stopped["reason"], "The Workspace was closed");
+    until("the next one is not skipped", || (app.states(&task) == ["interrupted", "stopped", "skipped"]).then_some(()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(s.logged("start work"), 2);
 }
