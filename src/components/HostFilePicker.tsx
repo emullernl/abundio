@@ -88,6 +88,8 @@ export function HostFilePicker({
 	const listRef = useRef<HTMLDivElement>(null);
 	// The newest request wins: a slow answer never replaces a later one.
 	const seq = useRef(0);
+	// A check still under way when the user cancels must not save after all.
+	const closed = useRef(false);
 
 	const load = useCallback(
 		async (
@@ -131,6 +133,7 @@ export function HostFilePicker({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: start once per Host
 	useEffect(() => {
 		let live = true;
+		closed.current = false;
 		const homeP = machineFs.home(host.id);
 		homeP.then((h) => live && setHome(h)).catch(() => {});
 		machineFs
@@ -150,6 +153,7 @@ export function HostFilePicker({
 		listRef.current?.focus({ preventScroll: true });
 		return () => {
 			live = false;
+			closed.current = true;
 			seq.current++;
 		};
 	}, [host.id]);
@@ -226,7 +230,7 @@ export function HostFilePicker({
 		setChecking(true);
 		try {
 			const [kind] = await machineFs.kinds(host.id, [target]);
-			if (latestTarget.current !== target) return;
+			if (closed.current || latestTarget.current !== target) return;
 			if (kind === "dir") {
 				setNameError(`“${name.trim()}” is a folder. Type another name.`);
 			} else if (kind === "file") {

@@ -278,6 +278,32 @@ describe("EnvImportDialog file picker", () => {
 			expect(container.textContent).toContain("/repos/app/.env on devbox");
 		});
 
+		it("keeps text pasted while a slow file is still being read", async () => {
+			openDialog.mockResolvedValue("/x/.env");
+			let answer: (file: ReturnType<typeof envFile>) => void = () => {};
+			vi.mocked(machineFs.read).mockReturnValueOnce(
+				new Promise((resolve) => {
+					answer = resolve;
+				}),
+			);
+			renderDialog(HOST);
+			await click("Choose on this computer…");
+			expect(container.textContent).toContain("Reading the file…");
+
+			const textarea = container.querySelector("textarea");
+			act(() => {
+				Object.getOwnPropertyDescriptor(
+					HTMLTextAreaElement.prototype,
+					"value",
+				)?.set?.call(textarea, "PASTED=1");
+				textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+			await act(async () => answer(envFile("SLOW=1")));
+
+			expect(textarea?.value).toBe("PASTED=1");
+			expect(container.textContent).not.toContain("Reading the file…");
+		});
+
 		it("names the Host when it is away", async () => {
 			openDialog.mockResolvedValue("/x/.env");
 			vi.mocked(machineFs.read).mockRejectedValue(

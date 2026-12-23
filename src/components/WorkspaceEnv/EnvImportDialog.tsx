@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { FolderOpen } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useEscapeKey } from "../../hooks/useEscapeKey";
 import { openDialog } from "../../lib/desktop";
 import { type ParsedEnvEntry, parseDotenv } from "../../lib/dotenvParse";
@@ -48,6 +48,10 @@ export function EnvImportDialog({
 	const [sourceOn, setSourceOn] = useState<string | null>(null);
 	const [readError, setReadError] = useState<string | null>(null);
 	const [pickingOnHost, setPickingOnHost] = useState(false);
+	const [loading, setLoading] = useState(false);
+	// The newest source wins: a slow read never replaces text typed, pasted or
+	// loaded since.
+	const reads = useRef(0);
 	useEscapeKey(onClose);
 
 	/** Load the file at `path` on `machine`: a Host's id, or this computer. */
@@ -56,9 +60,12 @@ export function EnvImportDialog({
 		machineName: string,
 		path: string,
 	) => {
+		const mine = ++reads.current;
 		setReadError(null);
+		setLoading(true);
 		try {
 			const file = await machineFs.read(machine, path);
+			if (mine !== reads.current) return;
 			if (file.fileType !== "text" || file.content === null) {
 				setReadError("That file isn't readable as text.");
 				return;
@@ -67,6 +74,7 @@ export function EnvImportDialog({
 			setSourcePath(path);
 			setSourceOn(host ? machineName : null);
 		} catch (e) {
+			if (mine !== reads.current) return;
 			setReadError(
 				typeof e === "string"
 					? host
@@ -74,6 +82,8 @@ export function EnvImportDialog({
 						: e
 					: "Could not read that file.",
 			);
+		} finally {
+			if (mine === reads.current) setLoading(false);
 		}
 	};
 
@@ -231,7 +241,19 @@ export function EnvImportDialog({
 							)}
 						</div>
 
-						{host && sourcePath && (
+						{host && loading && (
+							<div
+								style={{
+									margin: "0 28px 12px",
+									fontSize: 11,
+									color: "var(--fg-secondary)",
+								}}
+							>
+								Reading the file…
+							</div>
+						)}
+
+						{host && sourcePath && !loading && (
 							<div
 								style={{
 									margin: "0 28px 12px",
@@ -265,6 +287,8 @@ export function EnvImportDialog({
 								autoFocus
 								value={text}
 								onChange={(e) => {
+									reads.current++;
+									setLoading(false);
 									setText(e.target.value);
 									// Editing detaches from the chosen file — the path would
 									// otherwise claim to describe text it no longer matches.

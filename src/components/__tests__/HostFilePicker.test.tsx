@@ -283,6 +283,20 @@ describe("HostFilePicker, saving", () => {
 		expect(onChoose).toHaveBeenCalledWith("/w/made/new.env");
 	});
 
+	it("does not save when it is closed while the name is being checked", async () => {
+		await open("new.env");
+		let answer: (kinds: Awaited<ReturnType<typeof kinds>>) => void = () => {};
+		kinds.mockReturnValueOnce(
+			new Promise((resolve) => {
+				answer = resolve;
+			}),
+		);
+		await click(button("Save"));
+		await act(async () => root.render(null));
+		await act(async () => answer(["missing"]));
+		expect(onChoose).not.toHaveBeenCalled();
+	});
+
 	it("writes nothing on Cancel, Escape or when the check fails", async () => {
 		await open("new.env");
 		kinds.mockRejectedValueOnce("Channel error: not connected to h1");
