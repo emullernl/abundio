@@ -20,6 +20,11 @@ pub struct Flag {
     pub at: i64,
     /// The Agent, as a notification names it.
     pub by: String,
+    /// Put here by the server after it restarted, not by the Agent
+    /// (ADR-0101): it stays when the Agent starts, works or leaves, and
+    /// raises no notification of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 /// What one pane's Agent shows the user.
@@ -112,7 +117,19 @@ impl ControlState {
         })
     }
 
-    /// Everything about a pane: it closed, or its Agent left.
+    /// The pane's Agent left: what it said goes, not what the server says.
+    pub fn agent_left(&self, pane_id: &str) -> Option<PaneSignals> {
+        self.edit(pane_id, "", |s| {
+            s.flag = s.flag.take().filter(|f| f.restart);
+            s.progress = None;
+        })
+    }
+
+    pub fn has_restart_flag(&self, pane_id: &str) -> bool {
+        lock(&self.signals).get(pane_id).is_some_and(|s| s.flag.as_ref().is_some_and(|f| f.restart))
+    }
+
+    /// Everything about a pane: it closed.
     pub fn clear_pane(&self, pane_id: &str) -> Option<PaneSignals> {
         self.edit(pane_id, "", |s| {
             s.flag = None;
@@ -143,7 +160,7 @@ mod tests {
     use super::*;
 
     fn flag(id: &str) -> Flag {
-        Flag { id: id.into(), message: "look".into(), at: 1, by: "Claude 1".into() }
+        Flag { id: id.into(), message: "look".into(), at: 1, by: "Claude 1".into(), restart: false }
     }
 
     #[test]
@@ -171,6 +188,17 @@ mod tests {
         let now = s.clear_flag("p", Some("2")).unwrap();
         assert_eq!((now.flag, now.workspace_id.as_str()), (None, "w"));
         assert!(s.clear_flag("p", None).is_none(), "nothing left to clear");
+    }
+
+    #[test]
+    fn what_the_server_says_stays_when_the_agent_leaves() {
+        let s = ControlState::new();
+        s.set_progress("p", "w", Some("1 of 2".into()));
+        s.set_flag("p", "w", Flag { restart: true, ..flag("1") });
+        let now = s.agent_left("p").unwrap();
+        assert!(now.progress.is_none() && now.flag.is_some_and(|f| f.restart));
+        assert!(s.agent_left("p").is_none() && s.has_restart_flag("p"));
+        assert!(s.clear_pane("p").is_some(), "a closed pane keeps nothing");
     }
 
     #[test]

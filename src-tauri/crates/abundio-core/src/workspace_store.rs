@@ -1204,6 +1204,16 @@ impl WorkspaceStore {
         self.restore_set_with(profile_id, |p| std::path::Path::new(p).is_dir())
     }
 
+    /// A Profile's restore list in sidebar order, Missing folders included.
+    pub fn restore_opened(&self, profile_id: &str) -> Result<Vec<String>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM workspaces WHERE profile_id = ?1 AND restore_opened = 1 ORDER BY position ASC",
+        )?;
+        let ids = stmt.query_map([profile_id], |r| r.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     fn restore_set_with(
         &self,
         profile_id: &str,

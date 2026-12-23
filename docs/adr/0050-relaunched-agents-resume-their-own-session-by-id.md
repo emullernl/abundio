@@ -6,6 +6,8 @@ status: accepted
 
 # Relaunched agents resume their own session by id
 
+> **Update: amended by ADR-0101.** One automatic relaunch carries a prompt: that of an Agent that was Working when its Abundio server stopped.
+
 Until now every relaunch started a fresh agent session: opening a Workspace (app start, Fleet Console **Relaunch**) and restarting a Workspace's terminals for a changed injected Bundle all ran the agent's plain launch command. Now these automatic relaunches do a **Session resume**: the agent comes back into the conversation it last had in that pane. One global setting turns this off. It is on by default.
 
 Each pane remembers its agent's own **Agent session id** next to its `agentId` in the layout. Every agent reports this id in its hooks; Abundio keeps the latest one and forgets it together with the agent. The relaunch command is then chosen like this:

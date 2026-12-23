@@ -101,13 +101,25 @@ If a Workspace is closed or removed on another computer or by an Agent while you
 
 ### After the server restarts
 
-When the Abundio server on the Host stops (an update, a manual restart or a reboot of the Host), every terminal on it ends. The layouts are kept. When you next open the Profile, or the Window reconnects to it (a Joined profile too, on reconnect or when the app starts):
+When the Abundio server on the Host stops (an update, a manual restart, a crash or a reboot of the Host), every terminal on it ends. The layouts are kept. Once the server runs again it brings the Agents back by itself, also when no Abundio app is connected:
 
-- Each pane that ran an Agent starts that Agent again, resuming its conversation when **Resume the last session when agents relaunch** is on for that Host (Settings ▸ Agents) and the conversation is known. That is the conversation the Agent was in last, also when it moved to a new one while no app was connected. Agents in hidden Tabs come back too. Abundio first reads the Host's Agent list, so the Agents start the way that Host defines them; if the list cannot be read yet, it waits and tries again instead of opening plain shells.
-- A pane that ran a plain shell, or whose Agent you had quit (also while no app was connected), opens a fresh shell. Commands that ran in it are not started again.
-- An Agent stops where it was: a reply it was in the middle of is not continued, and it waits for you.
+- **Which Agents**: those in the Workspaces that were open, in every Tab, and the [Orchestrator](orchestrator.md) if it was running. An Agent you had quit, or whose Workspace you had closed, stays away. A few start at a time, so a Host with many Agents needs a moment.
+- **Their conversation**: each Agent goes back into the conversation it was in, when **Resume the last session when agents relaunch** is on for that Host (Settings ▸ Agents) and the conversation is known. It starts with the options from that Host's Agent list; options you typed yourself on the command line are not kept.
+- **An Agent that was working** is told, once, that the server restarted, to check what is already done, and to continue. Commands and subagents it had running were cut off, so it may repeat a step that finished just before the stop.
+- **An Agent that was waiting for you** gets an attention flag, and its question is no longer on screen. An Agent that was working but could not be told to continue gets one too, for example because its conversation could not be reopened, resuming is off, or the server was away for a day or more. Claude Code, Codex, Qwen Code, Grok Build and Lumo Code can be told to continue, in a `zsh` or `bash` shell; the other Agents come back and wait for you.
+- **A plain shell** opens afresh when you next look at it. Commands that ran in it are not started again.
 
-After such a restart, nothing starts again until an app connects. With several computers showing the Profile, each Agent starts only once, and all of them show that one terminal.
+The flag stays until you go to the pane or type in it.
+
+The first Window you look at afterwards shows a small notice: when the Host restarted, how many Agents came back and continued, and which need you. Click one to go to it. The notice stays until you close it. When no Window has the focus, one desktop notification says the same.
+
+If a Workspace's folder is missing or Docker is not running yet, the server keeps trying for 10 minutes while the other Agents start. After that, or when a container cannot be built, the notice says so, and the Agents start when you open the Workspace in an app. If the server crashes three times within 10 minutes, it starts no Agents until an app connects.
+
+After a crash, a container that was still running is stopped first, because an old Agent may still be at work in it. Other programs in that container stop too.
+
+To have the server itself come back after a reboot, [set it up as a service](#keep-the-server-running-after-a-reboot).
+
+**To switch this off**, pick the Host in **Settings ▸ Agents** and turn off **Bring agents back after the server restarts**. Agents then start again only when an app shows the Profile, and none is told to continue. With several computers showing the Profile, each Agent always starts only once, and all of them show that one terminal.
 
 ## Closing a Workspace on a Host
 

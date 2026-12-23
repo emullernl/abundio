@@ -15,6 +15,7 @@ pub mod app_paths;
 #[cfg(test)]
 mod arg_probe;
 pub mod askpass;
+pub mod bring_back;
 pub mod change_hub;
 pub mod config;
 pub mod container;
@@ -76,6 +77,7 @@ pub mod profile_store;
 pub mod prompt_actions;
 pub mod host_settings;
 pub mod stderr_log;
+pub mod interrupted;
 pub mod joined_profiles;
 pub mod pty_manager;
 pub mod pty_redraw;

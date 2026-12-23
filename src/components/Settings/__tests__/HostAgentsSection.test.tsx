@@ -102,6 +102,20 @@ const match = async () => {
 	await act(async () => button?.click());
 };
 
+describe("Bring agents back on a Host", () => {
+	it("is on until it is switched off, and written there", async () => {
+		const label = Array.from(container.querySelectorAll("div")).find(
+			(e) => e.textContent === "Bring agents back after the server restarts",
+		);
+		const toggle = label
+			?.closest(".rounded-lg")
+			?.querySelector<HTMLElement>("button");
+		expect(toggle).toBeTruthy();
+		await act(async () => toggle?.click());
+		expect(settingsWritten()).toMatchObject([{ bringAgentsBack: false }]);
+	});
+});
+
 describe("Match to installed on a Host", () => {
 	it("switches the built-ins, clears Never, and writes hooks and skill", async () => {
 		await match();

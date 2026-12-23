@@ -22,6 +22,8 @@ The first time, you choose which Agent is your Orchestrator (for example Claude 
 
 Opening the view is what starts the Orchestrator. If its Agent exits, the view asks which Agent to start again; the same Agent picks up its conversation where it left off.
 
+On a [Host](remote-hosts.md#after-the-server-restarts), an Orchestrator that was running also comes back by itself after the Abundio server there restarted, without the view being open. If it was busy, it continues its work.
+
 ## Ask it things
 
 The Orchestrator runs in a pane at the bottom of the view. Type to it like any Agent. Its Action bar comes with three suggested questions, which you can edit or delete like any [Prompt action](prompt-actions.md):

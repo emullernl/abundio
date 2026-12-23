@@ -44,6 +44,11 @@ pub struct StatusStore {
     pane_agents: DashMap<String, PaneAgent>,
     /// Where changes of `pane_agents` go, in order (`pane_agent_saver.rs`).
     pane_agent_changes: std::sync::OnceLock<crossbeam_channel::Sender<PaneAgentChange>>,
+    /// Where every change of what an Agent is at goes (`interrupted.rs`).
+    work_signals: std::sync::OnceLock<crossbeam_channel::Sender<WorkSignal>>,
+    /// PTYs whose resume found nothing, so the plain start in its spawn
+    /// script ran instead (the Orchestrator, ADR-0057).
+    resume_failed: dashmap::DashSet<String>,
     /// OpenCode 1.x: PTYs whose last turn was cancelled (`openCodeCancelGate`).
     open_code_cancelled: dashmap::DashSet<String>,
     /// The latest change Rust made by itself (a hook, an exit, a title, the
@@ -93,6 +98,39 @@ pub enum PaneAgent {
     Running { agent_id: Option<String>, session_id: Option<String> },
     /// One ran here and exited, and none started since.
     Exited,
+}
+
+/// What an Agent is in the middle of, as an Abundio server saves it
+/// (ADR-0101).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Working,
+    Waiting,
+}
+
+/// What a status says its Agent is in the middle of.
+fn work_in(s: &StatusState) -> Option<Work> {
+    match (s.mode, s.state) {
+        (Mode::Agent, DotState::Working) => Some(Work::Working),
+        (Mode::Agent, DotState::Waiting) => Some(Work::Waiting),
+        _ => None,
+    }
+}
+
+/// Something about the work of one PTY's Agent changed: read it afresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkSignal {
+    pub pty_id: String,
+    pub what: WorkEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkEvent {
+    Changed,
+    /// Its Agent, session or terminal ended: what the server's own stop does
+    /// too, so it is not believed at once.
+    Ended,
+    TurnStarted,
 }
 
 /// One PTY's [`PaneAgent`] changed.
@@ -282,6 +320,7 @@ impl StatusStore {
                 before.last_output_chunk_at = g.last_output_chunk_at;
             }
         }
+        let worked = work_in(&before);
         let after = reduce(before, event, config);
         if output {
             self.gates.insert(
@@ -295,8 +334,53 @@ impl StatusStore {
             );
         }
         let view = StoreView::from(&after);
+        let changed = worked != work_in(&after);
         self.by_pty.insert(pty_id.to_string(), after);
+        if crate::status_machine::event_starts_turn(event) {
+            self.work_signal(pty_id, WorkEvent::TurnStarted);
+        }
+        match event {
+            StatusEvent::AgentExited | StatusEvent::RecordError | StatusEvent::RecordExitSuccess => {
+                self.work_signal(pty_id, WorkEvent::Ended)
+            }
+            _ if changed => self.work_signal(pty_id, WorkEvent::Changed),
+            _ => {}
+        }
         view
+    }
+
+    /// Hear of every change of what an Agent is at. Once, before any PTY
+    /// starts. Sending never blocks: locks of the store may be held.
+    pub fn on_work_signal(&self, signals: crossbeam_channel::Sender<WorkSignal>) {
+        let _ = self.work_signals.set(signals);
+    }
+
+    fn work_signal(&self, pty_id: &str, what: WorkEvent) {
+        if let Some(tx) = self.work_signals.get() {
+            let _ = tx.send(WorkSignal { pty_id: pty_id.to_string(), what });
+        }
+    }
+
+    /// The PTY's Agent says its session is over: what it reports next may be
+    /// the server's own stop.
+    pub fn session_ending(&self, pty_id: &str) {
+        self.work_signal(pty_id, WorkEvent::Ended);
+    }
+
+    /// Read the PTY's Agent afresh: its terminal is there only now.
+    pub fn started(&self, pty_id: &str) {
+        self.work_signal(pty_id, WorkEvent::Changed);
+    }
+
+    /// What the PTY's Agent is in the middle of, and since when.
+    pub fn work(&self, pty_id: &str) -> Option<(Work, Option<i64>)> {
+        let s = self.by_pty.get(pty_id)?;
+        work_in(&s).map(|w| (w, s.working_since))
+    }
+
+    /// Whether the PTY's resume found no conversation (see `resume_failed`).
+    pub fn resume_failed(&self, pty_id: &str) -> bool {
+        self.resume_failed.contains(pty_id)
     }
 
     /// The idle scan over every PTY. Only a state change, or a stale Subagent
@@ -310,7 +394,11 @@ impl StatusStore {
                 entry.stop_held_for_subagents = after.stop_held_for_subagents;
             }
             if after.state != before.state {
+                let changed = work_in(&before) != work_in(&after);
                 *entry = after;
+                if changed {
+                    self.work_signal(entry.key(), WorkEvent::Changed);
+                }
             }
         }
     }
@@ -321,6 +409,8 @@ impl StatusStore {
         self.owners.remove(pty_id);
         self.subagent_logs.remove(pty_id);
         self.pane_agents.remove(pty_id);
+        self.resume_failed.remove(pty_id);
+        self.work_signal(pty_id, WorkEvent::Ended);
         self.turns.closed(pty_id, crate::hook_apply::now_ms());
     }
 
@@ -616,6 +706,7 @@ impl StatusStore {
         let mut now = self.pane_agents.entry(pty_id.to_string()).or_default();
         let Some(after) = next(&now).filter(|after| *after != *now) else { return };
         let before = std::mem::replace(&mut *now, after.clone());
+        self.work_signal(pty_id, if after == PaneAgent::Exited { WorkEvent::Ended } else { WorkEvent::Changed });
         // Sent under the entry's lock, so changes arrive in the order made.
         if let Some(tx) = self.pane_agent_changes.get() {
             let _ = tx.send(PaneAgentChange { pty_id: pty_id.to_string(), before, after });
@@ -713,6 +804,10 @@ impl StatusStore {
         let ended = |transition| {
             vec![title(TitleStatus::None, false), StatusEvent::Hook { transition, now, starts_turn: Some(false) }]
         };
+        if said == P::Idle {
+            // Vibe says so as it quits, too.
+            self.session_ending(pty_id);
+        }
         let events = match said {
             P::Working => vec![title(TitleStatus::Working, !prev.is_some_and(P::busy))],
             P::Blocked => vec![title(TitleStatus::Waiting, false)],
@@ -785,6 +880,10 @@ impl StatusStore {
             }
             (prev, ready, (ended && !ready).then_some(t.grace))
         };
+        if grace.is_some() {
+            // Lumo quitting in its Turn looks the same.
+            self.session_ending(pty_id);
+        }
         let title = |status, starts_turn| StatusEvent::Title { status, now, starts_turn: Some(starts_turn) };
         let hook = |transition| StatusEvent::Hook { transition, now, starts_turn: Some(false) };
         let was_busy = prev.is_some_and(P::busy);
@@ -1016,6 +1115,9 @@ impl StatusStore {
             let agent_mode = self.view(pty_id).is_some_and(|v| v.mode == Mode::Agent);
             match c {
                 ShellCommand::Cwd { .. } => {}
+                ShellCommand::ResumeFailed => {
+                    self.resume_failed.insert(pty_id.to_string());
+                }
                 ShellCommand::CommandStart { command_text } => {
                     if let Some(id) = command_text.as_deref().and_then(|t| agents.matching(t)) {
                         self.set_agent(pty_id, Some(id));
@@ -1182,6 +1284,7 @@ impl StatusStore {
         code: Option<u32>,
         config: &StatusConfig,
     ) -> Vec<(crate::event_sink::ClientId, StatusUpdate)> {
+        self.work_signal(pty_id, WorkEvent::Ended);
         let failed = matches!(code, Some(c) if c != 0 && !SHELL_USER_STOP_CODES.contains(&c));
         if !failed && !self.by_pty.contains_key(pty_id) {
             return Vec::new();

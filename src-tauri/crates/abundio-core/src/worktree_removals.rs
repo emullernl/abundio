@@ -258,6 +258,7 @@ pub(crate) fn finish(host: &Host, workspace_id: &str, profile_id: &str) -> Resul
     // Nobody has a deleted Workspace open any more (ADR-0097): a Window's
     // close of it that follows must not answer `kept`.
     host.holders.forget_workspace(workspace_id);
+    crate::host_api::no_longer_brought_back(host, workspace_id);
     for row in rows {
         host.containers.remove_row(row);
     }

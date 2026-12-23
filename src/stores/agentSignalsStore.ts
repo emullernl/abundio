@@ -18,8 +18,9 @@ interface AgentSignalsState {
 	/** The user has seen a flag: gone here and in every other app. */
 	clearFlag: (paneId: string) => void;
 	/** Everything about a pane ends (it closed, or its Agent left), here and
-	 *  in every other app. */
-	clearPane: (paneId: string) => void;
+	 *  in every other app. What its server put there after a restart stays
+	 *  until the user has seen it, or the pane `closed`. */
+	clearPane: (paneId: string, closed?: boolean) => void;
 	/** Drop a pane here only: its Host already did. */
 	forget: (paneId: string) => void;
 }
@@ -57,10 +58,16 @@ export const useAgentSignalsStore = create<AgentSignalsState>()((set, get) => ({
 		// By id: one the Agent raised meanwhile stays.
 		tellHost(paneId, flag.id);
 	},
-	clearPane: (paneId) => {
+	clearPane: (paneId, closed = false) => {
 		const { flags, progress } = get();
 		if (!(paneId in flags) && !(paneId in progress)) return;
-		get().forget(paneId);
+		if (flags[paneId]?.restart) {
+			if (closed) get().clearFlag(paneId);
+			if (!(paneId in progress)) return;
+			set((s) => ({ progress: without(s.progress, paneId) }));
+		} else {
+			get().forget(paneId);
+		}
 		tellHost(paneId, null);
 	},
 	forget: (paneId) =>

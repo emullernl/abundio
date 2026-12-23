@@ -84,6 +84,9 @@ pub struct Host<'a> {
     pub holders: &'a crate::workspace_holders::WorkspaceHolders,
     /// What Agent control keeps here itself (ADR-0100).
     pub control: &'a crate::control_state::ControlState,
+    /// Bringing the Agents back after this server restarted (ADR-0101);
+    /// `None` in the desktop app, whose terminals live as long as it does.
+    pub bring_back: Option<&'a crate::bring_back::BringBack>,
 }
 
 fn bad_args(command: &str, e: serde_json::Error) -> AbundioError {
@@ -506,7 +509,15 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             if a.opened {
                 host.holders.hold(&host.clients.holder_key(client), &a.id);
             }
-            json(host.workspaces.set_restore_opened(&a.id, a.opened)?)?
+            let set = json(host.workspaces.set_restore_opened(&a.id, a.opened)?)?;
+            if let Some(b) = host.bring_back {
+                if a.opened {
+                    b.try_now(&a.id);
+                } else {
+                    b.drop_workspace(host, &a.id);
+                }
+            }
+            set
         }
         // ── Files ──
         "fs_list_dir" => json(fe::fs_list_dir(a!(c, raw, { path: String }).path)?)?,
@@ -744,6 +755,9 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             if agents_before.as_ref() != Some(&settings.enabled_builtins()) {
                 host.containers.agents_changed();
             }
+            if let Some(b) = host.bring_back.filter(|_| !settings.brings_agents_back()) {
+                b.drop_all(host);
+            }
             settings.apply_to(host.agents);
             if let Some(n) = settings.scrollback {
                 host.ptys.set_scrollback(n);
@@ -952,6 +966,16 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             crate::control_signals::clear(host, &a.profile_id, &a.pane_id, a.flag_id.as_deref());
             Value::Null
         }
+        // What the last restart of this server did (ADR-0101).
+        "server_restart_get" => json(host.bring_back.and_then(|b| b.summary(host)))?,
+        "server_restart_claim" => {
+            let id = a!(c, raw, { id: String }).id;
+            json(host.bring_back.and_then(|b| b.claim(host, &id)))?
+        }
+        "server_restart_notify" => {
+            let id = a!(c, raw, { id: String }).id;
+            json(host.bring_back.is_some_and(|b| b.claim_notification(&id)))?
+        }
         "agent_control_pane_closed" => {
             // A pane closed: tell every Window (ADR-0055); its Spawned panes
             // may sit in Workspaces other Windows hold. Only a Window showing
@@ -1012,6 +1036,9 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             // members went with its owner's record above.
             if let Some(pc) = profile_container.filter(|pc| pc.parked) {
                 host.containers.remove_parked(&pc);
+            }
+            for ws in &workspaces {
+                no_longer_brought_back(host, ws);
             }
             for pty in host.ptys.ptys_of_workspaces(&workspaces) {
                 let _ = host.ptys.kill(&pty);
@@ -1114,6 +1141,7 @@ pub fn delete_workspace(host: &Host, client: Option<&ClientId>, id: &str) -> Res
     // Its terminals end with it, whoever had it open (ADR-0097), as a
     // worktree removal's do (`worktree_removals::finish`).
     host.holders.forget_workspace(id);
+    no_longer_brought_back(host, id);
     end_ptys_of(host, id);
     if let Some(profile_id) = profile_id {
         workspaces_changed(host, client.unwrap_or(&ClientId(String::new())), &profile_id);
@@ -1126,6 +1154,7 @@ pub fn delete_workspace(host: &Host, client: Option<&ClientId>, id: &str) -> Res
 pub fn close_for_everyone(host: &Host, workspace_id: &str) -> Result<(), AbundioError> {
     host.workspaces.set_restore_opened(workspace_id, false)?;
     host.holders.forget_workspace(workspace_id);
+    no_longer_brought_back(host, workspace_id);
     end_ptys_of(host, workspace_id);
     if host.containers.info(workspace_id).enabled {
         host.containers.stop(workspace_id);
@@ -1156,6 +1185,14 @@ fn close_check(host: &Host, client: &ClientId, workspace_id: &str) -> CloseCheck
         .collect();
     ptys.sort_by(|a, b| a.pty_id.cmp(&b.pty_id));
     CloseCheck { open_elsewhere: host.holders.open_elsewhere(&host.clients.holder_key(client), workspace_id, alive_test(host)), ptys }
+}
+
+/// A closed or removed Workspace's Agents are not started any more
+/// (ADR-0101).
+pub(crate) fn no_longer_brought_back(host: &Host, workspace_id: &str) {
+    if let Some(b) = host.bring_back {
+        b.drop_workspace(host, workspace_id);
+    }
 }
 
 /// End every PTY started in `workspace_id`. Each status goes first, so the
@@ -1203,6 +1240,7 @@ pub fn close_workspace_if_kept(host: &Host, client: &ClientId, workspace_id: &st
 /// first) closes with nothing to end.
 pub fn close_workspace(host: &Host, client: &ClientId, workspace_id: &str, forget: bool) -> CloseAnswer {
     let outcome = host.holders.close(&host.clients.holder_key(client), workspace_id, alive_test(host), || {
+        no_longer_brought_back(host, workspace_id);
         end_ptys_of(host, workspace_id);
         if forget {
             if let Err(e) = host.workspaces.set_restore_opened(workspace_id, false) {
@@ -1372,6 +1410,13 @@ fn pty_spawn(host: &Host, client: &ClientId, a: SpawnArgs) -> Result<String, Abu
         Some(id) => host.containers.exec_target(id)?,
         None => None,
     };
+    // The server is about to bring this pane's Agent back (ADR-0101): it
+    // makes that start, and the caller attaches to it.
+    if let (Some(b), Some(pane), None) = (host.bring_back, a.log_id.as_deref(), a.replaces_pty_id.as_deref()) {
+        if b.wait_for(pane) == crate::bring_back::Waited::TooLong {
+            return Err(AbundioError::Pty("its Agent is still being started; try again in a moment".into()));
+        }
+    }
     // A pane runs at most one PTY (ADR-0096): the frontend passes the pane
     // id as `log_id`. When the pane already runs one, that id comes back and
     // the caller attaches to it.
@@ -1511,7 +1556,7 @@ pub(crate) mod tests {
         layouts: crate::layout_store::LayoutStore,
         agents: crate::shell_integration::AgentCommands,
         sink: Arc<Sink>,
-        events: Events,
+        pub(crate) events: Events,
         clients: Clients,
         files: crate::file_watcher::FileWatcher,
         git: crate::git_scheduler::GitScheduler,
@@ -1524,9 +1569,10 @@ pub(crate) mod tests {
         skill_guard: crate::agent_skills::SkillStartupGuard,
         pending: crate::control_protocol::PendingRequests,
         waits: crate::control_protocol::WaitGraph,
-            containers: crate::container::Containers,
+        pub(crate) containers: crate::container::Containers,
         holders: crate::workspace_holders::WorkspaceHolders,
         pub(crate) control: crate::control_state::ControlState,
+        pub(crate) bring_back: Option<Arc<crate::bring_back::BringBack>>,
 }
 
     impl World {
@@ -1577,6 +1623,7 @@ pub(crate) mod tests {
             containers,
             holders: Default::default(),
             control: Default::default(),
+            bring_back: None,
         }
     }
 
@@ -1606,6 +1653,7 @@ pub(crate) mod tests {
         containers: &w.containers,
         holders: &w.holders,
         control: &w.control,
+        bring_back: w.bring_back.as_deref(),
     }
     }
 

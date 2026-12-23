@@ -42,6 +42,9 @@ pub enum ShellCommand {
         #[serde(default)]
         path: String,
     },
+    /// The spawn script's resume found nothing, and it starts the Agent
+    /// plainly instead (`pty_manager::task_script`).
+    ResumeFailed,
 }
 
 /// A PTY's reader of the channel: a sequence split across reads is held
@@ -113,6 +116,9 @@ fn read_payload(payload: &str) -> Option<ShellCommand> {
     if let Some(text) = payload.strip_prefix("command_start;") {
         let command_text = (!text.is_empty()).then(|| text.to_string());
         return Some(ShellCommand::CommandStart { command_text });
+    }
+    if payload == "resume_failed" {
+        return Some(ShellCommand::ResumeFailed);
     }
     if let Some(code) = payload.strip_prefix("command_end;") {
         return Some(ShellCommand::CommandEnd { exit_code: parse_int(code) });

@@ -176,6 +176,9 @@ pub fn start(host: &Host<'_>, s: Start<'_>, place: impl FnOnce() -> Result<(), C
         host.ptys.type_when_ready(id, line);
     }
     let pty_id = outcome.pty_id().to_string();
+    if s.agent_id.is_some() {
+        host.status.started(&pty_id);
+    }
     // The Window closed meanwhile, and its terminals with it.
     if !host.clients.ptys_outlive_clients() && !host.clients.is_alive(&ClientId::from(s.owner)) {
         let _ = host.ptys.kill(&pty_id);
@@ -393,6 +396,12 @@ fn relaunch_agents(host: &Host<'_>, workspace_id: &str, owner: &str, size: (u16,
     let agents = crate::agent_defs::of_host(settings.as_ref());
     for pane in workspace_panes(&host.workspaces.list_tabs(workspace_id).unwrap_or_default()) {
         if pane.pty_id().is_some_and(|p| host.ptys.is_live(p)) {
+            continue;
+        }
+        // One the server is bringing back after a restart is its to start.
+        let waited = host.bring_back.map(|b| b.wait_for(pane.id()));
+        if waited.is_some_and(|w| w != crate::bring_back::Waited::NotPlanned) {
+            started.extend(host.ptys.pty_of_pane(pane.id()));
             continue;
         }
         let Some(def) = pane.str("agentId").and_then(|id| agents.iter().find(|a| a.id == id && a.enabled)) else {

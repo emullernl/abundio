@@ -4,6 +4,8 @@ status: accepted (its folder: superseded by ADR-0059)
 
 # The Orchestrator is a hidden, app-managed Workspace per Profile
 
+> **Update: amended by ADR-0101.** After an Abundio server restarts, it starts the Orchestrator's Agent again if it was running, without the Orchestrator view.
+
 Users want one Agent they can simply ask "what is everyone doing, and who needs me?", including users with no coding or Agent experience. **Agent control** (ADR-0054, ADR-0055) already lets any Agent see and drive every Agent in its **Profile**, so the **Orchestrator** needs no new powers: it needs a home and a view.
 
 We decided that each Profile has exactly one **Orchestrator workspace**: an ordinary Workspace row in the database, so panes, Tabs, PTYs, **Session resume**, **Prompt actions** and Agent control all work unchanged, but bound to a folder Abundio creates and owns inside the app data folder (`<data>/abundio/orchestrator/<profile>/Orchestrator/`, the shared root, not the epoch root), and shown **only** in the new **Orchestrator view**. It is left out of the Left sidebar's Workspace list, the **Agents list**, the **Fleet Console** and the **Workspace cycle**, but still counts in the **Overview bar** and the **Attention count**. Its Agent has the reserved, non-renamable handle `Orchestrator`.

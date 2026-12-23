@@ -307,6 +307,7 @@ const HOST_EVENTS: &[&str] = &[
     "note-changed",
     "orchestrator-folder-changed",
     "profiles-changed",
+    crate::bring_back::CHANGED_EVENT,
     crate::prompt_actions::PROMPT_ACTIONS_CHANGED,
     "status-updates",
     "tabs-changed",

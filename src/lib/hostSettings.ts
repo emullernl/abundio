@@ -25,6 +25,16 @@ export interface HostSettings {
 	/** **Session resume** (ADR-0050): relaunched Agents go on in their own
 	 *  session. `null` or missing: never chosen there, which is on. */
 	resumeAgentSessions?: boolean | null;
+	/** Its Abundio server brings its Agents back after it restarts
+	 *  (ADR-0101). `null` or missing: never chosen there, which is on. */
+	bringAgentsBack?: boolean | null;
+}
+
+/** Whether a Host's server brings its Agents back after a restart. */
+export function bringsAgentsBack(
+	s: Pick<HostSettings, "bringAgentsBack"> | null | undefined,
+): boolean {
+	return s?.bringAgentsBack ?? true;
 }
 
 /** Whether a Host's relaunched Agents resume their session. */

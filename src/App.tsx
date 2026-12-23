@@ -25,6 +25,7 @@ import { PullDialogs } from "./components/PullDialogs";
 import { RemoteHostBanner } from "./components/RemoteHostBanner";
 import { RightSidebar } from "./components/RightSidebar/RightSidebar";
 import { SaveConfirmDialog } from "./components/SaveConfirmDialog";
+import { ServerRestartNotice } from "./components/ServerRestartNotice";
 import { Sidebar } from "./components/Sidebar/Sidebar";
 import { SshPromptHost } from "./components/SshPromptDialog";
 import { StatisticsOverlay } from "./components/Statistics/StatisticsOverlay";
@@ -1466,6 +1467,7 @@ export function App() {
 			<Titlebar />
 			<RemoteHostBanner />
 			<JoinedUpdateBanner />
+			<ServerRestartNotice />
 			<div className="flex flex-1 min-h-0">
 				{/* The Fleet Console hides both sidebars. They stay mounted — the
 				    Left sidebar owns the Add worktree dialog the console hands off

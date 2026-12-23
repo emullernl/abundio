@@ -23,6 +23,9 @@ interface BuiltinAgentEntry {
 	handlePrefix: string;
 	taskArgs?: string[];
 	resumeArgs?: string[];
+	/** Its `resumeArgs` and `taskArgs` work together, for an **Interrupted
+	 *  agent** (ADR-0101). Only an Abundio server uses it. */
+	resumeTakesPrompt?: boolean;
 }
 
 /**
@@ -33,7 +36,7 @@ interface BuiltinAgentEntry {
 export const BUILTIN_AGENT_ENTRIES: readonly BuiltinAgentEntry[] = agentsJson;
 
 export const BUILTIN_AGENTS: CodingAgent[] = BUILTIN_AGENT_ENTRIES.map(
-	({ handlePrefix: _prefix, ...agent }) => ({
+	({ handlePrefix: _prefix, resumeTakesPrompt: _takes, ...agent }) => ({
 		...agent,
 		builtin: true,
 		enabled: true,

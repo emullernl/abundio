@@ -852,6 +852,9 @@ struct Inner {
     /// Per **Container owner**, the Workspaces of its container open now
     /// (ADR-0084): it stops when the last one closes.
     open: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// After a crash of the server (ADR-0101): the owners whose container,
+    /// left running by it, was stopped since. `None`: it stopped neatly.
+    left_running: Mutex<Option<std::collections::HashSet<String>>>,
     // Which Clients have each Workspace open is the Host's one list
     // (`workspace_holders.rs`, ADR-0097), shared with its terminals.
 }
@@ -885,6 +888,7 @@ impl Containers {
                 home_files: DashMap::new(),
                 refence: Mutex::new(()),
                 open: Mutex::new(HashMap::new()),
+                left_running: Mutex::new(None),
             }),
         };
         let weak = Arc::downgrade(&c.inner);
@@ -1910,6 +1914,36 @@ impl Containers {
         self.generation(ws) != generation
     }
 
+    /// The server did not stop neatly last time (ADR-0101): a container it
+    /// left running is stopped before it is used again, since an old Agent
+    /// may still work in it. Before anything is prepared.
+    pub fn after_crash(&self) {
+        *self.inner.left_running.lock().unwrap() = Some(Default::default());
+    }
+
+    /// Stop `ws`'s container if the crashed server left it running: once,
+    /// and only one this install made.
+    fn stop_left_running(&self, docker: &dyn Docker, ws: &str) -> Result<(), Fail> {
+        if !self.inner.left_running.lock().unwrap().as_ref().is_some_and(|done| !done.contains(ws)) {
+            return Ok(());
+        }
+        if let Some(name) = self.row(ws).container {
+            let format = "{{.State.Running}} {{index .Config.Labels \"dev.abundio.install\"}}";
+            let out = docker.run(&s(&["container", "inspect", "--format", format, &name]), &[], None);
+            if out.ok && out.stdout.trim() == format!("true {}", install_id()) {
+                self.log(ws, "Stopping what still ran in the container from before the server restarted…");
+                let stopped = docker.run(&s(&["stop", "-t", "3", &name]), &[], None);
+                if !stopped.ok {
+                    return Err(Fail::Build(format!("cannot stop {name}: {}", first_line(&stopped.stderr))));
+                }
+            }
+        }
+        if let Some(done) = self.inner.left_running.lock().unwrap().as_mut() {
+            done.insert(ws.to_string());
+        }
+        Ok(())
+    }
+
     fn prepare_now(&self, ws: &str, generation: u64) -> Result<(), Fail> {
         if !self.docker_installed() {
             return Err(Fail::DockerMissing);
@@ -1923,6 +1957,7 @@ impl Containers {
                 &info.stderr,
             )));
         }
+        self.stop_left_running(&*docker, ws)?;
         let engine: serde_json::Value = serde_json::from_str(info.stdout.trim()).unwrap_or_default();
         let arch = engine.get("Architecture").and_then(|v| v.as_str()).unwrap_or("x86_64").to_string();
         let os = engine.get("OperatingSystem").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -4301,6 +4336,30 @@ mod tests {
         let c = Containers::new(db, sink, cfg);
         c.set_hook_port(4000);
         (c, ws)
+    }
+
+    /// ADR-0101: after a crash a container the server left running is stopped
+    /// before it is used again, once, and never another install's.
+    #[test]
+    fn a_container_left_running_by_a_crash_is_stopped_once() {
+        let ours = format!("true {}", install_id());
+        for (crashed, state, stops) in
+            [(true, ours.as_str(), 1), (false, ours.as_str(), 0), (true, "true another-install", 0), (true, "true ", 0), (true, &ours[5..], 0)]
+        {
+            let d = Arc::new(FakeDocker::default());
+            d.answer(&["container", "inspect"], true, state);
+            let (c, ws) = manager(d.clone());
+            c.set_enabled(&ws, true).unwrap();
+            c.db().put_container_row(&ContainerRow { container: Some("abundio-w".into()), ..c.row(&ws) }).unwrap();
+            if crashed {
+                c.after_crash();
+            }
+            for _ in 0..2 {
+                assert!(c.stop_left_running(&*d, &ws).is_ok());
+            }
+            let stopped = d.calls().iter().filter(|c| c[0] == "stop").count();
+            assert_eq!(stopped, stops, "{crashed} {state}");
+        }
     }
 
     fn ctxs(current: &str) -> Vec<DockerContext> {

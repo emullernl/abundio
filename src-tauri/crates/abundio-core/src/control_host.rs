@@ -548,7 +548,11 @@ impl crate::control_local::Effects for HostEffects<'_> {
     /// sent to a Waiting Agent, and a Working one stays so.
     fn input(&self, pane_id: &str, _data: &str) {
         use crate::status_machine::{DotState, Key, StatusEvent};
+        let was_restart = self.host.control.has_restart_flag(pane_id);
         if let Some(now) = self.host.control.clear_flag(pane_id, None) {
+            if was_restart {
+                crate::bring_back::seen(self.host, pane_id);
+            }
             crate::control_signals::changed(self.host, self.profile_id, &now);
         }
         let Some(pty) = self.host.ptys.pty_of_pane(pane_id) else { return };
