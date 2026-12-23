@@ -20,7 +20,7 @@ A **Repeating task** is a task that Abundio starts for you over and over: every 
    - **Stop after (runs)**: the task ends after this many runs.
    - **Stop on**: the task ends at this date and time. Without a time it ends at the end of that day.
    - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
-4. Under **Where**, choose **New tab** (each run gets a Tab of its own, in the background) or **Existing agent** (each run replaces the session in that Agent's pane with a fresh one).
+4. Under **Where**, choose **New tab** (each run gets a Tab of its own, in the background) or **Existing agent** (each run replaces the session in that Agent's pane with a fresh one, and waits while that Agent is busy or you are typing there).
 5. Pick the Agent and click **Save and repeat**. The overview opens with your task in it.
 
 A run never takes your keyboard focus and never switches your view.
@@ -51,7 +51,7 @@ A run ends in one of these ways:
 - **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good.
 - **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
 - **Interrupted**: Abundio stopped during the run.
-- **Skipped**: the run could not start on time, because the previous one was still going, the Agent you chose was busy, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
+- **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
 
 After three failed runs in a row the task pauses itself. It also pauses when its Agent is switched off or the pane it uses is closed.
 
