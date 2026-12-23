@@ -11,7 +11,7 @@ import { shortenPath } from "../lib/shortenPath";
 import { NAME_CAP } from "../lib/statusBarLayout";
 import { useProfileStore } from "../stores/profileStore";
 import { useUpdateStore } from "../stores/updateStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { Folder, GitBranch, Grid, Terminal } from "./Icons";
@@ -219,7 +219,7 @@ export function StatusBar() {
 	// In the Fleet Console the bar describes the Focused tile's Workspace and
 	// Tab, not the Workspace view hidden behind it (ADR-0040).
 	const inFleet = useWindowUiStore(
-		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
+		(s) => s.fleetConsoleOpen && !viewCovered(s),
 	);
 	const focusedTileId = useWindowUiStore((s) => s.focusedTileId);
 	const workspaces = useWorkspaceStore((s) => s.workspaces);

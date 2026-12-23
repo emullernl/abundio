@@ -16,7 +16,7 @@ import {
 import type { PdfPosition } from "../../lib/pdfView";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
-import { useWindowUiStore } from "../../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { FilePane } from "../FileViewer/FilePane";
 
@@ -41,7 +41,7 @@ export function OrchestratorFileTabs({ topOffset }: { topOffset: number }) {
 	);
 	const phase = useOrchestratorStore((s) => s.phase);
 	const viewShown = useWindowUiStore(
-		(s) => s.orchestratorViewOpen && !s.statisticsOverlayOpen,
+		(s) => s.orchestratorViewOpen && !viewCovered(s),
 	);
 	const collapsed = useWindowUiStore((s) => s.orchestratorTopCollapsed);
 	const workspaces = useWorkspaceStore((s) => s.workspaces);

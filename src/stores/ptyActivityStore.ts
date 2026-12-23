@@ -40,6 +40,7 @@ import {
 } from "../lib/windowFocus";
 import { rememberOpened } from "../lib/workspaceRestore";
 import { currentNotificationTitle } from "./profileStore";
+import { isQuietPane } from "./repeatingTasksStore";
 import { useWorkspaceStore } from "./workspaceStore";
 
 // ── Constants ──
@@ -1325,6 +1326,9 @@ subscribeStatusChange(({ ptyId, prev, next, cause, attached }) => {
 	const windowAwayLongEnough =
 		blurredMs !== null && blurredMs >= NOTIFICATION_BLUR_THRESHOLD_MS;
 	const paneId = getPtyToPaneMap(panePtyMap)[ptyId];
+
+	// A Repeating task's Run that goes well asks for nothing (ADR-0103).
+	if (next.state === "ready" && paneId && isQuietPane(paneId)) return;
 
 	// "waiting" (agent blocked on the user) notifies whenever the pane is not on
 	// screen — window blurred OR the pane is in a background tab/workspace.

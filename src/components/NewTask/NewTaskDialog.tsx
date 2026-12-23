@@ -28,12 +28,21 @@ import {
 	type TaskDestination,
 	taskAgents,
 	visibleIssue,
+	withTargetPane,
 	workspaceAgentPanes,
 } from "../../lib/newTask";
 import { revealPane } from "../../lib/paneLocation";
 import { restartPaneWithTask } from "../../lib/paneRestart";
 import { collectTerminalIds, parseTabLayout } from "../../lib/paneTree";
 import { isMac } from "../../lib/platform";
+import {
+	emptyRepeatForm,
+	type RepeatForm,
+	readRepeatForm,
+	refusalText,
+	repeatFormOf,
+} from "../../lib/repeatingTasks";
+import { saveRepeatingTask } from "../../lib/repeatingTasksSync";
 import {
 	resolveTaskPrompt,
 	suggestBranchForIssue,
@@ -63,6 +72,7 @@ import {
 } from "../PromptActions/fieldStyles";
 import { Select } from "../PromptActions/Select";
 import { WorktreeProgressDialog } from "../WorktreeProgressDialog";
+import { RepeatFields } from "./RepeatFields";
 
 type Source = "text" | "issue";
 
@@ -80,9 +90,12 @@ type IssueState =
  * menu, or the Fleet Console's Add agent. From the Console (`fromFleet`) the
  * Workspace view is left alone: new Tabs and worktrees open in the background
  * and join the grid, and the target Workspace can be changed in the dialog.
+ *
+ * With **Repeat** on it makes a **Repeating task** (ADR-0103) instead, and
+ * with `request.repeating` it changes one.
  */
 export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
-	const { fromFleet, onBack } = request;
+	const { fromFleet, onBack, repeating: edited } = request;
 	const close = () => useWindowUiStore.getState().closeNewTask();
 
 	const workspaces = useWorkWorkspaces();
@@ -136,9 +149,15 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 
 	const offered = useMemo(() => taskAgents(agents), [agents]);
 
+	// ── Repeat (ADR-0103) ──
+	const [repeat, setRepeat] = useState<RepeatForm>(() =>
+		edited ? repeatFormOf(edited) : emptyRepeatForm(),
+	);
+	const repeats = repeat.kind !== "none";
+
 	// ── Source ──
 	const [source, setSource] = useState<Source>("text");
-	const [input, setInput] = useState("");
+	const [input, setInput] = useState(edited?.input ?? "");
 	const [note, setNote] = useState("");
 	const [issueQuery, setIssueQuery] = useState("");
 	const [issueState, setIssueState] = useState<IssueState>({ status: "idle" });
@@ -159,19 +178,33 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const [destination, setDestination] = useState<TaskDestination>(
 		rememberedDestination,
 	);
-	const effectiveDestination = initialDestination(
-		destination,
-		canRestart,
-		canWorktree,
+	// A Repeating task's own choice, never remembered for a New task.
+	const [repeatDestination, setRepeatDestination] = useState<
+		"restart" | "newTab"
+	>(edited?.targetPaneId ? "restart" : "newTab");
+	// The pane of the task being changed is offered also while no Agent runs
+	// in it (between two Runs it may have exited).
+	const targetPanes = useMemo(
+		() => (ws ? withTargetPane(agentPanes, ws, edited) : agentPanes),
+		[ws, agentPanes, edited],
 	);
-	const autoRestart = defaultRestartPane(agentPanes, focused);
-	const [restartPaneId, setRestartPaneId] = useState<string | null>(null);
+	const canTarget = targetPanes.length > 0;
+	const effectiveDestination = repeats
+		? initialDestination(repeatDestination, canTarget, false)
+		: initialDestination(destination, canRestart, canWorktree);
+	const offeredPanes = repeats ? targetPanes : agentPanes;
+	const autoRestart = defaultRestartPane(offeredPanes, focused);
+	const [restartPaneId, setRestartPaneId] = useState<string | null>(
+		edited?.targetPaneId ?? null,
+	);
 	const restartPane: AgentPane | null =
-		agentPanes.find((p) => p.paneId === restartPaneId) ?? autoRestart;
+		offeredPanes.find((p) => p.paneId === restartPaneId) ?? autoRestart;
 	const [confirmBusy, setConfirmBusy] = useState(false);
 
 	// ── Agent ──
-	const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
+	const [pickedAgentId, setPickedAgentId] = useState<string | null>(
+		edited?.agentId ?? null,
+	);
 	const agentId =
 		pickedAgentId && offered.some((a) => a.id === pickedAgentId)
 			? pickedAgentId
@@ -282,9 +315,14 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 				: offered.length === 0
 					? "No task-capable agent is switched on. Turn one on in Settings ▸ Agents."
 					: null;
+	const repeatRead = readRepeatForm(repeat, Date.now());
+	// Said only once there is a task to start, not over an empty form.
+	const repeatError =
+		repeats && !repeatRead.ok && (task || edited) ? repeatRead.error : null;
 	const canSubmit =
 		!!ws &&
 		!!task &&
+		(!repeats || repeatRead.ok) &&
 		!!agent &&
 		!blocker &&
 		!starting &&
@@ -295,7 +333,22 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 		if (!progress.display) close();
 	});
 
+	const changeRepeat = (next: RepeatForm) => {
+		// One text only: what was noted beside it joins it.
+		if (next.kind !== "none" && note.trim()) {
+			setInput((i) => [i.trimEnd(), note.trim()].filter(Boolean).join("\n\n"));
+			setNote("");
+		}
+		setConfirmBusy(false);
+		setError(null);
+		setRepeat(next);
+	};
+
 	const pickDestination = (d: TaskDestination) => {
+		if (repeats) {
+			if (d !== "worktree") setRepeatDestination(d);
+			return;
+		}
 		setDestination(d);
 		setConfirmBusy(false);
 		// Remembered only on an explicit pick, never on a fallback.
@@ -308,6 +361,41 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 		if (!argv) return;
 		const tabName = taskTabName(task);
 		setError(null);
+
+		if (repeats) {
+			// Read again: the end may have passed since it was drawn.
+			const read = readRepeatForm(repeat, Date.now());
+			if (!read.ok) {
+				setError(read.error);
+				return;
+			}
+			setStarting(true);
+			try {
+				await saveRepeatingTask(
+					ws.joined?.hostId ?? null,
+					ws.id,
+					{
+						...read.value,
+						name: edited && edited.input === input ? edited.name : tabName,
+						input: input.trim(),
+						prompt,
+						agentId: agent.id,
+						targetPaneId:
+							effectiveDestination === "restart"
+								? (restartPane?.paneId ?? null)
+								: null,
+					},
+					edited?.id,
+				);
+			} catch (e) {
+				setStarting(false);
+				setError(refusalText(e));
+				return;
+			}
+			close();
+			useWindowUiStore.getState().setRepeatingTasksOpen(true);
+			return;
+		}
 
 		if (effectiveDestination === "restart" && restartPane) {
 			if (restartPane.busy && !confirmBusy) {
@@ -437,8 +525,11 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 			?.scrollIntoView({ block: "nearest" });
 	};
 
-	const submitLabel =
-		effectiveDestination === "restart"
+	const submitLabel = repeats
+		? edited
+			? "Save"
+			: "Save and repeat"
+		: effectiveDestination === "restart"
 			? confirmBusy
 				? "Interrupt and restart"
 				: "Restart with task"
@@ -464,7 +555,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 			>
 				<motion.div
 					role="dialog"
-					aria-label="New task"
+					aria-label={edited ? "Edit repeating task" : "New task"}
 					className="rounded-2xl overflow-hidden flex flex-col outline-none"
 					initial={onBack ? false : { opacity: 0, scale: 0.96, y: 12 }}
 					animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -504,10 +595,10 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									textTransform: "uppercase",
 								}}
 							>
-								New task
+								{edited ? "Edit repeating task" : "New task"}
 							</span>
 						</div>
-						{fromFleet ? (
+						{fromFleet && !edited ? (
 							<Select
 								aria-label="Workspace"
 								value={workspaceId}
@@ -568,18 +659,21 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 								>
 									Describe
 								</SourceTab>
-								<SourceTab
-									selected={source === "issue"}
-									disabled={!!issuesUnavailable}
-									title={issuesUnavailable ?? undefined}
-									onClick={() => {
-										setSource("issue");
-										setIssuesWanted(true);
-									}}
-								>
-									<CircleDot size={12} />
-									GitHub issue
-								</SourceTab>
+								{/* An issue is one job: it cannot repeat. */}
+								{!repeats && (
+									<SourceTab
+										selected={source === "issue"}
+										disabled={!!issuesUnavailable}
+										title={issuesUnavailable ?? undefined}
+										onClick={() => {
+											setSource("issue");
+											setIssuesWanted(true);
+										}}
+									>
+										<CircleDot size={12} />
+										GitHub issue
+									</SourceTab>
+								)}
 							</div>
 
 							{source === "text" ? (
@@ -656,32 +750,45 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 								</div>
 							)}
 
-							<textarea
-								value={note}
-								onChange={(e) => setNote(e.target.value)}
-								placeholder={
-									source === "issue"
-										? "Add a note for the agent (optional)"
-										: "Anything else? (optional, added after the task)"
-								}
-								rows={source === "issue" ? 2 : 1}
-								className="rounded-lg"
-								style={{
-									...paramBodyInputStyle,
-									fontFamily: "inherit",
-									fontSize: 12.5,
-									padding: "8px 12px",
-									resize: "vertical",
-								}}
-							/>
+							{!repeats && (
+								<textarea
+									value={note}
+									onChange={(e) => setNote(e.target.value)}
+									placeholder={
+										source === "issue"
+											? "Add a note for the agent (optional)"
+											: "Anything else? (optional, added after the task)"
+									}
+									rows={source === "issue" ? 2 : 1}
+									className="rounded-lg"
+									style={{
+										...paramBodyInputStyle,
+										fontFamily: "inherit",
+										fontSize: 12.5,
+										padding: "8px 12px",
+										resize: "vertical",
+									}}
+								/>
+							)}
 						</div>
+
+						{/* ── Repeat ── */}
+						{source === "text" && (
+							<Section label="Repeat">
+								<RepeatFields
+									form={repeat}
+									canStop={!edited}
+									onChange={changeRepeat}
+								/>
+							</Section>
+						)}
 
 						{/* ── Destination ── */}
 						<Section label="Where">
 							<div
 								className="grid rounded-lg"
 								style={{
-									gridTemplateColumns: "repeat(3, 1fr)",
+									gridTemplateColumns: `repeat(${repeats ? 2 : 3}, 1fr)`,
 									gap: 4,
 									padding: 4,
 									backgroundColor: "var(--bg-primary)",
@@ -690,38 +797,47 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 							>
 								<DestinationButton
 									icon={<RotateCcw size={14} />}
-									label="Restart agent"
+									label={repeats ? "Existing agent" : "Restart agent"}
 									hint={
-										canRestart
-											? "Replace a running agent"
-											: "No agent runs here"
+										!(repeats ? canTarget : canRestart)
+											? "No agent runs here"
+											: repeats
+												? "A fresh session in its pane"
+												: "Replace a running agent"
 									}
 									selected={effectiveDestination === "restart"}
-									disabled={!canRestart}
+									disabled={!(repeats ? canTarget : canRestart)}
 									onClick={() => pickDestination("restart")}
 								/>
 								<DestinationButton
 									icon={<Plus size={14} />}
 									label="New tab"
-									hint="Alongside what's open"
+									hint={
+										repeats
+											? "In the background, one for each run"
+											: "Alongside what's open"
+									}
 									selected={effectiveDestination === "newTab"}
 									onClick={() => pickDestination("newTab")}
 								/>
-								<DestinationButton
-									icon={<GitBranch size={14} />}
-									label="New worktree"
-									hint={
-										canWorktree ? "On a fresh branch" : "Not a git workspace"
-									}
-									selected={effectiveDestination === "worktree"}
-									disabled={!canWorktree}
-									onClick={() => pickDestination("worktree")}
-								/>
+								{!repeats && (
+									<DestinationButton
+										icon={<GitBranch size={14} />}
+										label="New worktree"
+										hint={
+											canWorktree ? "On a fresh branch" : "Not a git workspace"
+										}
+										selected={effectiveDestination === "worktree"}
+										disabled={!canWorktree}
+										onClick={() => pickDestination("worktree")}
+									/>
+								)}
 							</div>
 
 							{effectiveDestination === "restart" && (
 								<RestartDetail
-									panes={agentPanes}
+									panes={offeredPanes}
+									repeats={repeats}
 									selected={restartPane}
 									onSelect={(id) => {
 										setRestartPaneId(id);
@@ -866,7 +982,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 							marginTop: 10,
 						}}
 					>
-						{error || blocker ? (
+						{error || blocker || repeatError ? (
 							<span
 								role="alert"
 								style={{
@@ -875,7 +991,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									lineHeight: 1.4,
 								}}
 							>
-								{error ?? blocker}
+								{error ?? blocker ?? repeatError}
 							</span>
 						) : (
 							<span
@@ -885,7 +1001,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									opacity: 0.7,
 								}}
 							>
-								{isMac ? "⌘" : "Ctrl+"}↵ to start
+								{isMac ? "⌘" : "Ctrl+"}↵ to {repeats ? "save" : "start"}
 							</span>
 						)}
 						<div className="flex flex-shrink-0" style={{ gap: 8 }}>
@@ -1053,12 +1169,14 @@ function RestartDetail({
 	onSelect,
 	agentName,
 	confirmBusy,
+	repeats,
 }: {
 	panes: AgentPane[];
 	selected: AgentPane | null;
 	onSelect: (paneId: string) => void;
 	agentName: (id: string | undefined) => string;
 	confirmBusy: boolean;
+	repeats: boolean;
 }) {
 	return (
 		<div className="flex flex-col" style={{ gap: 6, marginTop: 10 }}>
@@ -1106,10 +1224,14 @@ function RestartDetail({
 				}}
 			>
 				{!selected
-					? "Several agents run here — pick the one to restart."
-					: confirmBusy
-						? `${agentName(selected.agentId)} in “${selected.tabName}” is ${selected.busy}. Restarting ends that session. Press again to go ahead.`
-						: `Ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one with this task.`}
+					? repeats
+						? "Several agents run here — pick the one to use."
+						: "Several agents run here — pick the one to restart."
+					: repeats
+						? `Each run ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one. A run is skipped while that agent is busy.`
+						: confirmBusy
+							? `${agentName(selected.agentId)} in “${selected.tabName}” is ${selected.busy}. Restarting ends that session. Press again to go ahead.`
+							: `Ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one with this task.`}
 			</div>
 		</div>
 	);

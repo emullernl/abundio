@@ -10,6 +10,7 @@ import {
 	LayoutGrid,
 	type LucideIcon,
 	Network,
+	Repeat,
 } from "lucide-react";
 import {
 	type ComponentType,
@@ -74,6 +75,9 @@ export interface OverviewBarProps {
 	/** Open/close the Statistics overlay. The bar's one navigation affordance —
 	 *  it reveals a view, it does not mutate workspace state. See ADR-0018. */
 	onToggleStatistics: () => void;
+	/** Whether the Repeating tasks overview is on screen (ADR-0103). */
+	repeatingTasksOpen: boolean;
+	onToggleRepeatingTasks: () => void;
 	/** Whether the Fleet Console is on screen (drives the toggle's styling). */
 	fleetConsoleOpen: boolean;
 	/** Show/hide the Fleet Console. Navigation only, like Statistics: it
@@ -161,6 +165,7 @@ type GlyphComponent = ComponentType<{
 export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 	const fleetKey = useShortcutLabel("toggle-fleet-console");
 	const statsKey = useShortcutLabel("toggle-statistics-overlay");
+	const repeatingKey = useShortcutLabel("toggle-repeating-tasks");
 	const orchestratorKey = useShortcutLabel("toggle-orchestrator-view");
 	const orchestratorBadge = useOrchestratorBadge();
 	const {
@@ -182,6 +187,8 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 		showAgentWaiting,
 		statisticsOpen,
 		onToggleStatistics,
+		repeatingTasksOpen,
+		onToggleRepeatingTasks,
 		fleetConsoleOpen,
 		onToggleFleetConsole,
 		orchestratorViewOpen,
@@ -259,8 +266,8 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 				/>
 			</Section>
 
-			{/* Right-aligned: the bar's navigation affordances — the Fleet Console
-			    and the Statistics overlay. Pushed to the far edge with
+			{/* Right-aligned: the bar's navigation affordances — the Fleet Console,
+			    Repeating tasks and the Statistics overlay. Pushed to the far edge with
 			    margin-left:auto. */}
 			<div
 				className="flex items-center"
@@ -287,6 +294,15 @@ export const OverviewBar = memo(function OverviewBar(props: OverviewBarProps) {
 						fleetKey,
 					)}
 					icon={Grid2x2}
+				/>
+				<ViewToggle
+					open={repeatingTasksOpen}
+					onClick={onToggleRepeatingTasks}
+					title={withShortcut(
+						"Repeating tasks — what your agents run again and again",
+						repeatingKey,
+					)}
+					icon={Repeat}
 				/>
 				<ViewToggle
 					open={statisticsOpen}

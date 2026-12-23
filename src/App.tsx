@@ -23,6 +23,7 @@ import { OrchestratorView } from "./components/Orchestrator/OrchestratorView";
 import { OVERVIEW_BAR_HEIGHT, OverviewBar } from "./components/OverviewBar";
 import { PullDialogs } from "./components/PullDialogs";
 import { RemoteHostBanner } from "./components/RemoteHostBanner";
+import { RepeatingTasksOverlay } from "./components/RepeatingTasks/RepeatingTasksOverlay";
 import { RightSidebar } from "./components/RightSidebar/RightSidebar";
 import { SaveConfirmDialog } from "./components/SaveConfirmDialog";
 import { ServerRestartNotice } from "./components/ServerRestartNotice";
@@ -120,6 +121,10 @@ import { collectFilePaneIds, parseTabLayout } from "./lib/paneTree";
 import { startPasteTray } from "./lib/pasteTray";
 import { isMac } from "./lib/platform";
 import { firePaneSlot } from "./lib/promptActionRegistry";
+import {
+	startRepeatingTasks,
+	syncRepeatingTasks,
+} from "./lib/repeatingTasksSync";
 import { saveAllSnapshots } from "./lib/snapshotRegistry";
 import {
 	copyTerminalSelection,
@@ -184,6 +189,10 @@ import {
 	selectWorkingShellCount,
 	usePtyActivityStore,
 } from "./stores/ptyActivityStore";
+import {
+	quietPanes,
+	useRepeatingTasksStore,
+} from "./stores/repeatingTasksStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import {
 	clearTabClose,
@@ -192,7 +201,7 @@ import {
 import { useUnsavedTextStore } from "./stores/unsavedTextStore";
 import { useUpdateStore } from "./stores/updateStore";
 import { startWatchOffers } from "./stores/watchOfferStore";
-import { useWindowUiStore } from "./stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "./stores/windowUiStore";
 import { useWorkspaceGitStore } from "./stores/workspaceGitStore";
 import { useWorkspaceStore } from "./stores/workspaceStore";
 import { isRemovingWorkspace } from "./stores/worktreeRemovalStore";
@@ -295,12 +304,14 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 	const prPollingEnabled = useSettingsStore((s) => s.prPollEnabled);
 	const statisticsOpen = useWindowUiStore((s) => s.statisticsOverlayOpen);
 	const toggleStatistics = useWindowUiStore((s) => s.toggleStatisticsOverlay);
+	const repeatingOpen = useWindowUiStore((s) => s.repeatingTasksOpen);
+	const toggleRepeating = useWindowUiStore((s) => s.toggleRepeatingTasks);
 	const fleetOpen = useWindowUiStore(
-		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
+		(s) => s.fleetConsoleOpen && !viewCovered(s),
 	);
 	const toggleFleet = useWindowUiStore((s) => s.toggleFleetConsole);
 	const orchestratorOpen = useWindowUiStore(
-		(s) => s.orchestratorViewOpen && !s.statisticsOverlayOpen,
+		(s) => s.orchestratorViewOpen && !viewCovered(s),
 	);
 	const toggleOrchestrator = useWindowUiStore((s) => s.toggleOrchestratorView);
 	return (
@@ -323,6 +334,8 @@ const OverviewBarWired = memo(function OverviewBarWired() {
 			showAgentWaiting={showAgentWaiting}
 			statisticsOpen={statisticsOpen}
 			onToggleStatistics={toggleStatistics}
+			repeatingTasksOpen={repeatingOpen}
+			onToggleRepeatingTasks={toggleRepeating}
 			fleetConsoleOpen={fleetOpen}
 			onToggleFleetConsole={toggleFleet}
 			orchestratorViewOpen={orchestratorOpen}
@@ -557,7 +570,7 @@ export function App() {
 	// The Orchestrator workspace's panes, under the Orchestrator view's top
 	// area: shown once it is ready, hidden while its Agent picker is up.
 	const orchestratorViewShown = useWindowUiStore(
-		(s) => s.orchestratorViewOpen && !s.statisticsOverlayOpen,
+		(s) => s.orchestratorViewOpen && !viewCovered(s),
 	);
 	const orchestratorReady = useOrchestratorStore(
 		(s) => s.phase === "ready" && !s.changingAgent && !s.exited,
@@ -935,15 +948,25 @@ export function App() {
 					(paneId) => map[paneId] ?? `pane:${paneId}`,
 				);
 			},
+			() => {
+				const map = usePtyActivityStore.getState().panePtyMap;
+				return new Set(
+					[...quietPanes(useRepeatingTasksStore.getState())].map(
+						(paneId) => map[paneId],
+					),
+				);
+			},
 		);
 		report();
 		const unsubPty = usePtyActivityStore.subscribe(report);
 		const unsubSettings = useSettingsStore.subscribe(report);
 		const unsubSignals = useAgentSignalsStore.subscribe(report);
+		const unsubRepeating = useRepeatingTasksStore.subscribe(report);
 		return () => {
 			unsubPty();
 			unsubSettings();
 			unsubSignals();
+			unsubRepeating();
 		};
 	}, []);
 
@@ -1005,7 +1028,12 @@ export function App() {
 	useEffect(() => {
 		if (!workspacesInitialized || !activeProfileId) return;
 		void syncSignals(null, activeProfileId);
+		void syncRepeatingTasks(null, activeProfileId);
 	}, [workspacesInitialized, activeProfileId]);
+
+	// Repeating tasks run on their Host; this Window only shows them
+	// (ADR-0103).
+	useEffect(() => startRepeatingTasks(), []);
 
 	// Go ▸ Orchestrator in the native menu (ADR-0057).
 	useEffect(() => {
@@ -1443,6 +1471,9 @@ export function App() {
 		registerAction("toggle-statistics-overlay", () => {
 			useWindowUiStore.getState().toggleStatisticsOverlay();
 		});
+		registerAction("toggle-repeating-tasks", () => {
+			useWindowUiStore.getState().toggleRepeatingTasks();
+		});
 	}, [
 		splitPaneWithPicker,
 		closePane,
@@ -1636,6 +1667,9 @@ export function App() {
 					<FleetConsole topOffset={TITLEBAR_HEIGHT + OVERVIEW_BAR_HEIGHT} />
 					<OrchestratorView topOffset={TITLEBAR_HEIGHT + OVERVIEW_BAR_HEIGHT} />
 					<StatisticsOverlay
+						topOffset={TITLEBAR_HEIGHT + OVERVIEW_BAR_HEIGHT}
+					/>
+					<RepeatingTasksOverlay
 						topOffset={TITLEBAR_HEIGHT + OVERVIEW_BAR_HEIGHT}
 					/>
 				</div>

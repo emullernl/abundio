@@ -112,6 +112,9 @@ export function RemoteHostBanner() {
 						void import("../lib/agentControl/userSignals").then((m) =>
 							m.syncSignals(null, profileId),
 						);
+						void import("../lib/repeatingTasksSync").then((m) =>
+							m.syncRepeatingTasks(null, profileId),
+						);
 					}
 					return;
 				}

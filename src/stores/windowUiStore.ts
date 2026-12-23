@@ -6,6 +6,7 @@ import {
 	clampPeekTerminalWidth,
 	PEEK_EXPLORER_DEFAULT,
 } from "../lib/orchestratorLayout";
+import type { RepeatingTask } from "../lib/repeatingTasks";
 
 /** Per-window UI state — collapse/expand of the left sidebar and the right
  *  sidebar, plus the right sidebar's active tab and PR-section collapsed
@@ -15,6 +16,15 @@ import {
  *
  *  See ADR-0007 (per-Window state) and ADR-0010 (right sidebar as
  *  in-workspace toolbox). */
+
+/** Whether Statistics or the Repeating tasks overview covers the view under
+ *  it (the Fleet Console, the Orchestrator view or the Workspace view). */
+export function viewCovered(s: {
+	statisticsOverlayOpen: boolean;
+	repeatingTasksOpen: boolean;
+}): boolean {
+	return s.statisticsOverlayOpen || s.repeatingTasksOpen;
+}
 
 /** The Fleet Console's grid: a preset of columns × *visible* rows (the row
  *  count sets tile height; more agents add rows and the grid scrolls), plus
@@ -104,6 +114,11 @@ interface WindowUiState {
 	statisticsOverlayOpen: boolean;
 	toggleStatisticsOverlay: () => void;
 	setStatisticsOverlayOpen: (open: boolean) => void;
+	/** The overview of **Repeating tasks** (ADR-0103): a view over the stack
+	 *  as the Statistics overlay is, one of the two at a time. */
+	repeatingTasksOpen: boolean;
+	toggleRepeatingTasks: () => void;
+	setRepeatingTasksOpen: (open: boolean) => void;
 	/** The **Fleet Console** replaces everything between the Overview bar and
 	 *  the Status bar with a grid of this Window's agent-mode panes. Persisted,
 	 *  like every view: a Window reopens in the view it was left in (ADR-0057).
@@ -201,6 +216,8 @@ export interface NewTaskRequest {
 	fromFleet: boolean;
 	/** Set when opened from **Add agent**'s chooser, which it returns to. */
 	onBack?: () => void;
+	/** The **Repeating task** to change, instead of starting a new one. */
+	repeating?: RepeatingTask;
 }
 
 /** Orchestrator view split: default and limits of the top area's share.
@@ -270,16 +287,37 @@ export const useWindowUiStore = create<WindowUiState>()(
 					};
 				}),
 			statisticsOverlayOpen: false,
+			repeatingTasksOpen: false,
 			toggleStatisticsOverlay: () =>
-				set((s) => ({ statisticsOverlayOpen: !s.statisticsOverlayOpen })),
-			setStatisticsOverlayOpen: (open) => set({ statisticsOverlayOpen: open }),
+				set((s) => ({
+					statisticsOverlayOpen: !s.statisticsOverlayOpen,
+					repeatingTasksOpen: false,
+				})),
+			setStatisticsOverlayOpen: (open) =>
+				set(
+					open
+						? { statisticsOverlayOpen: true, repeatingTasksOpen: false }
+						: { statisticsOverlayOpen: false },
+				),
+			toggleRepeatingTasks: () =>
+				set((s) => ({
+					repeatingTasksOpen: !s.repeatingTasksOpen,
+					statisticsOverlayOpen: false,
+				})),
+			setRepeatingTasksOpen: (open) =>
+				set(
+					open
+						? { repeatingTasksOpen: true, statisticsOverlayOpen: false }
+						: { repeatingTasksOpen: false },
+				),
 			fleetConsoleOpen: false,
 			toggleFleetConsole: () => {
 				const s = get();
 				// The button reads "show the console" while Statistics covers it.
-				if (s.statisticsOverlayOpen || !s.fleetConsoleOpen) {
+				if (viewCovered(s) || !s.fleetConsoleOpen) {
 					set({
 						statisticsOverlayOpen: false,
+						repeatingTasksOpen: false,
 						fleetConsoleOpen: true,
 						orchestratorViewOpen: false,
 					});
@@ -290,9 +328,10 @@ export const useWindowUiStore = create<WindowUiState>()(
 			orchestratorViewOpen: false,
 			toggleOrchestratorView: () => {
 				const s = get();
-				if (s.statisticsOverlayOpen || !s.orchestratorViewOpen) {
+				if (viewCovered(s) || !s.orchestratorViewOpen) {
 					set({
 						statisticsOverlayOpen: false,
+						repeatingTasksOpen: false,
 						orchestratorViewOpen: true,
 						fleetConsoleOpen: false,
 					});
@@ -307,6 +346,7 @@ export const useWindowUiStore = create<WindowUiState>()(
 								orchestratorViewOpen: true,
 								fleetConsoleOpen: false,
 								statisticsOverlayOpen: false,
+								repeatingTasksOpen: false,
 							}
 						: { orchestratorViewOpen: false },
 				),
@@ -395,6 +435,7 @@ export const useWindowUiStore = create<WindowUiState>()(
 								fleetConsoleOpen: true,
 								orchestratorViewOpen: false,
 								statisticsOverlayOpen: false,
+								repeatingTasksOpen: false,
 							}
 						: { fleetConsoleOpen: false },
 				),
@@ -461,6 +502,7 @@ export const useWindowUiStore = create<WindowUiState>()(
 				commitsSectionCollapsed: s.commitsSectionCollapsed,
 				agentsListCollapsed: s.agentsListCollapsed,
 				statisticsOverlayOpen: s.statisticsOverlayOpen,
+				repeatingTasksOpen: s.repeatingTasksOpen,
 				// Every view is restored on launch (ADR-0057).
 				fleetConsoleOpen: s.fleetConsoleOpen,
 				orchestratorViewOpen: s.orchestratorViewOpen,

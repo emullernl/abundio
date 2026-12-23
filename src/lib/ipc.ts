@@ -31,6 +31,13 @@ import type { LayoutOp } from "./layoutOps";
 import type { LayoutState } from "./layoutSync";
 import type { PdfPosition } from "./pdfView";
 import { resyncSnapshot } from "./ptyResync";
+import type {
+	RepeatingAction,
+	RepeatingNotice,
+	RepeatingRun,
+	RepeatingTask,
+	RepeatingTaskInput,
+} from "./repeatingTasks";
 import type { StatusOp, StatusUpdate } from "./statusSync";
 import type {
 	AgentVersion,
@@ -2818,6 +2825,35 @@ export const agentSignals = {
 				)
 					cb(e.payload);
 			},
+		),
+};
+
+/** **Repeating tasks** (ADR-0103), kept by the Workspace's Host. */
+export const repeatingApi = {
+	/** Every task of a Profile's Workspaces. `hostId`: a Joined profile's
+	 *  Host, or `null` for the Window's own backend. */
+	list: (hostId: string | null, profileId: string) =>
+		onHost<RepeatingTask[]>(hostId, "repeating_tasks_list", { profileId }),
+	/** A task's Runs, newest first, with their final texts. */
+	runs: (workspaceId: string, taskId: string) =>
+		invoke<RepeatingRun[]>("repeating_task_runs", { workspaceId, taskId }),
+	create: (workspaceId: string, task: RepeatingTaskInput) =>
+		invoke<unknown>("repeating_task_create", { workspaceId, task }),
+	/** From the next Run on. */
+	update: (workspaceId: string, taskId: string, task: RepeatingTaskInput) =>
+		invoke<void>("repeating_task_update", { workspaceId, taskId, task }),
+	act: (workspaceId: string, taskId: string, action: RepeatingAction) =>
+		invoke<void>("repeating_task_act", { workspaceId, taskId, action }),
+	/** What the user must be told; each goes to the first app that asks. */
+	claimNotices: (hostId: string | null, profileId: string) =>
+		onHost<RepeatingNotice[]>(hostId, "repeating_notices_claim", {
+			profileId,
+		}),
+	/** Something changed, on the Host given (none: this computer). */
+	onChanged: (cb: (fromHost: string | undefined) => void) =>
+		listenToThisWindow<{ fromHost?: string } | null>(
+			"repeating-tasks-changed",
+			(e) => cb(e.payload?.fromHost),
 		),
 };
 

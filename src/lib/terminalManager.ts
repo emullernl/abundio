@@ -17,7 +17,7 @@ import {
 	usePtyActivityStore,
 } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { recordThresholdHit } from "./activityGate";
@@ -1138,7 +1138,7 @@ setTimeout(() => {
 			state.focusedTileId !== prev.focusedTileId ||
 			state.fleetConsoleOpen !== prev.fleetConsoleOpen ||
 			state.orchestratorViewOpen !== prev.orchestratorViewOpen ||
-			state.statisticsOverlayOpen !== prev.statisticsOverlayOpen
+			viewCovered(state) !== viewCovered(prev)
 		) {
 			syncFocusFlags();
 		}
@@ -1164,7 +1164,7 @@ setTimeout(() => {
 		if (
 			state.fleetConsoleOpen === prev.fleetConsoleOpen &&
 			state.orchestratorViewOpen === prev.orchestratorViewOpen &&
-			state.statisticsOverlayOpen === prev.statisticsOverlayOpen &&
+			viewCovered(state) === viewCovered(prev) &&
 			state.spotlightTileId === prev.spotlightTileId
 		) {
 			return;
@@ -1314,7 +1314,7 @@ function computeWebglBudget(): Set<string> {
 
 	const ui = useWindowUiStore.getState();
 	const act = usePtyActivityStore.getState();
-	const fleetShowing = ui.fleetConsoleOpen && !ui.statisticsOverlayOpen;
+	const fleetShowing = ui.fleetConsoleOpen && !viewCovered(ui);
 	let fleetConsole: {
 		spotlightPaneId: string | null;
 		tilePaneIds: ReadonlySet<string>;

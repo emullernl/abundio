@@ -23,7 +23,12 @@ interface PrExtra {
 	workspaceId?: string;
 }
 
-type NotificationExtra = PtyExtra | PrExtra;
+/** A Repeating task whose pane is gone: its overview says what happened. */
+interface RepeatingExtra {
+	type: "repeating";
+}
+
+type NotificationExtra = PtyExtra | PrExtra | RepeatingExtra;
 
 export { findPaneLocation } from "./paneLocation";
 
@@ -47,7 +52,7 @@ export function isPaneVisible(paneId: string): boolean {
 function isNotificationExtra(value: unknown): value is NotificationExtra {
 	if (typeof value !== "object" || value === null) return false;
 	const obj = value as Record<string, unknown>;
-	return obj.type === "pty" || obj.type === "pr";
+	return obj.type === "pty" || obj.type === "pr" || obj.type === "repeating";
 }
 
 export function handleNotificationClick(
@@ -56,6 +61,11 @@ export function handleNotificationClick(
 	appWindow()?.setFocus();
 
 	if (!extra || !isNotificationExtra(extra)) return;
+
+	if (extra.type === "repeating") {
+		useWindowUiStore.getState().setRepeatingTasksOpen(true);
+		return;
+	}
 
 	const wsStore = useWorkspaceStore.getState();
 

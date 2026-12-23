@@ -29,7 +29,7 @@ import { requestSwitchProfile } from "../stores/profileSwitchConfirmStore";
 import { usePromptActionStore } from "../stores/promptActionStore";
 import { usePtyActivityStore } from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceGitStore } from "../stores/workspaceGitStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 
@@ -67,7 +67,7 @@ export function CommandPalette({
 	// In the Fleet Console, pane commands target the Focused tile (ADR-0040).
 	const focusedPaneId = useTargetPaneId();
 	const inFleet = useWindowUiStore(
-		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
+		(s) => s.fleetConsoleOpen && !viewCovered(s),
 	);
 	const spotlightTileId = useWindowUiStore((s) => s.spotlightTileId);
 	// Close Pane is off while the pane's backend is not connected (ADR-0097).
@@ -191,6 +191,14 @@ export function CommandPalette({
 			category: "Actions",
 			shortcut: "new-task",
 			action: () => triggerAction("new-task"),
+		});
+
+		result.push({
+			id: "action-toggle-repeating-tasks",
+			label: "Repeating Tasks",
+			category: "Actions",
+			shortcut: "toggle-repeating-tasks",
+			action: () => triggerAction("toggle-repeating-tasks"),
 		});
 
 		result.push({

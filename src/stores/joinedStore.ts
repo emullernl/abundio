@@ -333,6 +333,9 @@ export const useJoinedStore = create<JoinedState>((set, get) => {
 			void import("../lib/agentControl/userSignals")
 				.then((m) => m.syncSignals(entry.hostId, entry.remoteProfileId))
 				.catch(() => {});
+			void import("../lib/repeatingTasksSync")
+				.then((m) => m.syncRepeatingTasks(entry.hostId, entry.remoteProfileId))
+				.catch(() => {});
 			void useNotesStore.getState().syncNotes(
 				useWorkspaceStore
 					.getState()

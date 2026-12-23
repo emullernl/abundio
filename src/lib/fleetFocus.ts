@@ -3,6 +3,7 @@ import {
 	TILE_ZOOM_DEFAULT,
 	TILE_ZOOM_STEP,
 	useWindowUiStore,
+	viewCovered,
 } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { cycleTile, type GridDirection, gridNeighbour } from "./fleetConsole";
@@ -10,13 +11,13 @@ import { cycleTile, type GridDirection, gridNeighbour } from "./fleetConsole";
 /** Whether the Fleet Console is the view on screen (Statistics covers it). */
 export function fleetConsoleShowing(): boolean {
 	const s = useWindowUiStore.getState();
-	return s.fleetConsoleOpen && !s.statisticsOverlayOpen;
+	return s.fleetConsoleOpen && !viewCovered(s);
 }
 
 /** Whether the Orchestrator view is the view on screen (ADR-0057). */
 export function orchestratorViewShowing(): boolean {
 	const s = useWindowUiStore.getState();
-	return s.orchestratorViewOpen && !s.statisticsOverlayOpen;
+	return s.orchestratorViewOpen && !viewCovered(s);
 }
 
 /** The peeked pane, when the Orchestrator view is on screen and its **Peek**
@@ -94,10 +95,10 @@ export function isFleetTileOnScreen(paneId: string): boolean {
 /** React-side twin of `targetPaneId`. */
 export function useTargetPaneId(): string | null {
 	const inFleet = useWindowUiStore(
-		(s) => s.fleetConsoleOpen && !s.statisticsOverlayOpen,
+		(s) => s.fleetConsoleOpen && !viewCovered(s),
 	);
 	const inOrchestrator = useWindowUiStore(
-		(s) => s.orchestratorViewOpen && !s.statisticsOverlayOpen,
+		(s) => s.orchestratorViewOpen && !viewCovered(s),
 	);
 	const tile = useWindowUiStore((s) => s.focusedTileId);
 	const peek = useOrchestratorStore((s) =>

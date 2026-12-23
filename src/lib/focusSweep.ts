@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { useSettingsStore } from "../stores/settingsStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
+import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { fleetTileCount } from "./fleetFocus";
 import { collectPaneIds, containsPane } from "./paneTree";
@@ -52,7 +52,7 @@ export function installFocusSweep(): () => void {
 	const unsubTiles = useWindowUiStore.subscribe((state, prevState) => {
 		const next = state.focusedTileId;
 		const prev = prevState.focusedTileId;
-		const showing = state.fleetConsoleOpen && !state.statisticsOverlayOpen;
+		const showing = state.fleetConsoleOpen && !viewCovered(state);
 		if (next === prev || !showing) return;
 		if (
 			shouldSweep(
