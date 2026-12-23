@@ -101,6 +101,8 @@ In Abundio, each worktree is its own Workspace. The Workspaces of one repository
 
 The new worktree opens as a new Workspace.
 
+It starts out comparing against the same [base branch](#changed-files) as the main repository's Workspace: if that one compares against `develop`, so does the new worktree, and if it is on **Auto-detect**, so is the new one. This also goes for worktrees made outside Abundio, by an Agent, or added with **New Workspace** (in a [Joined profile](remote-hosts.md), a folder added with **New Workspace** starts on **Auto-detect**). The base branch is copied once, when the worktree is added. You can change it for each worktree afterwards, and changing it for the main repository leaves the existing worktrees as they are.
+
 :::tip
 Worktrees do not copy files git ignores, such as `node_modules` or `.env`. In **Workspace settings** of the main repository (right-click its row ▸ **Workspace settings…**), fill in **Worktree setup commands**, one command per line, for example `pnpm install`. Abundio types them into the first terminal of every worktree you add in the app, before the Agent you chose starts. Each line runs on its own, so a failing line does not stop the rest; join lines with `&&` if it should.
 :::
