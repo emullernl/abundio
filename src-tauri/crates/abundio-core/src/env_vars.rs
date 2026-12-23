@@ -1179,23 +1179,26 @@ fn upsert_one(
 /// Written to a temporary file in the same folder, then renamed into place: a
 /// failed write leaves an existing file as it was and no partial one behind.
 /// `std::fs::rename` replaces an existing file on Windows too, so nothing is
-/// deleted first.
+/// deleted first. The result is a new file: the owner, ACLs and hard links of
+/// one it replaces are not kept.
 pub fn write_secret_file(path: &str, bytes: &[u8]) -> Result<(), AbundioError> {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
     // A link keeps pointing where it did: the file behind it is replaced.
     let mut dest = PathBuf::from(path);
-    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
-        dest = match std::fs::canonicalize(&dest) {
-            Ok(real) => real,
-            // A link to a file that is not there yet: make that file.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let to = std::fs::read_link(&dest)?;
-                dest.parent().unwrap_or(Path::new("")).join(to)
+    if let Ok(real) = std::fs::canonicalize(&dest) {
+        dest = real;
+    } else {
+        // Links to a file that is not there yet: follow them to its name.
+        let mut hops = 0;
+        while let Ok(to) = std::fs::read_link(&dest) {
+            hops += 1;
+            if hops > 40 {
+                return Err(AbundioError::InvalidOperation(format!("{path} is a link that leads back to itself")));
             }
-            Err(e) => return Err(e.into()),
-        };
+            dest = dest.parent().unwrap_or(Path::new("")).join(to);
+        }
     }
     if dest.is_dir() {
         return Err(AbundioError::InvalidOperation(format!("{path} is a folder")));
@@ -1218,11 +1221,18 @@ pub fn write_secret_file(path: &str, bytes: &[u8]) -> Result<(), AbundioError> {
     })?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(e) = written.and_then(|()| std::fs::rename(&temp, &dest)) {
+    let placed = written.map_err(AbundioError::from).and_then(|()| {
+        std::fs::rename(&temp, &dest).map_err(|e| {
+            // Windows says only "Access is denied" for either of these.
+            AbundioError::InvalidOperation(format!(
+                "Cannot replace {path}: {e}. It may be read-only or open in another program. Nothing was written."
+            ))
+        })
+    });
+    if placed.is_err() {
         let _ = std::fs::remove_file(&temp);
-        return Err(e.into());
     }
-    Ok(())
+    placed
 }
 
 #[cfg(test)]
@@ -2208,6 +2218,19 @@ mod tests {
         write_secret_file(gone.to_str().unwrap(), b"new").unwrap();
         assert_eq!(std::fs::read(dir.path().join("target.env")).unwrap(), b"new");
         assert!(std::fs::symlink_metadata(&gone).unwrap().file_type().is_symlink());
+
+        // Through a second link: neither link is replaced.
+        let (first, second) = (dir.path().join("first.env"), dir.path().join("second.env"));
+        std::os::unix::fs::symlink("second.env", &first).unwrap();
+        std::os::unix::fs::symlink("last.env", &second).unwrap();
+        write_secret_file(first.to_str().unwrap(), b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&second).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(dir.path().join("last.env")).unwrap(), b"new");
+
+        // A link to itself ends in an error.
+        let looped = dir.path().join("loop.env");
+        std::os::unix::fs::symlink("loop.env", &looped).unwrap();
+        assert!(write_secret_file(looped.to_str().unwrap(), b"new").is_err());
     }
 
     #[test]

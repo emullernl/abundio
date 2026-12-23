@@ -2,7 +2,9 @@
 //! file on this computer (ADR-0048).
 //!
 //! The Host decrypts and renders the text (`env_export_text`), this module
-//! writes the file, and the Window only ever sees the path.
+//! writes the file, and the Window only ever sees the path. That is the whole
+//! promise: the text is not wiped from every buffer it passed through on the
+//! way (`Zeroizing` below clears only the last copy).
 
 use serde_json::Value;
 use tauri::{AppHandle, Window};
