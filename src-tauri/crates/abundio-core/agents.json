@@ -5,7 +5,8 @@
 		"command": "claude",
 		"handlePrefix": "Claude",
 		"taskArgs": ["{prompt}"],
-		"resumeArgs": ["--resume", "{session}"]
+		"resumeArgs": ["--resume", "{session}"],
+		"resumeTakesPrompt": true
 	},
 	{
 		"id": "copilot",
@@ -29,7 +30,8 @@
 		"command": "codex",
 		"handlePrefix": "Codex",
 		"taskArgs": ["{prompt}"],
-		"resumeArgs": ["resume", "{session}"]
+		"resumeArgs": ["resume", "{session}"],
+		"resumeTakesPrompt": true
 	},
 	{
 		"id": "opencode",
@@ -45,7 +47,8 @@
 		"command": "qwen",
 		"handlePrefix": "Qwen",
 		"taskArgs": ["-i", "{prompt}"],
-		"resumeArgs": ["--resume", "{session}"]
+		"resumeArgs": ["--resume", "{session}"],
+		"resumeTakesPrompt": true
 	},
 	{
 		"id": "kimi",
@@ -60,7 +63,8 @@
 		"command": "grok",
 		"handlePrefix": "Grok",
 		"taskArgs": ["{prompt}"],
-		"resumeArgs": ["--resume", "{session}"]
+		"resumeArgs": ["--resume", "{session}"],
+		"resumeTakesPrompt": true
 	},
 	{
 		"id": "vibe",
@@ -84,6 +88,7 @@
 		"command": "lumo",
 		"handlePrefix": "Lumo",
 		"taskArgs": ["{prompt}"],
-		"resumeArgs": ["--resume", "{session}"]
+		"resumeArgs": ["--resume", "{session}"],
+		"resumeTakesPrompt": true
 	}
 ]

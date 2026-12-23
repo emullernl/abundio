@@ -26,8 +26,8 @@ use abundio_core::event_sink::{ClientId, Events};
 use abundio_core::events::AgentHookEvent;
 use abundio_core::hook_server::{HookHost, HookServer};
 use abundio_core::{
-    agent_hooks, app_paths, change_hub, db_open, env_crypto, env_vars, file_watcher, git_scheduler,
-    layout_store, migrations, pty_manager, search, status_machine, status_store,
+    agent_hooks, app_paths, bring_back, change_hub, db_open, env_crypto, env_vars, file_watcher, git_scheduler,
+    interrupted, layout_store, migrations, pty_manager, search, status_machine, status_store,
     workspace_store, worktree_watcher,
 };
 
@@ -311,6 +311,7 @@ struct ServerHost {
     containers: abundio_core::container::Containers,
     holders: abundio_core::workspace_holders::WorkspaceHolders,
     control: abundio_core::control_state::ControlState,
+    bring_back: Arc<bring_back::BringBack>,
 }
 
 impl ServerHost {
@@ -338,6 +339,7 @@ impl ServerHost {
                 containers: &self.containers,
                 holders: &self.holders,
                 control: &self.control,
+                bring_back: Some(&self.bring_back),
                 events: &self.events,
                 clients,
                 files: &self.files,
@@ -532,6 +534,13 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
     abundio_core::pasted_images::sweep();
 
     let workspaces = Arc::new(workspace_store::WorkspaceStore::new(open_db()?));
+    // Early: a start that crashes counts too (ADR-0101).
+    let timing = bring_back::Timing::changed_by(&std::env::var("ABUNDIO_TEST_BRING_BACK").unwrap_or_default());
+    let start = interrupted::begin_run(&workspaces, abundio_core::hook_apply::now_ms(), timing.crash_window)
+        .unwrap_or_else(|e| {
+            log::warn!("this start cannot be recorded: {e}");
+            interrupted::ServerStart { id: 0, at: abundio_core::hook_apply::now_ms(), after_crash: false, away_ms: 0, crashes: 0 }
+        });
     let env = Arc::new(env_vars::EnvVarStore::new(open_db()?));
     let ptys = Arc::new(pty_manager::PtyManager::new());
     let status = Arc::new(status_store::StatusStore::new());
@@ -651,6 +660,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         containers,
         holders: Default::default(),
         control: Default::default(),
+        bring_back: Arc::new(bring_back::BringBack::new(timing, stopping.clone())),
     });
     {
         // Before any terminal can start: which Agent each pane runs is saved
@@ -663,8 +673,27 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
             Box::new(move |f| host.with_host(|h| f(h))),
         );
     }
+    let any_host: bring_back::AnyHost = {
+        let host = host.clone();
+        Arc::new(move |f| host.with_host(|h| f(h)))
+    };
+    {
+        // What each Agent is at, for the next start (ADR-0101).
+        let any_host = any_host.clone();
+        interrupted::start(
+            status.clone(),
+            host.bring_back.held.clone(),
+            abundio_core::pane_agent_saver::FORGET_DELAY,
+            stopping.clone(),
+            Box::new(move |f| any_host(f)),
+        );
+    }
+    bring_back::keep_alive_times(start.id, host.bring_back.timing.alive_every, stopping.clone(), any_host.clone());
     let _ = hook_host.host.set(host.clone());
     apply_host_settings(&host);
+    // Planned before a Client can ask for a pane, so none starts one its own
+    // way.
+    host.with_host(|h| host.bring_back.plan(h, &start));
     #[cfg(unix)]
     {
         // A Client going away never stops its PTYs: their status is kept,
@@ -683,6 +712,7 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         serve::listen(&socket_path(&data_dir), connections.clone(), host.clone().handler(), gone)?;
         log::info!("listening on {}", socket_path(&data_dir).display());
     }
+    bring_back::run(host.bring_back.clone(), any_host);
     log::info!(
         "{} Workspace(s) in this data folder; waiting for a Client",
         workspaces.count().unwrap_or(0)
@@ -694,6 +724,9 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
         log::info!("{}: stopping", signal_hook::low_level::signal_name(signal).unwrap_or("a stop signal"));
         // The signal's handler did so, unless it came before there were any.
         connections.go_quiet();
+        if let Err(e) = interrupted::stopped(&workspaces, start.id, abundio_core::hook_apply::now_ms()) {
+            log::warn!("this stop cannot be recorded: {e}");
+        }
         stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(unix))]

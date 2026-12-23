@@ -191,7 +191,7 @@ impl OutputListeners {
         for c in commands {
             match c {
                 ShellCommand::Cwd { path } if !path.is_empty() => f.cwd = Some(path.clone()),
-                ShellCommand::Cwd { .. } => {}
+                ShellCommand::Cwd { .. } | ShellCommand::ResumeFailed => {}
                 ShellCommand::CommandStart { command_text } => {
                     f.command = Some(command_text.clone().unwrap_or_default());
                 }
@@ -534,6 +534,12 @@ impl PtyManager {
     /// (already exited, or spawned before a workspace id was available).
     pub fn spawn_context(&self, pty_id: &str) -> Option<SpawnContext> {
         self.spawn_contexts.get(pty_id).map(|e| e.clone())
+    }
+
+    /// The Workspace and pane a PTY was started for.
+    pub fn pane_of_pty(&self, pty_id: &str) -> Option<(String, String)> {
+        let context = self.spawn_contexts.get(pty_id)?;
+        Some((context.workspace_id.clone(), context.pane.clone()?))
     }
 
     /// Spawn a new PTY in a dedicated OS thread.
@@ -1126,6 +1132,7 @@ else
   if [ "$__abundio_rc" -ne 0 ] && [ "$__abundio_rc" -ne 130 ] \
     && [ "$__abundio_rc" -ne 143 ] && [ -n "$__abundio_fb" ] \
     && [ "${{__abundio_el:-0}}" -lt "$__abundio_within" ]; then
+    printf '\033]7770;resume_failed\007'
     printf '\n\033[2mNothing to resume; starting a new session.\033[0m\n\n'
     # eval: the fallback is the Agent's launch line from agentCommandFor,
     # exactly what the user would type, never user data from elsewhere.

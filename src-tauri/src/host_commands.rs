@@ -79,6 +79,7 @@ pub(crate) fn with_host<R>(app: &AppHandle, f: impl FnOnce(&Host) -> R) -> R {
         containers: &containers,
         holders: &holders,
         control: &control,
+        bring_back: None,
     })
 }
 

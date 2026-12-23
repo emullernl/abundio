@@ -60,6 +60,11 @@ pub struct HostSettings {
     /// `None`: never chosen here, which is on.
     #[serde(default)]
     pub resume_agent_sessions: Option<bool>,
+    /// An Abundio server brings its Agents back after it restarts (ADR-0101);
+    /// `None`: never chosen here, which is on. Of no use on a computer whose
+    /// app runs its own terminals.
+    #[serde(default)]
+    pub bring_agents_back: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -79,7 +84,13 @@ impl HostSettings {
             declined_agents: Vec::new(),
             docker_context: None,
             resume_agent_sessions: None,
+            bring_agents_back: None,
         }
+    }
+
+    /// Whether the server brings its Agents back after a restart.
+    pub fn brings_agents_back(&self) -> bool {
+        self.bring_agents_back.unwrap_or(true)
     }
 
     /// Whether relaunched Agents resume their session (ADR-0050).

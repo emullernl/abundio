@@ -124,6 +124,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("035_turn_tokens", include_str!("../migrations/035_turn_tokens.sql")),
     ("036_worktree_origin", include_str!("../migrations/036_worktree_origin.sql")),
     ("037_note_revision", include_str!("../migrations/037_note_revision.sql")),
+    ("038_interrupted_agents", include_str!("../migrations/038_interrupted_agents.sql")),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {

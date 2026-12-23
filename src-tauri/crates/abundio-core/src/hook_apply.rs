@@ -125,6 +125,7 @@ pub fn apply(
                 // Never adopts: landing just after the Agent exited, it must not
                 // bring it back.
                 if is_agent(status) {
+                    status.session_ending(pty_id);
                     push(status.apply_from_host(pty_id, hook(HookTransition::Idle, now, None), config));
                 }
             }

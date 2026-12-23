@@ -29,6 +29,12 @@ pub struct AgentDef {
     pub task_args: Option<Vec<String>>,
     #[serde(default)]
     pub resume_args: Option<Vec<String>>,
+    /// Its `resume_args` and `task_args` work together: it goes on in that
+    /// session with the prompt as the next Turn, and an unknown session is an
+    /// error, never a new one with the prompt (ADR-0101). On only once its
+    /// documentation or source says so.
+    #[serde(default)]
+    pub resume_takes_prompt: bool,
     /// A built-in's **Handle prefix**.
     #[serde(default)]
     pub handle_prefix: Option<String>,
@@ -110,12 +116,24 @@ impl AgentDef {
     pub fn relaunch_line(&self, session: Option<&str>, resume: bool) -> String {
         let mut line = vec![self.command.clone()];
         line.extend(self.args.iter().cloned());
-        if let (true, Some(id), Some(form)) = (resume, session.filter(|s| is_safe_session_id(s)), &self.resume_args) {
-            if form.join(" ").matches(SESSION).count() == 1 {
-                line.extend(form.iter().map(|a| a.replace(SESSION, id)));
-            }
-        }
+        line.extend(session.filter(|_| resume).and_then(|id| self.resume_form(id)).unwrap_or_default());
         line.join(" ")
+    }
+
+    /// The arguments that resume `session`; `None` when it has no such form
+    /// or the id is not a safe one.
+    pub fn resume_form(&self, session: &str) -> Option<Vec<String>> {
+        let form = self.resume_args.as_ref().filter(|f| f.join(" ").matches(SESSION).count() == 1)?;
+        is_safe_session_id(session).then(|| form.iter().map(|a| a.replace(SESSION, session)).collect())
+    }
+
+    /// The argv that resumes `session` and gives it `prompt` as its next
+    /// Turn; `None` when it cannot take both together.
+    pub fn continue_argv(&self, session: &str, prompt: &str) -> Option<Vec<String>> {
+        if !self.resume_takes_prompt {
+            return None;
+        }
+        self.start_argv(Some(prompt), &self.resume_form(session)?)
     }
 
     /// Its **Handle prefix**: a built-in's own word, else the first word of
@@ -162,6 +180,16 @@ mod tests {
             assert_eq!(claude.relaunch_line(Some(bad), true), "claude", "{bad}");
         }
         assert_eq!(def("copilot").relaunch_line(Some("s1"), true), "copilot --resume=s1");
+    }
+
+    #[test]
+    fn only_an_agent_known_to_take_both_is_resumed_with_a_prompt() {
+        assert_eq!(def("claude").continue_argv("s1", "go on").unwrap(), ["claude", "--resume", "s1", "go on"]);
+        assert_eq!(def("codex").continue_argv("s1", "go on").unwrap(), ["codex", "resume", "s1", "go on"]);
+        assert_eq!(def("qwen").continue_argv("s1", "go on").unwrap(), ["qwen", "--resume", "s1", "-i", "go on"]);
+        assert_eq!(def("claude").continue_argv("--x", "go on"), None);
+        let on: Vec<&str> = builtins().iter().filter(|a| a.resume_takes_prompt).map(|a| a.id.as_str()).collect();
+        assert_eq!(on, ["claude", "codex", "qwen", "grok", "lumo"]);
     }
 
     #[test]

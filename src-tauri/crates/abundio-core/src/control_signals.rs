@@ -53,6 +53,7 @@ fn notify(host: &Host<'_>, caller: &Caller, message: &str) -> Result<Value, CtlE
         message: message.to_string(),
         at: chrono::Utc::now().timestamp_millis(),
         by,
+        restart: false,
     };
     if let Some(now) = host.control.set_flag(&caller.pane_id, &caller.workspace_id, flag) {
         changed(host, &profile, &now);
@@ -81,18 +82,19 @@ pub fn list(host: &Host<'_>, profile_id: &str) -> Vec<PaneSignals> {
     let workspaces = host.workspaces.list(profile_id).unwrap_or_default();
     let mut out = host.control.list(|ws| workspaces.iter().any(|w| w.workspace.id == ws));
     out.retain(|s| {
-        let runs = workspaces
+        let there = workspaces
             .iter()
             .filter(|w| w.workspace.id == s.workspace_id)
             .flat_map(|w| workspace_panes(&w.tabs))
-            .any(|p| {
-                p.id() == s.pane_id
-                    && host
-                        .ptys
-                        .pty_of_pane(p.id())
-                        .and_then(|pty| host.status.view(&pty))
-                        .is_some_and(|v| v.mode == Mode::Agent)
-            });
+            .any(|p| p.id() == s.pane_id);
+        // What the server says of a pane needs no Agent running in it.
+        let runs = there
+            && (s.flag.as_ref().is_some_and(|f| f.restart)
+                || host
+                    .ptys
+                    .pty_of_pane(&s.pane_id)
+                    .and_then(|pty| host.status.view(&pty))
+                    .is_some_and(|v| v.mode == Mode::Agent));
         if !runs {
             // The other Clients still show it.
             if let Some(now) = host.control.clear_pane(&s.pane_id) {
@@ -112,11 +114,15 @@ pub fn clear(host: &Host<'_>, profile_id: &str, pane_id: &str, flag_id: Option<&
     if host.workspaces.profile_of(&workspace).ok().flatten().is_some_and(|p| p != profile_id) {
         return;
     }
+    let was_restart = host.control.has_restart_flag(pane_id);
     let now = match flag_id {
         Some(id) => host.control.clear_flag(pane_id, Some(id)),
-        None => host.control.clear_pane(pane_id),
+        None => host.control.agent_left(pane_id),
     };
     if let Some(now) = now {
+        if was_restart && now.flag.is_none() {
+            crate::bring_back::seen(host, pane_id);
+        }
         changed(host, profile_id, &now);
     }
 }
