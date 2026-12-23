@@ -174,7 +174,7 @@ export function HostAgentsSection() {
 					onChange={(v) => void change((s) => ({ ...s, bringAgentsBack: v }))}
 					style={{ marginBottom: 18 }}
 					label="Bring agents back after the server restarts"
-					description="Agents that were working continue by themselves. Works without an Abundio app connected."
+					description="Works without an Abundio app connected. Agents that were working continue where the agent supports it; the others get an attention flag."
 				/>
 				<SectionLabel>Agent Control</SectionLabel>
 				<ToggleRow

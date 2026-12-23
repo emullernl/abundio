@@ -387,7 +387,9 @@ fn an_agent_is_told_at_most_once() {
     app.call("agent_signal_clear", json!({ "profileId": PROFILE, "paneId": p.pane, "flagId": flag }));
     drop(app);
     s.stop();
+    s.forget_runs();
     s.start();
+    assert_eq!(s.ran(1), [resumed("one")]);
     let app = s.app();
     assert_eq!(app.summary()["needsYou"], json!([]));
     assert_eq!(app.flags(), []);

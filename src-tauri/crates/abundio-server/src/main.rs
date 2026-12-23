@@ -535,7 +535,11 @@ fn run(data_dir: PathBuf) -> Result<(), String> {
 
     let workspaces = Arc::new(workspace_store::WorkspaceStore::new(open_db()?));
     // Early: a start that crashes counts too (ADR-0101).
-    let timing = bring_back::Timing::changed_by(&std::env::var("ABUNDIO_TEST_BRING_BACK").unwrap_or_default());
+    let changed = std::env::var("ABUNDIO_TEST_BRING_BACK").unwrap_or_default();
+    if !changed.is_empty() {
+        log::warn!("ABUNDIO_TEST_BRING_BACK is set, which is only for tests: {changed}");
+    }
+    let timing = bring_back::Timing::changed_by(&changed);
     let start = interrupted::begin_run(&workspaces, abundio_core::hook_apply::now_ms(), timing.crash_window)
         .unwrap_or_else(|e| {
             log::warn!("this start cannot be recorded: {e}");

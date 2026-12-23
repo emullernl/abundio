@@ -187,6 +187,8 @@ struct Planned {
     busy: Option<Option<Work>>,
     may_continue: bool,
     step: Step,
+    /// Its turn among the panes a Client waits for, which go first.
+    asked: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +451,7 @@ impl BringBack {
                         busy: busy.get(pane.id()).copied(),
                         may_continue: true,
                         step: Step::Waiting,
+                        asked: None,
                     };
                     if orchestrator { &mut first } else { &mut rest }.push(p);
                 }
@@ -471,6 +474,12 @@ impl BringBack {
             };
             let ws = p.workspace_id.clone();
             if !waited {
+                // The first asked for goes first: a Window asks for the pane
+                // on screen before the hidden ones.
+                let last = s.panes.iter().filter_map(|p| p.asked).max().unwrap_or(0);
+                if let Some(p) = s.panes.iter_mut().find(|p| p.pane_id == pane) {
+                    p.asked.get_or_insert(last + 1);
+                }
                 s.poked.insert(ws);
                 self.changed.notify_all();
                 waited = true;
@@ -533,7 +542,16 @@ impl BringBack {
     /// Take the panes out of the plan that were closed meanwhile.
     fn prune(&self, host: &Host<'_>) {
         let waiting: Vec<Planned> = self.lock().panes.iter().filter(|p| p.step == Step::Waiting).cloned().collect();
-        for p in waiting.iter().filter(|p| spawn::find_pane(host, &p.workspace_id, &p.pane_id).is_none()) {
+        // Each Workspace's layout is read once.
+        let mut there: std::collections::HashMap<&str, Vec<String>> = Default::default();
+        for p in &waiting {
+            let panes = there.entry(&p.workspace_id).or_insert_with(|| {
+                let tabs = host.workspaces.list_tabs(&p.workspace_id).unwrap_or_default();
+                workspace_panes(&tabs).iter().map(|p| p.id().to_string()).collect()
+            });
+            if panes.contains(&p.pane_id) {
+                continue;
+            }
             let gone = {
                 let mut s = self.lock();
                 let before = s.panes.len();
@@ -781,8 +799,12 @@ impl BringBack {
                 return None;
             }
             if s.starting < self.timing.places {
-                let ready =
-                    s.panes.iter().position(|p| p.step == Step::Waiting && s.places.get(&p.workspace_id) == Some(&Place::Ready));
+                let ready = (0..s.panes.len())
+                    .filter(|&i| {
+                        let p = &s.panes[i];
+                        p.step == Step::Waiting && s.places.get(&p.workspace_id) == Some(&Place::Ready)
+                    })
+                    .min_by_key(|&i| s.panes[i].asked.unwrap_or(u64::MAX));
                 if let Some(i) = ready {
                     s.panes[i].step = Step::Starting;
                     s.starting += 1;
@@ -796,6 +818,7 @@ impl BringBack {
     /// Start one Agent, keep its place until it is up, and then watch whether
     /// it reopened its conversation.
     fn bring(&self, with_host: &AnyHost, p: &Planned) {
+        let place = StartPlace { of: self, pane: &p.pane_id };
         let mut up = None;
         with_host(&mut |host| {
             let made = self.start(host, p);
@@ -841,7 +864,7 @@ impl BringBack {
                 with_host(&mut |host| self.not_reopened(host, p, up));
             }
         }
-        self.lock().starting -= 1;
+        drop(place);
         with_host(&mut |host| self.update(host));
         let Some(up) = up.filter(|up| up.resumed && !failed && !running) else { return };
         while started.elapsed() < self.timing.resume_window && !self.stops() {
@@ -894,10 +917,11 @@ impl BringBack {
         let spawns = shell_ok(host, &p.workspace_id);
         let argv = session
             .filter(|_| spawns && p.may_continue && p.busy == Some(Some(Work::Working)))
-            .and_then(|s| def.continue_argv(s, CONTINUE_PROMPT))
-            // From this write on it is never told again.
-            .filter(|_| interrupted::tell(host.workspaces, &p.pane_id).unwrap_or(false));
-        let told = argv.is_some();
+            .and_then(|s| def.continue_argv(s, CONTINUE_PROMPT));
+        // From this write on it is never told again, also when the start
+        // below fails.
+        let told = argv.is_some() && interrupted::tell(host.workspaces, &p.pane_id).unwrap_or(false);
+        let argv = argv.filter(|_| told);
         let plain = def.relaunch_line(None, false);
         let argv = argv.or_else(|| {
             // The Orchestrator always rides the spawn, for its fallback.
@@ -939,6 +963,24 @@ impl BringBack {
         }
         log::info!("[restart] {} is back{}", p.pane_id, if told { " and was told to continue" } else { "" });
         Ok(Some(Started { pty, resumed, told }))
+    }
+}
+
+/// One of the few places to start an Agent, taken by `next`. Given back when
+/// dropped, also by a panic, so the queue never stalls and nobody waits for
+/// that pane.
+struct StartPlace<'a> {
+    of: &'a BringBack,
+    pane: &'a str,
+}
+
+impl Drop for StartPlace<'_> {
+    fn drop(&mut self) {
+        let mut s = self.of.lock();
+        s.starting -= 1;
+        s.panes.retain(|p| p.pane_id != self.pane);
+        s.refresh();
+        self.of.changed.notify_all();
     }
 }
 
@@ -1040,6 +1082,7 @@ mod tests {
             busy: Some(Some(Work::Working)),
             may_continue: true,
             step: Step::Waiting,
+            asked: None,
         }
     }
 
@@ -1069,6 +1112,55 @@ mod tests {
         b.drop_workspace(&host, &one.workspace_id);
         w.workspaces.delete(&two.workspace_id).unwrap();
         assert!(b.summary(&host).is_none() && b.lock().panes.is_empty());
+    }
+
+    /// A plan of three ready panes.
+    fn three(w: &crate::host_api::tests::World) -> (BringBack, Vec<String>) {
+        let b = BringBack::new(Timing::default(), Default::default());
+        let panes: Vec<Planned> = ["a", "b", "c"].iter().map(|n| planned(w, n)).collect();
+        let ids = panes.iter().map(|p| p.pane_id.clone()).collect();
+        let mut s = b.lock();
+        s.places = panes.iter().map(|p| (p.workspace_id.clone(), Place::Ready)).collect();
+        s.panes = panes;
+        drop(s);
+        (b, ids)
+    }
+
+    #[test]
+    fn a_pane_a_client_waits_for_goes_first() {
+        let w = world();
+        let (b, ids) = three(&w);
+        let b = Arc::new(b);
+        let waits: Vec<_> = [2, 1]
+            .into_iter()
+            .map(|i| {
+                let (b2, id) = (b.clone(), ids[i].clone());
+                let t = std::thread::spawn(move || b2.wait_for(&id));
+                while b.lock().panes[i].asked.is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                t
+            })
+            .collect();
+        let order: Vec<String> = (0..3).map(|_| b.next().unwrap().pane_id).collect();
+        assert_eq!(order, [&ids[2], &ids[1], &ids[0]].map(String::clone));
+        b.lock().panes.clear();
+        b.changed.notify_all();
+        for t in waits {
+            assert!(matches!(t.join().unwrap(), Waited::NotPlanned));
+        }
+    }
+
+    #[test]
+    fn a_start_that_panics_gives_its_place_back() {
+        let w = world();
+        let (b, _) = three(&w);
+        let p = b.next().unwrap();
+        let with_host: AnyHost = Arc::new(|_: &mut dyn FnMut(&Host<'_>)| panic!("on purpose"));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.bring(&with_host, &p)));
+        assert!(ended.is_err());
+        let s = b.lock();
+        assert_eq!((s.starting, s.panes.len()), (0, 2));
     }
 
     #[test]
@@ -1148,6 +1240,7 @@ mod tests {
             busy: None,
             may_continue: true,
             step: Step::Waiting,
+            asked: None,
         });
         let host = host_of(&w);
         assert!(matches!(b.check(&host, &ws), Checked::NotYet(_)));

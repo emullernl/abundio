@@ -12,6 +12,7 @@ These parts are deliberate:
 
 - **The prompt goes with the start command, never typed.** A resumed Agent may show a trust or update prompt, and a typed Enter would confirm it. Agents and shells that cannot take a session and a prompt together get an Attention flag instead.
 - **It is sent at most once per interruption.** The record that the Agent was Working is removed before the start. If the server stops again in between, the pane is flagged. A lost prompt is better than work done twice.
+- **The flags clear like any other**, so also when another Agent, such as the Orchestrator, sends the pane a prompt (ADR-0056): from then on it works on something new. The notice still names the pane.
 - **What was Working is saved as it changes, not at the stop.** A crash or power cut has no stop. An end that may be caused by the stop itself is not believed at once.
 - **The server makes the start even when a Client attaches first.** Otherwise the Client's plain relaunch would win after every update and the prompt would be lost.
 - **It gives up.** After three crashes in 10 minutes it starts nothing until a Client attaches. After a day away it does not tell anyone to continue.
