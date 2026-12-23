@@ -8,6 +8,7 @@ import {
 import { containersApi } from "../lib/ipc";
 import { collectLivePanes } from "../lib/paneRestart";
 import { isOrchestrator } from "../lib/workspaceKind";
+import { useWorkspaceHost } from "../lib/workspaceReach";
 import { inheritSourceWorkspaceId } from "../lib/worktreeGrouping";
 import { useContainerInfo } from "../stores/containerStore";
 import { useWorkspaceEnvStore } from "../stores/workspaceEnvStore";
@@ -84,6 +85,7 @@ export function WorkspaceSettingsDialog({
 	const workspace = useWorkspaceStore((s) =>
 		s.workspaces.find((w) => w.id === workspaceId),
 	);
+	const host = useWorkspaceHost(workspaceId);
 	const renameWorkspace = useWorkspaceStore((s) => s.renameWorkspace);
 	const setWorktreeSetupCommands = useWorkspaceStore(
 		(s) => s.setWorktreeSetupCommands,
@@ -434,6 +436,7 @@ export function WorkspaceSettingsDialog({
 										inheritFromName={inheritFromName}
 										workspaceFolder={workspace.rootFolder}
 										workspaceName={workspace.name}
+										host={host}
 										liveTerminalCount={livePanes.length}
 										onApplyToRunning={() => setApplyOpen(true)}
 										onShowUsage={() => setEnvView("usage")}

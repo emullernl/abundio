@@ -31,7 +31,9 @@
 //! [`EnvVarStore::export_bundle`] is the second way plaintext leaves this
 //! module: it renders a Bundle as `.env` text for the in-app **Export**.
 //! [`env_export_to_path`] resolves *and* writes in one step, so a Bundle's
-//! values never cross IPC — the frontend supplies only a path.
+//! values never cross IPC — the frontend supplies only a path. To save on the
+//! user's computer a Bundle that lives on a Host, `env_export_text` hands the
+//! text to the desktop's Rust side, which writes the file there.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -1171,29 +1173,66 @@ fn upsert_one(
 ///
 /// The file holds every value in plaintext, and `std::fs::write` creates it
 /// with the default umask (0644 on most systems), which leaves a Bundle of
-/// credentials readable by every local user. Set the mode at creation time so
+/// credentials readable by every local user. The mode is set at creation, so
 /// the plaintext is never momentarily world-readable.
+///
+/// Written to a temporary file in the same folder, then renamed into place: a
+/// failed write leaves an existing file as it was and no partial one behind.
+/// `std::fs::rename` replaces an existing file on Windows too, so nothing is
+/// deleted first. The result is a new file: the owner, ACLs and hard links of
+/// one it replaces are not kept.
 pub fn write_secret_file(path: &str, bytes: &[u8]) -> Result<(), AbundioError> {
     use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    // A link keeps pointing where it did: the file behind it is replaced.
+    let mut dest = PathBuf::from(path);
+    if let Ok(real) = std::fs::canonicalize(&dest) {
+        dest = real;
+    } else {
+        // Links to a file that is not there yet: follow them to its name.
+        let mut hops = 0;
+        while let Ok(to) = std::fs::read_link(&dest) {
+            hops += 1;
+            if hops > 40 {
+                return Err(AbundioError::InvalidOperation(format!("{path} is a link that leads back to itself")));
+            }
+            dest = dest.parent().unwrap_or(Path::new("")).join(to);
+        }
+    }
+    if dest.is_dir() {
+        return Err(AbundioError::InvalidOperation(format!("{path} is a folder")));
+    }
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Named so a `.env*` or `.env.*` ignore rule keeps it out of a commit,
+    // should the app die before the rename.
+    let temp = dir.join(format!(".env.abundio-{}.tmp", Uuid::new_v4()));
 
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        // `mode` only applies on creation, so an existing file keeps whatever
-        // mode it already had. Tighten it explicitly.
-        if let Ok(meta) = std::fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    let mut file = options.open(&temp).map_err(|e| {
+        // The file itself may be writable: say that it is the folder.
+        AbundioError::InvalidOperation(format!("Cannot write in the folder {}: {e}. Nothing was written.", dir.display()))
+    })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let placed = written.map_err(AbundioError::from).and_then(|()| {
+        std::fs::rename(&temp, &dest).map_err(|e| {
+            // Windows says only "Access is denied" for either of these.
+            AbundioError::InvalidOperation(format!(
+                "Cannot replace {path}: {e}. It may be read-only or open in another program. Nothing was written."
+            ))
+        })
+    });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    placed
 }
 
 #[cfg(test)]
@@ -2112,6 +2151,86 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "exported secrets must not be world-readable");
+        assert_eq!(std::fs::read(&path).unwrap(), b"NAME=\"v\"\n");
+        assert_eq!(names_in(dir.path()), ["out.env"], "no temporary file stays behind");
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_export_that_cannot_be_written_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_secret_file(dir.path().join("gone/out.env").to_str().unwrap(), b"x").is_err());
+
+        // The name of a folder: refused, and the folder is untouched.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("keep"), b"k").unwrap();
+        assert!(write_secret_file(taken.to_str().unwrap(), b"x").is_err());
+        assert_eq!(names_in(dir.path()), ["taken"]);
+        assert_eq!(names_in(&taken), ["keep"]);
+    }
+
+    /// Nothing can be made in the folder, so the write fails: the file already
+    /// there must keep its text.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_export_keeps_the_file_that_was_there() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.env");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root may write anywhere: then there is no failure to test.
+        let root = std::fs::write(dir.path().join("probe"), b"").is_ok();
+        let result = write_secret_file(path.to_str().unwrap(), b"new");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !root {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains(dir.path().to_str().unwrap()), "names the folder: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+            assert_eq!(names_in(dir.path()), ["out.env"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_onto_a_link_replaces_the_file_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.env"), dir.path().join("link.env"));
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_secret_file(link.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        // A link to a file that is gone, relative to the link's own folder.
+        let gone = dir.path().join("gone.env");
+        std::os::unix::fs::symlink("target.env", &gone).unwrap();
+        write_secret_file(gone.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("target.env")).unwrap(), b"new");
+        assert!(std::fs::symlink_metadata(&gone).unwrap().file_type().is_symlink());
+
+        // Through a second link: neither link is replaced.
+        let (first, second) = (dir.path().join("first.env"), dir.path().join("second.env"));
+        std::os::unix::fs::symlink("second.env", &first).unwrap();
+        std::os::unix::fs::symlink("last.env", &second).unwrap();
+        write_secret_file(first.to_str().unwrap(), b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&second).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(dir.path().join("last.env")).unwrap(), b"new");
+
+        // A link to itself ends in an error.
+        let looped = dir.path().join("loop.env");
+        std::os::unix::fs::symlink("loop.env", &looped).unwrap();
+        assert!(write_secret_file(looped.to_str().unwrap(), b"new").is_err());
     }
 
     #[test]

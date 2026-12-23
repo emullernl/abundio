@@ -6,4 +6,5 @@ Every folder choice (New Workspace, the Orchestrator folder in Settings ▸ Prof
 
 - We lose the native dialog's extras: Finder sidebar favourites, iCloud and network locations, Quick Look. A user reaches those by typing or pasting a path.
 - Our code handles Windows paths (drive letters, backslashes, the drive root as the top) itself, in `lib/remoteFolders.ts`.
-- File choices (attachments, `.env` import) keep the OS file dialog: they are always on this computer, and the native file dialog's previews matter there.
+- File choices on this computer (attachments, `.env` files for a local Workspace) keep the OS file dialog: the file is on this computer and the native dialog's previews matter there.
+- File choices on a Host use the **Host file picker**, the file-aware sibling of the Folder picker: `.env` import and export for a Workspace on a Host both offer this computer (the OS file dialog) and the Host (the Host file picker). A Host has no OS dialog Abundio could open, and its Workspace files may not exist on this computer.

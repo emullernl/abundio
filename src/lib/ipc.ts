@@ -1846,6 +1846,35 @@ function onMachine<T>(hostId: string | null, ...call: HandlerCall): Promise<T> {
 	return realInvoke<T>("host_call", { command, args });
 }
 
+/**
+ * Files and folders on the machine `machine` names: a Host's id, or
+ * `LOCAL_MACHINE` for this computer, also in a Remote profile's Window (where
+ * the Window's own backend is the Host). For a file the user chose on one
+ * machine: the same path may exist on both, so it is never routed by path.
+ */
+export const machineFs = {
+	list: (machine: string, path: string) =>
+		onNamedMachine<DirEntry[]>(machine, "fs_list_dir", { path }),
+	home: (machine: string) => onNamedMachine<string>(machine, "fs_home_dir", {}),
+	roots: (machine: string) => onNamedMachine<string[]>(machine, "fs_roots", {}),
+	create: (machine: string, path: string) =>
+		onNamedMachine<void>(machine, "fs_create_folder", { path }),
+	read: (machine: string, path: string) =>
+		onNamedMachine<FileContent>(machine, "fs_read_file", { path }),
+	kinds: (machine: string, paths: string[]) =>
+		onNamedMachine<Array<"file" | "dir" | "missing">>(
+			machine,
+			"fs_path_kinds",
+			{ paths },
+		),
+};
+
+function onNamedMachine<T>(host: string, ...call: HandlerCall): Promise<T> {
+	const [command, args = {}] = call;
+	if (isDemoMode()) return mockInvoke<T>(command, args);
+	return realInvoke<T>("host_call", { command, args, host });
+}
+
 /** Files on exactly one machine, for text whose Workspace is gone from the
  *  Window: with no Workspace, a path says nothing about where it is. */
 export const machineFiles = {
@@ -2464,6 +2493,24 @@ export const env = {
 			bundle,
 			workspaceName,
 			path,
+		}),
+
+	/** Write one Bundle of a Workspace on the Host `hostId` to `path` on THIS
+	 *  computer. Rust asks the Host for the text and writes it here; as with
+	 *  `exportToPath`, the plaintext never enters the webview. */
+	exportToLocalPath: (
+		workspaceId: string,
+		bundle: string,
+		workspaceName: string,
+		path: string,
+		hostId: string,
+	) =>
+		invoke<string>("env_export_to_local_path", {
+			workspaceId,
+			bundle,
+			workspaceName,
+			path,
+			hostId,
 		}),
 
 	/** Drop the cached master key and re-read the credential store. Returns

@@ -63,6 +63,7 @@ pub mod pr_poller;
 pub use abundio_core::process_monitor;
 pub use abundio_core::profile_store;
 pub use abundio_core::pasted_images;
+pub mod env_export;
 pub mod pasted_image_handoff;
 pub use abundio_core::prompt_actions;
 pub mod prompt_attachments;
@@ -1911,6 +1912,7 @@ pub fn run() {
             clipboard_image::set_clipboard_image_from_path,
             clipboard_image::clipboard_image_peek,
             clipboard_image::clipboard_is_image_paste,
+            env_export::env_export_to_local_path,
             pasted_image_handoff::pasted_image_handoff,
         ])
         .build(tauri::generate_context!())

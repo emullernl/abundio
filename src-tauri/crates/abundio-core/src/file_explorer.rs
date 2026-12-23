@@ -180,7 +180,10 @@ pub fn fs_read_file(path: String) -> Result<FileContent, AbundioError> {
 
 			// A PDF with the executable bit (common on FAT and NTFS mounts)
 			// is still a PDF.
-			if ext.is_empty() || (is_binary_ext(&ext) && !is_pdf_ext(&ext)) {
+			// So is a `.env`, which counts as having no extension; its bytes are
+			// still checked below.
+			let is_env = file_path.file_name().is_some_and(|n| n == ".env");
+			if (ext.is_empty() && !is_env) || (is_binary_ext(&ext) && !is_pdf_ext(&ext)) {
 				return Ok(FileContent {
 					file_type: "binary".to_string(),
 					content: None,
@@ -867,6 +870,26 @@ mod dotfile_tests {
         assert!(!is_binary_ext("production"));
         assert!(!is_binary_ext("local"));
     }
+
+	/// FAT, NTFS and SMB mounts show every file as executable.
+	#[cfg(unix)]
+	#[test]
+	fn an_executable_env_file_is_still_text() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = tempfile::tempdir().unwrap();
+		for (name, bytes, expected) in
+			[(".env", &b"A=1\n"[..], "text"), ("tool", b"A=1\n", "binary")]
+		{
+			let path = dir.path().join(name);
+			fs::write(&path, bytes).unwrap();
+			fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+			let read = fs_read_file(path.to_string_lossy().into_owned()).unwrap();
+			assert_eq!(read.file_type, expected, "{name}");
+		}
+		let path = dir.path().join(".env");
+		fs::write(&path, b"\0\x01").unwrap();
+		assert_eq!(fs_read_file(path.to_string_lossy().into_owned()).unwrap().file_type, "binary");
+	}
 
 	#[test]
 	fn path_kinds_tell_files_folders_and_missing_apart() {
