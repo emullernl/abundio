@@ -2,17 +2,24 @@ import type { CSSProperties, ReactNode } from "react";
 import {
 	type IntervalUnit,
 	localTimeZone,
+	type RepeatEnds,
 	type RepeatForm,
 	type RepeatKind,
 	WEEKDAYS,
+	withEnds,
 } from "../../lib/repeatingTasks";
 import { Select } from "../PromptActions/Select";
 
-const KINDS: { kind: RepeatKind; label: string }[] = [
-	{ kind: "none", label: "Once" },
-	{ kind: "interval", label: "On an interval" },
-	{ kind: "times", label: "At set times" },
-	{ kind: "backToBack", label: "Back-to-back" },
+const KINDS: { value: RepeatKind; label: string }[] = [
+	{ value: "none", label: "Once" },
+	{ value: "interval", label: "On an interval" },
+	{ value: "times", label: "At set times" },
+	{ value: "backToBack", label: "Back-to-back" },
+];
+
+const ENDS: { value: RepeatEnds; label: string }[] = [
+	{ value: "never", label: "Never" },
+	{ value: "date", label: "On a date" },
 ];
 
 const UNITS: { value: IntervalUnit; label: string }[] = [
@@ -48,54 +55,15 @@ export function RepeatFields({
 	onChange: (form: RepeatForm) => void;
 }) {
 	const set = (change: Partial<RepeatForm>) => onChange({ ...form, ...change });
-	const kinds = canStop ? KINDS : KINDS.filter((k) => k.kind !== "none");
+	const kinds = canStop ? KINDS : KINDS.filter((k) => k.value !== "none");
 	return (
 		<div className="flex flex-col" style={{ gap: 12 }}>
-			<div
-				role="radiogroup"
-				aria-label="Repeat"
-				className="grid rounded-lg"
-				style={{
-					gridTemplateColumns: `repeat(${kinds.length}, 1fr)`,
-					gap: 4,
-					padding: 4,
-					backgroundColor: "var(--bg-primary)",
-					border: "1px solid var(--border)",
-				}}
-			>
-				{kinds.map(({ kind, label }) => {
-					const selected = form.kind === kind;
-					return (
-						// biome-ignore lint/a11y/useSemanticElements: a segmented control, drawn as the ones around it
-						<button
-							key={kind}
-							type="button"
-							role="radio"
-							aria-checked={selected}
-							onClick={() => set({ kind })}
-							className={`rounded-md transition-colors ${
-								selected
-									? "text-[var(--fg-primary)]"
-									: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
-							}`}
-							style={{
-								height: 28,
-								fontSize: 12,
-								fontWeight: selected ? 600 : 400,
-								cursor: "pointer",
-								background: selected
-									? "color-mix(in srgb, var(--accent) 16%, transparent)"
-									: undefined,
-								boxShadow: selected
-									? "inset 0 0 0 1px var(--accent)"
-									: undefined,
-							}}
-						>
-							{label}
-						</button>
-					);
-				})}
-			</div>
+			<Segmented
+				label="Repeat"
+				options={kinds}
+				value={form.kind}
+				onChange={(kind) => set({ kind })}
+			/>
 
 			{form.kind === "interval" && (
 				<Line>
@@ -205,52 +173,128 @@ export function RepeatFields({
 			)}
 
 			{form.kind !== "none" && (
-				<div
-					className="grid"
-					style={{ gridTemplateColumns: "1fr 1.6fr 1fr", gap: 10 }}
-				>
-					<Field label="Stop after (runs)">
-						<input
-							aria-label="Maximum number of runs"
-							inputMode="numeric"
-							placeholder="No limit"
-							value={form.maxRuns}
-							onChange={(e) => set({ maxRuns: e.target.value })}
-							style={{ ...inputStyle, width: "100%" }}
-						/>
-					</Field>
-					<Field label="Stop on">
-						<div className="flex" style={{ gap: 6 }}>
+				<>
+					<div
+						className="grid"
+						style={{ gridTemplateColumns: "1fr 1fr", gap: 10 }}
+					>
+						<Field label="Stop after (runs)">
 							<input
-								type="date"
-								aria-label="End date"
-								placeholder="YYYY-MM-DD"
-								value={form.endDate}
-								onChange={(e) => set({ endDate: e.target.value })}
-								style={{ ...inputStyle, flex: "1.4 1 0", minWidth: 0 }}
+								aria-label="Maximum number of runs"
+								inputMode="numeric"
+								placeholder="No limit"
+								value={form.maxRuns}
+								onChange={(e) => set({ maxRuns: e.target.value })}
+								style={{ ...inputStyle, width: "100%" }}
 							/>
+						</Field>
+						<Field label="Longest run (minutes)">
 							<input
-								type="time"
-								aria-label="End time"
-								placeholder="HH:MM"
-								value={form.endTime}
-								onChange={(e) => set({ endTime: e.target.value })}
-								style={{ ...inputStyle, flex: "1 1 0", minWidth: 0 }}
+								aria-label="Time limit per run in minutes"
+								inputMode="numeric"
+								placeholder="No limit"
+								value={form.timeLimit}
+								onChange={(e) => set({ timeLimit: e.target.value })}
+								style={{ ...inputStyle, width: "100%" }}
 							/>
+						</Field>
+					</div>
+					<Field label="Ends">
+						<div
+							className="grid items-center"
+							style={{ gridTemplateColumns: "1fr 1fr", gap: 10 }}
+						>
+							<Segmented
+								label="Ends"
+								options={ENDS}
+								value={form.ends}
+								onChange={(ends) => onChange(withEnds(form, ends, Date.now()))}
+							/>
+							{/* Only for an end: WebKit draws today in an empty date field,
+							    which reads as an end that is set. */}
+							{form.ends === "date" && (
+								<div className="flex" style={{ gap: 6 }}>
+									<input
+										type="date"
+										aria-label="End date"
+										placeholder="YYYY-MM-DD"
+										value={form.endDate}
+										onChange={(e) => set({ endDate: e.target.value })}
+										style={{ ...inputStyle, flex: "1.4 1 0", minWidth: 0 }}
+									/>
+									<input
+										type="time"
+										aria-label="End time"
+										placeholder="HH:MM"
+										value={form.endTime}
+										onChange={(e) => set({ endTime: e.target.value })}
+										style={{ ...inputStyle, flex: "1 1 0", minWidth: 0 }}
+									/>
+								</div>
+							)}
 						</div>
 					</Field>
-					<Field label="Longest run (minutes)">
-						<input
-							aria-label="Time limit per run in minutes"
-							inputMode="numeric"
-							placeholder="No limit"
-							value={form.timeLimit}
-							onChange={(e) => set({ timeLimit: e.target.value })}
-							style={{ ...inputStyle, width: "100%" }}
-						/>
-					</Field>
-				</div>
+				</>
 			)}
+		</div>
+	);
+}
+
+/** One choice out of a few, as a row of equal parts. */
+function Segmented<T extends string>({
+	label,
+	options,
+	value,
+	onChange,
+}: {
+	label: string;
+	options: { value: T; label: string }[];
+	value: T;
+	onChange: (value: T) => void;
+}) {
+	return (
+		<div
+			role="radiogroup"
+			aria-label={label}
+			className="grid rounded-lg"
+			style={{
+				gridTemplateColumns: `repeat(${options.length}, 1fr)`,
+				gap: 4,
+				padding: 4,
+				backgroundColor: "var(--bg-primary)",
+				border: "1px solid var(--border)",
+			}}
+		>
+			{options.map((o) => {
+				const selected = o.value === value;
+				return (
+					// biome-ignore lint/a11y/useSemanticElements: a segmented control, drawn as the ones around it
+					<button
+						key={o.value}
+						type="button"
+						role="radio"
+						aria-checked={selected}
+						onClick={() => onChange(o.value)}
+						className={`rounded-md transition-colors ${
+							selected
+								? "text-[var(--fg-primary)]"
+								: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
+						}`}
+						style={{
+							height: 28,
+							fontSize: 12,
+							fontWeight: selected ? 600 : 400,
+							cursor: "pointer",
+							background: selected
+								? "color-mix(in srgb, var(--accent) 16%, transparent)"
+								: undefined,
+							boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : undefined,
+						}}
+					>
+						{o.label}
+					</button>
+				);
+			})}
 		</div>
 	);
 }

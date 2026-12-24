@@ -73,6 +73,7 @@ export interface RepeatingNotice {
 
 export type RepeatKind = "none" | RepeatSchedule["kind"];
 export type IntervalUnit = "minutes" | "hours" | "days";
+export type RepeatEnds = "never" | "date";
 
 /** The Repeat part of New task as typed. */
 export interface RepeatForm {
@@ -85,6 +86,8 @@ export interface RepeatForm {
 	time: string;
 	timeZone: string;
 	maxRuns: string;
+	/** Whether it has an end date; `endDate` and `endTime` count only then. */
+	ends: RepeatEnds;
 	endDate: string;
 	endTime: string;
 	/** Minutes. */
@@ -105,6 +108,7 @@ export function emptyRepeatForm(timeZone = localTimeZone()): RepeatForm {
 		time: "09:00",
 		timeZone,
 		maxRuns: "",
+		ends: "never",
 		endDate: "",
 		endTime: "",
 		timeLimit: "",
@@ -120,6 +124,28 @@ const UNIT_MINUTES: Record<IntervalUnit, number> = {
 export const MAX_REPEAT_MINUTES = 28 * 1440;
 
 const pad = (n: number) => String(n).padStart(2, "0");
+
+/** `at`'s day as a date field holds it, in this computer's time. */
+const dateField = (at: Date) =>
+	`${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+
+/** `form` with its end choice changed. An end without a date yet starts one
+ *  week from `now`, at the end of that day; one filled in before is kept. */
+export function withEnds(
+	form: RepeatForm,
+	ends: RepeatEnds,
+	now: number,
+): RepeatForm {
+	if (ends === "never" || form.endDate.trim()) return { ...form, ends };
+	const day = new Date(now);
+	day.setDate(day.getDate() + 7);
+	return {
+		...form,
+		ends,
+		endDate: dateField(day),
+		endTime: form.endTime || "23:59",
+	};
+}
 
 /** The form that shows `task`, to change it. */
 export function repeatFormOf(task: RepeatingTaskInput): RepeatForm {
@@ -146,7 +172,8 @@ export function repeatFormOf(task: RepeatingTaskInput): RepeatForm {
 		task.timeLimitMinutes === null ? "" : String(task.timeLimitMinutes);
 	if (task.endsAt !== null) {
 		const d = new Date(task.endsAt);
-		form.endDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+		form.ends = "date";
+		form.endDate = dateField(d);
 		form.endTime = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 	}
 	return form;
@@ -228,8 +255,8 @@ export function readRepeatForm(form: RepeatForm, now: number): RepeatRead {
 	if (form.timeLimit.trim() && !timeLimitMinutes)
 		return wrong("The time limit is at least 1 minute.");
 	let endsAt: number | null = null;
-	if (form.endDate.trim() || form.endTime.trim()) {
-		if (!form.endDate.trim()) return wrong("Choose the end date too.");
+	if (form.ends === "date") {
+		if (!form.endDate.trim()) return wrong("Choose the end date.");
 		endsAt = readEnd(form.endDate, form.endTime);
 		if (endsAt === null)
 			return wrong("Fill in the end as a date and, if you like, a time.");

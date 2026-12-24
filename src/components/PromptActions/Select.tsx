@@ -277,7 +277,8 @@ export function Select({
 		if (
 			e.key === "ArrowDown" ||
 			e.key === "ArrowUp" ||
-			(e.key === "Enter" && !enterSubmits)
+			// With Cmd/Ctrl it is the surrounding dialog's "submit".
+			(e.key === "Enter" && !enterSubmits && !e.metaKey && !e.ctrlKey)
 		) {
 			e.preventDefault();
 			openList();
@@ -299,6 +300,9 @@ export function Select({
 			setActive(edgeEnabledIndex(options, "last"));
 		} else if (e.key === "Enter" || e.key === " ") {
 			e.preventDefault();
+			// React bubbles this through the portal: Cmd/Ctrl+Enter would also
+			// submit the dialog around it, with the value from before the pick.
+			e.stopPropagation();
 			commit(active);
 		} else if (e.key === "Tab") {
 			// Tab commits nothing, as a native select does. Focus returns to the

@@ -12,6 +12,7 @@ import {
 	runLengthText,
 	scheduleText,
 	taskMood,
+	withEnds,
 } from "../repeatingTasks";
 
 const NOW = new Date(2026, 11, 23, 12, 0).getTime();
@@ -100,6 +101,7 @@ describe("readRepeatForm", () => {
 			kind: "backToBack",
 			maxRuns: "3",
 			timeLimit: "30",
+			ends: "date",
 			endDate: "2026-12-24",
 		});
 		expect(v.maxRuns).toBe(3);
@@ -107,14 +109,49 @@ describe("readRepeatForm", () => {
 		// A date alone means the end of that day.
 		expect(v.endsAt).toBe(new Date(2026, 11, 24, 23, 59).getTime());
 		const kind = "backToBack" as const;
-		expect(errorOf({ kind, endDate: "2026-12-22" })).toMatch(/past/);
-		expect(errorOf({ kind, endDate: "2026-12-23", endTime: "11:59" })).toMatch(
-			/past/,
-		);
-		expect(errorOf({ kind, endDate: "2027-04-31" })).toMatch(/date/);
-		expect(errorOf({ kind, endTime: "10:00" })).toMatch(/end date/);
+		const ends = "date" as const;
+		expect(errorOf({ kind, ends, endDate: "2026-12-22" })).toMatch(/past/);
+		expect(
+			errorOf({ kind, ends, endDate: "2026-12-23", endTime: "11:59" }),
+		).toMatch(/past/);
+		expect(errorOf({ kind, ends, endDate: "2027-04-31" })).toMatch(/date/);
+		expect(errorOf({ kind, ends, endTime: "10:00" })).toMatch(/end date/);
 		expect(errorOf({ kind, maxRuns: "0" })).toMatch(/at least 1/);
 		expect(errorOf({ kind, timeLimit: "x" })).toMatch(/1 minute/);
+	});
+
+	it("has no end by default, and none with a date left over", () => {
+		expect(emptyRepeatForm(ZONE).ends).toBe("never");
+		expect(readOf({ kind: "backToBack" }).endsAt).toBeNull();
+		expect(
+			readOf({ kind: "backToBack", endDate: "2020-01-01", endTime: "x" })
+				.endsAt,
+		).toBeNull();
+		expect(errorOf({ kind: "backToBack", ends: "date" })).toMatch(/end date/);
+	});
+
+	it("starts an end one week ahead, and keeps one filled in", () => {
+		const end = withEnds(form({}), "date", NOW);
+		expect([end.ends, end.endDate, end.endTime]).toEqual([
+			"date",
+			"2026-12-30",
+			"23:59",
+		]);
+		const late = new Date(2027, 0, 28, 23, 30).getTime();
+		expect(withEnds(form({}), "date", late).endDate).toBe("2027-02-04");
+		const own = { ...end, endDate: "2027-03-01", endTime: "" };
+		const back = withEnds(withEnds(own, "never", NOW), "date", NOW);
+		expect(back).toEqual(own);
+	});
+
+	it("opens a saved task on its end choice", () => {
+		expect(repeatFormOf(task()).ends).toBe("never");
+		const at = new Date(2027, 0, 5, 10, 0).getTime();
+		expect(repeatFormOf(task({ endsAt: at }))).toMatchObject({
+			ends: "date",
+			endDate: "2027-01-05",
+			endTime: "10:00",
+		});
 	});
 
 	it("shows a saved task as it was typed", () => {
@@ -125,6 +162,7 @@ describe("readRepeatForm", () => {
 				days: [1, 3],
 				time: "08:30",
 				maxRuns: "4",
+				ends: "date",
 				endDate: "2027-01-05",
 				endTime: "10:00",
 			}),
