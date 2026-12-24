@@ -203,9 +203,9 @@ interface WindowUiState {
 	) => void;
 	clearAddWorktreeRequest: () => void;
 	/** The open **New task** dialog, or null. `workspaceId` is the Workspace
-	 *  it targets (the Active one, the Focused tile's, or a sidebar row's);
-	 *  `fromFleet` makes the dialog keep the Workspace view as it is and
-	 *  lets the user pick another Workspace. Not persisted. */
+	 *  the user asked for (a sidebar row's, the Focused tile's), or null to
+	 *  start on the Active one; `fromFleet` makes the dialog keep the Workspace
+	 *  view as it is. Not persisted. */
 	newTaskRequest: NewTaskRequest | null;
 	requestNewTask: (request: NewTaskRequest) => void;
 	closeNewTask: () => void;

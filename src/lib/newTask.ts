@@ -23,6 +23,9 @@ export interface AgentPane {
 	agentId: string | undefined;
 	/** Working or Waiting: restarting it would interrupt the user's work. */
 	busy: "working" | "waiting" | null;
+	/** No Agent runs there now: only the pane a **Repeating task** being
+	 *  changed was saved with (`withTargetPane`). */
+	stopped?: true;
 }
 
 export interface LiveAgentState {
@@ -85,10 +88,42 @@ export function withTargetPane(
 				tabName: tab.name,
 				agentId: task.agentId,
 				busy: null,
+				stopped: true,
 			},
 		];
 	}
 	return panes;
+}
+
+/**
+ * Why a **Repeating task** cannot run in a pane whose Agent is `agentId`, or
+ * `null` when it can. `agents` is the list of the Workspace's Host.
+ */
+export function targetRefusal(
+	agentId: string | undefined,
+	agents: readonly CodingAgent[],
+): string | null {
+	const agent = agents.find((a) => a.id === agentId);
+	if (!agent) return "Not recognised";
+	if (!agent.enabled) return "Switched off in Settings";
+	return isTaskCapable(agent) ? null : "Cannot take a task";
+}
+
+/**
+ * The pane a **Repeating task** uses for its Runs. One that was picked (or
+ * saved) is that one or nothing: when it cannot be used any more, no other is
+ * taken in its place, because each Run ends the session there. With no pick,
+ * the only pane that can be used; with several, `null` until the user picks.
+ */
+export function repeatTargetPane(
+	panes: AgentPane[],
+	pickedPaneId: string | null,
+	agents: readonly CodingAgent[],
+): AgentPane | null {
+	const usable = panes.filter((p) => !targetRefusal(p.agentId, agents));
+	if (pickedPaneId)
+		return usable.find((p) => p.paneId === pickedPaneId) ?? null;
+	return usable.length === 1 ? usable[0] : null;
 }
 
 /**
@@ -206,19 +241,36 @@ export function stepIssueIndex(
 }
 
 /**
- * The Workspace a **New task** dialog starts on. From the Fleet Console,
- * where there is a Workspace picker, skip a **Missing folder** (ADR-0053):
- * nothing can start there. Elsewhere there is no picker, so keep the
- * requested one and let the dialog say why it cannot start.
+ * The Workspace a **New task** dialog starts on. `editedId` is that of the
+ * **Repeating task** being changed: always kept, it is fixed. `requestedId` is
+ * one the user asked for (a sidebar row, the Orchestrator graph): kept also
+ * with a **Missing folder** (ADR-0053), so the dialog can say why nothing
+ * starts there. Else the Active workspace, else the first one that is listed
+ * and has its folder. From the Fleet Console `requestedId` is only the Focused
+ * tile's, so a Missing folder is skipped there too.
  */
-export function initialTaskWorkspaceId(
-	wanted: string | null | undefined,
-	fromFleet: boolean,
-	workspaceIds: readonly string[],
-	missingFolderIds: ReadonlySet<string>,
-): string {
-	if (!fromFleet || (wanted && !missingFolderIds.has(wanted)))
-		return wanted ?? workspaceIds[0] ?? "";
+export function initialTaskWorkspaceId({
+	editedId,
+	requestedId,
+	activeId,
+	fromFleet,
+	workspaceIds,
+	missingFolderIds,
+}: {
+	editedId?: string;
+	requestedId: string | null;
+	activeId: string | null;
+	fromFleet: boolean;
+	/** The Workspaces the dialog lists. */
+	workspaceIds: readonly string[];
+	missingFolderIds: ReadonlySet<string>;
+}): string {
+	if (editedId) return editedId;
+	const listed = (id: string | null): id is string =>
+		!!id && workspaceIds.includes(id);
+	if (!fromFleet && listed(requestedId)) return requestedId;
+	const wanted = [requestedId, activeId].find(listed);
+	if (wanted && !missingFolderIds.has(wanted)) return wanted;
 	return (
 		workspaceIds.find((id) => !missingFolderIds.has(id)) ??
 		wanted ??

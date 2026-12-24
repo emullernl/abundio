@@ -9,8 +9,10 @@ import {
 	initialDestination,
 	initialTaskWorkspaceId,
 	type LiveAgentState,
+	repeatTargetPane,
 	shellSupportsTasks,
 	stepIssueIndex,
+	targetRefusal,
 	taskAgents,
 	taskSetupFailed,
 	visibleIssue,
@@ -221,20 +223,92 @@ describe("issue picking", () => {
 });
 
 describe("initialTaskWorkspaceId (ADR-0053)", () => {
-	const ids = ["gone", "a", "b"];
-	const missing = new Set(["gone"]);
+	const first = (o: Partial<Parameters<typeof initialTaskWorkspaceId>[0]>) =>
+		initialTaskWorkspaceId({
+			requestedId: null,
+			activeId: null,
+			fromFleet: false,
+			workspaceIds: ["gone", "a", "b"],
+			missingFolderIds: new Set(["gone"]),
+			...o,
+		});
 
-	it("keeps the requested Workspace when its folder is there", () => {
-		expect(initialTaskWorkspaceId("b", true, ids, missing)).toBe("b");
+	it("keeps the edited task's Workspace whatever else is true", () => {
+		expect(first({ editedId: "gone", requestedId: "a", activeId: "b" })).toBe(
+			"gone",
+		);
+		expect(first({ editedId: "gone", fromFleet: true })).toBe("gone");
 	});
 
-	it("from the Fleet Console, skips a Missing folder for the first one that is there", () => {
-		expect(initialTaskWorkspaceId("gone", true, ids, missing)).toBe("a");
-		expect(initialTaskWorkspaceId(null, true, ids, missing)).toBe("a");
+	it("keeps the one asked for, also with a Missing folder", () => {
+		expect(first({ requestedId: "b", activeId: "a" })).toBe("b");
+		expect(first({ requestedId: "gone", activeId: "a" })).toBe("gone");
 	});
 
-	it("elsewhere, with no picker, keeps the Missing folder so the dialog can say why", () => {
-		expect(initialTaskWorkspaceId("gone", false, ids, missing)).toBe("gone");
+	it("else takes the Active one, unless its folder is missing", () => {
+		expect(first({ activeId: "b" })).toBe("b");
+		expect(first({ activeId: "gone" })).toBe("a");
+	});
+
+	it("skips an Active or requested one that is not listed", () => {
+		expect(first({ activeId: "orchestrator" })).toBe("a");
+		expect(first({ requestedId: "removed", activeId: "b" })).toBe("b");
+		expect(first({})).toBe("a");
+	});
+
+	it("from the Fleet Console, skips a Missing folder", () => {
+		const fromFleet = true;
+		expect(first({ fromFleet, requestedId: "b" })).toBe("b");
+		expect(first({ fromFleet, requestedId: "gone", activeId: "b" })).toBe("a");
+		expect(first({ fromFleet, activeId: "b" })).toBe("b");
+	});
+
+	it("falls back to one that cannot start when no folder is there", () => {
+		const o = { workspaceIds: ["gone"] };
+		expect(first({ ...o, activeId: "gone" })).toBe("gone");
+		expect(first(o)).toBe("gone");
+		expect(first({ workspaceIds: [] })).toBe("");
+	});
+});
+
+describe("the Agent of a Repeating task", () => {
+	const agents = [
+		...BUILTIN_AGENTS.map((a) => ({ ...a, enabled: a.id !== "codex" })),
+	];
+	const pane = (paneId: string, agentId: string | undefined): AgentPane => ({
+		paneId,
+		tabId: "t",
+		tabName: "T",
+		agentId,
+		busy: null,
+	});
+	const claude = pane("p1", "claude");
+	const copilot = pane("p2", "copilot");
+	const kimi = pane("p3", "kimi");
+	const off = pane("p4", "codex");
+	const unknown = pane("p5", undefined);
+
+	it("says why one cannot be used", () => {
+		expect(targetRefusal("claude", agents)).toBeNull();
+		expect(targetRefusal("codex", agents)).toMatch(/Switched off/);
+		expect(targetRefusal("kimi", agents)).toMatch(/Cannot take a task/);
+		expect(targetRefusal(undefined, agents)).toMatch(/Not recognised/);
+		expect(targetRefusal("removed", agents)).toMatch(/Not recognised/);
+	});
+
+	it("preselects only the one Agent that can be used", () => {
+		const target = (panes: AgentPane[], picked: string | null = null) =>
+			repeatTargetPane(panes, picked, agents);
+		expect(target([])).toBeNull();
+		expect(target([kimi, off, unknown])).toBeNull();
+		expect(target([kimi, claude, off])).toBe(claude);
+		expect(target([claude, copilot])).toBeNull();
+		expect(target([claude, copilot], "p2")).toBe(copilot);
+	});
+
+	it("never puts another in the place of a picked one", () => {
+		expect(repeatTargetPane([claude], "closed", agents)).toBeNull();
+		expect(repeatTargetPane([claude, off], "p4", agents)).toBeNull();
 	});
 });
 
@@ -254,6 +328,10 @@ describe("withTargetPane", () => {
 			"p2",
 			"p1",
 		]);
+		expect(withTargetPane([running], w, task)[1]).toMatchObject({
+			agentId: "claude",
+			stopped: true,
+		});
 	});
 
 	it("adds nothing for a new task, a listed pane or one that is gone", () => {

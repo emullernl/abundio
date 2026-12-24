@@ -23,9 +23,11 @@ import {
 	defaultWorktreeFolder,
 	initialDestination,
 	initialTaskWorkspaceId,
+	repeatTargetPane,
 	shellSupportsTasks,
 	stepIssueIndex,
 	type TaskDestination,
+	targetRefusal,
 	taskAgents,
 	visibleIssue,
 	withTargetPane,
@@ -73,6 +75,7 @@ import {
 import { Select } from "../PromptActions/Select";
 import { WorktreeProgressDialog } from "../WorktreeProgressDialog";
 import { RepeatFields } from "./RepeatFields";
+import { TargetAgentList } from "./TargetAgentList";
 
 type Source = "text" | "issue";
 
@@ -89,7 +92,8 @@ type IssueState =
  * Opened from the keyboard, the Command palette, the Tab bar, a sidebar row's
  * menu, or the Fleet Console's Add agent. From the Console (`fromFleet`) the
  * Workspace view is left alone: new Tabs and worktrees open in the background
- * and join the grid, and the target Workspace can be changed in the dialog.
+ * and join the grid. The target Workspace can be changed in the dialog wherever
+ * it was opened, except for a Repeating task being changed.
  *
  * With **Repeat** on it makes a **Repeating task** (ADR-0103) instead, and
  * with `request.repeating` it changes one.
@@ -116,12 +120,14 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const activities = usePtyActivityStore((s) => s.activities);
 
 	const [workspaceId, setWorkspaceId] = useState(() =>
-		initialTaskWorkspaceId(
-			request.workspaceId ?? activeWorkspaceId,
-			!!fromFleet,
-			workspaces.map((w) => w.id),
+		initialTaskWorkspaceId({
+			editedId: edited?.workspaceId,
+			requestedId: request.workspaceId,
+			activeId: activeWorkspaceId,
+			fromFleet,
+			workspaceIds: workspaces.map((w) => w.id),
 			missingFolderIds,
-		),
+		}),
 	);
 	const ws = workspaces.find((w) => w.id === workspaceId);
 	// The Agents of the chosen Workspace's Host (ADR-0064).
@@ -192,13 +198,16 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const effectiveDestination = repeats
 		? initialDestination(repeatDestination, canTarget, false)
 		: initialDestination(destination, canRestart, canWorktree);
-	const offeredPanes = repeats ? targetPanes : agentPanes;
-	const autoRestart = defaultRestartPane(offeredPanes, focused);
-	const [restartPaneId, setRestartPaneId] = useState<string | null>(
+	const [restartPaneId, setRestartPaneId] = useState<string | null>(null);
+	const [targetPaneId, setTargetPaneId] = useState<string | null>(
 		edited?.targetPaneId ?? null,
 	);
-	const restartPane: AgentPane | null =
-		offeredPanes.find((p) => p.paneId === restartPaneId) ?? autoRestart;
+	const restartPane: AgentPane | null = repeats
+		? repeatTargetPane(targetPanes, targetPaneId, agents)
+		: (agentPanes.find((p) => p.paneId === restartPaneId) ??
+			defaultRestartPane(agentPanes, focused));
+	// A Repeating task in an existing Agent runs that Agent's kind.
+	const usesTarget = repeats && effectiveDestination === "restart";
 	const [confirmBusy, setConfirmBusy] = useState(false);
 
 	// ── Agent ──
@@ -215,7 +224,9 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 						: undefined,
 					...agentPanes.map((p) => p.agentId),
 				]);
-	const agent = offered.find((a) => a.id === agentId);
+	const agent = offered.find(
+		(a) => a.id === (usesTarget ? restartPane?.agentId : agentId),
+	);
 
 	// ── Worktree ──
 	const repo = worktreePrimary ? basename(worktreePrimary.rootFolder) : "";
@@ -256,7 +267,13 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const wsFolder = ws?.rootFolder;
 	const [issuesWanted, setIssuesWanted] = useState(false);
 	useEffect(() => {
-		if (!issuesWanted || !wsFolder || issuesUnavailable) return;
+		if (!issuesWanted || !wsFolder) return;
+		if (issuesUnavailable) {
+			// Another Workspace was picked: the last one's issues are not its own.
+			setIssue(null);
+			setIssueState({ status: "error", message: issuesUnavailable });
+			return;
+		}
 		let cancelled = false;
 		setIssueState({ status: "loading" });
 		setIssue(null);
@@ -319,6 +336,12 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	// Said only once there is a task to start, not over an empty form.
 	const repeatError =
 		repeats && !repeatRead.ok && (task || edited) ? repeatRead.error : null;
+	const targetError =
+		usesTarget && !restartPane
+			? targetPanes.some((p) => !targetRefusal(p.agentId, agents))
+				? "Pick the agent that runs this task."
+				: "No agent here can run this task."
+			: null;
 	const canSubmit =
 		!!ws &&
 		!!task &&
@@ -604,7 +627,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 								{edited ? "Edit repeating task" : "New task"}
 							</span>
 						</div>
-						{fromFleet && !edited ? (
+						{!edited ? (
 							<Select
 								aria-label="Workspace"
 								value={workspaceId}
@@ -618,8 +641,12 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									}),
 								}))}
 								onChange={(id) => {
+									if (id === workspaceId) return;
 									setWorkspaceId(id);
+									// A folder typed for the last repository is not for this one.
+									setFolderDirty(false);
 									setRestartPaneId(null);
+									setTargetPaneId(null);
 									setConfirmBusy(false);
 									setIssue(null);
 								}}
@@ -840,10 +867,18 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 								)}
 							</div>
 
-							{effectiveDestination === "restart" && (
+							{usesTarget && (
+								<TargetAgentList
+									panes={targetPanes}
+									agents={agents}
+									selected={restartPane}
+									onSelect={setTargetPaneId}
+								/>
+							)}
+
+							{effectiveDestination === "restart" && !repeats && (
 								<RestartDetail
-									panes={offeredPanes}
-									repeats={repeats}
+									panes={agentPanes}
 									selected={restartPane}
 									onSelect={(id) => {
 										setRestartPaneId(id);
@@ -893,48 +928,50 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 						</Section>
 
 						{/* ── Agent ── */}
-						<Section label="Agent">
-							<div className="flex flex-wrap" style={{ gap: 6 }}>
-								{offered.map((a) => {
-									const Icon = getAgentIconComponent(a.id);
-									const selected = a.id === agentId;
-									return (
-										<button
-											key={a.id}
-											type="button"
-											onClick={() => setPickedAgentId(a.id)}
-											aria-pressed={selected}
-											className={`flex items-center ${
-												selected
-													? "text-[var(--fg-primary)]"
-													: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
-											}`}
-											style={{
-												height: 28,
-												padding: "0 10px 0 8px",
-												gap: 6,
-												borderRadius: 999,
-												fontSize: 12,
-												cursor: "pointer",
-												border: `1px solid ${
-													selected ? "var(--accent)" : "var(--border)"
-												}`,
-												background: selected
-													? "color-mix(in srgb, var(--accent) 14%, transparent)"
-													: undefined,
-											}}
-										>
-											{Icon ? (
-												<Icon size={14} />
-											) : (
-												<FallbackAgentIcon size={13} />
-											)}
-											{a.name}
-										</button>
-									);
-								})}
-							</div>
-						</Section>
+						{!usesTarget && (
+							<Section label="Agent">
+								<div className="flex flex-wrap" style={{ gap: 6 }}>
+									{offered.map((a) => {
+										const Icon = getAgentIconComponent(a.id);
+										const selected = a.id === agentId;
+										return (
+											<button
+												key={a.id}
+												type="button"
+												onClick={() => setPickedAgentId(a.id)}
+												aria-pressed={selected}
+												className={`flex items-center ${
+													selected
+														? "text-[var(--fg-primary)]"
+														: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
+												}`}
+												style={{
+													height: 28,
+													padding: "0 10px 0 8px",
+													gap: 6,
+													borderRadius: 999,
+													fontSize: 12,
+													cursor: "pointer",
+													border: `1px solid ${
+														selected ? "var(--accent)" : "var(--border)"
+													}`,
+													background: selected
+														? "color-mix(in srgb, var(--accent) 14%, transparent)"
+														: undefined,
+												}}
+											>
+												{Icon ? (
+													<Icon size={14} />
+												) : (
+													<FallbackAgentIcon size={13} />
+												)}
+												{a.name}
+											</button>
+										);
+									})}
+								</div>
+							</Section>
+						)}
 
 						{/* ── Preview ── */}
 						<div>
@@ -988,7 +1025,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 							marginTop: 10,
 						}}
 					>
-						{error || blocker || repeatError ? (
+						{error || blocker || repeatError || targetError ? (
 							<span
 								role="alert"
 								style={{
@@ -997,7 +1034,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									lineHeight: 1.4,
 								}}
 							>
-								{error ?? blocker ?? repeatError}
+								{error ?? blocker ?? repeatError ?? targetError}
 							</span>
 						) : (
 							<span
@@ -1175,14 +1212,12 @@ function RestartDetail({
 	onSelect,
 	agentName,
 	confirmBusy,
-	repeats,
 }: {
 	panes: AgentPane[];
 	selected: AgentPane | null;
 	onSelect: (paneId: string) => void;
 	agentName: (id: string | undefined) => string;
 	confirmBusy: boolean;
-	repeats: boolean;
 }) {
 	return (
 		<div className="flex flex-col" style={{ gap: 6, marginTop: 10 }}>
@@ -1230,14 +1265,10 @@ function RestartDetail({
 				}}
 			>
 				{!selected
-					? repeats
-						? "Several agents run here — pick the one to use."
-						: "Several agents run here — pick the one to restart."
-					: repeats
-						? `Each run ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one. A run is skipped while that agent is busy.`
-						: confirmBusy
-							? `${agentName(selected.agentId)} in “${selected.tabName}” is ${selected.busy}. Restarting ends that session. Press again to go ahead.`
-							: `Ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one with this task.`}
+					? "Several agents run here — pick the one to restart."
+					: confirmBusy
+						? `${agentName(selected.agentId)} in “${selected.tabName}” is ${selected.busy}. Restarting ends that session. Press again to go ahead.`
+						: `Ends the ${agentName(selected.agentId)} session in “${selected.tabName}” and starts a fresh one with this task.`}
 			</div>
 		</div>
 	);
