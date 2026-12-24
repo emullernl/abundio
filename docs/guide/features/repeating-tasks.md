@@ -11,17 +11,19 @@ A **Repeating task** is a task that Abundio starts for you over and over: every 
 
 ## Make one
 
-1. Open [New task](new-task.md) (**Cmd+Shift+T** / **Ctrl+Shift+T**) and **Describe** the task. A GitHub issue cannot repeat.
+1. Open [New task](new-task.md) (**Cmd+Shift+T** / **Ctrl+Shift+T**) and **Describe** the task. A GitHub issue cannot repeat. Pick the Workspace it runs in at the top of the dialog; once the task is saved, its Workspace cannot be changed.
 2. Under **Repeat**, choose when it runs:
    - **On an interval**: every so many minutes, hours or days, counted from one start to the next. At least 1 minute, at most 4 weeks. The first run starts right away.
    - **At set times**: on the weekdays you pick, at one time of day. The time is in the time zone of the computer you made the task on, also when it runs on a Host elsewhere.
    - **Back-to-back**: the next run starts when the last one ends, after a pause if you fill one in. The first run starts right away.
-3. Set limits if you want them. All are optional:
+3. Set limits if you want them:
    - **Stop after (runs)**: the task ends after this many runs.
-   - **Stop on**: the task ends at this date and time. Without a time it ends at the end of that day.
    - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
-4. Under **Where**, choose **New tab** (each run gets a Tab of its own, in the background) or **Existing agent** (each run replaces the session in that Agent's pane with a fresh one, and waits while that Agent is busy or you are typing there).
-5. Pick the Agent and click **Save and repeat**. The overview opens with your task in it.
+   - **Ends**: **Never**, or **On a date**. A date starts at one week from today, at the end of the day; change it as you like. Without a time the task ends at the end of that day.
+4. Under **Where**, choose where each run happens:
+   - **New tab**: each run gets a Tab of its own, in the background. Under **Agent**, pick which kind of Agent it starts.
+   - **Existing agent**: pick one of the Agents running in the Workspace. Each run replaces the session in its pane with a fresh one of the same kind, and waits while that Agent is busy or you are typing there. If only one Agent can be used, it is already picked. An Agent that cannot be used is greyed out and says why.
+5. Click **Save and repeat**. The overview opens with your task in it, and a closed Workspace is opened.
 
 A run never takes your keyboard focus and never switches your view.
 
@@ -67,7 +69,7 @@ With the buttons on a task you can:
 - **Run now**: start a run at once, also of a paused task.
 - **Stop run**: end the run that is going on. Its pane stays.
 - **Pause** and **Resume**: a run that is going on finishes first when you pause.
-- **Edit**: change anything about the task. The change counts from the next run.
+- **Edit**: change anything about the task except its Workspace. The change counts from the next run.
 - **Delete**: remove the task and its past runs. A run that is going on continues as an ordinary Agent.
 
 A task that has reached its number of runs or its end date can be resumed only after you raise that limit.

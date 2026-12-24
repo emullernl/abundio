@@ -17,7 +17,7 @@ sidebar:
 - Use **New task…** on a Workspace's menu in the sidebar.
 - In the [Fleet Console](fleet-console.md), use the toolbar's **New task** button or **Add agent ▸ New task**.
 
-The task goes to the Active workspace (in the Fleet Console, the focused tile's Workspace). You can pick another Workspace at the top of the dialog.
+The dialog starts on the Workspace whose menu you used, else on the Active workspace (in the Fleet Console, the focused tile's Workspace). Wherever you opened it, you can pick another Workspace at the top; what you typed stays. A Workspace whose folder is missing is listed but cannot be picked, and a closed one is opened when you start.
 
 ## 1. Say what needs doing
 
