@@ -103,9 +103,42 @@ export const RETIRED_BUILTINS: Readonly<
 	aider: { name: "Aider", command: "aider" },
 };
 
+/** The built-ins added after settings version 18. The others are older, and
+ *  the move to version 18 saved the whole list, so an install that ran it has
+ *  them saved. Left out on purpose: someone who skipped every version 18
+ *  release may find an older one (Mistral Vibe) off, and is offered it when
+ *  they type it. Never add a later built-in: those arrive switched off
+ *  (ADR-0037). */
+const SWITCHED_ON_BEFORE_V19: readonly string[] = ["agy", "lumo"];
+
+/**
+ * Settings version 19: write Antigravity and Lumo Code as on when an older
+ * saved list lacks them. An update switched them on without saving it, since
+ * the list is saved only when a setting changes, and the merge below would
+ * now switch them off. A listed Agent and an empty list are left alone.
+ *
+ * Run by both reads of the saved settings (the synchronous first-render one
+ * and persist's `migrate`), before `mergeAgentsWithBuiltins`.
+ */
+export function keepAgentsFromBeforeV19(
+	persisted: CodingAgent[],
+	version: number,
+): CodingAgent[] {
+	if (version >= 19 || persisted.length === 0) return persisted;
+	const saved = new Set(persisted.map((a) => a.id));
+	const missing = BUILTIN_AGENTS.filter(
+		(a) => SWITCHED_ON_BEFORE_V19.includes(a.id) && !saved.has(a.id),
+	);
+	return [...persisted, ...missing];
+}
+
 /**
  * Merge persisted agents with current builtins. Keeps user customizations
- * (enabled state, custom agents) while adding any new builtins from app updates.
+ * (enabled state, custom agents) while adding any new builtins from app
+ * updates, switched **off**: the user never chose them, and the **Watch
+ * offer** makes them easy to find (ADR-0037, update 2026-12-24). An empty
+ * list counts as no list and gives the defaults, so damaged settings do not
+ * switch every built-in off.
  *
  * A persisted **retired built-in** (still `builtin: true`, its id in
  * `RETIRED_BUILTINS`) becomes a custom Agent marked `retiredBuiltin` when it
@@ -119,6 +152,7 @@ export const RETIRED_BUILTINS: Readonly<
 export function mergeAgentsWithBuiltins(
 	persisted: CodingAgent[],
 ): CodingAgent[] {
+	if (persisted.length === 0) return [...BUILTIN_AGENTS];
 	const result: CodingAgent[] = [];
 	const persistedById = new Map(persisted.map((a) => [a.id, a]));
 	const builtinIds = new Set(BUILTIN_AGENTS.map((a) => a.id));
@@ -131,7 +165,7 @@ export function mergeAgentsWithBuiltins(
 			// not a user setting for built-ins, and a CLI changing its flags
 			// must reach users with the app update.
 			...builtin,
-			enabled: saved ? saved.enabled : builtin.enabled,
+			enabled: saved ? saved.enabled : false,
 		});
 	}
 

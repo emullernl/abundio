@@ -313,7 +313,9 @@ impl AgentCommands {
     /// to offer (not declined, not snoozed). Only when the line's command is
     /// the Agent ([`command_word`]), since a banner the user sees, and a
     /// restart that kills what the line runs, must not follow a mere
-    /// mention. Custom Agents never: the user added them on purpose.
+    /// mention. Custom Agents never: the user added them on purpose. Nor an
+    /// un-Watched built-in that a Watched custom Agent stands in for: one that
+    /// runs the same program and recognises this very line.
     pub fn offer_for(&self, text: &str) -> Option<Offer> {
         let word = command_word(text)?;
         let list = self.list.read().ok()?;
@@ -325,7 +327,11 @@ impl AgentCommands {
         if a.enabled {
             return (o.hooks_enabled && !o.provisioned.contains(&a.id)).then(|| Offer::Provision(a.id.clone()));
         }
-        (!o.declined.contains(&a.id) && !o.snoozed.contains(&a.id)).then(|| Offer::Watch(a.id.clone()))
+        let has_stand_in = list.iter().filter(|c| !is_builtin(&c.id)).any(|c| {
+            command_word(&c.command).as_ref() == Some(&word) && match_agent(text, std::slice::from_ref(c)).is_some()
+        });
+        (!has_stand_in && !o.declined.contains(&a.id) && !o.snoozed.contains(&a.id))
+            .then(|| Offer::Watch(a.id.clone()))
     }
 }
 
@@ -539,6 +545,47 @@ mod tests {
     #[test]
     fn never_offers_a_custom_agent() {
         assert_eq!(commands(&[]).offer_for("mycli run"), None);
+    }
+
+    fn with_custom(command: &str, enabled: bool) -> AgentCommands {
+        let a = AgentCommands::default();
+        let mut list = builtin_agents();
+        list.iter_mut().for_each(|b| b.enabled = false);
+        list.push(AgentCommand { id: "custom-1".into(), command: command.into(), enabled });
+        a.set(list);
+        a
+    }
+
+    #[test]
+    fn a_watched_custom_agent_that_recognises_the_line_stands_in_for_the_built_in() {
+        assert_eq!(with_custom("lumo", true).offer_for("lumo --fast"), None);
+        assert_eq!(with_custom("lumo --fast", true).offer_for("lumo --fast -v"), None);
+        assert_eq!(with_custom("/opt/bin/lumo", true).offer_for("/opt/bin/lumo"), None);
+        // Case does not matter, as in `match_agent`.
+        assert_eq!(with_custom("Lumo", true).offer_for("lumo"), None);
+    }
+
+    #[test]
+    fn a_custom_agent_that_does_not_stand_in_leaves_the_offer() {
+        let lumo = Some(Offer::Watch("lumo".into()));
+        // Switched off.
+        assert_eq!(with_custom("lumo", false).offer_for("lumo"), lumo);
+        // The same program, but this line is not recognised.
+        assert_eq!(with_custom("lumo --fast", true).offer_for("lumo"), lumo);
+        // Only mentioned on the line: another program.
+        assert_eq!(
+            with_custom("mycli", true).offer_for("codex fix mycli"),
+            Some(Offer::Watch("codex".into()))
+        );
+    }
+
+    #[test]
+    fn a_custom_agent_does_not_stop_a_watched_built_ins_provisioning() {
+        let a = AgentCommands::default();
+        let mut list = builtin_agents();
+        list.push(AgentCommand { id: "custom-1".into(), command: "lumo".into(), enabled: true });
+        a.set(list);
+        assert_eq!(a.offer_for("lumo"), Some(Offer::Provision("lumo".into())));
     }
 
     #[test]

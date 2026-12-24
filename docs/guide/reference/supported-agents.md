@@ -7,7 +7,7 @@ sidebar:
 
 <!-- Generated from the app's code by src/lib/guideReference.ts. Do not edit by hand: run UPDATE_GUIDE_REFERENCE=1 npx vitest run src/lib/__tests__/guideReference.test.ts -->
 
-Abundio knows these AI coding agents. When one is installed (its command is on your `PATH`), Abundio finds it by itself and you can start it in a pane from the Launch picker. You do not need to set anything up. In **Settings ▸ Agents** you choose which agents Abundio watches for: a watched agent is offered in the launch menus, recognised when you type its command in a terminal, and given status hooks.
+Abundio knows these AI coding agents. When one is installed (its command is on your `PATH`), Abundio finds it by itself and you can start it in a pane from the Launch picker. You do not need to set anything up. In **Settings ▸ Agents** you choose which agents Abundio watches for: a watched agent is offered in the launch menus, recognised when you type its command in a terminal, and given status hooks. An agent that an Abundio update adds starts switched off there.
 
 | Agent | Command | Live status | Starts with a task | Resumes its session |
 | --- | --- | --- | --- | --- |

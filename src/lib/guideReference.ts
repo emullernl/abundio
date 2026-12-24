@@ -221,7 +221,7 @@ export function supportedAgentsPage(agents: readonly CodingAgent[]): string {
 		"",
 		GENERATED_NOTE,
 		"",
-		"Abundio knows these AI coding agents. When one is installed (its command is on your `PATH`), Abundio finds it by itself and you can start it in a pane from the Launch picker. You do not need to set anything up. In **Settings ▸ Agents** you choose which agents Abundio watches for: a watched agent is offered in the launch menus, recognised when you type its command in a terminal, and given status hooks.",
+		"Abundio knows these AI coding agents. When one is installed (its command is on your `PATH`), Abundio finds it by itself and you can start it in a pane from the Launch picker. You do not need to set anything up. In **Settings ▸ Agents** you choose which agents Abundio watches for: a watched agent is offered in the launch menus, recognised when you type its command in a terminal, and given status hooks. An agent that an Abundio update adds starts switched off there.",
 		"",
 		"| Agent | Command | Live status | Starts with a task | Resumes its session |",
 		"| --- | --- | --- | --- | --- |",

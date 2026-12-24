@@ -66,6 +66,8 @@ The list of agents Abundio knows. For each one:
 - **Detected** means its command was found on your computer.
 - **Task-capable** means it can start with a prompt and stay open, so [New task](../features/new-task.md) can offer it.
 
+An agent that an Abundio update adds to this list starts switched off, also when it is installed on your computer. To use it, turn on its switch here, use **Match to installed**, or type its command in a terminal and accept the offer to watch it.
+
 Above the list:
 
 - **Match to installed** switches each built-in agent on if it is installed and off if it is not, on this computer or on the Host you picked. Your own agents are left alone. Agents you answered **Never** for in a terminal may be offered again. If Abundio cannot read your shell's `PATH`, it changes nothing and says so.

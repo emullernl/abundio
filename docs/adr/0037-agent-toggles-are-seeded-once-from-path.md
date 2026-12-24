@@ -54,6 +54,8 @@ The cost of the upgrade path is accepted: current users keep all nine built-ins 
 
 ## A new built-in still arrives switched on
 
+*Reversed: see "Update 2026-12-24" below.*
+
 When a future release adds a tenth built-in, `mergeAgentsWithBuiltins` gives it `enabled: true` for everyone already seeded, and that stays. Seeding happens once, at install, with no exceptions — an extra row after an update is a smaller cost than a new Agent that silently never appears, and the alternative is the continuous derivation rejected above wearing a different hat.
 
 ## Update 2026-12-20: a later install is offered when typed, never noticed by itself
@@ -63,3 +65,17 @@ An Agent installed after seeding is offered by the **Watch offer**, when the use
 We considered having each Host notice new installs by itself: scanning at start, on connect, when a Window comes to the front and after commands, remembering which Agents it already knew, and offering new ones in a message outside any Pane. Rejected: it needs a stored list of known installs per Host and repeated runs of the user's login shell, to announce an Agent the user installed on purpose and will type or look for anyway. The cost is accepted: until its command is typed, an Agent installed later is missing from the launch menus, and a Host that had no Agents at its first start keeps them all off until the user answers an offer or presses *Match to installed*.
 
 *Match to installed* is now there for every Host, not only this computer. It treats a scan on the fallback `$PATH` as a failed scan too, not only an empty one: a partial scan would switch off Agents that are installed. First-run seeding keeps the rule above.
+
+## Update 2026-12-24: a new built-in arrives switched off
+
+A built-in Agent that a release adds now starts un-Watched in every existing install, whether or not it is Installed. This reverses "A new built-in still arrives switched on".
+
+That section weighed an extra row against an Agent that silently never appears. The **Watch offer** removed the second half: typing the new Agent's command offers to Watch it. What was left was a cost only: an Agent the user never chose in the launch menus, with hooks and the skill written for it. A remote **Host** already treated a built-in missing from its **Host settings** as off, so this computer now follows the same rule.
+
+Rejected: switching a new built-in on when it is Installed. It would write into that Agent's settings without asking, which is what the user objected to. The cost is accepted: until the user types its command, presses *Match to installed* or looks in Settings, a new Agent is missing from the launch menus.
+
+Agents that earlier updates switched on stay on, since we cannot tell whether the user wants them. Antigravity and Lumo Code needed help with that: the app saves its Agent list only when a setting changes, so an install could have them on without a saved entry. Settings version 19 writes them as on, once, when older settings lack them. Someone updating from before those two existed therefore still gets them switched on. No later built-in may be added to that step.
+
+A saved list that is empty counts as no list, so damaged settings fall back to the defaults instead of switching every built-in off.
+
+The defaults are saved on the first load, not at the first changed setting. Otherwise an install that never changed one has no saved list, and a later built-in could not be told from the ones it already had.
