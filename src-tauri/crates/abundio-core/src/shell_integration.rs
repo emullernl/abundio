@@ -561,6 +561,8 @@ mod tests {
         assert_eq!(with_custom("lumo", true).offer_for("lumo --fast"), None);
         assert_eq!(with_custom("lumo --fast", true).offer_for("lumo --fast -v"), None);
         assert_eq!(with_custom("/opt/bin/lumo", true).offer_for("/opt/bin/lumo"), None);
+        // Case does not matter, as in `match_agent`.
+        assert_eq!(with_custom("Lumo", true).offer_for("lumo"), None);
     }
 
     #[test]

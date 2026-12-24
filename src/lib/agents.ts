@@ -103,8 +103,12 @@ export const RETIRED_BUILTINS: Readonly<
 	aider: { name: "Aider", command: "aider" },
 };
 
-/** Built-ins that updates before settings version 19 switched on. Never add
- *  a later built-in: those arrive switched off (ADR-0037). */
+/** The built-ins added after settings version 18. The others are older, and
+ *  the move to version 18 saved the whole list, so an install that ran it has
+ *  them saved. Left out on purpose: someone who skipped every version 18
+ *  release may find an older one (Mistral Vibe) off, and is offered it when
+ *  they type it. Never add a later built-in: those arrive switched off
+ *  (ADR-0037). */
 const SWITCHED_ON_BEFORE_V19: readonly string[] = ["agy", "lumo"];
 
 /**

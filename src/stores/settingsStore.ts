@@ -1394,6 +1394,9 @@ export const useSettingsStore = create<SettingsState>()(
 // Save the defaults on a first load, rather than at the first changed setting:
 // without a saved Agent list, a built-in that a later update adds could not be
 // told from the ones already here and would arrive switched on (ADR-0037).
+// Settings and File windows with an empty storage of their own do this too:
+// they save the defaults they show anyway, and another Window's list replaces
+// them when it is broadcast (a File window asks for it as it opens).
 try {
 	if (localStorage.getItem("abundio-settings") === null) {
 		useSettingsStore.setState({});
