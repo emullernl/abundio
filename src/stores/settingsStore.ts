@@ -1,10 +1,14 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import {
 	pruneRetiredBuiltins,
 	seedWatchedFromInstalled,
 } from "../lib/agentSeeding";
-import { BUILTIN_AGENTS, mergeAgentsWithBuiltins } from "../lib/agents";
+import {
+	BUILTIN_AGENTS,
+	keepAgentsFromBeforeV19,
+	mergeAgentsWithBuiltins,
+} from "../lib/agents";
 import {
 	type Chord,
 	hasOverride,
@@ -353,6 +357,32 @@ export const PERSISTED_KEYS = [
 export type PersistedSettingKey = (typeof PERSISTED_KEYS)[number];
 export type PersistedSettings = Pick<SettingsState, PersistedSettingKey>;
 
+/** The version saved settings carry; 0, zustand's own default, for none. */
+function savedVersion(saved: { version?: unknown } | null): number {
+	return typeof saved?.version === "number" ? saved.version : 0;
+}
+
+/** persist's default storage, except that settings saved without a version get
+ *  the v19 Agent rule here: persist skips `migrate` for them, and the full load
+ *  would then differ from the synchronous read below. Only that rule, since
+ *  older steps would overwrite choices such as hooks switched off. */
+function settingsStorage() {
+	const storage = createJSONStorage<PersistedSettings>(() => localStorage);
+	if (!storage) return undefined;
+	return {
+		...storage,
+		getItem: (name: string) => {
+			const saved = storage.getItem(name);
+			// localStorage is synchronous, so this is never a promise.
+			if (!saved || saved instanceof Promise) return saved;
+			if (typeof saved.version === "number") return saved;
+			if (!Array.isArray(saved.state?.agents)) return saved;
+			const agents = keepAgentsFromBeforeV19(saved.state.agents, 0);
+			return { ...saved, state: { ...saved.state, agents } };
+		},
+	};
+}
+
 // Read persisted settings from localStorage synchronously so the store's
 // initial state matches the user's chosen values from the very first render.
 // Zustand `persist` rehydrates asynchronously (microtask), and any consumer
@@ -552,7 +582,9 @@ const PERSISTED_DEFAULTS: {
 					? s.dockerContext
 					: defaults.dockerContext,
 			agents: Array.isArray(s.agents)
-				? mergeAgentsWithBuiltins(s.agents)
+				? mergeAgentsWithBuiltins(
+						keepAgentsFromBeforeV19(s.agents, savedVersion(parsed)),
+					)
 				: defaults.agents,
 			lastOpenedDevEnvId:
 				typeof s.lastOpenedDevEnvId === "string"
@@ -1145,7 +1177,8 @@ export const useSettingsStore = create<SettingsState>()(
 		}),
 		{
 			name: "abundio-settings",
-			version: 18,
+			storage: settingsStorage(),
+			version: 19,
 			// biome-ignore lint/suspicious/noExplicitAny: persisted shape is opaque pre-migration
 			migrate: (persistedState: any, version: number) => {
 				if (!persistedState) return persistedState;
@@ -1269,6 +1302,15 @@ export const useSettingsStore = create<SettingsState>()(
 								: true,
 					};
 				}
+				// v19: a built-in missing from the saved list now loads switched
+				// off (ADR-0037), so the two that earlier updates switched on
+				// without saving it are written down as on.
+				if (version < 19 && Array.isArray(state.agents)) {
+					state = {
+						...state,
+						agents: keepAgentsFromBeforeV19(state.agents, version),
+					};
+				}
 				// v7: app-global PR poller (ADR-0019). Additive default keys;
 				// PERSISTED_DEFAULTS + merge already supply them — this only
 				// guarantees they exist during the rehydrate window.
@@ -1302,8 +1344,8 @@ export const useSettingsStore = create<SettingsState>()(
 					PERSISTED_KEYS.map((key) => [key, state[key]]),
 				) as PersistedSettings,
 			// Merge persisted state into current state. Applied during rehydration
-			// so new builtins (agents, etc.) added in app updates are always present
-			// even when localStorage has an older snapshot without them.
+			// so new builtins added in app updates are always present, switched
+			// off, even when localStorage has an older snapshot without them.
 			// biome-ignore lint/suspicious/noExplicitAny: persisted shape is opaque
 			merge: (persistedState: any, currentState) => ({
 				...currentState,
@@ -1348,6 +1390,17 @@ export const useSettingsStore = create<SettingsState>()(
 		},
 	),
 );
+
+// Save the defaults on a first load, rather than at the first changed setting:
+// without a saved Agent list, a built-in that a later update adds could not be
+// told from the ones already here and would arrive switched on (ADR-0037).
+try {
+	if (localStorage.getItem("abundio-settings") === null) {
+		useSettingsStore.setState({});
+	}
+} catch (err) {
+	console.error("[settings] saving the defaults failed", err);
+}
 
 // Apply the persisted theme and fonts immediately on load. Zustand's persist
 // middleware rehydrates asynchronously (microtask), which is too late for CSS

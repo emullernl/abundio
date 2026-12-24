@@ -4,6 +4,7 @@ import {
 	BUILTIN_AGENTS,
 	getEnabledAgentCommands,
 	isTaskCapable,
+	keepAgentsFromBeforeV19,
 	matchProcessToAgent,
 	matchTitleToAgent,
 	mergeAgentsWithBuiltins,
@@ -142,12 +143,17 @@ describe("mergeAgentsWithBuiltins", () => {
 		expect(claude?.enabled).toBe(false);
 	});
 
-	it("adds new builtins not in persisted", () => {
+	it("adds new builtins not in persisted, switched off", () => {
 		const persisted = BUILTIN_AGENTS.filter((a) => a.id !== "opencode");
 		const merged = mergeAgentsWithBuiltins(persisted);
 		const opencode = merged.find((a) => a.id === "opencode");
 		expect(opencode).toBeDefined();
-		expect(opencode?.enabled).toBe(true);
+		expect(opencode?.enabled).toBe(false);
+		expect(mergeAgentsWithBuiltins(merged)).toEqual(merged);
+	});
+
+	it("reads an empty list as no list", () => {
+		expect(mergeAgentsWithBuiltins([])).toEqual(BUILTIN_AGENTS);
 	});
 
 	it("keeps user-added custom agents", () => {
@@ -253,6 +259,31 @@ describe("mergeAgentsWithBuiltins", () => {
 			const merged = mergeAgentsWithBuiltins([...BUILTIN_AGENTS, gone]);
 			expect(merged.find((a) => a.id === "gone")).toBeUndefined();
 		});
+	});
+});
+
+describe("keepAgentsFromBeforeV19", () => {
+	const without = (...ids: string[]) =>
+		BUILTIN_AGENTS.filter((a) => !ids.includes(a.id));
+
+	it("adds Antigravity and Lumo Code as on, and no other built-in", () => {
+		const kept = keepAgentsFromBeforeV19(without("agy", "lumo", "codex"), 18);
+		expect(kept.find((a) => a.id === "agy")?.enabled).toBe(true);
+		expect(kept.find((a) => a.id === "lumo")?.enabled).toBe(true);
+		expect(kept.some((a) => a.id === "codex")).toBe(false);
+	});
+
+	it("never changes a listed one", () => {
+		const off = BUILTIN_AGENTS.map((a) =>
+			a.id === "lumo" ? { ...a, enabled: false } : a,
+		);
+		expect(keepAgentsFromBeforeV19(off, 18)).toEqual(off);
+	});
+
+	it("leaves an empty list and version 19 alone", () => {
+		expect(keepAgentsFromBeforeV19([], 18)).toEqual([]);
+		const saved = without("lumo");
+		expect(keepAgentsFromBeforeV19(saved, 19)).toEqual(saved);
 	});
 });
 
