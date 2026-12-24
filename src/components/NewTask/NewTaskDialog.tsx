@@ -119,13 +119,21 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const detectedAgentIds = usePtyActivityStore((s) => s.detectedAgentIds);
 	const activities = usePtyActivityStore((s) => s.activities);
 
+	// As the sidebar lists them: worktrees under their repository.
+	const orderedWorkspaces = useMemo(
+		() =>
+			flattenRowsToIds(buildWorkspaceRows(workspaces, facts))
+				.map((id) => workspaces.find((w) => w.id === id))
+				.filter((w) => !!w),
+		[workspaces, facts],
+	);
 	const [workspaceId, setWorkspaceId] = useState(() =>
 		initialTaskWorkspaceId({
 			editedId: edited?.workspaceId,
 			requestedId: request.workspaceId,
 			activeId: activeWorkspaceId,
 			fromFleet,
-			workspaceIds: workspaces.map((w) => w.id),
+			workspaceIds: orderedWorkspaces.map((w) => w.id),
 			missingFolderIds,
 		}),
 	);
@@ -535,12 +543,6 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 			/>
 		);
 	}
-
-	const orderedWorkspaces = flattenRowsToIds(
-		buildWorkspaceRows(workspaces, facts),
-	)
-		.map((id) => workspaces.find((w) => w.id === id))
-		.filter((w) => !!w);
 
 	const moveIssue = (step: 1 | -1) => {
 		const current = shownIssue

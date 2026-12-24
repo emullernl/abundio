@@ -251,6 +251,43 @@ describe("NewTaskDialog", () => {
 		expect(picker().textContent).toBe("Repo a");
 	});
 
+	it("falls back to the first Workspace as listed, worktrees grouped", async () => {
+		const facts = (group: string, isMainWorktree: boolean) => ({
+			worktreeGroupKey: group,
+			isMainWorktree,
+		});
+		// Stored first, but listed under its repository.
+		useWorkspaceStore.setState({
+			workspaces: [ws("linked"), ws("main")],
+			activeWorkspaceId: null,
+		});
+		useWorkspaceGitStore.setState({
+			worktreeFacts: { linked: facts("g", false), main: facts("g", true) },
+		});
+		await open();
+		expect(picker().textContent).toBe("Repo main");
+	});
+
+	it("moves through the Agents that can be used with the arrow keys", async () => {
+		await open({ workspaceId: "b" });
+		await repeatInExisting();
+		expect(rows().map((r) => r.tabIndex)).toEqual([0, -1, -1]);
+		const press = (key: string) =>
+			act(async () => {
+				document.activeElement?.dispatchEvent(
+					new KeyboardEvent("keydown", { key, bubbles: true }),
+				);
+			});
+		rows()[0].focus();
+		await press("ArrowDown");
+		expect(checked()).toEqual(["Copilot 1Tab b2Idle"]);
+		expect(document.activeElement).toBe(rows()[1]);
+		// Past the one that cannot be used, back to the first.
+		await press("ArrowDown");
+		expect(checked()).toEqual(["Claude 2Tab b1Idle"]);
+		expect(rows().map((r) => r.tabIndex)).toEqual([0, -1, -1]);
+	});
+
 	it("shows the list from the Fleet Console, on the Focused tile's Workspace", async () => {
 		useWindowUiStore.setState({ fleetConsoleOpen: true, focusedTileId: "b2" });
 		await open();

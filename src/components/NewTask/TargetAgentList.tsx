@@ -24,11 +24,30 @@ export function TargetAgentList({
 	selected: AgentPane | null;
 	onSelect: (paneId: string) => void;
 }) {
+	const usable = panes.filter((p) => !targetRefusal(p.agentId, agents));
+	// One Tab stop, as a radio group has: the picked row, else the first.
+	const tabStop = selected?.paneId ?? usable[0]?.paneId;
+	const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+		const down = e.key === "ArrowDown" || e.key === "ArrowRight";
+		if (!down && e.key !== "ArrowUp" && e.key !== "ArrowLeft") return;
+		e.preventDefault();
+		const rows = [
+			...e.currentTarget.querySelectorAll<HTMLButtonElement>(
+				'[role="radio"]:enabled',
+			),
+		];
+		const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+		if (at < 0) return;
+		const next = (at + (down ? 1 : -1) + rows.length) % rows.length;
+		rows[next].focus();
+		onSelect(usable[next].paneId);
+	};
 	return (
 		<div className="flex flex-col" style={{ gap: 6, marginTop: 10 }}>
 			<div
 				role="radiogroup"
 				aria-label="Existing agent"
+				onKeyDown={onKeyDown}
 				className="overflow-y-auto rounded-lg"
 				style={{
 					// Half a row more than five, so a longer list shows that it scrolls.
@@ -44,6 +63,7 @@ export function TargetAgentList({
 						agentName={agents.find((a) => a.id === p.agentId)?.name ?? "Agent"}
 						refusal={targetRefusal(p.agentId, agents)}
 						selected={p.paneId === selected?.paneId}
+						tabStop={p.paneId === tabStop}
 						onSelect={() => onSelect(p.paneId)}
 					/>
 				))}
@@ -69,12 +89,14 @@ function TargetRow({
 	agentName,
 	refusal,
 	selected,
+	tabStop,
 	onSelect,
 }: {
 	pane: AgentPane;
 	agentName: string;
 	refusal: string | null;
 	selected: boolean;
+	tabStop: boolean;
 	onSelect: () => void;
 }) {
 	const status = usePaneStatus(pane.paneId);
@@ -88,6 +110,7 @@ function TargetRow({
 			role="radio"
 			aria-checked={selected}
 			disabled={!!refusal}
+			tabIndex={tabStop ? 0 : -1}
 			onClick={onSelect}
 			className={`w-full flex items-center text-left disabled:cursor-default ${
 				selected ? "" : "enabled:hover:bg-[var(--bg-tertiary)]"

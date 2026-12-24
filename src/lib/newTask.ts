@@ -261,7 +261,7 @@ export function initialTaskWorkspaceId({
 	requestedId: string | null;
 	activeId: string | null;
 	fromFleet: boolean;
-	/** The Workspaces the dialog lists. */
+	/** The Workspaces the dialog lists, in its order. */
 	workspaceIds: readonly string[];
 	missingFolderIds: ReadonlySet<string>;
 }): string {
