@@ -37,6 +37,7 @@
 - [Fleet Console](https://emullernl.github.io/abundio/docs/features/fleet-console/): See every running Agent in the Window as a grid of live terminals, answer the ones that need you, and start new ones.
 - [Orchestrator](https://emullernl.github.io/abundio/docs/features/orchestrator/): One Agent per Profile that you can ask what every other Agent is doing, who needs you, or to pass a message along.
 - [New task](https://emullernl.github.io/abundio/docs/features/new-task/): Start an Agent with a task as its first prompt, from your own words or a GitHub issue, in a new Tab, a new worktree or an Agent that is already running.
+- [Repeating tasks](https://emullernl.github.io/abundio/docs/features/repeating-tasks/): Let an Agent do the same task again and again, on an interval, at set times or back-to-back, and see how every run went.
 - [Prompt actions](https://emullernl.github.io/abundio/docs/features/prompt-actions/): Save prompts you send often as buttons under each Agent pane, with optional fields to fill in, and send them with one click or a shortcut.
 - [Navigator and Command palette](https://emullernl.github.io/abundio/docs/features/navigator-and-command-palette/): Jump to any Workspace, Tab, pane or Agent with the Navigator, run actions from the Command palette, and open files by name with quick open.
 - [Notes](https://emullernl.github.io/abundio/docs/features/notes/): Keep one note per Workspace, with text and checklists, that you and your Agents can both read and add to.
@@ -57,10 +58,10 @@
 - [Abundio website](https://emullernl.github.io/abundio/)
 - [GitHub repository](https://github.com/emullernl/abundio)
 - [Download (GitHub Releases)](https://github.com/emullernl/abundio/releases)
-- [Download for Windows: Installer (.msi, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio_4.6.1_x64_en-US.msi)
-- [Download for Windows: Setup (.exe, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio_4.6.1_x64-setup.exe)
-- [Download for macOS: Apple Silicon and Intel (.dmg, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio_4.6.1_universal.dmg)
-- [Download for Linux: Any distribution (.AppImage, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio_4.6.1_amd64.AppImage)
-- [Download for Linux: Debian, Ubuntu (.deb, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio_4.6.1_amd64.deb)
-- [Download for Linux: Fedora, openSUSE (.rpm, v4.6.1)](https://github.com/emullernl/abundio/releases/download/v4.6.1/Abundio-4.6.1-1.x86_64.rpm)
+- [Download for Windows: Installer (.msi, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio_4.7.0_x64_en-US.msi)
+- [Download for Windows: Setup (.exe, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio_4.7.0_x64-setup.exe)
+- [Download for macOS: Apple Silicon and Intel (.dmg, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio_4.7.0_universal.dmg)
+- [Download for Linux: Any distribution (.AppImage, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio_4.7.0_amd64.AppImage)
+- [Download for Linux: Debian, Ubuntu (.deb, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio_4.7.0_amd64.deb)
+- [Download for Linux: Fedora, openSUSE (.rpm, v4.7.0)](https://github.com/emullernl/abundio/releases/download/v4.7.0/Abundio-4.7.0-1.x86_64.rpm)
 - [Privacy](https://emullernl.github.io/abundio/privacy/)
