@@ -3,6 +3,7 @@ import {
 	emptyRepeatForm,
 	limitsText,
 	nextText,
+	originText,
 	type RepeatForm,
 	type RepeatingRun,
 	type RepeatingTask,
@@ -63,6 +64,8 @@ const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	nextAt: NOW + 5 * 60_000,
 	runsStarted: 1,
 	createdAt: NOW,
+	createdBy: null,
+	changedBy: null,
 	waiting: false,
 	held: false,
 	lastRun: null,
@@ -269,5 +272,20 @@ describe("texts", () => {
 		expect(refusalText("Invalid operation: the end is in the past")).toBe(
 			"The end is in the past",
 		);
+	});
+});
+
+describe("originText", () => {
+	it("names only the Agents that made or changed a task", () => {
+		expect(originText(task())).toBeNull();
+		expect(originText(task({ createdBy: "Claude 2" }))).toBe(
+			"Made by Claude 2",
+		);
+		expect(originText(task({ changedBy: "Codex 1" }))).toBe(
+			"Changed by Codex 1",
+		);
+		expect(
+			originText(task({ createdBy: "Claude 2", changedBy: "Codex 1" })),
+		).toBe("Made by Claude 2 · changed by Codex 1");
 	});
 });

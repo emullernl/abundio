@@ -72,6 +72,8 @@ function sample(
 		nextAt: null,
 		runsStarted: task.runs?.length ?? 0,
 		createdAt: START - 9 * DAY,
+		createdBy: null,
+		changedBy: null,
 		runs: [],
 		...task,
 	};
@@ -142,6 +144,7 @@ const samples = (): Stored[] => [
 				"Take the oldest open issue labelled ready, fix it and open a pull request.",
 			schedule: { kind: "backToBack", pauseMinutes: 0 },
 			nextAt: START + 8 * MIN,
+			createdBy: "Claude 2",
 			runsStarted: 4,
 			runs: [
 				run("demo-repeat-issues", "nothingToDo", 3 * MIN, MIN, {
@@ -167,6 +170,8 @@ const samples = (): Stored[] => [
 			input: "Look for failed webhooks in the staging log and fix their cause.",
 			schedule: { kind: "interval", minutes: 360 },
 			nextAt: START + 351 * MIN,
+			createdBy: "Claude 2",
+			changedBy: "Codex 1",
 			runsStarted: 1,
 			waiting: true,
 			targetPaneId: paneOf("ws-payments", "copilot"),
@@ -277,6 +282,8 @@ export function create(
 			nextAt: firstDue(task),
 			runsStarted: 0,
 			createdAt: Date.now(),
+			createdBy: null,
+			changedBy: null,
 			runs: [],
 		},
 		...tasks,
@@ -286,7 +293,7 @@ export function create(
 
 export function update(id: string, task: RepeatingTaskInput): null {
 	const t = find(id);
-	Object.assign(t, task);
+	Object.assign(t, task, { changedBy: null });
 	if (t.state === "active") t.nextAt = firstDue(t);
 	return null;
 }
