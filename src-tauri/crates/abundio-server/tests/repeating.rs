@@ -15,16 +15,18 @@ use serde_json::{json, Value};
 const PROFILE: &str = "00000000-0000-0000-0000-000000000001";
 
 /// Does what the first word of its prompt says, then what the test writes
-/// into `do`, and logs every start, reminder and answer of `abundio`.
+/// into `do` (or, as a line for `abundio`, into `cli-<that word>`), and logs every start, reminder and answer of `abundio`.
 const CLAUDE: &str = r#"#!/bin/bash
 prompt=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --resume) echo "resumed" >> "$FAKE_CLAUDE/log"; shift 2;;
+    --resume) echo "resumed" >> "$FAKE_CLAUDE/log"; resumed=1; shift 2;;
     *) prompt=$1; shift;;
   esac
 done
 word=${prompt%%[^a-z]*}
+me=${resumed:+resumed}
+me=${me:-$word}
 hook() {
   curl -s -m 5 -o /dev/null -X POST -H "X-Abundio-Token: $ABUNDIO_HOOK_TOKEN" --data "{\"session_id\":\"s-$$\"}" \
     "http://127.0.0.1:$ABUNDIO_HOOK_PORT/hook?event=$1&agent=claude&pty=$ABUNDIO_PTY_ID"
@@ -48,14 +50,23 @@ if [ -n "$prompt" ]; then
   esac
 fi
 while :; do
+  # A line that comes in parts is kept until its end.
   if IFS= read -r -t 0.05 line; then
+    line=$part$line; part=
     case "$line" in *"not reported this run"*) echo "reminded" >> "$FAKE_CLAUDE/log"; hook UserPromptSubmit; hook Stop;; esac
+  else
+    part=$part$line
   fi
   if mv "$FAKE_CLAUDE/do" "$FAKE_CLAUDE/doing" 2>/dev/null; then
     case "$(cat "$FAKE_CLAUDE/doing")" in
       ask) hook PermissionRequest;;
       done) report done "late but done"; hook Stop;;
     esac
+  fi
+  if mv "$FAKE_CLAUDE/cli-$me" "$FAKE_CLAUDE/asked-$me" 2>/dev/null; then
+    eval "abundio $(cat "$FAKE_CLAUDE/asked-$me")" > "$FAKE_CLAUDE/saying-$me" 2>&1 </dev/null
+    mv "$FAKE_CLAUDE/saying-$me" "$FAKE_CLAUDE/said-$me"
+    case "$(cat "$FAKE_CLAUDE/asked-$me")" in "task done"*) hook Stop;; esac
   fi
 done
 "#;
@@ -212,7 +223,7 @@ impl Setup {
         connect.args(["connect", "--data-dir"]).arg(self.dir.path());
         let (client, connection) = HostProcess::spawn(connect, Arc::new(Deaf)).unwrap();
         let app = App { client, _connection: connection };
-        app.call("client_profile_set", json!({ "profileId": PROFILE }));
+        app.call("client_profile_set", json!({ "profileId": PROFILE, "timeZone": "Asia/Tokyo" }));
         app
     }
 
@@ -244,6 +255,37 @@ impl Setup {
     }
     fn logged(&self, line: &str) -> usize {
         self.log().iter().filter(|l| l.starts_with(line)).count()
+    }
+
+    /// What `abundio <line>` answers the Agent whose prompt began with `who`.
+    fn cli(&self, who: &str, line: &str) -> Value {
+        let at = |name: &str| self.work.path().join("claude").join(format!("{name}-{who}"));
+        std::fs::write(at("new"), line).unwrap();
+        std::fs::rename(at("new"), at("cli")).unwrap();
+        let said = until(&format!("{who} never ran {line}"), || std::fs::read_to_string(at("said")).ok());
+        std::fs::remove_file(at("said")).unwrap();
+        serde_json::from_str(said.trim()).unwrap_or(Value::String(said))
+    }
+    fn refused(&self, who: &str, line: &str, code: &str) {
+        let answer = self.cli(who, line).to_string();
+        assert!(answer.contains(code), "{line} was not refused with {code}: {answer}");
+    }
+
+    /// Start an Agent as the user does, in the Workspace's first pane.
+    fn type_agent(&self, app: &App, workspace: &str, prompt: &str) -> Value {
+        let (_, pane) = app.tabs(workspace).remove(0);
+        let id = &pane["id"];
+        app.call("pty_spawn", json!({
+            "cwd": self.work.path().join("ws"), "cols": 100, "rows": 30, "ptyId": "own", "workspaceId": workspace,
+            "logId": id, "windowLabel": "main",
+        }));
+        // The name a Window gives it.
+        let patch = json!({ "op": "patch", "id": id, "set": { "ptyId": "own", "agentHandle": "Claude 1" }, "unset": [] });
+        let tab = app.call("tab_list", json!({ "workspaceId": workspace }))[0]["id"].clone();
+        app.call("layout_apply", json!({ "tabId": tab, "ops": [patch] }));
+        app.call("status_apply", json!({ "ops": [{ "op": "init", "ptyId": "own", "mode": null }] }));
+        app.call("pty_write", json!({ "ptyId": "own", "data": format!("claude {prompt}\r") }));
+        pane["id"].clone()
     }
 
     /// Let the running Agent do `what`.
@@ -428,17 +470,9 @@ fn an_existing_agent_takes_every_run() {
     let s = Setup::new();
     let app = s.app();
     let ws = s.workspace(&app);
-    let (name, pane) = app.tabs(&ws).remove(0);
-    let id = pane["id"].as_str().unwrap();
-    app.call("pty_spawn", json!({
-        "cwd": s.work.path().join("ws"), "cols": 100, "rows": 30, "ptyId": "own", "workspaceId": ws, "logId": id,
-        "windowLabel": "main",
-    }));
-    let patch = json!({ "op": "patch", "id": id, "set": { "ptyId": "own" }, "unset": [] });
-    let tab = app.call("tab_list", json!({ "workspaceId": ws }))[0]["id"].clone();
-    app.call("layout_apply", json!({ "tabId": tab, "ops": [patch] }));
-    app.call("status_apply", json!({ "ops": [{ "op": "init", "ptyId": "own", "mode": null }] }));
-    app.call("pty_write", json!({ "ptyId": "own", "data": "claude done\r" }));
+    let name = app.tabs(&ws).remove(0).0;
+    let id = s.type_agent(&app, &ws, "done");
+    let id = id.as_str().unwrap();
     // Its own pane has no Run to report.
     until("it said nothing", || s.log().iter().any(|l| l.starts_with("said") && l.contains("no_run")).then_some(()));
 
@@ -487,4 +521,88 @@ fn a_task_goes_on_after_the_server_restarts() {
     until("the next one is not skipped", || (app.states(&task) == ["interrupted", "stopped", "skipped"]).then_some(()));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(s.logged("start work"), 2);
+}
+
+/// ABUNDIO-69: an Agent makes and manages them with `abundio task`, with no
+/// app connected: the times are the user's, and a Run cannot make more.
+#[test]
+fn an_agent_makes_and_manages_tasks_with_no_app() {
+    let mut s = Setup::new();
+    let app = s.app();
+    app.call("agent_control_set_enabled", json!({ "enabled": true }));
+    let ws = s.workspace(&app);
+    let folder = s.work.path().join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    let other = app.call("workspace_create", json!({ "name": "Other", "rootFolder": folder, "profileId": PROFILE }));
+    let other = other["id"].as_str().unwrap().to_string();
+    let opened = |app: &App| app.call("workspace_restore_set", json!({ "profileId": PROFILE }))["opened"].to_string().contains(&other);
+    s.type_agent(&app, &ws, "chat");
+    until("no Agent", || (s.logged("start chat") == 1).then_some(()));
+    // One that says nonsense changes nothing.
+    app.call("client_profile_set", json!({ "profileId": PROFILE, "timeZone": "Nowhere/Land" }));
+    drop(app);
+
+    let made = s.cli("chat", "task create 'done daily' --at 09:00 --name Daily --max-runs 9");
+    let daily = &made["task"];
+    assert_eq!((&daily["schedule"], &daily["timeZone"]), (&json!("every day at 09:00"), &json!("Asia/Tokyo")), "{made}");
+    assert!(daily["nextRun"]["text"].as_str().unwrap().ends_with(" 09:00"), "{made}");
+    assert!(daily["createdBy"].as_str().unwrap().starts_with("Claude"), "{made}");
+
+    // A Run looks at all of them, and changes only its own.
+    let made = s.cli("chat", "task create 'work hard' --every 1h --name Work");
+    assert_eq!(made["task"]["agent"], "claude", "{made}");
+    until("no Run", || (s.logged("start work") == 1).then_some(()));
+    s.refused("work", "task create 'done' --every 1h", "in_run");
+    s.refused("work", "task pause Daily", "in_run");
+    s.refused("work", "task run Work", "in_run");
+    assert_eq!(s.cli("work", "task list")["tasks"].as_array().unwrap().len(), 2);
+    let changed = s.cli("work", "task update Work --every 3h");
+    assert_eq!((&changed["task"]["schedule"], &changed["task"]["lastRun"]["state"]), (&json!("every 3 hours"), &json!("running")));
+    assert!(changed["task"]["changedBy"].as_str().unwrap().starts_with("Claude"), "{changed}");
+    // Nor does a helper it starts.
+    s.cli("work", "agent start --kind claude --tab --prompt 'help out'");
+    until("no helper", || (s.logged("start help") == 1).then_some(()));
+    s.refused("help", "task create 'done' --every 1h", "in_run");
+    assert_eq!(s.cli("work", "task done 'late but done'")["run"], "good");
+    let shown = until("its Run never ended", || {
+        Some(s.cli("chat", "task show work")).filter(|v| v["runs"][0]["state"] == "good")
+    });
+    assert_eq!(shown["runs"][0]["finalText"], "late but done");
+
+    // Only making one opens a closed Workspace, and only a good one.
+    s.refused("chat", "task create 'done' --every 1h --kind nope --workspace Other", "not_found");
+    assert_eq!(s.cli("chat", "task list --workspace Other")["tasks"], json!([]));
+    let app = s.app();
+    assert!(!opened(&app));
+    drop(app);
+    let there = s.cli("chat", "task create 'done there' --back-to-back --max-runs 1 --name There --workspace Other");
+    assert_eq!(there["task"]["workspace"], "Other", "{there}");
+    let ended = until("it never ended", || {
+        Some(s.cli("chat", "task show There --workspace Other")).filter(|v| v["task"]["state"] == "ended")
+    });
+    assert_eq!(ended["runs"].as_array().unwrap().len(), 1, "{ended}");
+    let app = s.app();
+    assert!(opened(&app));
+    // The user's own edit takes the changer away.
+    let list = app.call("repeating_tasks_list", json!({ "profileId": PROFILE }));
+    let work = list.as_array().unwrap().iter().find(|t| t["name"] == "Work").unwrap();
+    app.call("repeating_task_update", json!({ "workspaceId": ws, "taskId": work["id"], "task": work }));
+    drop(app);
+    let work = s.cli("chat", "task pause Work");
+    assert_eq!(work["task"]["changedBy"], Value::Null, "{work}");
+    assert!(work["task"]["stateReason"].as_str().unwrap().starts_with("Paused by Claude"), "{work}");
+
+    // The user's time zone outlives a restart, still with no app.
+    std::thread::sleep(Duration::from_millis(3000));
+    s.stop();
+    s.start();
+    until("the Agent was not brought back", || (s.logged("resumed") >= 1).then_some(()));
+    let made = s.cli("resumed", "task create 'done' --at 09:00 --days mon --kind claude");
+    assert_eq!((&made["task"]["schedule"], &made["task"]["timeZone"]), (&json!("Mon at 09:00"), &json!("Asia/Tokyo")), "{made}");
+    assert_eq!(s.cli("resumed", "task delete Daily")["deleted"], true);
+
+    let app = s.app();
+    app.call("agent_control_set_enabled", json!({ "enabled": false }));
+    s.refused("resumed", "task list", "disabled");
+    s.refused("resumed", "task done x", "no_run");
 }

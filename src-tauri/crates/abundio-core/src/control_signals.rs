@@ -18,10 +18,14 @@ use crate::status_machine::Mode;
 
 pub const CHANGED_EVENT: &str = "agent-signals-changed";
 
+pub fn runs_agent(host: &Host<'_>, caller: &Caller) -> bool {
+    host.status.view(&caller.pty_id).is_some_and(|v| v.mode == Mode::Agent)
+}
+
 /// Refuse a caller whose pane runs no Agent: a plain shell has no Agent to
 /// speak for (ADR-0056).
 pub fn require_agent(host: &Host<'_>, caller: &Caller) -> Result<(), CtlError> {
-    if host.status.view(&caller.pty_id).is_some_and(|v| v.mode == Mode::Agent) {
+    if runs_agent(host, caller) {
         return Ok(());
     }
     Err(err("agents_only", "only an Agent can do this, and your pane is running a plain shell"))

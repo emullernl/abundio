@@ -80,7 +80,10 @@ pub async fn host_join(
     tauri::async_runtime::spawn_blocking(move || {
         crate::remote_windows::connect(&app, &host_id, ask.then_some(label.as_str()))?;
         router
-            .call_on(&host_id, &label, "client_profile_set", serde_json::json!({ "profileId": remote_profile_id }))
+            .call_on(&host_id, &label, "client_profile_set", serde_json::json!({
+                "profileId": remote_profile_id,
+                "timeZone": abundio_core::repeating_schedule::machine_time_zone(),
+            }))
             .map_err(crate::host_commands::remote_error)?;
         Ok(())
     })

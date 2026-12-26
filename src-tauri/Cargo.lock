@@ -73,6 +73,7 @@ dependencies = [
  "dashmap",
  "dirs 5.0.1",
  "git2",
+ "iana-time-zone",
  "ignore",
  "keyring",
  "libz-sys",

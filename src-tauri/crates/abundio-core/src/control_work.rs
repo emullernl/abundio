@@ -384,6 +384,7 @@ impl Work<'_> {
         typed: Option<String>,
         place: impl FnOnce() -> Result<(), CtlError>,
     ) -> Result<String, CtlError> {
+        crate::repeating_control::note_started(self.host, self.caller, &pane.id)?;
         self.starter(&self.owner()?).start(workspace_id, pane, None, typed, None, place)
     }
 
@@ -398,6 +399,7 @@ impl Work<'_> {
     }
 
     fn open_tab_in(&self, workspace_id: &str, name: Option<&str>, pane: &NewPane) -> Result<Placed, CtlError> {
+        crate::repeating_control::note_started(self.host, self.caller, &pane.id)?;
         self.starter(&self.owner()?).open_tab(workspace_id, name, pane)
     }
 

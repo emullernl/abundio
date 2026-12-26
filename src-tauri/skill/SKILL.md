@@ -1,6 +1,6 @@
 ---
 name: abundio
-description: Inside an Abundio pane (ABUNDIO_AGENT_TOKEN set), use whenever the user asks for anything beyond your own pane — open, start or spin up a new or helper agent ("open a new agent", "start Codex on this", "start another Claude in a new pane"); open a new pane, tab, split or terminal, or run something in another one; work in a new git worktree, or in parallel in another pane or worktree; prompt, check on, read, review or wait for another agent or pane; read or add to the Workspace notes; notify the user or show progress. Use it even when the user does not say "Abundio" or "skill". The `abundio` command lists, reads, prompts, starts and waits for the agents and panes of your Workspace and of the other Workspaces of your Profile. Outside an Abundio pane it does nothing; for work you can do yourself, such as your own subagents, it is not needed.
+description: Inside an Abundio pane (ABUNDIO_AGENT_TOKEN set), use whenever the user asks for anything beyond your own pane — open, start or spin up a new or helper agent ("open a new agent", "start Codex on this", "start another Claude in a new pane"); open a new pane, tab, split or terminal, or run something in another one; work in a new git worktree, or in parallel in another pane or worktree; prompt, check on, read, review or wait for another agent or pane; read or add to the Workspace notes; notify the user or show progress; set up, change, pause or check a repeating task ("run this every hour", "every weekday at nine"). Use it even when the user does not say "Abundio" or "skill". The `abundio` command lists, reads, prompts, starts and waits for the agents and panes of your Workspace and of the other Workspaces of your Profile. Outside an Abundio pane it does nothing; for work you can do yourself, such as your own subagents, it is not needed.
 ---
 
 # Abundio: other agents and panes
@@ -150,7 +150,42 @@ task, end by reporting it, from your own pane, once the work is over:
 - `abundio task failed "<reason>"`: you could not do it.
 
 Without a report the run counts as failed. In any other pane these answer
-`no_run`; you cannot make or change repeating tasks yourself.
+`no_run`. During a run you, and the helpers you started, can only list and
+show repeating tasks, and `task update` or `task pause` the one you are a run
+of; anything else is `in_run`.
+
+## Repeating tasks
+
+Abundio can start an agent on the same task again and again: every so often,
+at set times, or back-to-back. Make, change, start, stop, pause, resume or
+delete one only when the user asks for it.
+
+`abundio task create "<text>" <schedule>` makes one, active at once, in your
+own Workspace. The schedule is one of `--every 2h`, `--at 09:00 --days
+weekdays` (without `--days`: every day) or `--back-to-back` (`--pause 10m`
+between two runs). `--every` and `--back-to-back` start the first run right
+away. Write the text as a full task for an agent that knows nothing of this
+conversation. How to report the end of a run is added to it.
+
+- Each run gets a new Tab and an agent of your own kind; `--kind <agent>`
+  picks another. Use `--agent <name>` only when the user asks for an existing
+  agent, and tell them that every run replaces that agent's conversation.
+- `--max-runs 10`, `--ends 2027-01-31` and `--time-limit 1h` set limits.
+  Without them it goes on until someone stops it, so suggest one.
+- Times are on the clock of the user's computer; `--time-zone
+  Europe/Amsterdam` sets another.
+- Afterwards tell the user the schedule with its time zone, when it ends (or
+  that it does not), the next run, and where the runs happen: the reply has
+  all of it. If runs will come while they are away, add that `abundio task`,
+  and what else the task needs, must be allowed in the agent's own settings,
+  or a run waits for a permission.
+
+`abundio task list` shows the tasks of your Workspace (`--all`: of the whole
+Profile), `abundio task show <task>` one with its last runs. `<task>` is its
+name or id. `abundio task update <task>` changes only what you give it, such as
+`--prompt "<new text>"` or `--every 4h`, from the next run on. `pause`,
+`resume`, `run` (start one now), `stop` (end the run going on) and `delete`
+take the task and nothing else. See `abundio help task`.
 
 ## Reaching the user
 
@@ -178,7 +213,7 @@ each is open. Add `--workspace <name>` to any command to act there, e.g.
 - Stay in your own Workspace unless the user names another one or asks you
   to work across them.
 - A Workspace that is not open is opened for your call, which starts all its
-  agents. Never do that uninvited.
+  agents. Never do that uninvited. (Of the `task` commands only `create` does.)
 - A new pane in another Workspace always gets a Tab of its own there.
 
 ### Workspaces on another machine

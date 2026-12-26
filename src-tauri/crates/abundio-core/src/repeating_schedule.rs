@@ -25,11 +25,72 @@ pub enum Schedule {
     Times { days: Vec<u8>, time: String, time_zone: String },
 }
 
+/// The time zone this computer's clock is in; `None` when it does not say by
+/// name, which must never pass for UTC.
+pub fn machine_time_zone() -> Option<String> {
+    let zone = iana_time_zone::get_timezone().ok().filter(|z| z.parse::<Tz>().is_ok());
+    if zone.is_none() {
+        log::warn!("[repeating] this computer does not name its time zone");
+    }
+    zone
+}
+
+/// `at` as the clock in `zone` shows it: `Mon 2026-12-28 09:00`.
+pub fn clock_text(at: i64, zone: &str) -> String {
+    let zone = zone.parse::<Tz>().unwrap_or(Tz::UTC);
+    DateTime::<Utc>::from_timestamp_millis(at)
+        .map(|t| t.with_timezone(&zone).format("%a %Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// The moment the clock in `zone` shows `local`.
+pub fn moment_in(zone: &str, local: chrono::NaiveDateTime) -> Option<i64> {
+    moment(&zone.parse::<Tz>().ok()?, local)
+}
+
+fn minutes_text(minutes: u32) -> String {
+    let (n, unit) = match minutes {
+        m if m % 1440 == 0 => (m / 1440, "day"),
+        m if m % 60 == 0 => (m / 60, "hour"),
+        m => (m, "minute"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+fn days_text(days: &[u8]) -> String {
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let has: Vec<u8> = (1..=7).map(|d| d % 7).filter(|d| days.contains(d)).collect();
+    match has.as_slice() {
+        [_, _, _, _, _, _, _] => "every day".into(),
+        [1, 2, 3, 4, 5] => "weekdays".into(),
+        [6, 0] => "weekends".into(),
+        some => some.iter().map(|d| NAMES[usize::from(*d)]).collect::<Vec<_>>().join(", "),
+    }
+}
+
 fn time_of(text: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(text, "%H:%M").ok().filter(|_| text.len() == 5)
 }
 
 impl Schedule {
+    /// In words, without the time zone: `weekdays at 09:00`.
+    pub fn text(&self) -> String {
+        match self {
+            Schedule::Interval { minutes } => format!("every {}", minutes_text(*minutes)),
+            Schedule::BackToBack { pause_minutes: 0 } => "back-to-back".into(),
+            Schedule::BackToBack { pause_minutes } => format!("back-to-back, {} apart", minutes_text(*pause_minutes)),
+            Schedule::Times { days, time, .. } => format!("{} at {time}", days_text(days)),
+        }
+    }
+
+    /// The time zone of its set times.
+    pub fn time_zone(&self) -> Option<&str> {
+        match self {
+            Schedule::Times { time_zone, .. } => Some(time_zone),
+            _ => None,
+        }
+    }
+
     /// Why it cannot be saved.
     pub fn check(&self) -> Result<(), String> {
         match self {
@@ -46,7 +107,7 @@ impl Schedule {
                     return Err("a weekday is 0 (Sunday) to 6 (Saturday)".into());
                 }
                 time_of(time).ok_or_else(|| format!("{time:?} is not a time (HH:MM)"))?;
-                time_zone.parse::<Tz>().map(|_| ()).map_err(|_| format!("{time_zone:?} is not a time zone"))
+                time_zone.parse::<Tz>().map(|_| ()).map_err(|_| format!("{time_zone:?} is not a time zone; use a name such as Europe/Amsterdam"))
             }
         }
     }
@@ -176,6 +237,22 @@ mod tests {
         let first = night.first(at("2026-10-24T12:00:00Z")).unwrap();
         assert_eq!(first, at("2026-10-25T02:30:00+02:00"));
         assert_eq!(night.after_start(first), Some(at("2026-10-26T02:30:00+01:00")));
+    }
+
+    #[test]
+    fn reads_as_words_and_clock_times() {
+        assert_eq!(times(&[1, 2, 3, 4, 5], "09:00").text(), "weekdays at 09:00");
+        assert_eq!(times(&[0, 6], "09:00").text(), "weekends at 09:00");
+        assert_eq!(times(&[0, 3, 1], "09:00").text(), "Mon, Wed, Sun at 09:00");
+        assert_eq!(times(EVERY_DAY, "09:00").text(), "every day at 09:00");
+        assert_eq!(Schedule::Interval { minutes: 60 }.text(), "every 1 hour");
+        assert_eq!(Schedule::BackToBack { pause_minutes: 5 }.text(), "back-to-back, 5 minutes apart");
+        let monday = at("2026-12-28T08:00:00Z");
+        assert_eq!(clock_text(monday, "Europe/Amsterdam"), "Mon 2026-12-28 09:00");
+        assert_eq!(clock_text(monday, "America/New_York"), "Mon 2026-12-28 03:00");
+        let nine = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(moment_in("Europe/Amsterdam", nine), Some(monday));
+        assert!(machine_time_zone().is_none_or(|z| z.parse::<Tz>().is_ok()));
     }
 
     #[test]
