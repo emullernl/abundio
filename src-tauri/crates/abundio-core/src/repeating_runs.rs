@@ -767,7 +767,7 @@ impl Repeating {
                 reply(said)
             }
             RunState::Failed if report != Report::Failed => {
-                if let Some(run) = store.correct_repeating_run(run.id, report, text)? {
+                if let Some(run) = store.correct_repeating_run(run.id, report, text, now_ms())? {
                     if let Some(now) = run.pane_id.as_deref().and_then(|p| host.control.clear_flag(p, None)) {
                         crate::control_signals::changed(host, &profile_of(host, &task), &now);
                     }
