@@ -169,6 +169,10 @@ pub fn apply(
     if let Some(session) = &session_id {
         status.note_agent_session(pty_id, agent, session);
     }
+    // After the session is known: a new one drops what the last one listed.
+    if let Some(work) = hook_route::background_work(agent, event, &payload).filter(|_| adopted) {
+        status.set_background_work(pty_id, work);
+    }
     // Last: entering agent mode above starts the pane's session facts afresh.
     if adopted && agent == "vibe" && event == "session_start" {
         status.set_main_session(pty_id, hook_route::session_id(agent, event, &payload));
@@ -351,6 +355,40 @@ mod tests {
         hook_in(&s, "claude", "UserPromptSubmit", "{}", 20_000);
         let last = hook_in(&s, "claude", "Stop", &running(&[]), 30_000);
         assert_eq!(last.updates.last().unwrap().view.as_ref().unwrap().state, DotState::Ready);
+    }
+
+    #[test]
+    fn what_a_turn_end_lists_is_kept_until_the_next_or_until_the_agent_ends() {
+        use crate::status_store::BackgroundWork::{Nothing, Runs, Unknown};
+        const SHELL: &str = r#"{"session_id":"a","background_tasks":[{"id":"x","type":"shell","status":"running"}]}"#;
+        let s = store_with(Mode::Agent);
+        let work = || s.background_work("p");
+        assert_eq!(work(), Unknown);
+        hook_in(&s, "claude", "UserPromptSubmit", r#"{"session_id":"a"}"#, 0);
+        hook_in(&s, "claude", "Stop", SHELL, 1);
+        // The pane is Ready all the same.
+        assert_eq!((work(), s.view("p").unwrap().state), (Runs, DotState::Ready));
+        hook_in(&s, "claude", "UserPromptSubmit", r#"{"session_id":"a"}"#, 2);
+        // Another Agent inside the pane says nothing of the pane's own.
+        hook_in(&s, "qwen", "Stop", r#"{"session_id":"q","background_tasks":[]}"#, 3);
+        assert_eq!(work(), Runs);
+        hook_in(&s, "claude", "Stop", r#"{"session_id":"a","background_tasks":[]}"#, 4);
+        assert_eq!(work(), Nothing);
+        hook_in(&s, "claude", "Stop", r#"{"session_id":"a"}"#, 5);
+        assert_eq!(work(), Unknown);
+
+        let ends: [&dyn Fn(); 4] = [
+            &|| drop(hook_in(&s, "claude", "SessionEnd", r#"{"session_id":"a"}"#, 7)),
+            &|| drop(hook_in(&s, "claude", "UserPromptSubmit", r#"{"session_id":"b"}"#, 7)),
+            &|| drop(s.apply_from_host("p", StatusEvent::AgentExited, &StatusConfig::default())),
+            &|| s.remove("p"),
+        ];
+        for (i, end) in ends.iter().enumerate() {
+            hook_in(&s, "claude", "Stop", SHELL, 6);
+            assert_eq!(work(), Runs, "{i}");
+            end();
+            assert_eq!(work(), Unknown, "{i}");
+        }
     }
 
     #[test]

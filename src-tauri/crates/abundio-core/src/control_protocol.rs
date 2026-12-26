@@ -203,6 +203,26 @@ impl PendingRequests {
 #[derive(Default)]
 pub struct WaitGraph {
     edges: Mutex<HashMap<String, (String, String)>>,
+    /// The terminals that wait, one entry per open wait, those carried to a
+    /// Joined profile's Host included (no edges: their other end is no pane of
+    /// this computer). By terminal, not pane: a wait can outlive the terminal
+    /// it was made in, and says nothing of the pane's next one.
+    waiting: Mutex<Vec<String>>,
+}
+
+/// A wait that is open until this is dropped.
+pub struct OpenWait<'a> {
+    graph: &'a WaitGraph,
+    pty_id: String,
+}
+
+impl Drop for OpenWait<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.graph.waiting.lock().unwrap();
+        if let Some(i) = waiting.iter().position(|p| *p == self.pty_id) {
+            waiting.swap_remove(i);
+        }
+    }
 }
 
 impl WaitGraph {
@@ -220,6 +240,17 @@ impl WaitGraph {
 
     pub fn remove(&self, id: &str) {
         self.edges.lock().unwrap().remove(id);
+    }
+
+    /// The terminal `pty_id` begins to wait on a pane, here or elsewhere.
+    pub fn open_wait(&self, pty_id: &str) -> OpenWait<'_> {
+        self.waiting.lock().unwrap().push(pty_id.to_string());
+        OpenWait { graph: self, pty_id: pty_id.to_string() }
+    }
+
+    /// Whether the terminal has a wait open.
+    pub fn is_waiting(&self, pty_id: &str) -> bool {
+        self.waiting.lock().unwrap().iter().any(|p| p == pty_id)
     }
 }
 
@@ -2849,6 +2880,18 @@ mod tests {
         assert!(g.try_add("w1", "a", "b"));
         g.remove("w1");
         assert!(g.try_add("w2", "b", "a"));
+    }
+
+    #[test]
+    fn a_terminal_is_waiting_only_while_a_wait_of_its_own_is_open() {
+        let g = WaitGraph::default();
+        assert!(!g.is_waiting("a"));
+        let (one, two) = (g.open_wait("a"), g.open_wait("a"));
+        assert!(g.is_waiting("a") && !g.is_waiting("b"));
+        drop(one);
+        assert!(g.is_waiting("a"));
+        drop(two);
+        assert!(!g.is_waiting("a"));
     }
 
     #[test]

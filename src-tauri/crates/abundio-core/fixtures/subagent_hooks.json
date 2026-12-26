@@ -1,5 +1,5 @@
 {
-	"_comment": "Hooks recorded from the real Agents in December 2026 (Claude Code 2.1.346, Qwen Code 0.29.10, Grok Build 1.0.112, Codex 0.177.4, Copilot 1.0.125, Kimi Code 2.10.0), without the fields no rule reads.",
+	"_comment": "Hooks recorded from the real Agents in December 2026 (Claude Code 2.1.346, Qwen Code 0.29.10, Grok Build 1.0.112, Codex 0.177.4, Copilot 1.0.125, Kimi Code 2.10.0; those with a shell from Claude Code 2.1.358), without the fields no rule reads.",
 	"agents": {
 		"claude": [
 			{
@@ -39,6 +39,41 @@
 					"hook_event_name": "Stop",
 					"stop_hook_active": false,
 					"background_tasks": []
+				}
+			},
+			{
+				"note": "turn over, a shell runs",
+				"event": "Stop",
+				"payload": {
+					"session_id": "2bfa9730-6939-4f84-8c2d-3f5c708f0059",
+					"permission_mode": "default",
+					"hook_event_name": "Stop",
+					"stop_hook_active": false,
+					"background_tasks": [
+						{
+							"id": "b473pkmpo",
+							"type": "shell",
+							"status": "running"
+						},
+						{
+							"id": "bmtja9ujb",
+							"type": "shell",
+							"status": "running"
+						}
+					],
+					"session_crons": []
+				}
+			},
+			{
+				"note": "turn over, the shell ended",
+				"event": "Stop",
+				"payload": {
+					"session_id": "2bfa9730-6939-4f84-8c2d-3f5c708f0059",
+					"permission_mode": "default",
+					"hook_event_name": "Stop",
+					"stop_hook_active": false,
+					"background_tasks": [],
+					"session_crons": []
 				}
 			},
 			{

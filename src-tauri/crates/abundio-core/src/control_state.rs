@@ -20,9 +20,10 @@ pub struct Flag {
     pub at: i64,
     /// The Agent, as a notification names it.
     pub by: String,
-    /// Put here by the server after it restarted, not by the Agent
-    /// (ADR-0101): it stays when the Agent starts, works or leaves, and
-    /// raises no notification of its own.
+    /// For the user alone to clear: it stays when the Agent starts, works or
+    /// leaves, and raises no notification of its own. Put here by the server,
+    /// after a restart (ADR-0101) or about a Run, or the Agent's own once a
+    /// Run's reminder was typed over it (`keep_flag`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
 }
@@ -103,6 +104,23 @@ impl ControlState {
         self.edit(pane_id, workspace_id, |s| s.flag = Some(flag))
     }
 
+    /// The pane's flag, if any, outlives the Agent's next Turn: Abundio is
+    /// about to start that Turn, not the user.
+    pub fn keep_flag(&self, pane_id: &str) -> Option<PaneSignals> {
+        self.edit(pane_id, "", |s| {
+            if let Some(flag) = &mut s.flag {
+                flag.restart = true;
+            }
+        })
+    }
+
+    /// As `set_flag`, but only on a pane without one.
+    pub fn set_flag_if_none(&self, pane_id: &str, workspace_id: &str, flag: Flag) -> Option<PaneSignals> {
+        self.edit(pane_id, workspace_id, |s| {
+            s.flag.get_or_insert(flag);
+        })
+    }
+
     pub fn set_progress(&self, pane_id: &str, workspace_id: &str, text: Option<String>) -> Option<PaneSignals> {
         self.edit(pane_id, workspace_id, |s| s.progress = text)
     }
@@ -161,6 +179,19 @@ mod tests {
 
     fn flag(id: &str) -> Flag {
         Flag { id: id.into(), message: "look".into(), at: 1, by: "Claude 1".into(), restart: false }
+    }
+
+    #[test]
+    fn a_kept_flag_is_the_same_one_and_stays_when_the_agent_leaves() {
+        let s = ControlState::new();
+        assert_eq!(s.keep_flag("p"), None);
+        s.set_flag("p", "w", flag("f"));
+        let kept = s.keep_flag("p").unwrap().flag.unwrap();
+        assert_eq!((kept.id.as_str(), kept.message.as_str(), kept.restart), ("f", "look", true));
+        assert_eq!(s.keep_flag("p"), None, "no news");
+        assert_eq!(s.agent_left("p"), None);
+        assert!(s.set_flag_if_none("p", "w", flag("g")).is_none());
+        assert!(s.clear_flag("p", Some("f")).unwrap().flag.is_none());
     }
 
     #[test]

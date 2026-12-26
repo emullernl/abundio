@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use serde_json::Value;
 
 use crate::status_machine::StatusEvent;
+use crate::status_store::BackgroundWork;
 
 /// A hook's transition; [`HookTransition::status`] gives the status
 /// machine's.
@@ -440,6 +441,42 @@ const ENDED: &[&str] = &["completed", "failed", "cancelled", "canceled", "killed
 /// Entries in such a list that never run Subagents themselves.
 const RUNS_NO_SUBAGENTS: &[&str] = &["shell", "monitor"];
 
+/// The entries of an Agent's own list that have not ended. `None` when there
+/// is no list or it cannot be read.
+fn not_ended(list: Option<&Value>) -> Option<Vec<&Value>> {
+    let entries = list?.as_array()?;
+    if entries.iter().any(|e| nonempty(Some(e), "id").is_none()) {
+        return None;
+    }
+    let ended = |e: &Value| nonempty(Some(e), "status").is_some_and(|s| ENDED.contains(&s));
+    Some(entries.iter().filter(|e| !ended(e)).collect())
+}
+
+/// An Agent's own list of what still runs, under either name.
+fn background_list(p: &Value) -> Option<&Value> {
+    present(p, "background_tasks").or_else(|| present(p, "backgroundTasks"))
+}
+
+/// What an Agent says of its **Background work** as its Turn ends; `None` for
+/// any other hook. A wake-up it scheduled for itself is in a list of its own,
+/// and one that is missing says nothing. Qwen Code's list seems to hold
+/// Subagents only, so an empty one proves nothing there.
+pub fn background_work(agent: &str, event: &str, p: &Value) -> Option<BackgroundWork> {
+    let own_turn_end = event == "Stop" && nonempty(Some(p), "subagentType").is_none();
+    if !own_turn_end || !matches!(agent, "claude" | "qwen" | "grok") {
+        return None;
+    }
+    let wakes_itself = ["session_crons", "sessionCrons", "crons"]
+        .iter()
+        .any(|key| p.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()));
+    Some(match not_ended(background_list(p)) {
+        _ if wakes_itself => BackgroundWork::Runs,
+        Some(running) if !running.is_empty() => BackgroundWork::Runs,
+        Some(_) if agent != "qwen" => BackgroundWork::Nothing,
+        _ => BackgroundWork::Unknown,
+    })
+}
+
 /// The Subagents an Agent's own list says it runs, and whether it may leave
 /// some out, because other work in it can run Subagents the list does not name
 /// (a workflow). `None` when there is no list or it cannot be read: that is
@@ -447,12 +484,9 @@ const RUNS_NO_SUBAGENTS: &[&str] = &["shell", "monitor"];
 fn listed_subagents(list: Option<&Value>) -> Option<(Vec<String>, bool)> {
     let mut ids = Vec::new();
     let mut partial = false;
-    for entry in list?.as_array()? {
+    for entry in not_ended(list)? {
         let entry = Some(entry);
         let id = nonempty(entry, "id")?;
-        if nonempty(entry, "status").is_some_and(|s| ENDED.contains(&s)) {
-            continue;
-        }
         match nonempty(entry, "type").unwrap_or("subagent") {
             "subagent" => ids.push(id.to_string()),
             other => partial |= !RUNS_NO_SUBAGENTS.contains(&other),
@@ -471,7 +505,7 @@ fn present<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
 /// too.
 fn listing_agent(event: &str, p: &Value) -> Option<SubagentRoute> {
     let id = ["agent_id", "agentId", "subagentId"].iter().find_map(|key| nonempty(Some(p), key));
-    let listed = listed_subagents(present(p, "background_tasks").or_else(|| present(p, "backgroundTasks")));
+    let listed = listed_subagents(background_list(p));
     match event {
         "SubagentStart" => {
             let agent_id = id?.to_string();
@@ -1178,6 +1212,52 @@ mod tests {
             list(&["general-purpose-call_9ba47439"], false, false),
         ];
         assert_eq!(real("qwen", "stop, its list has finished ones"), stop);
+    }
+
+    #[test]
+    fn a_turn_end_says_whether_background_work_runs() {
+        use BackgroundWork::*;
+        let recorded = |agent: &str, note: &str| {
+            let (event, payload) = recorded_hook(agent, note);
+            background_work(agent, &event, &payload)
+        };
+        assert_eq!(recorded("claude", "turn over, a shell runs"), Some(Runs));
+        assert_eq!(recorded("claude", "turn over, the shell ended"), Some(Nothing));
+        assert_eq!(recorded("claude", "turn over, one runs"), Some(Runs));
+        assert_eq!(recorded("claude", "stop, its list still has it"), None, "a Subagent's own");
+        assert_eq!(recorded("qwen", "turn over, two run"), Some(Runs));
+        assert_eq!(recorded("grok", "turn over, some run"), Some(Runs));
+        assert_eq!(recorded("grok", "the last Stop has no list"), Some(Unknown));
+        // Neither moves the Subagents of the pane.
+        assert_eq!(real("claude", "turn over, a shell runs"), [list(&[], true, false), go(Ready)]);
+
+        let says = |agent: &str, p: Value| background_work(agent, "Stop", &p);
+        for kind in ["shell", "monitor", "workflow", "one yet to come"] {
+            let one = |status: &str| json!({ "background_tasks": [{ "id": "x", "type": kind, "status": status }] });
+            assert_eq!(says("claude", one("running")), Some(Runs), "{kind}");
+            assert_eq!(says("claude", one("pending")), Some(Runs), "{kind}");
+            for over in ENDED {
+                assert_eq!(says("claude", one(over)), Some(Nothing), "{kind} {over}");
+                assert_eq!(says("qwen", one(over)), Some(Unknown), "{kind} {over}");
+            }
+        }
+        for (agent, tasks, wakes, empty) in [
+            ("claude", "background_tasks", "session_crons", Nothing),
+            ("grok", "backgroundTasks", "sessionCrons", Nothing),
+            ("qwen", "background_tasks", "crons", Unknown),
+        ] {
+            assert_eq!(says(agent, json!({ tasks: [] })), Some(empty), "{agent}");
+            assert_eq!(says(agent, json!({ tasks: [], wakes: [] })), Some(empty), "{agent}");
+            assert_eq!(says(agent, json!({ tasks: [], wakes: [{ "id": "w" }] })), Some(Runs), "{agent}");
+            assert_eq!(says(agent, json!({ tasks: "?", wakes: [{}] })), Some(Runs), "{agent}");
+            for unreadable in [Value::Null, json!("none"), json!([{ "type": "shell" }]), json!([null])] {
+                assert_eq!(says(agent, json!({ tasks: unreadable, wakes: [] })), Some(Unknown), "{agent}");
+            }
+            assert_eq!(says(agent, json!({})), Some(Unknown), "{agent}");
+        }
+        assert_eq!(says("grok", json!({ "backgroundTasks": [], "subagentType": "explore" })), None);
+        assert_eq!(says("codex", json!({ "background_tasks": [] })), None);
+        assert_eq!(background_work("claude", "StopFailure", &json!({ "background_tasks": [] })), None);
     }
 
     fn claude_list(background_tasks: Value) -> HookStep {
