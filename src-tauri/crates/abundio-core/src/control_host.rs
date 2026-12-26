@@ -547,7 +547,6 @@ impl crate::control_local::Effects for HostEffects<'_> {
     /// shows the pane may be asleep, or there may be none. A prompt is not
     /// sent to a Waiting Agent, and a Working one stays so.
     fn input(&self, pane_id: &str, _data: &str) {
-        use crate::status_machine::{DotState, Key, StatusEvent};
         let was_restart = self.host.control.has_restart_flag(pane_id);
         if let Some(now) = self.host.control.clear_flag(pane_id, None) {
             if was_restart {
@@ -555,6 +554,29 @@ impl crate::control_local::Effects for HostEffects<'_> {
             }
             crate::control_signals::changed(self.host, self.profile_id, &now);
         }
+        self.keystroke(pane_id);
+    }
+}
+
+/// What Abundio types by itself (a Run's reminder): as [`HostEffects`], but
+/// the pane's Attention flag stays, because the user has not seen it.
+pub struct OwnEffects<'a>(pub HostEffects<'a>);
+
+impl crate::control_local::Effects for OwnEffects<'_> {
+    fn begin(&self, caller_pane: &str, target_pane: &str, by: &str, kind: &str) -> String {
+        self.0.begin(caller_pane, target_pane, by, kind)
+    }
+    fn end(&self, id: &str) {
+        self.0.end(id)
+    }
+    fn input(&self, pane_id: &str, _data: &str) {
+        self.0.keystroke(pane_id)
+    }
+}
+
+impl HostEffects<'_> {
+    fn keystroke(&self, pane_id: &str) {
+        use crate::status_machine::{DotState, Key, StatusEvent};
         let Some(pty) = self.host.ptys.pty_of_pane(pane_id) else { return };
         let settled = self
             .host
@@ -658,6 +680,17 @@ fn handle_on_host(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Req
     }
 }
 
+/// The pane a call waits on, and for how long at most; `None`: it waits on
+/// none.
+fn wait_of(request: &Request) -> Option<(&Target, Option<u64>)> {
+    match request {
+        Request::AgentWait { target, timeout_ms, .. }
+        | Request::PaneWatch { target, timeout_ms, .. }
+        | Request::AgentPrompt { target, wait: true, timeout_ms, .. } => Some((target, *timeout_ms)),
+        _ => None,
+    }
+}
+
 /// The calls that may wait on another pane: a wait that would close a loop
 /// of Agents waiting on each other is refused first.
 fn wait_or_read(
@@ -668,14 +701,8 @@ fn wait_or_read(
     profile_id: &str,
     cancel: &crossbeam_channel::Receiver<Value>,
 ) -> Result<Value, Answer> {
-    let (limit, wait_target) = match request {
-        Request::AgentWait { target, timeout_ms, .. }
-        | Request::PaneWatch { target, timeout_ms, .. }
-        | Request::AgentPrompt { target, wait: true, timeout_ms, .. } => {
-            (timeout_ms.map(Duration::from_millis), Some(target))
-        }
-        _ => (None, None),
-    };
+    let (wait_target, limit) = wait_of(request).unzip();
+    let limit = limit.flatten().map(Duration::from_millis);
     let graph = host.waits;
     let wait_id = uuid::Uuid::new_v4().to_string();
     if let Some(target) = wait_target {
@@ -688,6 +715,7 @@ fn wait_or_read(
             ));
         }
     }
+    let _open = wait_target.map(|_| graph.open_wait(&caller.pty_id));
     let live = HostLive { host };
     let effects = HostEffects { host, profile_id };
     let outcome = match request {
@@ -894,12 +922,30 @@ fn serve_inner(
         if container_reach(host, &caller).is_some() {
             return (container_scope_answer(), format!("{who} op=forward refused"));
         }
-        if let Some(answer) = forward.forward(host, &caller, &host_name, argv, retry, client_id.clone()) {
+        if let Some(answer) = carry(&**forward, host, &caller, &host_name, argv, retry, client_id.clone()) {
             let who = format!("caller={} ws={} op=forward host={host_name}", caller.pane_id, caller.workspace_id);
             return (answer, who);
         }
     }
     run_call(host, &caller, cwd, argv, retry, client_id)
+}
+
+/// Let `forward` carry the call. The caller counts as waiting meanwhile if
+/// the call is a wait: this computer's wait graph sees nothing else of it.
+fn carry(
+    forward: &dyn ControlForward,
+    host: &Host<'_>,
+    caller: &Caller,
+    host_name: &str,
+    argv: Vec<String>,
+    retry: bool,
+    client_id: Option<String>,
+) -> Option<Answer> {
+    let waits = split_workspace(&argv)
+        .and_then(|(_, rest)| parse_args(&rest))
+        .is_ok_and(|parsed| matches!(&parsed, Parsed::Request(r) if wait_of(r).is_some()));
+    let _open = waits.then(|| host.waits.open_wait(&caller.pty_id));
+    forward.forward(host, caller, host_name, argv, retry, client_id)
 }
 
 /// Carries a call to a Joined profile's Host (the desktop app's, set once
@@ -1432,6 +1478,57 @@ mod tests {
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// What a carried call finds in this computer's wait graph.
+    struct Looks(std::sync::Mutex<Vec<bool>>);
+    impl ControlForward for Looks {
+        fn forward(&self, host: &Host<'_>, caller: &Caller, _: &str, _: Vec<String>, _: bool, _: Option<String>) -> Option<Answer> {
+            self.0.lock().unwrap().push(host.waits.is_waiting(&caller.pty_id));
+            None
+        }
+        fn cancel(&self, _: &Caller, _: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_wait_carried_to_a_host_is_open_only_while_it_is_carried() {
+        let w = crate::host_api::tests::world();
+        let host = crate::host_api::tests::host_of(&w);
+        let caller = Caller {
+            pty_id: "t1".into(),
+            pane_id: "p1".into(),
+            workspace_id: "w".into(),
+            window_label: "w1".into(),
+            label: None,
+            plain_shell: false,
+        };
+        let looks = Looks(Default::default());
+        for argv in [
+            v(&["agent", "wait", "Two"]),
+            v(&["agent", "prompt", "Two", "hi", "--wait", "--workspace", "app"]),
+            v(&["pane", "watch", "p2", "--match", "done"]),
+            v(&["agent", "prompt", "Two", "hi"]),
+            v(&["agent", "list"]),
+        ] {
+            assert!(carry(&looks, &host, &caller, "box", argv, false, None).is_none());
+            assert!(!host.waits.is_waiting("t1"));
+        }
+        assert_eq!(*looks.0.lock().unwrap(), [true, true, true, false, false]);
+    }
+
+    #[test]
+    fn typing_of_its_own_leaves_the_flag_and_a_prompt_takes_it() {
+        use crate::control_local::Effects;
+        let w = crate::host_api::tests::world();
+        let host = crate::host_api::tests::host_of(&w);
+        let flag = crate::control_state::Flag { id: "f".into(), message: "look".into(), at: 1, by: "Claude 1".into(), restart: false };
+        w.control.set_flag("p1", "w", flag);
+        OwnEffects(HostEffects { host: &host, profile_id: "p" }).input("p1", "x");
+        assert_eq!(w.control.list(|_| true).len(), 1);
+        HostEffects { host: &host, profile_id: "p" }.input("p1", "x");
+        assert!(w.control.list(|_| true).is_empty());
     }
 
     /// ADR-0065: a Host's Agent or Workspace is named after the last `@`.

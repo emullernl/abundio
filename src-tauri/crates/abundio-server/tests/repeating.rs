@@ -27,8 +27,10 @@ done
 word=${prompt%%[^a-z]*}
 me=${resumed:+resumed}
 me=${me:-$word}
+# What it lists as running at the end of a Turn; nothing: it sends no list.
+tasks=
 hook() {
-  curl -s -m 5 -o /dev/null -X POST -H "X-Abundio-Token: $ABUNDIO_HOOK_TOKEN" --data "{\"session_id\":\"s-$$\"}" \
+  curl -s -m 5 -o /dev/null -X POST -H "X-Abundio-Token: $ABUNDIO_HOOK_TOKEN" --data "{\"session_id\":\"s-$$\"${tasks:+,\"background_tasks\":$tasks}}" \
     "http://127.0.0.1:$ABUNDIO_HOOK_PORT/hook?event=$1&agent=claude&pty=$ABUNDIO_PTY_ID"
 }
 report() { echo "said $(abundio task "$@" 2>&1)" >> "$FAKE_CLAUDE/log"; }
@@ -44,7 +46,17 @@ if [ -n "$prompt" ]; then
     last) report done --last "nothing left"; hook Stop;;
     failed) report failed "no network"; hook Stop;;
     wait) report wait 3 "No open items"; hook Stop;;
-    silent) hook Stop;;
+    silent) tasks='[]'; hook Stop;;
+    unlisted) hook Stop;;
+    shell) tasks='[{"id":"b1","type":"shell","status":"running"}]'; hook Stop;;
+    helper)
+      hook Stop
+      # One wait that times out, then one that is interrupted.
+      (
+        echo "waited $(abundio agent wait 'Claude 1' --timeout 3500 2>&1)" >> "$FAKE_CLAUDE/log"
+        abundio agent wait 'Claude 1' --timeout 0 & wait=$!
+        sleep 3; kill $wait; wait $wait; echo "interrupted" >> "$FAKE_CLAUDE/log"
+      ) >/dev/null 2>&1 </dev/null & ;;
     crash) exit 3;;
     work) ;;
   esac
@@ -53,13 +65,14 @@ while :; do
   # A line that comes in parts is kept until its end.
   if IFS= read -r -t 0.05 line; then
     line=$part$line; part=
-    case "$line" in *"not reported this run"*) echo "reminded" >> "$FAKE_CLAUDE/log"; hook UserPromptSubmit; hook Stop;; esac
+    case "$line" in *"not reported this run"*) echo "reminded" >> "$FAKE_CLAUDE/log"; [ -n "$deaf" ] && continue; hook UserPromptSubmit; hook Stop;; esac
   else
     part=$part$line
   fi
   if mv "$FAKE_CLAUDE/do" "$FAKE_CLAUDE/doing" 2>/dev/null; then
     case "$(cat "$FAKE_CLAUDE/doing")" in
       ask) hook PermissionRequest;;
+      deaf) deaf=1;;
       done) report done "late but done"; hook Stop;;
     esac
   fi
@@ -191,7 +204,7 @@ impl Setup {
             .arg(self.dir.path())
             .env("HOME", self.dir.path().join("home"))
             .env("FAKE_CLAUDE", self.work.path().join("claude"))
-            .env("ABUNDIO_TEST_REPEATING", "tick=100,quiet=2000,turn_end=4000,gone=500,error=500,minute=1500,typing=1500,closed=500")
+            .env("ABUNDIO_TEST_REPEATING", "tick=100,quiet=2000,long=5000,turn_end=4000,gone=500,error=500,minute=1500,typing=1500,closed=500")
             .env("PATH", format!("{}:{}", self.work.path().join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env_remove("XDG_CONFIG_HOME")
             .stdout(Stdio::null())
@@ -407,6 +420,64 @@ fn a_silent_run_is_reminded_once_fails_and_is_corrected_later() {
     assert_eq!(run["finalText"], "late but done");
     until("its Tab stays", || (app.tabs(&ws).len() == 1).then_some(()));
     assert_eq!(app.flags(), 0);
+}
+
+/// ABUNDIO-71: a background shell the Agent lists keeps its Run going, with a
+/// reminder now and then, until the Agent no longer answers one.
+#[test]
+fn a_run_with_a_listed_shell_goes_on_while_its_agent_answers() {
+    let s = Setup::new();
+    let app = s.app();
+    let ws = s.workspace(&app);
+    let task = s.task(&app, &ws, "shell", hourly(json!({})));
+    until("no Agent", || (s.logged("start shell") == 1).then_some(()));
+    std::thread::sleep(Duration::from_millis(3500));
+    assert_eq!((s.logged("reminded"), app.states(&task)), (0, vec!["running".to_string()]), "not yet");
+    until("no second reminder", || (s.logged("reminded") == 2).then_some(()));
+    assert_eq!((app.states(&task), app.flags(), app.notices().len()), (vec!["running".to_string()], 0, 0));
+    s.tell("deaf");
+    let run = app.run_in(&task, "failed");
+    assert_eq!((&run["reason"], s.logged("reminded")), (&json!("The agent did not say how it went"), 3));
+}
+
+/// One that does not say what runs is trusted once it answers: the user is
+/// asked to look, once, and a good end takes that back.
+#[test]
+fn a_run_whose_agent_lists_nothing_goes_on_after_an_answer_and_is_marked_once() {
+    let s = Setup::new();
+    let app = s.app();
+    let ws = s.workspace(&app);
+    let task = s.task(&app, &ws, "unlisted", hourly(json!({})));
+    until("no mark", || (app.flags() == 1).then_some(()));
+    assert_eq!((s.logged("reminded"), app.states(&task)), (1, vec!["running".to_string()]));
+    assert_eq!(app.notices(), ["Task unlisted is still going, but its agent has not said why it waits"]);
+    until("no second reminder", || (s.logged("reminded") == 2).then_some(()));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!((app.flags(), app.notices().len(), app.states(&task)), (1, 0, vec!["running".to_string()]));
+    s.tell("done");
+    app.run_in(&task, "good");
+    until("the mark stays", || (app.flags() == 0).then_some(()));
+    assert_eq!(app.notices(), [""; 0]);
+}
+
+/// A wait on another pane is never interrupted by a reminder. Once it timed
+/// out or was cancelled, the Run is quiet as any other.
+#[test]
+fn a_run_that_waits_on_another_pane_is_left_alone() {
+    let s = Setup::new();
+    let app = s.app();
+    app.call("agent_control_set_enabled", json!({ "enabled": true }));
+    let ws = s.workspace(&app);
+    s.type_agent(&app, &ws, "work");
+    until("no worker", || (s.logged("start work") == 1).then_some(()));
+    let task = s.task(&app, &ws, "helper", hourly(json!({})));
+    until("no Run", || (s.logged("start helper") == 1).then_some(()));
+    until("the waits never ended", || (s.logged("interrupted") == 1).then_some(()));
+    assert!(s.log().iter().any(|l| l.starts_with("waited") && l.contains("timeout")), "{:?}", s.log());
+    assert_eq!((s.logged("reminded"), app.states(&task), app.flags()), (0, vec!["running".to_string()], 0));
+    until("no reminder", || (s.logged("reminded") == 1).then_some(()));
+    assert_eq!(s.cli("helper", "task done 'late but done'")["run"], "good");
+    app.run_in(&task, "good");
 }
 
 /// The Agent asks something with nobody there; the user answers later, and

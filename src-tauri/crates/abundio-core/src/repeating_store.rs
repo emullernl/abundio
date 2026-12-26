@@ -745,6 +745,11 @@ impl WorkspaceStore {
             }
             if let Some(text) = notice {
                 set_notice(c, &task.id, Some(&text), Some(&run))?;
+            } else {
+                // That it was still going, not told yet.
+                let of_this = "UPDATE repeating_tasks SET notice = NULL, notice_pane_id = NULL, notice_run_id = NULL
+                     WHERE id = ?1 AND notice_run_id = ?2";
+                c.execute(of_this, params![task.id, run_id])?;
             }
             prune(c, &task.id)?;
             Ok(get_run(c, run_id)?)
@@ -816,6 +821,22 @@ impl WorkspaceStore {
     /// show it; `None`: no longer.
     pub fn set_repeating_question(&self, task_id: &str, pane_id: Option<&str>) -> Result<(), AbundioError> {
         self.repeating(|c| Ok(set_question(c, task_id, pane_id)?))
+    }
+
+    /// `run` goes on, and Abundio cannot tell what its Agent waits for. What an
+    /// earlier Run left to tell stays instead. `false`: the Run has ended.
+    pub fn repeating_run_still_going(&self, run_id: i64) -> Result<bool, AbundioError> {
+        self.repeating(|c| {
+            let Some(run) = get_run(c, run_id)?.filter(|r| r.state == RunState::Running) else { return Ok(false) };
+            let task = get_task(c, &run.task_id)?.ok_or_else(gone)?;
+            let taken: bool =
+                c.query_row("SELECT notice IS NOT NULL FROM repeating_tasks WHERE id = ?1", [&task.id], |r| r.get(0))?;
+            if !taken {
+                let text = format!("{} is still going, but its agent has not said why it waits", task.input.name);
+                set_notice(c, &task.id, Some(&text), Some(&run))?;
+            }
+            Ok(true)
+        })
     }
 
     /// Take what the Profile's user must be told: the first Client to ask
