@@ -38,6 +38,8 @@ function run(
 		reason: null,
 		finalText: null,
 		paneId: null,
+		times: 1,
+		firstStartedAt: START - ago,
 		...more,
 	};
 }
@@ -131,6 +133,31 @@ const samples = (): Stored[] => [
 			],
 		},
 		"Work through the backlog",
+	),
+	sample(
+		"demo-repeat-issues",
+		{
+			workspaceId: "ws-acme",
+			input:
+				"Take the oldest open issue labelled ready, fix it and open a pull request.",
+			schedule: { kind: "backToBack", pauseMinutes: 0 },
+			nextAt: START + 8 * MIN,
+			runsStarted: 4,
+			runs: [
+				run("demo-repeat-issues", "nothingToDo", 3 * MIN, MIN, {
+					reason: "No open issues labelled ready",
+					finalText:
+						"No open issues labelled ready.\n\nTwo issues are open (#318 and #321), but both still wait for a decision.",
+					times: 7,
+					firstStartedAt: START - 71 * MIN,
+				}),
+				run("demo-repeat-issues", "good", 96 * MIN, 22 * MIN, {
+					finalText:
+						"Fixed #312: the cart keeps its items after signing in. Opened a pull request with a test.",
+				}),
+			],
+		},
+		"Fix issues that are ready",
 	),
 	sample(
 		"demo-repeat-webhooks",
@@ -283,7 +310,11 @@ export function act(id: string, action: RepeatingAction): null {
 		if (running) refuse("A run of this task is going on");
 		t.runsStarted += 1;
 		t.runs = [
-			{ ...run(t.id, "running", 0, null), startedAt: Date.now() },
+			{
+				...run(t.id, "running", 0, null),
+				startedAt: Date.now(),
+				firstStartedAt: Date.now(),
+			},
 			...t.runs,
 		];
 	} else {

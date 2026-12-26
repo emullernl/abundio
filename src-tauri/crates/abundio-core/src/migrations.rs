@@ -126,6 +126,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("037_note_revision", include_str!("../migrations/037_note_revision.sql")),
     ("038_interrupted_agents", include_str!("../migrations/038_interrupted_agents.sql")),
     ("039_repeating_tasks", include_str!("../migrations/039_repeating_tasks.sql")),
+    ("040_nothing_to_do_runs", include_str!("../migrations/040_nothing_to_do_runs.sql")),
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -643,6 +644,62 @@ mod tests {
             )
             .unwrap();
         assert!(applied);
+    }
+
+    /// Migration 040 makes the table of Runs anew: what is in it stays, and so
+    /// do the rules of its indexes.
+    #[test]
+    fn runs_from_before_nothing_to_do_survive() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT 0);").unwrap();
+        for (name, sql) in MIGRATIONS.iter().take_while(|(name, _)| *name != "040_nothing_to_do_runs") {
+            apply_one(&conn, name, sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workspaces (id, name, root_folder, profile_id)
+                 VALUES ('w', 'App', '/tmp/app', '00000000-0000-0000-0000-000000000001');
+             INSERT INTO repeating_tasks (id, workspace_id, name, input, prompt, agent_id, schedule, state, created_at)
+                 VALUES ('t', 'w', 'T', 'i', 'p', 'claude', '{}', 'active', 1);
+             INSERT INTO repeating_task_runs
+                 (id, task_id, state, started_at, ended_at, reason, final_text, pane_id, pty_id, opened_tab, report, process_id)
+                 VALUES (4, 't', 'failed', 10, 20, 'why', 'text', 'pane', 'pty', 1, 'failed', 7),
+                        (9, 't', 'running', 30, NULL, NULL, NULL, 'pane2', NULL, 0, NULL, 8);",
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT json_array(id, task_id, state, started_at, ended_at, reason, final_text, pane_id, pty_id,
+                     opened_tab, report, process_id, wait_seconds, times, first_started_at)
+                 FROM repeating_task_runs ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                r#"[4,"t","failed",10,20,"why","text","pane","pty",1,"failed",7,null,1,null]"#,
+                r#"[9,"t","running",30,null,null,null,"pane2",null,0,null,8,null,1,null]"#,
+            ]
+        );
+        let add = |state: &str| {
+            let sql = "INSERT INTO repeating_task_runs (task_id, state, started_at, process_id) VALUES ('t', ?1, 40, 1)";
+            conn.execute(sql, [state])
+        };
+        assert!(add("running").is_err(), "one at a time");
+        assert!(add("other").is_err());
+        add("nothingToDo").unwrap();
+        assert_eq!(conn.last_insert_rowid(), 10);
+        let indexes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_repeating_task_runs_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(indexes, 2);
+        conn.execute("DELETE FROM workspaces WHERE id = 'w'", []).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM repeating_task_runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "they still go with their task");
     }
 
     /// Regression test for the bug where migration 008's PRAGMA foreign_keys

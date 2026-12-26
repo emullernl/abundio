@@ -6,12 +6,14 @@ import {
 	type RepeatForm,
 	type RepeatingRun,
 	type RepeatingTask,
+	RUN_LABEL,
 	readRepeatForm,
 	refusalText,
 	repeatFormOf,
 	runLengthText,
 	scheduleText,
 	taskMood,
+	timesText,
 	withEnds,
 } from "../repeatingTasks";
 
@@ -40,6 +42,8 @@ const run = (change: Partial<RepeatingRun> = {}): RepeatingRun => ({
 	reason: null,
 	finalText: null,
 	paneId: null,
+	times: 1,
+	firstStartedAt: NOW,
 	...change,
 });
 const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
@@ -246,6 +250,19 @@ describe("texts", () => {
 		);
 		expect(runLengthText(run({ endedAt: null }), NOW + 120_000)).toBe("2 min");
 		expect(runLengthText(run({ state: "skipped" }), NOW)).toBe("");
+	});
+
+	it("says how many Runs with nothing to do a line stands for", () => {
+		expect(RUN_LABEL.nothingToDo).toBe("Nothing to do");
+		const line = run({
+			state: "nothingToDo",
+			startedAt: NOW,
+			times: 12,
+			firstStartedAt: NOW - 3 * 3_600_000,
+		});
+		expect(timesText(line, NOW)).toBe("12 times since 09:00");
+		expect(runLengthText(line, NOW)).toBe("1 min");
+		expect(timesText(run({ state: "nothingToDo" }), NOW)).toBe("");
 	});
 
 	it("shows a refusal without its prefix", () => {

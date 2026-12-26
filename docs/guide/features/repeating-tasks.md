@@ -17,7 +17,7 @@ A **Repeating task** is a task that Abundio starts for you over and over: every 
    - **At set times**: on the weekdays you pick, at one time of day. The time is in the time zone of the computer you made the task on, also when it runs on a Host elsewhere.
    - **Back-to-back**: the next run starts when the last one ends, after a pause if you fill one in. The first run starts right away.
 3. Set limits if you want them:
-   - **Stop after (runs)**: the task ends after this many runs.
+   - **Stop after (runs)**: the task ends after this many runs. Runs with [nothing to do](#when-there-is-nothing-to-do) do not count.
    - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
    - **Ends**: **Never**, or **On a date**. A date starts at one week from today, at the end of the day; change it as you like. Without a time the task ends at the end of that day.
 4. Under **Where**, choose where each run happens:
@@ -43,6 +43,7 @@ Abundio adds a short instruction to your task: the Agent must report the end of 
 | --- | --- |
 | `abundio task done "<summary>"` | The run went well. |
 | `abundio task done --last "<summary>"` | The run went well and nothing is left to do, so the task ends. |
+| `abundio task wait <seconds> "<reason>"` | There was nothing to do now, but there may be later. Only in a back-to-back task: the next run waits this long. |
 | `abundio task failed "<reason>"` | The Agent could not do it. |
 
 They work only in the pane of a run. **Show prompt** in the dialog shows your task without this instruction.
@@ -50,12 +51,25 @@ They work only in the pane of a run. **Show prompt** in the dialog shows your ta
 A run ends in one of these ways:
 
 - **Good**: the Agent reported that it is done. The Tab made for the run closes, unless you typed in it.
-- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first, unless you typed something in its pane that may not be sent yet. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good.
+- **Nothing to do**: the Agent found no work and asked to wait. Its Tab closes as after a good run.
+- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first, unless you typed something in its pane that may not be sent yet. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good; if it reports **wait**, it becomes nothing to do. A task that has paused or ended by then stays so until you resume it.
 - **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
 - **Interrupted**: Abundio stopped during the run.
 - **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
 
 After three failed runs in a row the task pauses itself. It also pauses when its Agent is switched off or the pane it uses is closed.
+
+### When there is nothing to do
+
+In a **back-to-back** task the Agent can say that it found no work, and how long to wait before the next run: from 1 second to 4 weeks. This saves the tokens of starting an Agent again and again for nothing. You can say in the task how long it should wait, for example "if there are no open issues, wait half an hour"; otherwise the Agent is advised to wait 5 minutes or more.
+
+- The next run starts after that time, or after the task's own pause if that is longer. **Run now**, or **Pause** and then **Resume**, starts one without waiting.
+- Several such runs in a row are one line in the list of runs, with how many there were, since when, and the latest reason.
+- They do not count towards **Stop after (runs)**, and they start the count of failed runs in a row again.
+
+:::caution[A task that never finds work does not stop by itself]
+Because these runs do not count, **Stop after (runs)** does not end a task that never finds work. Set an end date if it should not go on forever, and a pause if you want a minimum time between runs.
+:::
 
 ## The overview
 
@@ -76,7 +90,7 @@ A task that has reached its number of runs or its end date can be resumed only a
 
 ## When you are told
 
-A run that goes well is silent: no notification, and no number on the app icon. You are told when:
+A run that goes well, or finds nothing to do, is silent: no notification, and no number on the app icon. You are told when:
 
 - an Agent asks you something during a run (the task then says **Waiting for you**)
 - a run fails

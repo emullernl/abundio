@@ -36,10 +36,12 @@ if [ -n "$prompt" ]; then
   hook UserPromptSubmit
   echo "this is $word"
   case "$prompt" in *"abundio task done --last"*) ;; *) echo "not told how to report" >> "$FAKE_CLAUDE/log";; esac
+  case "$prompt" in *"abundio task wait"*) echo "told to wait" >> "$FAKE_CLAUDE/log";; esac
   case "$word" in
     done) report done "it is done"; hook Stop;;
     last) report done --last "nothing left"; hook Stop;;
     failed) report failed "no network"; hook Stop;;
+    wait) report wait 3 "No open items"; hook Stop;;
     silent) hook Stop;;
     crash) exit 3;;
     work) ;;
@@ -289,6 +291,39 @@ fn runs_go_on_with_no_app_and_their_tabs_close() {
     let task = s.task(&app, &task.workspace, "last", json!({}));
     until("it never ended", || (app.task(&task)["state"] == "ended").then_some(()));
     assert_eq!(app.states(&task), ["good"]);
+}
+
+/// A Run that finds no work asks to wait: its Tab closes, and the next one
+/// comes after the wait, not before, also with no app there.
+#[test]
+fn a_run_with_nothing_to_do_waits_before_the_next() {
+    let s = Setup::new();
+    let app = s.app();
+    let ws = s.workspace(&app);
+    let task = s.task(&app, &ws, "wait", json!({ "maxRuns": 1 }));
+    let first = app.run_in(&task, "nothingToDo");
+    assert_eq!((&first["reason"], &first["times"]), (&json!("No open items"), &json!(1)));
+    let due = app.task(&task)["nextAt"].as_i64().unwrap();
+    assert_eq!(due, first["endedAt"].as_i64().unwrap() + 3000);
+    until("its Tab stays", || (app.tabs(&ws).len() == 1).then_some(()));
+    drop(app);
+    until("no second run", || (s.logged("said") == 2).then_some(()));
+    let app = s.app();
+    let second = until("not one line", || app.runs(&task).pop().filter(|r| r["times"] == 2));
+    assert_eq!(app.states(&task), ["nothingToDo"]);
+    assert_eq!(second["firstStartedAt"], first["startedAt"]);
+    assert!(second["startedAt"].as_i64().unwrap() >= due, "{second} before {due}");
+    assert_eq!((app.flags(), app.notices().len(), s.logged("told to wait")), (0, 0, 2));
+    assert_eq!(app.task(&task)["runsStarted"], 0);
+    app.act(&task, "pause").unwrap();
+
+    // Refused where the user chose the times; the Run can still be reported.
+    let fixed = s.task(&app, &ws, "wait", hourly(json!({})));
+    until("not refused", || s.log().iter().any(|l| l.contains("not_back_to_back")).then_some(()));
+    assert_eq!(app.states(&fixed), ["running"]);
+    s.tell("done");
+    app.run_in(&fixed, "good");
+    assert_eq!(s.logged("told to wait"), 2, "not told of it either");
 }
 
 #[test]

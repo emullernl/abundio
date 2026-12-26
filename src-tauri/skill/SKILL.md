@@ -141,6 +141,12 @@ task, end by reporting it, from your own pane, once the work is over:
   your Tab after this turn, unless the user typed in it.
 - `abundio task done --last "<short summary>"`: done, and nothing is left for
   a later run, so the repeating task ends.
+- `abundio task wait <seconds> "<reason>"`: there was nothing to do now, but
+  there may be later. The next run starts after that time (1 second to 4
+  weeks), or after the task's own pause if that is longer. If the task says
+  how long to wait, use that; otherwise 300 seconds or more, by how soon there
+  may be new work. Only for a back-to-back task, whose prompt then names it;
+  in any other it answers `not_back_to_back`: use `done`.
 - `abundio task failed "<reason>"`: you could not do it.
 
 Without a report the run counts as failed. In any other pane these answer
