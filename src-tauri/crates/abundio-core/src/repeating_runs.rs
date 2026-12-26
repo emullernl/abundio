@@ -763,11 +763,16 @@ impl Repeating {
                 let effects = OwnEffects(HostEffects { host, profile_id: &profile });
                 let live = crate::control_host::HostLive { host };
                 // The Turn it starts would clear the Agent's own flag, too.
-                if let Some(now) = host.control.keep_flag(pane) {
-                    crate::control_signals::changed(host, &profile, &now);
+                let kept = host.control.keep_flag(pane);
+                if let Some(now) = &kept {
+                    crate::control_signals::changed(host, &profile, now);
                 }
                 if let Err(e) = crate::control_local::send_prompt(&live, &effects, pane, pty, &reminder(is_back_to_back(task))) {
                     log::warn!("[repeating] run {}: no reminder: {}", run.id, e.message);
+                    let flag = kept.and_then(|now| now.flag);
+                    if let Some(now) = flag.and_then(|f| host.control.release_flag(pane, &f.id)) {
+                        crate::control_signals::changed(host, &profile, &now);
+                    }
                     follow.hold_reminder();
                 }
             }

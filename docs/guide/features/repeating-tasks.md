@@ -111,7 +111,7 @@ An Agent may stop typing while its work goes on: a long build runs in the backgr
 | Claude Code or Grok Build says that nothing is running | The Agent gets one reminder after 2 minutes. The run fails after 2 more quiet minutes, also when the Agent answered without reporting. |
 | Any other Agent, and Qwen Code when it lists nothing | The Agent gets a reminder after 2 minutes. If it does not answer within 2 minutes, the run fails. If it answers, the run goes on, with a reminder every 30 minutes. |
 
-In the last case Abundio cannot tell whether the Agent is waiting or is asking you something. So, once per run, it marks the pane with "Still going, but it has not said why it waits" and sends you a notification. Have a look: if the Agent asked a question, answer it. The mark goes away when you look at the pane, or when the run ends well.
+In the last case Abundio cannot tell whether the Agent is waiting or is asking you something. So, once per run, it marks the pane with "Still going, but it has not said why it waits" and sends you a notification. Have a look: if the Agent asked a question, answer it. The mark goes away when you look at the pane or when the run ends; a failed run replaces it with its own mark.
 
 If you typed something in the pane that may not be sent yet, Abundio does not send a reminder, because that would send your text too. The run then fails after the same time, unless the Agent's background work is known to be running.
 

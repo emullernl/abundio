@@ -114,6 +114,15 @@ impl ControlState {
         })
     }
 
+    /// Undo `keep_flag` for the flag `id`: that Turn did not start.
+    pub fn release_flag(&self, pane_id: &str, id: &str) -> Option<PaneSignals> {
+        self.edit(pane_id, "", |s| {
+            if let Some(flag) = s.flag.as_mut().filter(|f| f.id == id) {
+                flag.restart = false;
+            }
+        })
+    }
+
     /// As `set_flag`, but only on a pane without one.
     pub fn set_flag_if_none(&self, pane_id: &str, workspace_id: &str, flag: Flag) -> Option<PaneSignals> {
         self.edit(pane_id, workspace_id, |s| {
@@ -189,6 +198,9 @@ mod tests {
         let kept = s.keep_flag("p").unwrap().flag.unwrap();
         assert_eq!((kept.id.as_str(), kept.message.as_str(), kept.restart), ("f", "look", true));
         assert_eq!(s.keep_flag("p"), None, "no news");
+        assert_eq!(s.release_flag("p", "another"), None);
+        assert!(!s.release_flag("p", "f").unwrap().flag.unwrap().restart);
+        assert!(s.keep_flag("p").is_some());
         assert_eq!(s.agent_left("p"), None);
         assert!(s.set_flag_if_none("p", "w", flag("g")).is_none());
         assert!(s.clear_flag("p", Some("f")).unwrap().flag.is_none());
