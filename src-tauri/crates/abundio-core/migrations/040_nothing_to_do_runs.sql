@@ -15,7 +15,8 @@ CREATE TABLE repeating_task_runs_new (
     opened_tab INTEGER NOT NULL DEFAULT 0,
     -- The Run report, from when it came to the end of the Run.
     report TEXT CHECK (report IN ('done', 'last', 'failed', 'wait')),
-    -- With `wait`: how long, in seconds.
+    -- With `wait`: how long, in seconds from `ended_at`. After a report that
+    -- came late it holds the delay too, so it is not what the Agent asked for.
     wait_seconds INTEGER,
     -- The process that started it: only that one follows it.
     process_id INTEGER NOT NULL,

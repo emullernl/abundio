@@ -320,6 +320,14 @@ fn next_after(schedule: &Schedule, end: i64, state: RunState, report: Option<Rep
     })
 }
 
+/// Whether the user resumed the task after `run` ended: they asked for a Run
+/// without waiting, so no wait of that one holds any more.
+fn resumed_since(conn: &Connection, run: &Run) -> rusqlite::Result<bool> {
+    let resumed: i64 =
+        conn.query_row("SELECT failures_from FROM repeating_tasks WHERE id = ?1", [&run.task_id], |r| r.get(0))?;
+    Ok(run.ended_at.is_some_and(|end| end <= resumed))
+}
+
 /// Take a Run that had nothing to do off the number the limit counts.
 fn uncount(conn: &Connection, task_id: &str) -> rusqlite::Result<()> {
     conn.execute("UPDATE repeating_tasks SET runs_started = MAX(runs_started - 1, 0) WHERE id = ?1", [task_id])?;
@@ -456,10 +464,7 @@ impl WorkspaceStore {
                 (_, Schedule::Times { .. }) | (None, _) => input.schedule.first(now),
                 (Some(run), Schedule::Interval { .. }) => input.schedule.after_start(run.started_at).map(|at| at.max(now)),
                 (Some(run), Schedule::BackToBack { .. }) => {
-                    // Resumed after that Run: its wait is over.
-                    let resumed: i64 =
-                        c.query_row("SELECT failures_from FROM repeating_tasks WHERE id = ?1", [id], |r| r.get(0))?;
-                    let report = run.report.filter(|_| run.ended_at.is_none_or(|end| end > resumed));
+                    let report = if resumed_since(c, &run)? { None } else { run.report };
                     let next = run.ended_at.and_then(|end| next_after(&input.schedule, end, run.state, report));
                     next.map(|at| at.max(now))
                 }
@@ -752,7 +757,7 @@ impl WorkspaceStore {
             if state == RunState::NothingToDo && task.state == TaskState::Active {
                 let newer = runs_where(c, "task_id = ?1 AND id > ?2 AND state != 'skipped' LIMIT 1", params![task.id, run_id])?;
                 let next = run.ended_at.and_then(|end| next_after(&task.input.schedule, end, state, Some(report)));
-                if newer.is_empty() && next > task.next_at {
+                if newer.is_empty() && next > task.next_at && !resumed_since(c, &run)? {
                     c.execute("UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1", params![task.id, next])?;
                 }
             }
@@ -1078,6 +1083,15 @@ pub(crate) mod tests {
         run(&s, &id, RunState::Good, 50);
         s.correct_repeating_run(failed.id, wait, "x", 100).unwrap().unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(51 + 2 * MINUTE));
+        // Resumed since: the user asked for a Run without waiting, also after an edit.
+        let failed = run(&s, &id, RunState::Failed, 52);
+        s.pause_repeating_task(&id).unwrap();
+        s.resume_repeating_task(&id, 55).unwrap();
+        s.correct_repeating_run(failed.id, wait, "x", 57).unwrap().unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(55));
+        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 0 }), 58).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(58));
+        s.update_repeating_task(&id, &input(&ws, AGAIN), 58).unwrap();
         // Paused stays paused.
         let failed = run(&s, &id, RunState::Failed, 60);
         s.pause_repeating_task(&id).unwrap();
