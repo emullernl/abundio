@@ -549,6 +549,12 @@ impl WorkspaceStore {
             .optional()?)
     }
 
+    /// The Workspace's name, or `None` if it no longer exists.
+    pub fn name_of(&self, workspace_id: &str) -> Result<Option<String>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT name FROM workspaces WHERE id = ?1", [workspace_id], |r| r.get(0)).optional()?)
+    }
+
     /// The Workspace's kind (`"work"` / `"orchestrator"`), or `None` if it no
     /// longer exists.
     pub fn kind_of(&self, workspace_id: &str) -> Result<Option<String>, AbundioError> {

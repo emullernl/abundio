@@ -84,6 +84,7 @@ pub mod pty_manager;
 pub mod pty_redraw;
 pub mod pty_sizes;
 pub mod recordings;
+pub mod repeating_control;
 pub mod repeating_runs;
 pub mod repeating_schedule;
 pub mod repeating_store;

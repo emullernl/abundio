@@ -35,6 +35,47 @@ An Agent that asks for permission waits until you answer, also at night. Before 
 ```
 :::
 
+## Ask an agent to set one up
+
+You can also ask an Agent you are working with, in your own words: "check the open pull requests every weekday at nine" or "pause the dependency task". It uses the `abundio` command, which it knows from the Abundio skill. The task is active at once: you are not asked to approve it. The Agent should tell you when the task runs, when it ends and where the runs happen.
+
+The overview shows which Agent made a task and which one changed it last, such as **Made by Claude 2 · changed by Codex 1**. When you edit the task yourself, the "changed by" part goes away.
+
+This needs [agent control](orchestrator.md#agent-control) to be on. You can use the same commands yourself in any terminal of Abundio:
+
+| Command | What it does |
+| --- | --- |
+| `abundio task list` | Lists the tasks of this Workspace; with `--all`, of the whole Profile. |
+| `abundio task show <task>` | Shows one task and its last 10 runs; `--runs <n>` for up to 50. |
+| `abundio task create "<text>" <schedule>` | Makes a task. It opens the Workspace if that was closed. |
+| `abundio task update <task> …` | Changes only what you give. `--prompt "<text>"` replaces the text. |
+| `abundio task pause <task>` | Pauses it; a run that is going on finishes first. |
+| `abundio task resume <task>` | Lets it go on. |
+| `abundio task run <task>` | Starts a run now. |
+| `abundio task stop <task>` | Ends the run that is going on. |
+| `abundio task delete <task>` | Removes the task and its past runs. |
+
+`<task>` is the task's name or its id. Add `--workspace <name>` for a task in another Workspace.
+
+These options go with `create` and `update`:
+
+| Option | What it means |
+| --- | --- |
+| `--every 30m` | On an interval, in minutes (`m`), hours (`h`) or days (`d`). |
+| `--at 09:00 --days weekdays` | At a set time: `daily` (when you leave out `--days`), `weekdays`, `weekends`, or a list such as `mon,wed`. |
+| `--back-to-back --pause 10m` | Again as soon as the last run ended, or after the pause. |
+| `--time-zone Europe/Amsterdam` | The time zone of `--at` and `--ends`. Without it, that of your own computer. |
+| `--max-runs 10` | Ends after this many runs. |
+| `--ends 2027-01-31` | Ends on this date, at the end of the day; `"2027-01-31 18:00"` for a time. |
+| `--time-limit 1h` | The longest a run may take. |
+| `--kind codex` | Which kind of Agent each run starts, in a new Tab. |
+| `--agent "Claude 2"` | Use this existing Agent. Each run replaces its conversation. |
+| `--name "Check the build"` | The name in the overview. |
+
+With `update` you can also take something away: `--no-max-runs`, `--no-end`, `--no-time-limit`, and `--new-tab` instead of an existing Agent.
+
+**During a run**, the Agent and the helpers it started can look at your tasks, but change or pause only the task they are working on. They cannot make new tasks, or start, stop, resume or delete any. This way a task that nobody is watching cannot multiply.
+
 ## How a run ends
 
 Abundio adds a short instruction to your task: the Agent must report the end of the run with one of these commands.

@@ -970,15 +970,15 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
         "repeating_task_create" => {
             let a = a!(c, raw, { workspace_id: String, task: crate::repeating_store::TaskInput });
-            json(crate::repeating_runs::create(host, &a.workspace_id, a.task)?)?
+            json(crate::repeating_runs::create(host, &a.workspace_id, a.task, None)?)?
         }
         "repeating_task_update" => {
             let a = a!(c, raw, { workspace_id: String, task_id: String, task: crate::repeating_store::TaskInput });
-            json(crate::repeating_runs::update(host, &a.workspace_id, &a.task_id, a.task)?)?
+            json(crate::repeating_runs::update(host, &a.workspace_id, &a.task_id, a.task, None)?)?
         }
         "repeating_task_act" => {
             let a = a!(c, raw, { workspace_id: String, task_id: String, action: crate::repeating_runs::Action });
-            json(crate::repeating_runs::act(host, &a.workspace_id, &a.task_id, a.action)?)?
+            json(crate::repeating_runs::act(host, &a.workspace_id, &a.task_id, a.action, None)?)?
         }
         "repeating_notices_claim" => {
             json(host.workspaces.take_repeating_notices(&a!(c, raw, { profile_id: String }).profile_id)?)?
@@ -1077,9 +1077,10 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         // Agent control for an Agent on the calling Client's computer
         // (ADR-0065): its answer as the `abundio` command would get it.
         "control_call" => {
-            let a = a!(c, raw, { argv: Vec<String>, label: String, owner: String, request_id: Option<String> });
+            let a = a!(c, raw, { argv: Vec<String>, label: String, owner: String, request_id: Option<String>, plain_shell: Option<bool> });
+            let plain = a.plain_shell.unwrap_or(false);
             let answer =
-                crate::control_host::call_from_client(host, client, a.argv, &a.label, &a.owner, a.request_id);
+                crate::control_host::call_from_client(host, client, a.argv, &a.label, &a.owner, plain, a.request_id);
             serde_json::json!({ "status": answer.status, "body": answer.body })
         }
         // An owner on the Client's computer closed (`owner`), or the Client
@@ -1098,7 +1099,11 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             json(crate::control_host::cancel_from_client(host, client, &a.owner, &a.request_id))?
         }
         "client_profile_set" => {
-            host.clients.set_profile(client, &a!(c, raw, { profile_id: String }).profile_id);
+            let a = a!(c, raw, { profile_id: String, time_zone: Option<String> });
+            host.clients.set_profile(client, &a.profile_id);
+            if let Some(zone) = a.time_zone {
+                crate::repeating_control::note_client_time_zone(host, &zone);
+            }
             Value::Null
         }
         _ => return Ok(None),
@@ -2126,6 +2131,7 @@ pub(crate) mod tests {
             workspace_id: workspace_id.into(),
             window_label: "w1".into(),
             label: None,
+            plain_shell: false,
         }
     }
 

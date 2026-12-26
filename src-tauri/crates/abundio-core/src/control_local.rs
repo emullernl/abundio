@@ -1130,6 +1130,7 @@ mod tests {
             workspace_id: id.clone(),
             window_label: "main".into(),
             label: None,
+            plain_shell: false,
         };
         (fake, id, caller)
     }

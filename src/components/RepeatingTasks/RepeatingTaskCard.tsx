@@ -19,6 +19,7 @@ import {
 	MOOD_LABEL,
 	momentText,
 	nextText,
+	originText,
 	type RepeatingAction,
 	type RepeatingTask,
 	RUN_LABEL,
@@ -70,6 +71,7 @@ export function RepeatingTaskCard({
 	const agent = agents.find((a) => a.id === task.agentId);
 	const Icon = getAgentIconComponent(task.agentId);
 	const mood = taskMood(task);
+	const origin = originText(task);
 	const running = task.lastRun?.state === "running";
 	const paneId = task.lastRun?.paneId ?? task.targetPaneId;
 	const reachable = !!paneId && !!findPaneLocation(paneId);
@@ -169,6 +171,14 @@ export function RepeatingTaskCard({
 								{RUN_LABEL[task.lastRun.state].toLowerCase()}
 							</span>
 							{task.lastRun.reason && ` — ${task.lastRun.reason}`}
+						</div>
+					)}
+					{origin && (
+						<div
+							className="break-words"
+							style={{ fontSize: 12, color: "var(--fg-secondary)" }}
+						>
+							{origin}
 						</div>
 					)}
 				</div>

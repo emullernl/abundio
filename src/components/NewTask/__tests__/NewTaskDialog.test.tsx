@@ -96,6 +96,8 @@ const saved = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	nextAt: null,
 	runsStarted: 0,
 	createdAt: 0,
+	createdBy: null,
+	changedBy: null,
 	waiting: false,
 	held: false,
 	lastRun: null,

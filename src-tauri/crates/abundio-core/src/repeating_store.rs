@@ -17,7 +17,7 @@ pub const TEXT_MAX: usize = 8000;
 /// Failed Runs in a row that pause a task.
 pub const FAILURES_TO_PAUSE: usize = 3;
 
-const NAME_MAX: usize = 200;
+pub const NAME_MAX: usize = 200;
 const PROMPT_MAX: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +160,10 @@ pub struct Task {
     pub next_at: Option<i64>,
     pub runs_started: u32,
     pub created_at: i64,
+    /// The Agent that made it, by its handle then; `None`: the user.
+    pub created_by: Option<String>,
+    /// The Agent that changed it last; `None`: nobody, or the user did.
+    pub changed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -200,7 +204,8 @@ pub struct Notice {
 }
 
 const TASK_COLUMNS: &str = "t.id, t.workspace_id, t.name, t.input, t.prompt, t.agent_id, t.target_pane_id, t.schedule, \
-     t.max_runs, t.ends_at, t.time_limit_minutes, t.state, t.state_reason, t.next_at, t.runs_started, t.created_at";
+     t.max_runs, t.ends_at, t.time_limit_minutes, t.state, t.state_reason, t.next_at, t.runs_started, t.created_at, \
+     t.created_by, t.changed_by";
 
 fn task_of(r: &Row<'_>) -> rusqlite::Result<Task> {
     let schedule: String = r.get(7)?;
@@ -225,6 +230,8 @@ fn task_of(r: &Row<'_>) -> rusqlite::Result<Task> {
         next_at: r.get(13)?,
         runs_started: r.get(14)?,
         created_at: r.get(15)?,
+        created_by: r.get(16)?,
+        changed_by: r.get(17)?,
     })
 }
 
@@ -370,6 +377,9 @@ fn set_question(conn: &Connection, id: &str, pane: Option<&str>) -> rusqlite::Re
     Ok(())
 }
 
+/// Starts the reason of a task that an Agent paused, not the task itself.
+const PAUSED_BY: &str = "Paused by ";
+
 const NOTHING_LEFT: &str = "The agent said nothing is left to do";
 
 /// Why a task whose limits are reached can start no more Runs.
@@ -408,13 +418,14 @@ impl WorkspaceStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn create_repeating_task(&self, input: &TaskInput, now: i64) -> Result<Task, AbundioError> {
+    /// `by`: the Agent that makes it, `None` for the user.
+    pub fn create_repeating_task(&self, input: &TaskInput, by: Option<&str>, now: i64) -> Result<Task, AbundioError> {
         let id = uuid::Uuid::new_v4().to_string();
         self.repeating(|c| {
             c.execute(
                 "INSERT INTO repeating_tasks (id, workspace_id, name, input, prompt, agent_id, target_pane_id, schedule,
-                     max_runs, ends_at, time_limit_minutes, state, next_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'active', ?12, ?13)",
+                     max_runs, ends_at, time_limit_minutes, state, next_at, created_at, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'active', ?12, ?13, ?14)",
                 params![
                     id,
                     input.workspace_id,
@@ -428,7 +439,8 @@ impl WorkspaceStore {
                     input.ends_at,
                     input.time_limit_minutes,
                     input.schedule.first(now),
-                    now
+                    now,
+                    by
                 ],
             )?;
             get_task(c, &id)?.ok_or_else(gone)
@@ -436,13 +448,20 @@ impl WorkspaceStore {
     }
 
     /// Edit a task; a Run going on keeps what it started with. A new schedule
-    /// counts from the last Run, or from now.
-    pub fn update_repeating_task(&self, id: &str, input: &TaskInput, now: i64) -> Result<(), AbundioError> {
+    /// counts from the last Run, or from now. `by`: the Agent that edits it,
+    /// `None` for the user.
+    pub fn update_repeating_task(
+        &self,
+        id: &str,
+        input: &TaskInput,
+        by: Option<&str>,
+        now: i64,
+    ) -> Result<(), AbundioError> {
         self.repeating(|c| {
             let before = get_task(c, id)?.ok_or_else(gone)?;
             c.execute(
                 "UPDATE repeating_tasks SET name = ?2, input = ?3, prompt = ?4, agent_id = ?5, target_pane_id = ?6,
-                     schedule = ?7, max_runs = ?8, ends_at = ?9, time_limit_minutes = ?10 WHERE id = ?1",
+                     schedule = ?7, max_runs = ?8, ends_at = ?9, time_limit_minutes = ?10, changed_by = ?11 WHERE id = ?1",
                 params![
                     id,
                     input.name,
@@ -453,7 +472,8 @@ impl WorkspaceStore {
                     schedule_json(&input.schedule),
                     input.max_runs,
                     input.ends_at,
-                    input.time_limit_minutes
+                    input.time_limit_minutes,
+                    by
                 ],
             )?;
             if before.state != TaskState::Active || before.input.schedule == input.schedule {
@@ -479,9 +499,17 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// The user pauses it. A Run going on is left alone.
-    pub fn pause_repeating_task(&self, id: &str) -> Result<(), AbundioError> {
-        self.repeating(|c| Ok(set_state(c, id, TaskState::Paused, None)?))
+    /// The user pauses it, or the Agent `by`. A Run going on is left alone,
+    /// and one that is paused already keeps its reason.
+    pub fn pause_repeating_task(&self, id: &str, by: Option<&str>) -> Result<(), AbundioError> {
+        self.repeating(|c| match get_task(c, id)?.ok_or_else(gone)?.state {
+            TaskState::Active => {
+                let reason = by.map(|by| format!("{PAUSED_BY}{by}"));
+                Ok(set_state(c, id, TaskState::Paused, reason.as_deref())?)
+            }
+            TaskState::Paused => Ok(()),
+            TaskState::Ended => Err(AbundioError::InvalidOperation("This task has ended already".into())),
+        })
     }
 
     /// Active again, its failures forgotten. Refused while a limit is reached.
@@ -774,7 +802,7 @@ impl WorkspaceStore {
                 match task.state {
                     TaskState::Ended => set_notice(c, &task.id, Some(&format!("{} ended: {why}", task.input.name)), Some(&run))?,
                     // It paused itself after this Run, and still is.
-                    TaskState::Paused if !why.is_empty() => {}
+                    TaskState::Paused if !why.is_empty() && !why.starts_with(PAUSED_BY) => {}
                     _ => set_notice(c, &task.id, None, None)?,
                 }
             }
@@ -871,7 +899,7 @@ pub(crate) mod tests {
     #[test]
     fn a_due_run_is_claimed_once() {
         let (s, ws) = store();
-        let task = s.create_repeating_task(&input(&ws, EVERY_10), 1000).unwrap();
+        let task = s.create_repeating_task(&input(&ws, EVERY_10), None, 1000).unwrap();
         assert_eq!(task.next_at, Some(1000), "right away");
         let run = s.claim_repeating_run(&task, Some(1000), "p", 1, 1500).unwrap().unwrap();
         assert!(run.opened_tab && run.state == RunState::Running);
@@ -885,7 +913,7 @@ pub(crate) mod tests {
     #[test]
     fn a_back_to_back_task_is_due_after_the_end_of_its_run() {
         let (s, ws) = store();
-        let task = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap();
+        let task = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap();
         let run = s.claim_repeating_run(&task, Some(0), "p", 1, 5).unwrap().unwrap();
         assert_eq!(s.repeating_task(&task.id).unwrap().unwrap().next_at, None);
         s.end_repeating_run(run.id, RunState::Good, None, None, 9000).unwrap();
@@ -895,7 +923,7 @@ pub(crate) mod tests {
     #[test]
     fn three_failures_in_a_row_pause_it_and_a_good_run_starts_the_count_again() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap().id;
         use RunState::*;
         for state in [Failed, Failed, Good, Failed, Stopped, Interrupted, Failed] {
             run(&s, &id, state, 10);
@@ -919,7 +947,7 @@ pub(crate) mod tests {
     #[test]
     fn a_late_done_corrects_the_run_and_the_count_but_resumes_nothing() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap().id;
         let runs: Vec<Run> = (0..3).map(|i| run(&s, &id, RunState::Failed, i)).collect();
         assert_eq!(s.repeating_last_run(&id).unwrap().unwrap(), Run { final_text: None, ..runs[2].clone() });
         let good = s.correct_repeating_run(runs[2].id, Report::Done, "it was done", 100).unwrap().unwrap();
@@ -936,7 +964,7 @@ pub(crate) mod tests {
         let texts = |s: &WorkspaceStore| -> Vec<String> {
             s.take_repeating_notices(PROFILE).unwrap().into_iter().map(|n| n.text).collect()
         };
-        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap().id;
         run(&s, &id, RunState::Failed, 1);
         s.set_repeating_question(&id, Some("p")).unwrap();
         assert_eq!(texts(&s).len(), 2, "a question hides no failure");
@@ -970,7 +998,7 @@ pub(crate) mod tests {
     #[test]
     fn a_run_with_nothing_to_do_waits_the_longer_of_its_wait_and_the_pause() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
         let run = nothing(&s, &id, 600, "No open items\nI looked twice", 1000);
         assert_eq!(run.state, RunState::NothingToDo);
         assert_eq!(run.reason.as_deref(), Some("No open items"));
@@ -980,7 +1008,7 @@ pub(crate) mod tests {
         assert_eq!(task_now(&s, &id).next_at, Some(2001 + 2 * MINUTE), "the user's pause is the least");
         assert_eq!(s.take_repeating_notices(PROFILE).unwrap(), [], "silent");
         // The Run keeps its end when the schedule changed under it; the new one decides.
-        s.update_repeating_task(&id, &input(&ws, EVERY_10), 2500).unwrap();
+        s.update_repeating_task(&id, &input(&ws, EVERY_10), None, 2500).unwrap();
         nothing(&s, &id, 6000, "x", 3000);
         assert_eq!(task_now(&s, &id).next_at, Some(3000 + 10 * MINUTE));
     }
@@ -988,7 +1016,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_to_do_uses_up_no_run_but_an_end_date_still_ends_it() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&TaskInput { max_runs: Some(2), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        let id = s.create_repeating_task(&TaskInput { max_runs: Some(2), ..input(&ws, AGAIN) }, None, 0).unwrap().id;
         run(&s, &id, RunState::Good, 10);
         for i in 0..3 {
             nothing(&s, &id, 5, "x", 20 + i);
@@ -998,11 +1026,11 @@ pub(crate) mod tests {
         run(&s, &id, RunState::Good, 30);
         assert_eq!(task_now(&s, &id).state, TaskState::Ended);
 
-        let dated = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        let dated = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, None, 0).unwrap().id;
         nothing(&s, &dated, 600, "x", 100);
         assert!(!s.end_repeating_if_done(&dated, 4999).unwrap());
         assert!(s.end_repeating_if_done(&dated, 5000).unwrap(), "during the wait");
-        let late = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        let late = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, None, 0).unwrap().id;
         nothing(&s, &late, 600, "x", 4999);
         assert_eq!(task_now(&s, &late).state_reason.as_deref(), Some("Its end date has passed"));
     }
@@ -1010,7 +1038,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_to_do_starts_the_count_of_failures_again() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
         for i in 0..2 {
             run(&s, &id, RunState::Failed, i);
         }
@@ -1026,7 +1054,7 @@ pub(crate) mod tests {
     #[test]
     fn several_with_nothing_to_do_are_one_line_until_another_comes_between() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
         let lines = |s: &WorkspaceStore| -> Vec<(RunState, u32, i64)> {
             s.repeating_runs(&id).unwrap().iter().map(|r| (r.state, r.times, r.first_started_at)).collect()
         };
@@ -1053,7 +1081,7 @@ pub(crate) mod tests {
     #[test]
     fn a_late_wait_corrects_a_failed_run_and_only_ever_moves_the_next_one_back() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
         nothing(&s, &id, 5, "x", 1);
         let failed = run(&s, &id, RunState::Failed, 10);
         assert_eq!(task_now(&s, &id).runs_started, 1);
@@ -1075,9 +1103,9 @@ pub(crate) mod tests {
         let failed = run(&s, &id, RunState::Failed, 35);
         s.correct_repeating_run(failed.id, wait, "x", 36 + 20 * MINUTE).unwrap().unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(36 + 30 * MINUTE));
-        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 1 }), 21 * MINUTE).unwrap();
+        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 1 }), None, 21 * MINUTE).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(36 + 30 * MINUTE));
-        s.update_repeating_task(&id, &input(&ws, AGAIN), 21 * MINUTE).unwrap();
+        s.update_repeating_task(&id, &input(&ws, AGAIN), None, 21 * MINUTE).unwrap();
         // A newer Run has started, and has ended.
         let failed = run(&s, &id, RunState::Failed, 40);
         run(&s, &id, RunState::Good, 50);
@@ -1085,16 +1113,16 @@ pub(crate) mod tests {
         assert_eq!(task_now(&s, &id).next_at, Some(51 + 2 * MINUTE));
         // Resumed since: the user asked for a Run without waiting, also after an edit.
         let failed = run(&s, &id, RunState::Failed, 52);
-        s.pause_repeating_task(&id).unwrap();
+        s.pause_repeating_task(&id, None).unwrap();
         s.resume_repeating_task(&id, 55).unwrap();
         s.correct_repeating_run(failed.id, wait, "x", 57).unwrap().unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(55));
-        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 0 }), 58).unwrap();
+        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 0 }), None, 58).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(58));
-        s.update_repeating_task(&id, &input(&ws, AGAIN), 58).unwrap();
+        s.update_repeating_task(&id, &input(&ws, AGAIN), None, 58).unwrap();
         // Paused stays paused.
         let failed = run(&s, &id, RunState::Failed, 60);
-        s.pause_repeating_task(&id).unwrap();
+        s.pause_repeating_task(&id, None).unwrap();
         s.correct_repeating_run(failed.id, wait, "x", 100).unwrap().unwrap();
         let task = task_now(&s, &id);
         assert_eq!((task.state, task.next_at), (TaskState::Paused, None));
@@ -1103,19 +1131,19 @@ pub(crate) mod tests {
     #[test]
     fn an_edit_keeps_the_wait_and_run_now_and_resume_do_not() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
         let pause = |pause_minutes| input(&ws, Schedule::BackToBack { pause_minutes });
         nothing(&s, &id, 600, "x", 1000);
-        s.update_repeating_task(&id, &pause(5), 2000).unwrap();
+        s.update_repeating_task(&id, &pause(5), None, 2000).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
-        s.update_repeating_task(&id, &pause(30), 2000).unwrap();
+        s.update_repeating_task(&id, &pause(30), None, 2000).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(1001 + 30 * MINUTE));
-        s.update_repeating_task(&id, &pause(0), 2000).unwrap();
+        s.update_repeating_task(&id, &pause(0), None, 2000).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
-        s.pause_repeating_task(&id).unwrap();
+        s.pause_repeating_task(&id, None).unwrap();
         s.resume_repeating_task(&id, 3000).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(3000));
-        s.update_repeating_task(&id, &pause(1), 3500).unwrap();
+        s.update_repeating_task(&id, &pause(1), None, 3500).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(1001 + MINUTE), "an edit does not bring the wait back");
         nothing(&s, &id, 600, "x", 4000);
         let task = task_now(&s, &id);
@@ -1125,32 +1153,56 @@ pub(crate) mod tests {
     #[test]
     fn run_now_keeps_to_the_limits() {
         let (s, ws) = store();
-        let task = s.create_repeating_task(&TaskInput { max_runs: Some(1), ..input(&ws, EVERY_10) }, 0).unwrap();
+        let task = s.create_repeating_task(&TaskInput { max_runs: Some(1), ..input(&ws, EVERY_10) }, None, 0).unwrap();
         let going_on = s.claim_repeating_run(&task, None, "p", 1, 1).unwrap().unwrap();
-        s.pause_repeating_task(&task.id).unwrap();
+        s.pause_repeating_task(&task.id, None).unwrap();
         s.end_repeating_run(going_on.id, RunState::Good, None, None, 2).unwrap();
         let refused = s.claim_repeating_run(&task, None, "p", 1, 3).unwrap_err();
         assert!(refused.to_string().contains("Edit the task first"), "{refused}");
     }
 
     #[test]
+    fn a_pause_says_which_agent_did_it_and_is_not_the_task_s_own() {
+        let (s, ws) = store();
+        let task = s.create_repeating_task(&input(&ws, EVERY_10), Some("Claude 2"), 0).unwrap();
+        run(&s, &task.id, RunState::Failed, 10);
+        let failed = s.repeating_runs(&task.id).unwrap().remove(0);
+        s.pause_repeating_task(&task.id, Some("Codex 1")).unwrap();
+        // Paused already: the first reason stays.
+        s.pause_repeating_task(&task.id, None).unwrap();
+        let now = s.repeating_task(&task.id).unwrap().unwrap();
+        assert_eq!((now.state, now.state_reason.as_deref()), (TaskState::Paused, Some("Paused by Codex 1")));
+        assert_eq!((now.created_by.as_deref(), now.changed_by), (Some("Claude 2"), None));
+        // The Run was good after all: nothing is left to tell.
+        s.correct_repeating_run(failed.id, Report::Done, "done", 100).unwrap().unwrap();
+        assert_eq!(s.take_repeating_notices(PROFILE).unwrap().len(), 0);
+
+        s.resume_repeating_task(&task.id, 200).unwrap();
+        s.update_repeating_task(&task.id, &input(&ws, AGAIN), Some("Codex 1"), 300).unwrap();
+        assert_eq!(s.repeating_task(&task.id).unwrap().unwrap().changed_by.as_deref(), Some("Codex 1"));
+        s.update_repeating_task(&task.id, &input(&ws, AGAIN), None, 400).unwrap();
+        let now = s.repeating_task(&task.id).unwrap().unwrap();
+        assert_eq!((now.created_by.as_deref(), now.changed_by), (Some("Claude 2"), None), "the user's own edit");
+    }
+
+    #[test]
     fn it_ends_at_its_limits_and_when_nothing_is_left() {
         let (s, ws) = store();
-        let two = s.create_repeating_task(&TaskInput { max_runs: Some(2), ..input(&ws, EVERY_10) }, 0).unwrap().id;
+        let two = s.create_repeating_task(&TaskInput { max_runs: Some(2), ..input(&ws, EVERY_10) }, None, 0).unwrap().id;
         run(&s, &two, RunState::Good, 10);
         assert_eq!(s.repeating_task(&two).unwrap().unwrap().state, TaskState::Active);
         run(&s, &two, RunState::Good, 20);
         assert_eq!(s.repeating_task(&two).unwrap().unwrap().state_reason.as_deref(), Some("All 2 runs are done"));
         assert!(s.resume_repeating_task(&two, 30).is_err(), "its limit first");
 
-        let dated = s.create_repeating_task(&TaskInput { ends_at: Some(100), ..input(&ws, EVERY_10) }, 0).unwrap();
+        let dated = s.create_repeating_task(&TaskInput { ends_at: Some(100), ..input(&ws, EVERY_10) }, None, 0).unwrap();
         assert!(!s.end_repeating_if_done(&dated.id, 99).unwrap());
         let going = s.claim_repeating_run(&dated, Some(0), "p", 1, 99).unwrap().unwrap();
         assert!(!s.end_repeating_if_done(&dated.id, 100).unwrap(), "the Run may finish");
         s.end_repeating_run(going.id, RunState::Good, None, None, 120).unwrap();
         assert_eq!(s.repeating_task(&dated.id).unwrap().unwrap().state, TaskState::Ended);
 
-        let list = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap();
+        let list = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap();
         let last = s.claim_repeating_run(&list, Some(0), "p", 1, 1).unwrap().unwrap();
         assert!(s.repeating_run_reported(last.id, Report::Last, "all done").unwrap());
         s.end_repeating_run(last.id, RunState::Good, None, Some("the screen"), 2).unwrap();
@@ -1162,7 +1214,7 @@ pub(crate) mod tests {
     #[test]
     fn one_skipped_line_per_reason_until_a_run_comes_between() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap().id;
         let next = |s: &WorkspaceStore| s.repeating_task(&id).unwrap().unwrap().next_at.unwrap();
         assert!(s.skip_repeating_run(&id, 0, "closed", 5).unwrap());
         assert_eq!(next(&s), 10 * MINUTE);
@@ -1184,7 +1236,7 @@ pub(crate) mod tests {
     #[test]
     fn keeps_the_last_runs_and_a_limited_text_and_goes_with_its_workspace() {
         let (s, ws) = store();
-        let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
+        let id = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap().id;
         for i in 0..RUNS_KEPT + 5 {
             run(&s, &id, RunState::Good, i);
         }
@@ -1204,17 +1256,17 @@ pub(crate) mod tests {
     #[test]
     fn an_edit_counts_from_the_last_run() {
         let (s, ws) = store();
-        let task = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap();
+        let task = s.create_repeating_task(&input(&ws, EVERY_10), None, 0).unwrap();
         s.claim_repeating_run(&task, Some(0), "p", 1, 100).unwrap().unwrap();
         let next = || s.repeating_task(&task.id).unwrap().unwrap().next_at;
-        s.update_repeating_task(&task.id, &TaskInput { name: "Other".into(), ..input(&ws, EVERY_10) }, 200).unwrap();
+        s.update_repeating_task(&task.id, &TaskInput { name: "Other".into(), ..input(&ws, EVERY_10) }, None, 200).unwrap();
         assert_eq!(next(), Some(100 + 10 * MINUTE), "the same schedule");
-        s.update_repeating_task(&task.id, &input(&ws, Schedule::Interval { minutes: 30 }), 200).unwrap();
+        s.update_repeating_task(&task.id, &input(&ws, Schedule::Interval { minutes: 30 }), None, 200).unwrap();
         assert_eq!(next(), Some(100 + 30 * MINUTE));
-        s.update_repeating_task(&task.id, &input(&ws, AGAIN), 200).unwrap();
+        s.update_repeating_task(&task.id, &input(&ws, AGAIN), None, 200).unwrap();
         assert_eq!(next(), None, "the Run going on sets it at its end");
-        s.pause_repeating_task(&task.id).unwrap();
-        s.update_repeating_task(&task.id, &input(&ws, EVERY_10), 300).unwrap();
+        s.pause_repeating_task(&task.id, None).unwrap();
+        s.update_repeating_task(&task.id, &input(&ws, EVERY_10), None, 300).unwrap();
         assert_eq!(next(), None, "paused stays paused");
     }
 

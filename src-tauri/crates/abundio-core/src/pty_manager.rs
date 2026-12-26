@@ -744,6 +744,7 @@ impl PtyManager {
         let control_token = match (workspace_id, log_id) {
             (Some(ws), Some(pane)) => {
                 let token = self.control_tokens.issue(crate::control_protocol::Caller {
+                    plain_shell: false,
                     pty_id: pty_id.clone(),
                     pane_id: pane.to_string(),
                     workspace_id: ws.to_string(),

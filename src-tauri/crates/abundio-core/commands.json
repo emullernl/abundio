@@ -258,7 +258,7 @@
 		"server_profile_create": { "args": { "name": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"server_profile_rename": { "args": { "id": true, "name": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert" },
 		"server_profile_delete": { "args": { "id": true }, "route": { "by": "own" }, "blocks": true, "demo": "inert", "note": "Blocks: removes its Workspaces' containers through Docker." },
-		"client_profile_set": { "args": { "profileId": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert", "note": "A remote Window tells its Host which of the Host's Profiles it shows." },
+		"client_profile_set": { "args": { "profileId": true, "timeZone?": true }, "route": { "by": "own" }, "blocks": false, "demo": "inert", "note": "A remote Window tells its Host which of the Host's Profiles it shows, and its computer's time zone." },
 		"orchestrator_agent_get": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
 		"orchestrator_agent_set": { "args": { "profileId": true, "agentId?": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" },
 		"orchestrator_ensure": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer", "note": "Blocks: writes the Orchestrator's instructions." },
@@ -273,7 +273,7 @@
 		"orchestrator_tabs_list": { "args": { "profileId": true }, "route": { "by": "profile", "arg": "profileId" }, "blocks": true, "demo": "answer" }
 	},
 	"namedHost": {
-		"control_call": { "args": { "argv": true, "label": true, "owner": true, "requestId?": true }, "demo": "inert", "note": "Agent control for an Agent on the calling app's computer (ADR-0065)." },
+		"control_call": { "args": { "argv": true, "label": true, "owner": true, "plainShell?": true, "requestId?": true }, "demo": "inert", "note": "Agent control for an Agent on the calling app's computer (ADR-0065)." },
 		"control_cancel": { "args": { "owner": true, "requestId": true }, "demo": "inert" },
 		"control_owner_gone": { "args": { "owner?": true }, "demo": "inert", "note": "An owner on the calling app's computer closed, or (no owner) the app left the Profile." },
 		"pr_host_fetch": { "args": { "repositories": true, "recheckAuth?": true }, "demo": "inert", "note": "The Host's own GitHub account's PRs for the repositories asked (ADR-0095); the desktop's poller calls it." },

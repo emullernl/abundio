@@ -85,6 +85,7 @@ impl ControlForward for Forwarder {
         caller: &Caller,
         host_name: &str,
         argv: Vec<String>,
+        retry: bool,
         request_id: Option<String>,
     ) -> Option<Answer> {
         // Only the Hosts of the caller's own Profile's Joined profiles.
@@ -98,6 +99,11 @@ impl ControlForward for Forwarder {
                 .filter(|h| h.name.eq_ignore_ascii_case(host_name))
                 .map(|h| h.id)
         })?;
+        // What the Host cannot know: whether a Run goes on here, and that
+        // this is the second try.
+        if let Some(refused) = abundio_core::repeating_control::refuse_forward(host, caller, &argv, retry) {
+            return Some(refused);
+        }
         let router = self.router();
         if !router.is_connected(&host_id) {
             return Some(error_answer(
@@ -115,7 +121,10 @@ impl ControlForward for Forwarder {
             &host_id,
             &window,
             "control_call",
-            json!({ "argv": argv, "label": label, "owner": caller.pane_id, "requestId": request_id }),
+            json!({
+                "argv": argv, "label": label, "owner": caller.pane_id, "requestId": request_id,
+                "plainShell": !abundio_core::control_signals::runs_agent(host, caller),
+            }),
         );
         if let Some(id) = &request_id {
             self.inflight.lock().unwrap().remove(id);

@@ -32,6 +32,10 @@ pub struct Caller {
     /// `pane_id` and `pty_id` are an id of its own, never a pane here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// An outside caller whose pane runs a plain shell: the user typed the
+    /// call. For a pane here the status store knows.
+    #[serde(skip)]
+    pub plain_shell: bool,
 }
 
 /// The names of outside callers (ADR-0065) by their caller id, as last
@@ -397,6 +401,22 @@ pub enum Request {
         report: crate::repeating_store::Report,
         text: String,
     },
+    /// The **Repeating tasks** of a Workspace, or (`all`) of the Profile.
+    #[serde(rename = "task.list", rename_all = "camelCase")]
+    TaskList { all: bool },
+    /// One of them and its last `runs` Runs. `task`, here and below, is an
+    /// id or a name until Rust has found the task, and then its id.
+    #[serde(rename = "task.show", rename_all = "camelCase")]
+    TaskShow { task: String, runs: usize },
+    #[serde(rename = "task.create", rename_all = "camelCase")]
+    TaskCreate { edit: Box<TaskEdit> },
+    #[serde(rename = "task.update", rename_all = "camelCase")]
+    TaskUpdate { task: String, edit: Box<TaskEdit> },
+    #[serde(rename = "task.act", rename_all = "camelCase")]
+    TaskAct {
+        task: String,
+        action: crate::repeating_runs::Action,
+    },
     /// Set the caller's **Attention flag**.
     #[serde(rename = "notify", rename_all = "camelCase")]
     Notify { message: String },
@@ -458,6 +478,44 @@ pub struct AgentSpec {
     pub prompt: Option<String>,
     pub handle: Option<String>,
     pub args: Vec<String>,
+}
+
+/// What `task create` and `task update` say of a **Repeating task**; `None`:
+/// not mentioned.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEdit {
+    pub text: Option<String>,
+    pub name: Option<String>,
+    pub schedule: Option<TaskSchedule>,
+    pub runner: Option<TaskRunner>,
+    /// `Some(None)`: without one, here and below.
+    pub max_runs: Option<Option<u32>>,
+    /// A clock time, `YYYY-MM-DD HH:MM`.
+    pub ends: Option<Option<String>>,
+    pub time_limit_minutes: Option<Option<u32>>,
+    pub time_zone: Option<String>,
+}
+
+/// A schedule as given: `update` may give a part of the set times.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TaskSchedule {
+    Every { minutes: u32 },
+    BackToBack { pause_minutes: u32 },
+    Times { time: Option<String>, days: Option<Vec<u8>> },
+}
+
+/// Where the Runs happen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum TaskRunner {
+    /// A new Tab each, with an Agent of this kind.
+    Kind(String),
+    /// An existing Agent.
+    Agent(Target),
+    /// A new Tab each, with the kind the task has.
+    NewTab,
 }
 
 /// Limits on what an Agent may show the user (ADR-0056), in characters.
@@ -609,6 +667,12 @@ pub struct Args<'a> {
 /// script itself (its end-of-parameters token), so `-- <agent args>` cannot
 /// work there unless the `--` is quoted.
 pub const REPEATABLE: &str = "--agent-arg";
+
+impl<'a> Args<'a> {
+    fn value(&self, flag: &str) -> Option<&'a str> {
+        self.flags.get(flag).copied().flatten()
+    }
+}
 
 pub fn split_args<'a>(
     args: &'a [String],
@@ -1130,10 +1194,244 @@ pub fn parse_task(command: &str, rest: &[String]) -> Result<Request, String> {
                 text: multi_line("reason", a.positional[1])?,
             })
         }
-        other => Err(format!(
-            "unknown command \"task {other}\"; use `abundio task done`, `abundio task wait` or `abundio task failed`"
-        )),
+        "list" => {
+            let a = task_args(rest, &[], &["--all"])?;
+            expect_positionals(&a, 0, 0, "abundio task list [--all]")?;
+            Ok(Request::TaskList { all: a.flags.contains_key("--all") })
+        }
+        "show" => {
+            let a = task_args(rest, &["--runs"], &[])?;
+            expect_positionals(&a, 1, 1, "abundio task show <task> [--runs <n>]")?;
+            let kept = crate::repeating_store::RUNS_KEPT as usize;
+            let runs = match a.value("--runs") {
+                None => 10,
+                Some(n) => whole(n)
+                    .map(|n| n as usize)
+                    .filter(|n| (1..=kept).contains(n))
+                    .ok_or_else(|| format!("--runs takes a number from 1 to {kept}, not {n:?}"))?,
+            };
+            Ok(Request::TaskShow { task: task_ref(&a)?, runs })
+        }
+        "create" => {
+            let a = task_args(rest, TASK_VALUES, &["--back-to-back"])?;
+            expect_positionals(
+                &a,
+                1,
+                1,
+                "abundio task create <text> --every <n>m|h|d | --at HH:MM [--days <days>] | --back-to-back [--pause <n>m|h|d]; \
+                 quote the text, and see `abundio help task` for more options",
+            )?;
+            let mut edit = task_edit(&a)?;
+            edit.text = Some(multi_line("text", a.positional[0])?);
+            match &edit.schedule {
+                None => {
+                    return Err("say when it runs, with one of: --every <n>m|h|d, --at HH:MM [--days <days>], \
+                                or --back-to-back [--pause <n>m|h|d]"
+                        .into())
+                }
+                Some(TaskSchedule::Times { time: None, .. }) => {
+                    return Err("--days needs --at HH:MM, the time on those days".into())
+                }
+                Some(TaskSchedule::Times { .. }) => {}
+                Some(_) => time_zone_is_used(&edit)?,
+            }
+            Ok(Request::TaskCreate { edit: Box::new(edit) })
+        }
+        "update" => {
+            let values: Vec<&'static str> = TASK_VALUES.iter().copied().chain(["--prompt"]).collect();
+            let switches = ["--back-to-back", "--new-tab", "--no-max-runs", "--no-end", "--no-time-limit"];
+            let a = task_args(rest, &values, &switches)?;
+            expect_positionals(&a, 1, 1, "abundio task update <task> <what to change>; new text goes after --prompt")?;
+            let mut edit = task_edit(&a)?;
+            edit.text = a.value("--prompt").map(|t| multi_line("text", t)).transpose()?;
+            if edit == TaskEdit::default() {
+                return Err("say what to change, for example --every 2h or --max-runs 5; see `abundio help task`".into());
+            }
+            if matches!(edit.schedule, Some(TaskSchedule::Every { .. } | TaskSchedule::BackToBack { .. })) {
+                time_zone_is_used(&edit)?;
+            }
+            Ok(Request::TaskUpdate { task: task_ref(&a)?, edit: Box::new(edit) })
+        }
+        "pause" | "resume" | "run" | "stop" | "delete" => {
+            use crate::repeating_runs::Action;
+            let a = task_args(rest, &[], &[])?;
+            expect_positionals(&a, 1, 1, &format!("abundio task {command} <task>"))?;
+            let action = match command {
+                "pause" => Action::Pause,
+                "resume" => Action::Resume,
+                "run" => Action::RunNow,
+                "stop" => Action::Stop,
+                _ => Action::Delete,
+            };
+            Ok(Request::TaskAct { task: task_ref(&a)?, action })
+        }
+        other => Err(format!("unknown command `task {other}`; run `abundio help task`")),
     }
+}
+
+/// The options with a value of `task create` and `task update`.
+const TASK_VALUES: &[&str] = &[
+    "--name", "--kind", "--agent", "--every", "--at", "--days", "--pause", "--max-runs", "--ends", "--time-limit",
+    "--time-zone",
+];
+
+/// [`split_args`], where an option given twice is refused: a task has one
+/// time a day, and dropping the other silently would miss Runs.
+fn task_args<'a>(
+    rest: &'a [String],
+    with_value: &[&'static str],
+    switches: &[&'static str],
+) -> Result<Args<'a>, String> {
+    let a = split_args(rest, with_value, switches)?;
+    if !a.passthrough.is_empty() {
+        return Err("nothing can follow `--` here".into());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut words = rest.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        let valued = with_value.contains(&word);
+        if !valued && !switches.contains(&word) {
+            continue;
+        }
+        if seen.contains(&word) {
+            let hint = if word == "--at" { "; for two times a day, make two tasks" } else { "" };
+            return Err(format!("{word} given twice{hint}"));
+        }
+        seen.push(word);
+        if valued {
+            words.next();
+        }
+    }
+    Ok(a)
+}
+
+fn task_ref(a: &Args) -> Result<String, String> {
+    match a.positional[0].trim() {
+        "" => Err("name the task by its id or name; see `abundio task list`".into()),
+        task => Ok(task.to_string()),
+    }
+}
+
+fn whole(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|_| text.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `15m`, `2h` or `1d` in minutes, at least one.
+fn duration_minutes(flag: &str, text: &str) -> Result<u32, String> {
+    let wrong = || format!("{flag} takes a whole number with m, h or d, such as 30m, 2h or 1d, not {text:?}");
+    let (at, unit) = text.char_indices().last().ok_or_else(wrong)?;
+    let minutes = match unit {
+        'm' => 1,
+        'h' => 60,
+        'd' => 1440,
+        _ => return Err(wrong()),
+    };
+    whole(&text[..at]).filter(|n| *n > 0).and_then(|n| n.checked_mul(minutes)).ok_or_else(wrong)
+}
+
+/// `daily`, `weekdays`, `weekends` or a list of days, as numbers (0: Sunday).
+fn weekdays(text: &str) -> Result<Vec<u8>, String> {
+    const NAMES: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    let text = text.trim().to_lowercase();
+    let mut days = match text.as_str() {
+        "daily" => (0..7).collect(),
+        "weekdays" => (1..6).collect(),
+        "weekends" => vec![0, 6],
+        list => list
+            .split(',')
+            .map(|d| {
+                let d = d.trim();
+                let day = NAMES.iter().position(|n| *n == d || n[..3] == *d);
+                day.map(|n| n as u8).ok_or_else(|| {
+                    format!("--days takes daily, weekdays, weekends or a list such as mon,wed; {d:?} is none of these")
+                })
+            })
+            .collect::<Result<Vec<u8>, _>>()?,
+    };
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+/// `--ends` as `YYYY-MM-DD HH:MM`; a date alone is the end of that day.
+fn end_text(text: &str) -> Result<String, String> {
+    let t = text.trim();
+    let full = if t.len() == 10 { format!("{t} 23:59") } else { t.replacen('T', " ", 1) };
+    chrono::NaiveDateTime::parse_from_str(&full, "%Y-%m-%d %H:%M")
+        .ok()
+        .filter(|_| full.len() == 16)
+        .map(|_| full)
+        .ok_or_else(|| format!("--ends takes a date, YYYY-MM-DD, or \"YYYY-MM-DD HH:MM\", not {text:?}"))
+}
+
+/// Everything `task create` and `task update` share.
+fn task_edit(a: &Args) -> Result<TaskEdit, String> {
+    let has = |flag: &str| a.flags.contains_key(flag);
+    let one_of = |flags: &[&str], why: &str| {
+        let given: Vec<&str> = flags.iter().copied().filter(|f| has(f)).collect();
+        if given.len() > 1 { Err(format!("{} cannot go together: {why}", given.join(" and "))) } else { Ok(()) }
+    };
+    one_of(&["--every", "--at", "--back-to-back"], "a task has one schedule, so give only one")?;
+    one_of(&["--every", "--days"], "--days is for a task at set times (--at HH:MM)")?;
+    one_of(&["--back-to-back", "--days"], "--days is for a task at set times (--at HH:MM)")?;
+    one_of(&["--kind", "--agent", "--new-tab"], "give only one of them")?;
+    one_of(&["--max-runs", "--no-max-runs"], "give only one of them")?;
+    one_of(&["--ends", "--no-end"], "give only one of them")?;
+    one_of(&["--time-limit", "--no-time-limit"], "give only one of them")?;
+    if has("--pause") && !has("--back-to-back") {
+        return Err("--pause is the time between two back-to-back runs; add --back-to-back".into());
+    }
+    let schedule = if let Some(n) = a.value("--every") {
+        Some(TaskSchedule::Every { minutes: duration_minutes("--every", n)? })
+    } else if has("--back-to-back") {
+        let pause = a.value("--pause").map(|n| duration_minutes("--pause", n)).transpose()?;
+        Some(TaskSchedule::BackToBack { pause_minutes: pause.unwrap_or(0) })
+    } else if has("--at") || has("--days") {
+        let time = |t: &str| {
+            chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
+                .map(|t| t.format("%H:%M").to_string())
+                .map_err(|_| format!("--at takes a time of 24 hours, such as 09:00, not {t:?}"))
+        };
+        Some(TaskSchedule::Times {
+            time: a.value("--at").map(time).transpose()?,
+            days: a.value("--days").map(weekdays).transpose()?,
+        })
+    } else {
+        None
+    };
+    let max_runs = |n: &str| {
+        whole(n).filter(|n| *n > 0).ok_or_else(|| format!("--max-runs takes a whole number from 1, not {n:?}"))
+    };
+    let runner = match (a.value("--kind"), a.value("--agent")) {
+        (Some(kind), _) => Some(TaskRunner::Kind(one_line("kind", kind, 64)?)),
+        (_, Some(agent)) => Some(TaskRunner::Agent(parse_target(agent)?)),
+        _ => has("--new-tab").then_some(TaskRunner::NewTab),
+    };
+    Ok(TaskEdit {
+        text: None,
+        name: a.value("--name").map(|n| one_line("name", n, crate::repeating_store::NAME_MAX)).transpose()?,
+        schedule,
+        runner,
+        max_runs: or_none(a.value("--max-runs").map(max_runs).transpose()?, has("--no-max-runs")),
+        ends: or_none(a.value("--ends").map(end_text).transpose()?, has("--no-end")),
+        time_limit_minutes: or_none(
+            a.value("--time-limit").map(|n| duration_minutes("--time-limit", n)).transpose()?,
+            has("--no-time-limit"),
+        ),
+        time_zone: a.value("--time-zone").map(|z| one_line("time zone", z, 64)).transpose()?,
+    })
+}
+
+fn or_none<T>(given: Option<T>, without: bool) -> Option<Option<T>> {
+    given.map(Some).or(without.then_some(None))
+}
+
+/// A task without set times uses a time zone only for its end.
+fn time_zone_is_used(edit: &TaskEdit) -> Result<(), String> {
+    if edit.time_zone.is_some() && !matches!(edit.ends, Some(Some(_))) {
+        return Err("--time-zone is for --at and --ends; this has neither".into());
+    }
+    Ok(())
 }
 
 /// How long `task wait` asks to wait: whole seconds, up to four weeks.
@@ -1501,7 +1799,41 @@ You and the user (Agents only, about your own pane):
   abundio progress <text> | --clear       a short line saying what you are doing
 ";
     const TASK: &str = "\
-Repeating tasks (only from the pane of a Run Abundio started, about that Run):
+Repeating tasks (a task Abundio starts again and again; <task> is its id, or its
+name in the Workspace):
+  abundio task list [--all]               those of your Workspace, or of the whole
+                                          Profile
+  abundio task show <task> [--runs <n>]   one task, and how its last runs went (10
+                                          unless you say; at most 50 are kept)
+  abundio task create <text> <schedule> [--name <name>]
+                      [--kind <agent> | --agent <handle|pane>] [<limits>]
+                                          it is active at once. Each run gets a new Tab
+                                          with an Agent of your kind, or of --kind;
+                                          --agent uses one that is there already, whose
+                                          conversation each run replaces
+  abundio task update <task> [--prompt <text>] [--name <name>] [<schedule>]
+                      [--kind <agent> | --agent <handle|pane> | --new-tab] [<limits>]
+                      [--no-max-runs] [--no-end] [--no-time-limit]
+                                          change only what you give; it counts from the
+                                          next run. --kind also makes each run a new Tab
+  abundio task pause|resume|run|stop|delete <task>
+                                          run starts one now; stop ends the run going on
+  <schedule> is one of:
+    --every <n>m|h|d                      counted from start to start; the first is now
+    --at HH:MM [--days <days>]            daily (the default), weekdays, weekends, or a
+                                          list such as mon,wed
+    --back-to-back [--pause <n>m|h|d]     the next starts when the last one ended
+  <limits> are any of:
+    --max-runs <n>  --time-limit <n>m|h|d (per run)
+    --ends YYYY-MM-DD | \"YYYY-MM-DD HH:MM\" (a date alone: the end of that day)
+  --time-zone <name>, such as Europe/Amsterdam, is for --at and --ends; without it
+  they follow the clock of the user's computer. In an update, --at, --days and
+  --time-zone each keep the rest of the set times.
+  Only create opens a closed Workspace. During a run its Agent, and the helpers it
+  started, can list and show tasks, and update or pause only the task of that run
+  (in_run).
+
+The end of a run (only from the pane of a run Abundio started, about that run):
   abundio task done <summary>             this Run is done; its Tab closes after your Turn
   abundio task done --last <summary>      done, and nothing is left for a later Run: the
                                           Repeating task ends
@@ -1562,8 +1894,9 @@ where it is; pass --focus to move it there, but only when the user asks for that
 A split in a crowded Tab still happens, and its reply carries a \"hint\": next time,
 open the Agent with --tab.
 Every command acts on your own Workspace; add --workspace <name> to act on another
-of your Profile (see `abundio workspace list`). A closed one is opened for the call,
-which starts its Agents: do that only when the user asks. A new pane there always
+of your Profile (see `abundio workspace list`). A closed one is opened for the call
+(of the task commands only for create), which starts its Agents: do that only when
+the user asks. A new pane there always
 gets a Tab of its own.
 
 ";
@@ -1665,6 +1998,8 @@ pub fn is_mutating(request: &Request) -> bool {
             | Request::AgentWait { .. }
             | Request::NotesRead
             | Request::PaneWatch { .. }
+            | Request::TaskList { .. }
+            | Request::TaskShow { .. }
             // Saying it twice says the same.
             | Request::TaskReport { .. }
     )
@@ -1780,6 +2115,11 @@ pub fn refuse_workspace_flag(request: &Request, workspace: Option<&str>) -> Opti
         (Request::TaskReport { .. }, Some(_)) => {
             Some(error_answer(400, "usage", "a Run is reported from its own pane, without --workspace"))
         }
+        (Request::TaskList { all: true }, Some(_)) => Some(error_answer(
+            400,
+            "usage",
+            "--all lists the tasks of every Workspace of your Profile; leave out --all or --workspace",
+        )),
         (Request::WorkspaceAdd { .. }, Some(_)) => Some(error_answer(
             400,
             "usage",
@@ -2170,10 +2510,120 @@ mod tests {
             workspace_id: "ws".into(),
             window_label: "main".into(),
             label: None,
+            plain_shell: false,
         }
     }
 
     // ── file open (ADR-0058) ──
+
+    #[test]
+    fn parses_repeating_tasks() {
+        let edit = |args: &[&str]| match req(args) {
+            Request::TaskCreate { edit } | Request::TaskUpdate { edit, .. } => *edit,
+            other => panic!("{other:?}"),
+        };
+        let schedule = |args: &[&str]| edit(&[&["task", "create", "x"], args].concat()).schedule.unwrap();
+        let times = |time: Option<&str>, days: Option<&[u8]>| TaskSchedule::Times {
+            time: time.map(str::to_string),
+            days: days.map(<[u8]>::to_vec),
+        };
+        assert_eq!(schedule(&["--every", "90m"]), TaskSchedule::Every { minutes: 90 });
+        assert_eq!(schedule(&["--every", "2d"]), TaskSchedule::Every { minutes: 2880 });
+        assert_eq!(schedule(&["--back-to-back"]), TaskSchedule::BackToBack { pause_minutes: 0 });
+        assert_eq!(schedule(&["--back-to-back", "--pause", "1h"]), TaskSchedule::BackToBack { pause_minutes: 60 });
+        assert_eq!(schedule(&["--at", "9:05"]), times(Some("09:05"), None));
+        for (days, read) in [
+            ("daily", &[0, 1, 2, 3, 4, 5, 6][..]),
+            ("weekdays", &[1, 2, 3, 4, 5]),
+            ("weekends", &[0, 6]),
+            ("wed, Mon,wednesday", &[1, 3]),
+        ] {
+            assert_eq!(schedule(&["--at", "09:00", "--days", days]), times(Some("09:00"), Some(read)), "{days}");
+        }
+
+        let all = edit(&[
+            "task", "create", "Check the build\nand fix it", "--every", "1h", "--name", "Build", "--kind", "codex",
+            "--max-runs", "5", "--ends", "2027-01-31", "--time-limit", "2h", "--time-zone", "Europe/Amsterdam",
+        ]);
+        assert_eq!(all, TaskEdit {
+            text: Some("Check the build\nand fix it".into()),
+            name: Some("Build".into()),
+            schedule: Some(TaskSchedule::Every { minutes: 60 }),
+            runner: Some(TaskRunner::Kind("codex".into())),
+            max_runs: Some(Some(5)),
+            ends: Some(Some("2027-01-31 23:59".into())),
+            time_limit_minutes: Some(Some(120)),
+            time_zone: Some("Europe/Amsterdam".into()),
+        });
+        let none = edit(&["task", "update", "Build", "--new-tab", "--no-max-runs", "--no-end", "--no-time-limit"]);
+        assert_eq!((none.max_runs, none.ends, none.time_limit_minutes), (Some(None), Some(None), Some(None)));
+        assert_eq!(none.runner, Some(TaskRunner::NewTab));
+        assert_eq!(edit(&["task", "update", "Build", "--days", "mon"]).schedule, Some(times(None, Some(&[1]))));
+        assert_eq!(edit(&["task", "update", "Build", "--time-zone", "UTC"]).time_zone.as_deref(), Some("UTC"));
+        assert_eq!(edit(&["task", "update", "Build", "--ends", "2027-01-31T08:00"]).ends, Some(Some("2027-01-31 08:00".into())));
+        assert_eq!(
+            edit(&["task", "update", "Build", "--agent", "codex-1"]).runner,
+            Some(TaskRunner::Agent(Target::Handle("codex-1".into())))
+        );
+        assert_eq!(req(&["task", "show", "Build"]), Request::TaskShow { task: "Build".into(), runs: 10 });
+        assert_eq!(req(&["task", "list", "--all"]), Request::TaskList { all: true });
+        assert_eq!(
+            req(&["task", "run", "Build"]),
+            Request::TaskAct { task: "Build".into(), action: crate::repeating_runs::Action::RunNow }
+        );
+        for read in [&["task", "list"][..], &["task", "show", "x"]] {
+            assert!(!is_mutating(&req(read)));
+        }
+        for change in [&["task", "create", "x", "--every", "1h"][..], &["task", "update", "x", "--name", "y"], &["task", "pause", "x"]] {
+            assert!(is_mutating(&req(change)), "never done twice after a dropped connection");
+        }
+        assert!(refuse_workspace_flag(&req(&["task", "list", "--all"]), Some("api")).is_some());
+        assert!(refuse_workspace_flag(&req(&["task", "list"]), Some("api")).is_none());
+        // Text that holds the option is not the option.
+        let (ws, rest) = split_workspace(&argv(&["task", "update", "x", "--prompt", "--workspace"])).unwrap();
+        assert_eq!((ws, rest.len()), (None, 5));
+    }
+
+    #[test]
+    fn a_wrong_repeating_task_says_what_to_correct() {
+        let every: &[&str] = &["--every", "1h"];
+        for (args, says) in [
+            (&["create", "x"][..], "--every <n>m|h|d"),
+            (&["create", "--every", "1h"], "usage: abundio task create"),
+            (&["create", " ", "--every", "1h"], "empty"),
+            (&["create", "x", "--every", "1h", "--at", "09:00"], "only one"),
+            (&["create", "x", "--every", "1h", "--back-to-back"], "only one"),
+            (&["create", "x", "--at", "09:00", "--at", "17:00"], "make two tasks"),
+            (&["create", "x", "--every", "1h", "--pause", "5m"], "add --back-to-back"),
+            (&["create", "x", "--days", "mon"], "--days needs --at"),
+            (&["create", "x", "--every", "1h", "--days", "mon"], "set times"),
+            (&["create", "x", "--at", "09:00", "--days", "mon,someday"], "\"someday\""),
+            (&["create", "x", "--at", "25:00"], "such as 09:00"),
+            (&["create", "x", "--every", "0m"], "30m, 2h or 1d"),
+            (&["create", "x", "--every", "15"], "30m, 2h or 1d"),
+            (&["create", "x", "--every", "+1h"], "30m, 2h or 1d"),
+            (&["create", "x", "--every", "4000000d"], "30m, 2h or 1d"),
+            (&["create", "x", "--every", "1é"], "30m, 2h or 1d"),
+            (&["create", "x", "--every", "1h", "--kind", "codex", "--agent", "p2"], "only one"),
+            (&["create", "x", "--every", "1h", "--max-runs", "0"], "from 1"),
+            (&["create", "x", "--every", "1h", "--ends", "31-01-2027"], "YYYY-MM-DD"),
+            (&["create", "x", "--every", "1h", "--ends", "2027-02-30"], "YYYY-MM-DD"),
+            (&["create", "x", "--every", "1h", "--time-zone", "UTC"], "neither"),
+            (&["create", "x", "--every", "1h", "--new-tab"], "unknown option --new-tab"),
+            (&["create", "x", "--every", "1h", "--name", "a\nb"], "one line"),
+            (&["update", "x"], "what to change"),
+            (&["update", "x", "new text"], "--prompt"),
+            (&["update", "x", "--max-runs", "3", "--no-max-runs"], "only one"),
+            (&["update", "x", "--every", "1h", "--time-zone", "UTC"], "neither"),
+            (&["show", "x", "--runs", "51"], "1 to 50"),
+            (&["pause"], "usage: abundio task pause <task>"),
+            (&["delete", " "], "abundio task list"),
+        ] {
+            let e = usage_err(&[&["task"], args].concat());
+            assert!(e.contains(says), "{args:?}: {e}");
+        }
+        assert!(matches!(req(&[&["task", "create", "x"], every].concat()), Request::TaskCreate { .. }));
+    }
 
     #[test]
     fn file_open_parses_its_options() {
@@ -2552,7 +3002,7 @@ mod tests {
         assert!(usage_err(&["task", "wait", "600", " "]).contains("empty"));
         assert!(usage_err(&["task", "done"]).contains("abundio task done"));
         assert!(usage_err(&["task", "failed", "  "]).contains("empty"));
-        assert!(usage_err(&["task", "stop"]).contains("`abundio task wait`"));
+        assert!(usage_err(&["task", "end"]).contains("`abundio help task`"));
         assert_eq!(req(&["notify", " Tests are green "]), Request::Notify { message: "Tests are green".into() });
         assert!(usage_err(&["notify", &"x".repeat(NOTIFY_MAX + 1)]).contains("at most"));
         assert!(usage_err(&["notify", "a\nb"]).contains("one line"));

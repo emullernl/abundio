@@ -541,9 +541,13 @@ export const hostsApi = {
 	/** The user's answer to an SSH prompt (`null`: cancelled). */
 	answerPrompt: (id: string, answer: string | null) =>
 		invoke<boolean>("ssh_prompt_answer", { id, answer }),
-	/** Tell the Host which of its Profiles this Window shows. */
+	/** Tell the Host which of its Profiles this Window shows, and the time
+	 *  zone here: Agents make Repeating tasks there with no app connected. */
 	setClientProfile: (profileId: string) =>
-		invoke<void>("client_profile_set", { profileId }),
+		invoke<void>("client_profile_set", {
+			profileId,
+			timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+		}),
 };
 
 export interface HostEntry {

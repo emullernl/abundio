@@ -39,7 +39,7 @@ fn close_scope(host: &Host<'_>, caller: &Caller, name: &str) -> Result<Scope, An
 
 /// Every Workspace of the caller's Profile, as resolution needs them, and
 /// the Profile's id.
-fn profile_rows(host: &Host<'_>, caller: &Caller) -> Result<(String, Vec<WorkspaceRow>), Answer> {
+pub(crate) fn profile_rows(host: &Host<'_>, caller: &Caller) -> Result<(String, Vec<WorkspaceRow>), Answer> {
     let store = host.workspaces;
     let profile = store
         .profile_of(&caller.workspace_id)
@@ -313,7 +313,7 @@ fn container_refusal(host: &Host<'_>, caller: &Caller, target: &str) -> Option<A
 }
 
 /// Refused unless `target` is within `reach` (`None`: everything is).
-fn refusal_within(reach: Option<&[String]>, target: &str) -> Option<Answer> {
+pub(crate) fn refusal_within(reach: Option<&[String]>, target: &str) -> Option<Answer> {
     if reach.is_none_or(|reach| reach.iter().any(|w| w == target)) {
         return None;
     }
@@ -331,7 +331,7 @@ fn container_scope_answer() -> Answer {
 /// The Workspaces a **Container workspace**'s pane reaches: its own and the
 /// ones its Agents made (ADR-0072). `None`: not a container pane, so its
 /// whole Profile.
-fn container_reach(host: &Host<'_>, caller: &Caller) -> Option<Vec<String>> {
+pub(crate) fn container_reach(host: &Host<'_>, caller: &Caller) -> Option<Vec<String>> {
     reach_of(host.workspaces, &caller.workspace_id)
 }
 
@@ -499,7 +499,7 @@ fn orchestrator_tab(host: &Host<'_>, caller: &Caller, request: &Request) -> bool
 }
 
 /// Open the closed Workspace a call is for, in the background (ADR-0055).
-fn open_scope(
+pub(crate) fn open_scope(
     host: &Host<'_>,
     profile_id: &str,
     caller: &Caller,
@@ -598,7 +598,8 @@ enum Doer {
     Notes,
     /// `pane watch` (`pane_watch.rs`).
     Watch,
-    /// `task done`, `task wait` and `task failed` (`repeating_runs.rs`).
+    /// `task done`, `task wait` and `task failed` (`repeating_runs.rs`), and
+    /// managing the Repeating tasks (`repeating_control.rs`).
     Task,
 }
 
@@ -612,6 +613,7 @@ fn doer(request: &Request) -> Option<Doer> {
         }
         Request::PaneWatch { .. } => Some(Doer::Watch),
         Request::TaskReport { .. } => Some(Doer::Task),
+        r if crate::repeating_control::handles(r) => Some(Doer::Task),
         _ => None,
     }
 }
@@ -641,7 +643,7 @@ fn handle_on_host(host: &Host<'_>, caller: &Caller, scope: &Scope, request: &Req
             Doer::Notes => crate::notes_control::run(host, caller, &scope.workspace_id, request).map_err(ctl_error_answer),
             Doer::Task => match request {
                 Request::TaskReport { report, text } => host.repeating.report(host, caller, *report, text).map_err(ctl_error_answer),
-                _ => Ok(Value::Null),
+                _ => crate::repeating_control::run(host, caller, scope, request, &cancel).map_err(ctl_error_answer),
             },
             Doer::Local | Doer::Watch => wait_or_read(host, caller, scope, request, &profile_id, &cancel),
         }
@@ -892,7 +894,7 @@ fn serve_inner(
         if container_reach(host, &caller).is_some() {
             return (container_scope_answer(), format!("{who} op=forward refused"));
         }
-        if let Some(answer) = forward.forward(host, &caller, &host_name, argv, client_id.clone()) {
+        if let Some(answer) = forward.forward(host, &caller, &host_name, argv, retry, client_id.clone()) {
             let who = format!("caller={} ws={} op=forward host={host_name}", caller.pane_id, caller.workspace_id);
             return (answer, who);
         }
@@ -905,13 +907,15 @@ fn serve_inner(
 pub trait ControlForward: Send + Sync {
     /// `None` when `host_name` is not a Host of the caller's Profile's
     /// Joined profiles: the call is this computer's after all (a Workspace
-    /// name may hold an `@`).
+    /// name may hold an `@`). `retry`: it was sent before, and the
+    /// connection dropped.
     fn forward(
         &self,
         host: &Host<'_>,
         caller: &Caller,
         host_name: &str,
         argv: Vec<String>,
+        retry: bool,
         request_id: Option<String>,
     ) -> Option<Answer>;
     /// End a forwarded call that is still waiting; whether one was.
@@ -1037,6 +1041,9 @@ fn run_call(
         }
         Request::WorkspaceRemove { name, force, .. } => remove_scope(host, &caller, &name, force),
         Request::WorktreeRemove { name, force, .. } => worktree_remove_scope(host, &caller, &name, force),
+        other if crate::repeating_control::handles(&other) => {
+            crate::repeating_control::scope(host, &caller, workspace.as_deref(), other)
+        }
         other => {
             let scope = match &other {
                 Request::WorkspaceClose { name, .. } => close_scope(host, &caller, name),
@@ -1147,13 +1154,14 @@ fn client_name(id: &str) -> &str {
 /// Agent control is on. `argv` is the `abundio` command's, `--workspace`
 /// naming a Workspace of that Profile (by this Host's names); with none, the
 /// Profile's first Workspace stands for the caller's own, which an outside
-/// caller does not have here.
+/// caller does not have here. `plain_shell`: the user typed it there.
 pub fn call_from_client(
     host: &Host<'_>,
     client: &ClientId,
     argv: Vec<String>,
     label: &str,
     owner: &str,
+    plain_shell: bool,
     request_id: Option<String>,
 ) -> Answer {
     let Some(profile) = host.clients.profiles().get(client.as_str()).cloned() else {
@@ -1199,6 +1207,7 @@ pub fn call_from_client(
         // The Client that carries the call: a file it opens is shown there.
         window_label: client.as_str().to_string(),
         label: Some(label.to_string()),
+        plain_shell,
     };
     let (answer, log) = run_call(host, &caller, None, argv, false, request_id);
     let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z");
@@ -1555,6 +1564,7 @@ mod tests {
             workspace_id: ids[0].clone(),
             window_label: "w".into(),
             label: None,
+            plain_shell: false,
         };
         let reach = reach_of(&store, &ids[0]);
         let within = |ws: &str| reach.as_ref().is_none_or(|r| r.iter().any(|w| w == ws));

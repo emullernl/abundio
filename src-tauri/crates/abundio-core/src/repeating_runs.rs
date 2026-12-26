@@ -112,6 +112,10 @@ struct State {
     /// Failed Runs whose Agent said later that it was done, or had nothing to
     /// do: their panes close once the Turn ends, as after any good Run.
     corrected: Vec<(Run, i64)>,
+    /// The panes that a Run going on, or a helper of it, started, with that
+    /// Run. The layout's `spawnedBy` cannot say: it goes when the owner's pane
+    /// closes, and an existing Agent's pane had helpers before its Run.
+    helpers: HashMap<String, i64>,
     /// When other processes' Runs were last looked at.
     others_at: i64,
 }
@@ -137,6 +141,19 @@ impl Repeating {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The Run that pane `pane` was started for, of those `going_on`.
+    pub fn helped_run(&self, pane: &str, going_on: &[Run]) -> Option<Run> {
+        let id = self.lock().helpers.get(pane).copied()?;
+        going_on.iter().find(|r| r.id == id).cloned()
+    }
+
+    /// `pane` is started for `run`; what is known of ended ones goes.
+    pub fn note_helper(&self, pane: &str, run: i64, going_on: &[Run]) {
+        let mut state = self.lock();
+        state.helpers.retain(|_, id| going_on.iter().any(|r| r.id == *id));
+        state.helpers.insert(pane.to_string(), run);
     }
 
     fn stops(&self) -> bool {
@@ -969,17 +986,16 @@ pub struct Listed {
 }
 
 pub fn list(host: &Host<'_>, profile_id: &str) -> Result<Vec<Listed>, AbundioError> {
-    let tasks = host.workspaces.repeating_tasks(Some(profile_id))?;
-    let mut out = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let last_run = host.workspaces.repeating_last_run(&task.id)?;
-        let going_on = last_run.as_ref().filter(|r| r.state == RunState::Running);
-        let view = going_on.and_then(|r| r.pty_id.as_deref()).and_then(|pty| host.status.view(pty));
-        let waiting = view.is_some_and(|v| v.state == DotState::Waiting);
-        let held = host.repeating.lock().waiting.contains(&task.id);
-        out.push(Listed { task, waiting, held, last_run });
-    }
-    Ok(out)
+    host.workspaces.repeating_tasks(Some(profile_id))?.into_iter().map(|task| listed(host, task)).collect()
+}
+
+pub fn listed(host: &Host<'_>, task: Task) -> Result<Listed, AbundioError> {
+    let last_run = host.workspaces.repeating_last_run(&task.id)?;
+    let going_on = last_run.as_ref().filter(|r| r.state == RunState::Running);
+    let view = going_on.and_then(|r| r.pty_id.as_deref()).and_then(|pty| host.status.view(pty));
+    let waiting = view.is_some_and(|v| v.state == DotState::Waiting);
+    let held = host.repeating.lock().waiting.contains(&task.id);
+    Ok(Listed { task, waiting, held, last_run })
 }
 
 /// `id`, if it is a task of that Workspace.
@@ -994,7 +1010,8 @@ pub fn runs(host: &Host<'_>, workspace_id: &str, task_id: &str) -> Result<Vec<Ru
     host.workspaces.repeating_runs(&task_in(host, workspace_id, task_id)?.id)
 }
 
-fn checked(host: &Host<'_>, workspace_id: &str, mut input: TaskInput) -> Result<TaskInput, AbundioError> {
+/// `input` as it would be saved in that Workspace, or why it cannot be.
+pub fn checked(host: &Host<'_>, workspace_id: &str, mut input: TaskInput) -> Result<TaskInput, AbundioError> {
     input.workspace_id = workspace_id.to_string();
     input.name = input.name.trim().to_string();
     let no = |e: String| AbundioError::InvalidOperation(e);
@@ -1006,20 +1023,28 @@ fn checked(host: &Host<'_>, workspace_id: &str, mut input: TaskInput) -> Result<
     Ok(input)
 }
 
-pub fn create(host: &Host<'_>, workspace_id: &str, input: TaskInput) -> Result<Task, AbundioError> {
-    let task = host.workspaces.create_repeating_task(&checked(host, workspace_id, input)?, now_ms())?;
+/// `by`, here and below: the Agent that does it, by its handle; `None` for
+/// the user.
+pub fn create(host: &Host<'_>, workspace_id: &str, input: TaskInput, by: Option<&str>) -> Result<Task, AbundioError> {
+    let task = host.workspaces.create_repeating_task(&checked(host, workspace_id, input)?, by, now_ms())?;
     changed(host, &task);
     Ok(task)
 }
 
-pub fn update(host: &Host<'_>, workspace_id: &str, id: &str, input: TaskInput) -> Result<(), AbundioError> {
+pub fn update(
+    host: &Host<'_>,
+    workspace_id: &str,
+    id: &str,
+    input: TaskInput,
+    by: Option<&str>,
+) -> Result<(), AbundioError> {
     let task = task_in(host, workspace_id, id)?;
-    host.workspaces.update_repeating_task(id, &checked(host, workspace_id, input)?, now_ms())?;
+    host.workspaces.update_repeating_task(id, &checked(host, workspace_id, input)?, by, now_ms())?;
     changed(host, &task);
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
     Pause,
@@ -1030,17 +1055,23 @@ pub enum Action {
     Delete,
 }
 
-pub fn act(host: &Host<'_>, workspace_id: &str, id: &str, action: Action) -> Result<(), AbundioError> {
+pub fn act(
+    host: &Host<'_>,
+    workspace_id: &str,
+    id: &str,
+    action: Action,
+    by: Option<&str>,
+) -> Result<(), AbundioError> {
     let task = task_in(host, workspace_id, id)?;
     let store = host.workspaces;
     match action {
-        Action::Pause => store.pause_repeating_task(id)?,
+        Action::Pause => store.pause_repeating_task(id, by)?,
         Action::Resume => {
             can_run(host, &task.input).map_err(AbundioError::InvalidOperation)?;
             store.resume_repeating_task(id, now_ms())?;
         }
         Action::RunNow => run_now(host, &task)?,
-        Action::Stop => stop(host, &task)?,
+        Action::Stop => stop(host, &task, by)?,
         Action::Delete => store.delete_repeating_task(id)?,
     }
     changed(host, &task);
@@ -1063,7 +1094,7 @@ fn run_now(host: &Host<'_>, task: &Task) -> Result<(), AbundioError> {
     Ok(())
 }
 
-fn stop(host: &Host<'_>, task: &Task) -> Result<(), AbundioError> {
+fn stop(host: &Host<'_>, task: &Task, by: Option<&str>) -> Result<(), AbundioError> {
     let running = host.workspaces.running_repeating_runs()?.into_iter().find(|r| r.task_id == task.id);
     let Some(run) = running else {
         return Err(AbundioError::InvalidOperation("No run of this task is going on".into()));
@@ -1071,7 +1102,8 @@ fn stop(host: &Host<'_>, task: &Task) -> Result<(), AbundioError> {
     if run.process_id != std::process::id() {
         return Err(AbundioError::InvalidOperation("Another Abundio on this computer started that run".into()));
     }
-    host.repeating.finish(host, task, &run, RunState::Stopped, Some("You stopped it"));
+    let who = by.unwrap_or("You");
+    host.repeating.finish(host, task, &run, RunState::Stopped, Some(&format!("{who} stopped it")));
     if let (Some(pane), Some(pty)) = (&run.pane_id, &run.pty_id) {
         end_agent(host, task, pane, pty);
     }
@@ -1279,7 +1311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
-        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), None, 0).unwrap();
         let next = || w.workspaces.repeating_task(&task.id).unwrap().unwrap().next_at.unwrap();
 
         // The Window that had it open closed it.
@@ -1306,7 +1338,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
-        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), None, 0).unwrap();
         w.repeating.start_due(&host, 10).unwrap();
         assert_eq!(states(&w, &task.id), [(RunState::Running, String::new())]);
         assert!(run_now(&host, &task).unwrap_err().to_string().contains("going on"));
@@ -1314,10 +1346,10 @@ mod tests {
         assert_eq!(states(&w, &task.id)[0], (RunState::Skipped, BUSY.to_string()));
         assert_eq!(list(&host, PROFILE).unwrap()[0].last_run.as_ref().unwrap().state, RunState::Running);
         // Stopped before its terminal was there.
-        act(&host, &ws, &task.id, Action::Stop).unwrap();
+        act(&host, &ws, &task.id, Action::Stop, None).unwrap();
         assert_eq!(states(&w, &task.id)[1], (RunState::Stopped, "You stopped it".to_string()));
-        assert!(act(&host, &ws, &task.id, Action::Stop).is_err());
-        assert!(act(&host, "other", &task.id, Action::Delete).is_err(), "only by its own Workspace");
+        assert!(act(&host, &ws, &task.id, Action::Stop, None).is_err());
+        assert!(act(&host, "other", &task.id, Action::Delete, None).is_err(), "only by its own Workspace");
     }
 
     #[test]
@@ -1327,20 +1359,20 @@ mod tests {
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
         let pane = TaskInput { target_pane_id: Some("gone".into()), ..input(&ws, HOURLY) };
-        let closed = w.workspaces.create_repeating_task(&pane, 0).unwrap();
-        let off = w.workspaces.create_repeating_task(&TaskInput { agent_id: "codex".into(), ..input(&ws, HOURLY) }, 0).unwrap();
+        let closed = w.workspaces.create_repeating_task(&pane, None, 0).unwrap();
+        let off = w.workspaces.create_repeating_task(&TaskInput { agent_id: "codex".into(), ..input(&ws, HOURLY) }, None, 0).unwrap();
         w.repeating.start_due(&host, 10).unwrap();
         for (task, why) in [(&closed, "The pane of its agent was closed"), (&off, "Its agent (codex) is switched off or gone")] {
             let now = w.workspaces.repeating_task(&task.id).unwrap().unwrap();
             assert_eq!((now.state, now.state_reason.as_deref()), (TaskState::Paused, Some(why)));
-            assert!(act(&host, &ws, &task.id, Action::Resume).is_err());
+            assert!(act(&host, &ws, &task.id, Action::Resume, None).is_err());
         }
         assert_eq!(w.workspaces.take_repeating_notices(PROFILE).unwrap().len(), 2);
         // Nor can one be made.
         for bad in [&pane, &TaskInput { agent_id: "kimi".into(), ..input(&ws, HOURLY) }] {
-            assert!(create(&host, &ws, bad.clone()).is_err());
+            assert!(create(&host, &ws, bad.clone(), None).is_err());
         }
-        assert!(create(&host, &ws, input("", HOURLY)).is_ok());
+        assert!(create(&host, &ws, input("", HOURLY), None).is_ok());
     }
 
     #[test]
@@ -1352,8 +1384,8 @@ mod tests {
         let layout = json!({ "type": "terminal", "id": "p1", "ptyId": "t1", "agentId": "claude" });
         w.workspaces.create_tab_with(&ws, "Tab", &layout.to_string()).unwrap();
         let on_pane = TaskInput { target_pane_id: Some("p1".into()), ..input(&ws, HOURLY) };
-        let later = w.workspaces.create_repeating_task(&on_pane, 5).unwrap();
-        let first = w.workspaces.create_repeating_task(&on_pane, 1).unwrap();
+        let later = w.workspaces.create_repeating_task(&on_pane, None, 5).unwrap();
+        let first = w.workspaces.create_repeating_task(&on_pane, None, 1).unwrap();
         let typed = now_ms();
         w.repeating.typed("t1", "hello");
         w.repeating.start_due(&host, typed + 10).unwrap();
@@ -1370,7 +1402,7 @@ mod tests {
         assert_ne!(states(&w, &later.id)[0].0, RunState::Running);
         let all = list(&host, PROFILE).unwrap();
         assert_eq!(all.iter().filter(|t| t.held).map(|t| t.task.id.as_str()).collect::<Vec<_>>(), [later.id.as_str()]);
-        assert!(act(&host, &ws, &later.id, Action::RunNow).is_err(), "taken");
+        assert!(act(&host, &ws, &later.id, Action::RunNow, None).is_err(), "taken");
     }
 
     #[test]
@@ -1379,7 +1411,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
-        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), None, 0).unwrap();
         let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", std::process::id(), 1).unwrap().unwrap();
         w.workspaces.repeating_run_started(run.id, "t1").unwrap();
         let caller = |pty: &str| Caller {
@@ -1388,6 +1420,7 @@ mod tests {
             workspace_id: ws.clone(),
             window_label: "w1".into(),
             label: None,
+            plain_shell: false,
         };
         let say = |pty: &str, r, text: &str| w.repeating.report(&host, &caller(pty), r, text);
         assert_eq!(say("t2", Report::Done, "x").unwrap_err().code, "no_run", "a later terminal of the pane");
@@ -1413,7 +1446,7 @@ mod tests {
         let host = host_of(&w);
         let wait = Report::Wait { seconds: 600 };
         let start = |schedule, pty: &str| {
-            let task = w.workspaces.create_repeating_task(&input(&ws, schedule), 0).unwrap();
+            let task = w.workspaces.create_repeating_task(&input(&ws, schedule), None, 0).unwrap();
             let run = w.workspaces.claim_repeating_run(&task, None, pty, std::process::id(), 1).unwrap().unwrap();
             w.workspaces.repeating_run_started(run.id, pty).unwrap();
             task.id
@@ -1425,6 +1458,7 @@ mod tests {
                 workspace_id: ws.clone(),
                 window_label: "w1".into(),
                 label: None,
+            plain_shell: false,
             };
             w.repeating.report(&host, &caller, r, text)
         };
@@ -1492,7 +1526,7 @@ mod tests {
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
         let again = input(&ws, Schedule::BackToBack { pause_minutes: 0 });
-        let task = w.workspaces.create_repeating_task(&again, 0).unwrap();
+        let task = w.workspaces.create_repeating_task(&again, None, 0).unwrap();
         let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
         w.workspaces.repeating_run_reported(run.id, Report::Wait { seconds: 600 }, "No open items").unwrap();
         let before = now_ms();
@@ -1511,7 +1545,7 @@ mod tests {
         let host = host_of(&w);
         let mut ids = Vec::new();
         for report in [None, Some(Report::Done)] {
-            let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+            let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), None, 0).unwrap();
             let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
             if let Some(r) = report {
                 w.workspaces.repeating_run_reported(run.id, r, "done").unwrap();
@@ -1523,7 +1557,7 @@ mod tests {
         assert_eq!(states(&w, &ids[1])[0].0, RunState::Good);
         assert_eq!(w.workspaces.take_repeating_notices(PROFILE).unwrap(), [], "not a failure");
         // Also one that ends while this process goes on.
-        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), 0).unwrap();
+        let task = w.workspaces.create_repeating_task(&input(&ws, HOURLY), None, 0).unwrap();
         w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
         w.repeating.follow_runs(&host, &mut Watch::default(), OTHERS_EVERY).unwrap();
         assert_eq!(states(&w, &task.id)[0].0, RunState::Interrupted);

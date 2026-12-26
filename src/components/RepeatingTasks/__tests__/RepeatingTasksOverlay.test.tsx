@@ -37,6 +37,8 @@ const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	nextAt: Date.now() + 600_000,
 	runsStarted: 0,
 	createdAt: 0,
+	createdBy: null,
+	changedBy: null,
 	waiting: false,
 	held: false,
 	lastRun: null,
@@ -105,6 +107,21 @@ describe("RepeatingTasksOverlay", () => {
 		expect(button("Run now")).toBeUndefined();
 		expect(button("Resume")).toBeDefined();
 		expect(box.textContent).toContain("Its one run is done");
+	});
+
+	it("names the Agents that made or changed a task, and nobody else", async () => {
+		useRepeatingTasksStore
+			.getState()
+			.take("", [
+				task(),
+				task({ id: "t2", createdBy: "Claude 2", changedBy: "<b>Codex</b>" }),
+			]);
+		await draw();
+		const [mine, theirs] = box.querySelectorAll("article");
+		expect(mine.textContent).not.toMatch(/made by|changed by/i);
+		expect(theirs.textContent).toContain(
+			"Made by Claude 2 · changed by <b>Codex</b>",
+		);
 	});
 
 	it("asks before it deletes", async () => {

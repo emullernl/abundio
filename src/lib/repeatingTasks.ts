@@ -62,6 +62,10 @@ export interface RepeatingTask extends RepeatingTaskInput {
 	nextAt: number | null;
 	runsStarted: number;
 	createdAt: number;
+	/** The Agent that made it, and the one that changed it last, by the handle
+	 *  it had then; `null`: the user. */
+	createdBy: string | null;
+	changedBy: string | null;
 	/** Its current Run's Agent asks the user something. */
 	waiting: boolean;
 	/** It is due, and the existing Agent it uses is not free yet. */
@@ -371,6 +375,17 @@ export const MOOD_LABEL: Record<TaskMood, string> = {
 	paused: "Paused",
 	ended: "Ended",
 };
+
+/** Which Agents had a hand in it; `null`: none, only the user. */
+export function originText(
+	task: Pick<RepeatingTask, "createdBy" | "changedBy">,
+): string | null {
+	const { createdBy, changedBy } = task;
+	if (createdBy && changedBy)
+		return `Made by ${createdBy} · changed by ${changedBy}`;
+	if (createdBy) return `Made by ${createdBy}`;
+	return changedBy ? `Changed by ${changedBy}` : null;
+}
 
 /** When its next Run comes, or why none does. */
 export function nextText(task: RepeatingTask, now: number): string {
