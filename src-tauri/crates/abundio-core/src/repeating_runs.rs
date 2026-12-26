@@ -53,7 +53,7 @@ pub struct Timing {
     pub typing: i64,
     /// So quiet for so long, a Run without a report is reminded, then fails.
     pub quiet: i64,
-    /// So quiet for so long, a Run whose Agent waits for something is
+    /// Without a Turn for so long, a Run whose Agent waits for something is
     /// reminded.
     pub long: i64,
     /// After its report an Agent has this long to end its Turn.
@@ -273,6 +273,9 @@ struct Follow {
     /// When its Turn started; `None` until the next look after it did.
     turn_from: Option<i64>,
     quiet_from: Option<i64>,
+    /// Since when it does nothing but wait: its Turn's end or the last
+    /// reminder. Unlike `quiet_from`, a redraw or a look at the pane leaves it.
+    idle_from: Option<i64>,
     reminder: Reminder,
     /// The user was asked to look, as `Step::Mark` says.
     marked: bool,
@@ -313,6 +316,7 @@ impl Follow {
     fn at_work(&mut self) {
         self.worked = true;
         self.cancelled = false;
+        self.idle_from = None;
         match &mut self.reminder {
             Reminder::Sent { answered, .. } => *answered = true,
             held => *held = Reminder::None,
@@ -324,7 +328,7 @@ impl Follow {
         // The computer slept, and the Agent with it: that time does not count.
         if passed > ASLEEP_TICKS * t.tick {
             passed = 0;
-            for since in [&mut self.quiet_from, &mut self.reported_at, &mut self.gone_at, &mut self.error_at] {
+            for since in [&mut self.quiet_from, &mut self.idle_from, &mut self.reported_at, &mut self.gone_at, &mut self.error_at] {
                 *since = since.map(|_| now);
             }
         }
@@ -358,19 +362,30 @@ impl Follow {
             return if now - since >= t.error { Step::Fail("The agent stopped with an error") } else { Step::Wait };
         }
         self.error_at = None;
-        if matches!(state, DotState::Working | DotState::Waiting) || seen.subagents || seen.open_wait {
+        let working = matches!(state, DotState::Working | DotState::Waiting);
+        // It answered and then waited for something real: what comes after
+        // that is a new silence, with a reminder of its own.
+        if !working && (seen.open_wait || seen.background == BackgroundWork::Runs) {
+            if let Reminder::Sent { answered: true, .. } = self.reminder {
+                self.reminder = Reminder::None;
+            }
+        }
+        if working || seen.subagents || seen.open_wait {
             self.quiet_from = None;
+            self.idle_from = None;
             return Step::Wait;
         }
         let since = (*self.quiet_from.get_or_insert(now)).max(seen.active_at.unwrap_or(0));
-        let Some(step) = self.quiet_step(seen, now - since, turn_from, t) else { return Step::Wait };
+        let idle = now - *self.idle_from.get_or_insert(now);
+        let Some(step) = self.quiet_step(seen, now - since, idle, turn_from, t) else { return Step::Wait };
         self.quiet_from = Some(now);
+        self.idle_from = Some(now);
         step
     }
 
-    /// Its Agent has been quiet for `quiet`, without a report. `None`: not
-    /// for long enough yet.
-    fn quiet_step(&mut self, seen: Seen, quiet: i64, turn_from: i64, t: &Timing) -> Option<Step> {
+    /// Its Agent has been quiet for `quiet` and without a Turn for `idle`, with
+    /// no report. `None`: not for long enough yet.
+    fn quiet_step(&mut self, seen: Seen, quiet: i64, idle: i64, turn_from: i64, t: &Timing) -> Option<Step> {
         use BackgroundWork::*;
         if quiet < t.quiet {
             return None;
@@ -391,7 +406,7 @@ impl Follow {
             }
             _ => {}
         }
-        if (work == Runs || (work == Unknown && self.marked)) && quiet < t.long {
+        if (work == Runs || (work == Unknown && self.marked)) && idle < t.long {
             return None;
         }
         // What the user typed since the Turn started may be a message not sent
@@ -747,6 +762,10 @@ impl Repeating {
                 let profile = profile_of(host, task);
                 let effects = OwnEffects(HostEffects { host, profile_id: &profile });
                 let live = crate::control_host::HostLive { host };
+                // The Turn it starts would clear the Agent's own flag, too.
+                if let Some(now) = host.control.keep_flag(pane) {
+                    crate::control_signals::changed(host, &profile, &now);
+                }
                 if let Err(e) = crate::control_local::send_prompt(&live, &effects, pane, pty, &reminder(is_back_to_back(task))) {
                     log::warn!("[repeating] run {}: no reminder: {}", run.id, e.message);
                     follow.hold_reminder();
@@ -1316,6 +1335,34 @@ mod tests {
         f.changed(Idle, Working);
         f.changed(Working, Ready);
         assert_eq!(until(&mut f, runs, 1801, 9000), Some((Step::Remind, 3601)));
+    }
+
+    #[test]
+    fn looking_at_the_pane_does_not_put_the_next_reminder_off() {
+        let mut f = Follow { worked: true, ..Default::default() };
+        let runs = |active: i64| Seen { active_at: Some(active * 1000), ..ready(BackgroundWork::Runs) };
+        assert_eq!(until(&mut f, runs(0), 0, 1000), None);
+        // The user focuses it, and it draws itself again.
+        f.changed(Ready, Idle);
+        assert_eq!(until(&mut f, Seen { state: Some(Idle), ..runs(1000) }, 1001, 9000), Some((Step::Remind, 1800)));
+        // Never into output that still comes.
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, runs(0), 0, 1000), None);
+        assert_eq!(until(&mut f, runs(1790), 1001, 9000), Some((Step::Remind, 1910)));
+    }
+
+    #[test]
+    fn work_after_an_answer_makes_the_next_silence_a_new_one() {
+        for waited in [ready(BackgroundWork::Runs), Seen { open_wait: true, ..seen(Ready) }] {
+            for after in [BackgroundWork::Nothing, BackgroundWork::Unknown] {
+                let mut f = Follow { worked: true, ..Default::default() };
+                assert_eq!(until(&mut f, ready(after), 0, 900), Some((Step::Remind, 120)));
+                assert_eq!(until(&mut f, seen(Working), 121, 130), None);
+                assert_eq!(until(&mut f, waited, 131, 700), None);
+                assert_eq!(until(&mut f, seen(Working), 701, 710), None);
+                assert_eq!(until(&mut f, ready(after), 711, 9000), Some((Step::Remind, 831)));
+            }
+        }
     }
 
     #[test]
