@@ -168,16 +168,20 @@ fn find_task(
 /// The Run the caller works for: the one going on in its own pane, else the
 /// one that its pane was started for, by its Agent or by a helper of it.
 fn run_of(host: &Host<'_>, caller: &Caller) -> Result<Option<Run>, AbundioError> {
-    let going_on = host.workspaces.running_repeating_runs()?;
+    Ok(run_among(host, caller, &host.workspaces.running_repeating_runs()?))
+}
+
+fn run_among(host: &Host<'_>, caller: &Caller, going_on: &[Run]) -> Option<Run> {
     let own = going_on.iter().find(|r| r.pane_id.as_deref() == Some(caller.pane_id.as_str())).cloned();
-    Ok(own.or_else(|| host.repeating.helped_run(&caller.pane_id, &going_on)))
+    own.or_else(|| host.repeating.helped_run(&caller.pane_id, going_on))
 }
 
 /// `caller` is about to start something in the new pane `pane`: during a Run
 /// it is a helper of that Run.
 pub fn note_started(host: &Host<'_>, caller: &Caller, pane: &str) -> Result<(), AbundioError> {
-    if let Some(run) = run_of(host, caller)? {
-        host.repeating.note_helper(pane, run.id, &host.workspaces.running_repeating_runs()?);
+    let going_on = host.workspaces.running_repeating_runs()?;
+    if let Some(run) = run_among(host, caller, &going_on) {
+        host.repeating.note_helper(pane, run.id, &going_on);
     }
     Ok(())
 }

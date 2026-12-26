@@ -17,6 +17,7 @@ There is one limit. While a **Run** is going on, its Agent may change or pause o
 
 ## Consequences
 
+- A Run may change everything about its own task, also in ways that make it cost more: more often, without its limits, with another text, or in another Agent. There is still only one task with one Run at a time, and the overview names the Agent that changed it.
 - A helper that is still working after the Run has ended is no longer limited. This gap is accepted.
 - A helper that a Run on this computer starts on a joined **Host** is not limited there: that Host does not know of the Run. The Run's own calls to a Host are. This gap is accepted too.
 - An Agent that a Run prompts but did not start is not limited either: it is not known to act for the Run.
