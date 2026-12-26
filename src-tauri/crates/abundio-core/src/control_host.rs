@@ -598,7 +598,7 @@ enum Doer {
     Notes,
     /// `pane watch` (`pane_watch.rs`).
     Watch,
-    /// `task done` and `task failed` (`repeating_runs.rs`).
+    /// `task done`, `task wait` and `task failed` (`repeating_runs.rs`).
     Task,
 }
 

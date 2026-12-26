@@ -10,6 +10,8 @@ const MINUTE: i64 = 60_000;
 
 /// The longest interval or pause: four weeks.
 pub const MAX_MINUTES: u32 = 28 * 24 * 60;
+/// The longest an Agent may ask to wait: as long.
+pub const MAX_WAIT_SECONDS: u32 = MAX_MINUTES * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]

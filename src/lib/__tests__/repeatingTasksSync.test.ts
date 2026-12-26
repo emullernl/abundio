@@ -146,6 +146,19 @@ describe("quiet Runs", () => {
 		stop();
 	});
 
+	it("covers one with nothing to do as it does a good one", () => {
+		const stop = startRepeatingTasks();
+		store().take("", [taskIn("running")]);
+		store().take("", [taskIn("nothingToDo")]);
+		expect(isQuietPane("p1")).toBe(true);
+		notePaneInput("p1");
+		expect(isQuietPane("p1")).toBe(false);
+		stop();
+		useRepeatingTasksStore.setState({ bySource: {}, overRuns: new Set() });
+		store().take("", [taskIn("nothingToDo")]);
+		expect(isQuietPane("p1")).toBe(false);
+	});
+
 	it("ends with the pane's next Turn, whoever started it", () => {
 		const activity = usePtyActivityStore.getState();
 		usePtyActivityStore.setState({ panePtyMap: { p1: "pty" } });

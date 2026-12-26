@@ -14,7 +14,7 @@ vi.mock("../../../lib/ipc", async (orig) => ({
 	repeatingApi: { runs },
 }));
 
-import type { RepeatingTask } from "../../../lib/repeatingTasks";
+import type { RepeatingRun, RepeatingTask } from "../../../lib/repeatingTasks";
 import { useJoinedStore } from "../../../stores/joinedStore";
 import { useRepeatingTasksStore } from "../../../stores/repeatingTasksStore";
 import { useWindowUiStore } from "../../../stores/windowUiStore";
@@ -155,6 +155,8 @@ describe("RepeatingTasksOverlay", () => {
 				reason: null,
 				finalText: "All\ngreen",
 				paneId: null,
+				times: 1,
+				firstStartedAt: 0,
 			},
 		]);
 		useRepeatingTasksStore.getState().take("", [task()]);
@@ -162,6 +164,33 @@ describe("RepeatingTasksOverlay", () => {
 		await click(button("Runs"));
 		await click(box.querySelector("[data-run-state] button") ?? undefined);
 		expect(box.querySelector("pre")?.textContent).toBe("All\ngreen");
+	});
+
+	it("shows a line of runs with nothing to do, and why", async () => {
+		const run: RepeatingRun = {
+			id: 1,
+			taskId: "t1",
+			state: "nothingToDo",
+			startedAt: Date.now() - 60_000,
+			endedAt: Date.now(),
+			reason: "No open items",
+			finalText: "No open items\nI looked twice",
+			paneId: null,
+			times: 7,
+			firstStartedAt: Date.now() - 3_600_000,
+		};
+		runs.mockResolvedValue([run]);
+		useRepeatingTasksStore
+			.getState()
+			.take("", [task({ lastRun: { ...run, finalText: null } })]);
+		await draw();
+		expect(box.textContent).toContain("Next run in 10 min");
+		expect(box.textContent).toContain("nothing to do — No open items");
+		await click(button("Runs"));
+		const line = box.querySelector('[data-run-state="nothingToDo"] button');
+		expect(line?.textContent).toMatch(/^Nothing to do.*7 times since /);
+		await click(line ?? undefined);
+		expect(box.querySelector("pre")?.textContent).toContain("I looked twice");
 	});
 
 	it("edits in the New task dialog", async () => {

@@ -33,6 +33,8 @@ pub enum TaskState {
 pub enum RunState {
     Running,
     Good,
+    /// The Agent found no work and asked to wait (`Report::Wait`).
+    NothingToDo,
     Failed,
     Stopped,
     Interrupted,
@@ -47,6 +49,44 @@ pub enum Report {
     /// Done, and nothing is left: the task ends.
     Last,
     Failed,
+    /// There was nothing to do: the next Run waits this long. Only in a
+    /// back-to-back task.
+    Wait { seconds: u32 },
+}
+
+impl Report {
+    /// The word it is stored as; a wait's length has a column of its own.
+    fn stored(self) -> (&'static str, Option<u32>) {
+        match self {
+            Report::Done => ("done", None),
+            Report::Last => ("last", None),
+            Report::Failed => ("failed", None),
+            Report::Wait { seconds } => ("wait", Some(seconds)),
+        }
+    }
+
+    fn of(stored: &str, wait_seconds: Option<u32>) -> Option<Self> {
+        match stored {
+            "done" => Some(Report::Done),
+            "last" => Some(Report::Last),
+            "failed" => Some(Report::Failed),
+            "wait" => Some(Report::Wait { seconds: wait_seconds? }),
+            _ => None,
+        }
+    }
+
+    /// How a Run that said this, with `text`, ends, and the reason it shows.
+    pub fn outcome(self, text: Option<&str>) -> (RunState, Option<String>) {
+        match self {
+            Report::Failed => (RunState::Failed, text.map(first_line)),
+            Report::Wait { .. } => (RunState::NothingToDo, text.map(first_line)),
+            Report::Done | Report::Last => (RunState::Good, None),
+        }
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().chars().take(200).collect()
 }
 
 /// The word a state is stored and sent as.
@@ -133,6 +173,11 @@ pub struct Run {
     pub reason: Option<String>,
     pub final_text: Option<String>,
     pub pane_id: Option<String>,
+    /// How many Runs in a row with nothing to do this line stands for; 1 for
+    /// any other.
+    pub times: u32,
+    /// When the first of them started.
+    pub first_started_at: i64,
     #[serde(skip)]
     pub pty_id: Option<String>,
     #[serde(skip)]
@@ -184,7 +229,7 @@ fn task_of(r: &Row<'_>) -> rusqlite::Result<Task> {
 }
 
 const RUN_COLUMNS: &str = "id, task_id, state, started_at, ended_at, reason, final_text, pane_id, pty_id, opened_tab, \
-     report, process_id";
+     report, process_id, wait_seconds, times, COALESCE(first_started_at, started_at)";
 
 fn run_of(r: &Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -198,8 +243,13 @@ fn run_of(r: &Row<'_>) -> rusqlite::Result<Run> {
         pane_id: r.get(7)?,
         pty_id: r.get(8)?,
         opened_tab: r.get(9)?,
-        report: r.get::<_, Option<String>>(10)?.map(|t| from_word(10, t)).transpose()?,
+        report: match r.get::<_, Option<String>>(10)? {
+            Some(word) => Report::of(&word, r.get(12)?),
+            None => None,
+        },
         process_id: r.get(11)?,
+        times: r.get(13)?,
+        first_started_at: r.get(14)?,
     })
 }
 
@@ -226,12 +276,13 @@ fn kept_text(text: &str) -> Option<String> {
     (!kept.is_empty()).then_some(kept)
 }
 
-/// Failed Runs in a row since the last good one, or since it was resumed.
+/// Failed Runs in a row since the last one that went well (good, or nothing to
+/// do), or since it was resumed.
 /// Stopped, interrupted and skipped ones say nothing.
 fn failures(conn: &Connection, task_id: &str) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT r.state FROM repeating_task_runs r JOIN repeating_tasks t ON t.id = r.task_id
-         WHERE r.task_id = ?1 AND r.state IN ('good', 'failed') AND r.started_at >= t.failures_from
+         WHERE r.task_id = ?1 AND r.state IN ('good', 'nothingToDo', 'failed') AND r.started_at >= t.failures_from
          ORDER BY r.id DESC",
     )?;
     let states = stmt.query_map([task_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -255,6 +306,36 @@ fn prune(conn: &Connection, task_id: &str) -> rusqlite::Result<()> {
         "DELETE FROM repeating_task_runs WHERE task_id = ?1 AND state != 'running' AND id NOT IN
              (SELECT id FROM repeating_task_runs WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2)",
         params![task_id, RUNS_KEPT],
+    )?;
+    Ok(())
+}
+
+/// When the next Run comes after one that ended at `end`, if its end decides
+/// that: the task's own pause, or the wait its Agent asked for if longer.
+fn next_after(schedule: &Schedule, end: i64, state: RunState, report: Option<Report>) -> Option<i64> {
+    let paused = schedule.after_end(end)?;
+    Some(match report {
+        Some(Report::Wait { seconds }) if state == RunState::NothingToDo => paused.max(end + i64::from(seconds) * 1000),
+        _ => paused,
+    })
+}
+
+/// Take a Run that had nothing to do off the number the limit counts.
+fn uncount(conn: &Connection, task_id: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE repeating_tasks SET runs_started = MAX(runs_started - 1, 0) WHERE id = ?1", [task_id])?;
+    Ok(())
+}
+
+/// Let `run`, which had nothing to do, take over the line before it when that
+/// had nothing to do either. The newest stays: an app knows a silent Run by
+/// its id and pane.
+fn merge_with_previous(conn: &Connection, run: &Run) -> rusqlite::Result<()> {
+    let before = runs_where(conn, "task_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT 1", params![run.task_id, run.id])?.pop();
+    let Some(before) = before.filter(|b| b.state == RunState::NothingToDo) else { return Ok(()) };
+    conn.execute("DELETE FROM repeating_task_runs WHERE id = ?1", [before.id])?;
+    conn.execute(
+        "UPDATE repeating_task_runs SET times = ?2, first_started_at = ?3 WHERE id = ?1",
+        params![run.id, before.times + 1, before.first_started_at],
     )?;
     Ok(())
 }
@@ -375,7 +456,8 @@ impl WorkspaceStore {
                 (_, Schedule::Times { .. }) | (None, _) => input.schedule.first(now),
                 (Some(run), Schedule::Interval { .. }) => input.schedule.after_start(run.started_at).map(|at| at.max(now)),
                 (Some(run), Schedule::BackToBack { .. }) => {
-                    run.ended_at.and_then(|end| input.schedule.after_end(end)).map(|at| at.max(now))
+                    let next = run.ended_at.and_then(|end| next_after(&input.schedule, end, run.state, run.report));
+                    next.map(|at| at.max(now))
                 }
             };
             c.execute("UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1", params![id, next])?;
@@ -551,10 +633,7 @@ impl WorkspaceStore {
                     params![run_id, now, reason],
                 )?;
             }
-            c.execute(
-                "UPDATE repeating_tasks SET runs_started = MAX(runs_started - 1, 0) WHERE id = ?1",
-                [&run.task_id],
-            )?;
+            uncount(c, &run.task_id)?;
             if let Some(task) = get_task(c, &run.task_id)?.filter(|t| t.state == TaskState::Active && t.next_at.is_none()) {
                 c.execute(
                     "UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1",
@@ -574,9 +653,11 @@ impl WorkspaceStore {
     /// Keep the Agent's report until its Turn ends. The last one counts.
     pub fn repeating_run_reported(&self, run_id: i64, report: Report, text: &str) -> Result<bool, AbundioError> {
         let conn = self.conn.lock().unwrap();
+        let (word, wait) = report.stored();
         let n = conn.execute(
-            "UPDATE repeating_task_runs SET report = ?2, final_text = ?3 WHERE id = ?1 AND state = 'running'",
-            params![run_id, word(report), kept_text(text)],
+            "UPDATE repeating_task_runs SET report = ?2, wait_seconds = ?3, final_text = ?4
+             WHERE id = ?1 AND state = 'running'",
+            params![run_id, word, wait, kept_text(text)],
         )?;
         Ok(n > 0)
     }
@@ -598,6 +679,11 @@ impl WorkspaceStore {
                      final_text = COALESCE(final_text, ?5) WHERE id = ?1",
                 params![run_id, word(state), now, reason, text.and_then(kept_text)],
             )?;
+            if state == RunState::NothingToDo {
+                // Before the limit is looked at: the last allowed one ends nothing.
+                uncount(c, &run.task_id)?;
+                merge_with_previous(c, &run)?;
+            }
             let task = get_task(c, &run.task_id)?.ok_or_else(gone)?;
             let name = &task.input.name;
             let mut notice = (state == RunState::Failed)
@@ -616,7 +702,7 @@ impl WorkspaceStore {
                     let why = format!("{FAILURES_TO_PAUSE} runs in a row failed");
                     set_state(c, &task.id, TaskState::Paused, Some(&why))?;
                     notice = Some(format!("{name} paused: {why}"));
-                } else if let Some(next) = task.input.schedule.after_end(now) {
+                } else if let Some(next) = next_after(&task.input.schedule, now, state, run.report) {
                     c.execute("UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1", params![task.id, next])?;
                 }
             }
@@ -628,18 +714,36 @@ impl WorkspaceStore {
         })
     }
 
-    /// A failed Run whose Agent says later that it is done: good after all.
-    /// The task goes on as it is, but for its failures, which are counted from
-    /// the Runs, and for `last`, which ends it. `None`: it had not failed.
-    pub fn correct_repeating_run(&self, run_id: i64, last: bool, text: &str) -> Result<Option<Run>, AbundioError> {
+    /// A failed Run whose Agent says later that it is done, or that there was
+    /// nothing to do: not failed after all. The task goes on as it is, but for
+    /// its failures, which are counted from the Runs, for `Last`, which ends
+    /// it, and for `Wait`, which leaves the count and may move the next Run
+    /// back. `None`: it had not failed.
+    pub fn correct_repeating_run(&self, run_id: i64, report: Report, text: &str) -> Result<Option<Run>, AbundioError> {
+        let (state, reason) = report.outcome(Some(text.trim()));
+        if state == RunState::Failed {
+            return Ok(None);
+        }
         self.repeating(|c| {
             let Some(run) = get_run(c, run_id)?.filter(|r| r.state == RunState::Failed) else { return Ok(None) };
+            let (stored, wait) = report.stored();
             c.execute(
-                "UPDATE repeating_task_runs SET state = 'good', reason = NULL, report = ?2, final_text = ?3 WHERE id = ?1",
-                params![run_id, word(if last { Report::Last } else { Report::Done }), kept_text(text)],
+                "UPDATE repeating_task_runs SET state = ?2, reason = ?3, report = ?4, wait_seconds = ?5, final_text = ?6
+                 WHERE id = ?1",
+                params![run_id, word(state), reason, stored, wait, kept_text(text)],
             )?;
+            if state == RunState::NothingToDo {
+                uncount(c, &run.task_id)?;
+            }
             let task = get_task(c, &run.task_id)?.ok_or_else(gone)?;
-            if last && task.state != TaskState::Ended {
+            if state == RunState::NothingToDo && task.state == TaskState::Active {
+                let newer = runs_where(c, "task_id = ?1 AND id > ?2 AND state != 'skipped' LIMIT 1", params![task.id, run_id])?;
+                let next = run.ended_at.and_then(|end| next_after(&task.input.schedule, end, state, Some(report)));
+                if newer.is_empty() && next > task.next_at {
+                    c.execute("UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1", params![task.id, next])?;
+                }
+            }
+            if report == Report::Last && task.state != TaskState::Ended {
                 set_state(c, &task.id, TaskState::Ended, Some(NOTHING_LEFT))?;
                 set_notice(c, &task.id, Some(&format!("{} ended: {NOTHING_LEFT}", task.input.name)), Some(&run))?;
                 return Ok(get_run(c, run_id)?);
@@ -800,9 +904,9 @@ pub(crate) mod tests {
         let id = s.create_repeating_task(&input(&ws, EVERY_10), 0).unwrap().id;
         let runs: Vec<Run> = (0..3).map(|i| run(&s, &id, RunState::Failed, i)).collect();
         assert_eq!(s.repeating_last_run(&id).unwrap().unwrap(), Run { final_text: None, ..runs[2].clone() });
-        let good = s.correct_repeating_run(runs[2].id, false, "it was done").unwrap().unwrap();
+        let good = s.correct_repeating_run(runs[2].id, Report::Done, "it was done").unwrap().unwrap();
         assert_eq!((good.state, good.final_text.as_deref(), good.reason), (RunState::Good, Some("it was done"), None));
-        assert_eq!(s.correct_repeating_run(runs[2].id, false, "again").unwrap(), None);
+        assert_eq!(s.correct_repeating_run(runs[2].id, Report::Done, "again").unwrap(), None);
         assert_eq!(s.repeating_task(&id).unwrap().unwrap().state, TaskState::Paused);
         assert_eq!(failures(&s.conn.lock().unwrap(), &id).unwrap(), 0);
         assert_eq!(s.take_repeating_notices(PROFILE).unwrap().len(), 1, "it is still paused");
@@ -823,11 +927,163 @@ pub(crate) mod tests {
         assert_eq!(texts(&s), ["Check the tests: a run failed. why"]);
         // Corrected before anyone was told: nothing to say, or that it ended.
         let failed = run(&s, &id, RunState::Failed, 4);
-        s.correct_repeating_run(failed.id, false, "done").unwrap().unwrap();
+        s.correct_repeating_run(failed.id, Report::Done, "done").unwrap().unwrap();
         assert_eq!(texts(&s), [""; 0]);
         let failed = run(&s, &id, RunState::Failed, 5);
-        s.correct_repeating_run(failed.id, true, "done").unwrap().unwrap();
+        s.correct_repeating_run(failed.id, Report::Last, "done").unwrap().unwrap();
         assert_eq!(texts(&s), [format!("Check the tests ended: {NOTHING_LEFT}")]);
+    }
+
+    /// One Run from claim at `now` to an end a millisecond later that asks to
+    /// wait `seconds`.
+    fn nothing(s: &WorkspaceStore, id: &str, seconds: u32, text: &str, now: i64) -> Run {
+        let task = s.repeating_task(id).unwrap().unwrap();
+        let run = s.claim_repeating_run(&task, None, "p", 1, now).unwrap().expect("a Run");
+        let report = Report::Wait { seconds };
+        assert!(s.repeating_run_reported(run.id, report, text).unwrap());
+        let (state, reason) = report.outcome(Some(text));
+        s.end_repeating_run(run.id, state, reason.as_deref(), Some("the screen"), now + 1).unwrap().unwrap()
+    }
+
+    fn task_now(s: &WorkspaceStore, id: &str) -> Task {
+        s.repeating_task(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_run_with_nothing_to_do_waits_the_longer_of_its_wait_and_the_pause() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let run = nothing(&s, &id, 600, "No open items\nI looked twice", 1000);
+        assert_eq!(run.state, RunState::NothingToDo);
+        assert_eq!(run.reason.as_deref(), Some("No open items"));
+        assert_eq!(run.final_text.as_deref(), Some("No open items\nI looked twice"));
+        assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
+        nothing(&s, &id, 1, "x", 2000);
+        assert_eq!(task_now(&s, &id).next_at, Some(2001 + 2 * MINUTE), "the user's pause is the least");
+        assert_eq!(s.take_repeating_notices(PROFILE).unwrap(), [], "silent");
+        // The Run keeps its end when the schedule changed under it; the new one decides.
+        s.update_repeating_task(&id, &input(&ws, EVERY_10), 2500).unwrap();
+        nothing(&s, &id, 6000, "x", 3000);
+        assert_eq!(task_now(&s, &id).next_at, Some(3000 + 10 * MINUTE));
+    }
+
+    #[test]
+    fn nothing_to_do_uses_up_no_run_but_an_end_date_still_ends_it() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&TaskInput { max_runs: Some(2), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        run(&s, &id, RunState::Good, 10);
+        for i in 0..3 {
+            nothing(&s, &id, 5, "x", 20 + i);
+            let task = task_now(&s, &id);
+            assert_eq!((task.state, task.runs_started), (TaskState::Active, 1), "also the last allowed one");
+        }
+        run(&s, &id, RunState::Good, 30);
+        assert_eq!(task_now(&s, &id).state, TaskState::Ended);
+
+        let dated = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        nothing(&s, &dated, 600, "x", 100);
+        assert!(!s.end_repeating_if_done(&dated, 4999).unwrap());
+        assert!(s.end_repeating_if_done(&dated, 5000).unwrap(), "during the wait");
+        let late = s.create_repeating_task(&TaskInput { ends_at: Some(5000), ..input(&ws, AGAIN) }, 0).unwrap().id;
+        nothing(&s, &late, 600, "x", 4999);
+        assert_eq!(task_now(&s, &late).state_reason.as_deref(), Some("Its end date has passed"));
+    }
+
+    #[test]
+    fn nothing_to_do_starts_the_count_of_failures_again() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        for i in 0..2 {
+            run(&s, &id, RunState::Failed, i);
+        }
+        nothing(&s, &id, 5, "x", 10);
+        for i in 0..2 {
+            run(&s, &id, RunState::Failed, 20 + i);
+        }
+        assert_eq!(task_now(&s, &id).state, TaskState::Active);
+        run(&s, &id, RunState::Failed, 30);
+        assert_eq!(task_now(&s, &id).state, TaskState::Paused);
+    }
+
+    #[test]
+    fn several_with_nothing_to_do_are_one_line_until_another_comes_between() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let lines = |s: &WorkspaceStore| -> Vec<(RunState, u32, i64)> {
+            s.repeating_runs(&id).unwrap().iter().map(|r| (r.state, r.times, r.first_started_at)).collect()
+        };
+        use RunState::*;
+        run(&s, &id, Good, 10);
+        nothing(&s, &id, 5, "first", 20);
+        nothing(&s, &id, 5, "second", 30);
+        let newest = nothing(&s, &id, 5, "third", 40);
+        assert_eq!(lines(&s), [(NothingToDo, 3, 20), (Good, 1, 10)]);
+        assert_eq!((newest.times, newest.first_started_at, newest.started_at), (3, 20, 40));
+        let shown = s.repeating_last_run(&id).unwrap().unwrap();
+        assert_eq!((shown.id, shown.reason.as_deref()), (newest.id, Some("third")));
+        assert_eq!(serde_json::to_value(&shown).unwrap()["state"], "nothingToDo");
+        // A skipped time is a line of its own.
+        let due = task_now(&s, &id).next_at.unwrap();
+        assert!(s.skip_repeating_run(&id, due, "closed", due).unwrap());
+        nothing(&s, &id, 5, "x", 50);
+        assert_eq!(lines(&s)[..3], [(NothingToDo, 1, 50), (Skipped, 1, due), (NothingToDo, 3, 20)]);
+        run(&s, &id, Stopped, 60);
+        nothing(&s, &id, 5, "x", 70);
+        assert_eq!(lines(&s)[0], (NothingToDo, 1, 70));
+    }
+
+    #[test]
+    fn a_late_wait_corrects_a_failed_run_and_only_ever_moves_the_next_one_back() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        nothing(&s, &id, 5, "x", 1);
+        let failed = run(&s, &id, RunState::Failed, 10);
+        assert_eq!(task_now(&s, &id).runs_started, 1);
+        let late = s.correct_repeating_run(failed.id, Report::Wait { seconds: 600 }, "nothing\nthere").unwrap().unwrap();
+        assert_eq!((late.state, late.reason.as_deref(), late.times), (RunState::NothingToDo, Some("nothing"), 1));
+        assert_eq!(s.repeating_runs(&id).unwrap().len(), 2, "a line of its own");
+        let task = task_now(&s, &id);
+        assert_eq!((task.runs_started, task.next_at), (0, Some(11 + 600_000)));
+        assert_eq!(s.take_repeating_notices(PROFILE).unwrap(), [], "withdrawn");
+        assert_eq!(failures(&s.conn.lock().unwrap(), &id).unwrap(), 0);
+        assert_eq!(nothing(&s, &id, 5, "x", 20).times, 2, "a later one joins it");
+
+        let wait = Report::Wait { seconds: 600 };
+        // Shorter than the pause.
+        let failed = run(&s, &id, RunState::Failed, 30);
+        s.correct_repeating_run(failed.id, Report::Wait { seconds: 5 }, "x").unwrap().unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(31 + 2 * MINUTE));
+        // A newer Run has started, and has ended.
+        let failed = run(&s, &id, RunState::Failed, 40);
+        run(&s, &id, RunState::Good, 50);
+        s.correct_repeating_run(failed.id, wait, "x").unwrap().unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(51 + 2 * MINUTE));
+        // Paused stays paused.
+        let failed = run(&s, &id, RunState::Failed, 60);
+        s.pause_repeating_task(&id).unwrap();
+        s.correct_repeating_run(failed.id, wait, "x").unwrap().unwrap();
+        let task = task_now(&s, &id);
+        assert_eq!((task.state, task.next_at), (TaskState::Paused, None));
+    }
+
+    #[test]
+    fn an_edit_keeps_the_wait_and_run_now_and_resume_do_not() {
+        let (s, ws) = store();
+        let id = s.create_repeating_task(&input(&ws, AGAIN), 0).unwrap().id;
+        let pause = |pause_minutes| input(&ws, Schedule::BackToBack { pause_minutes });
+        nothing(&s, &id, 600, "x", 1000);
+        s.update_repeating_task(&id, &pause(5), 2000).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
+        s.update_repeating_task(&id, &pause(30), 2000).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(1001 + 30 * MINUTE));
+        s.update_repeating_task(&id, &pause(0), 2000).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
+        s.pause_repeating_task(&id).unwrap();
+        s.resume_repeating_task(&id, 3000).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(3000));
+        nothing(&s, &id, 600, "x", 4000);
+        let task = task_now(&s, &id);
+        assert!(s.claim_repeating_run(&task, None, "p", 1, 5000).unwrap().is_some(), "Run now");
     }
 
     #[test]

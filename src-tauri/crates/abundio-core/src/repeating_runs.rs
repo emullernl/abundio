@@ -22,6 +22,7 @@ use crate::control_state::Flag;
 use crate::control_work::{close_pane, Starter};
 use crate::error::AbundioError;
 use crate::host_api::Host;
+use crate::repeating_schedule::Schedule;
 use crate::repeating_store::{Report, Run, RunState, Task, TaskInput, TaskState};
 use crate::status_machine::{DotState, Mode};
 use crate::status_store::{StateChange, StatusStore};
@@ -108,8 +109,8 @@ struct State {
     typed: HashMap<String, i64>,
     /// The tasks that are due and wait for their pane to be free.
     waiting: HashSet<String>,
-    /// Failed Runs whose Agent said later that it was done: their panes
-    /// close once the Turn ends, as after any good Run.
+    /// Failed Runs whose Agent said later that it was done, or had nothing to
+    /// do: their panes close once the Turn ends, as after any good Run.
     corrected: Vec<(Run, i64)>,
     /// When other processes' Runs were last looked at.
     others_at: i64,
@@ -402,7 +403,7 @@ pub fn recover(host: &Host<'_>, alone: bool) {
 fn settle(host: &Host<'_>, runs: impl Iterator<Item = Run>) {
     for run in runs {
         let (state, reason) = match run.report {
-            Some(report) => reported(report, &run),
+            Some(report) => report.outcome(run.final_text.as_deref()),
             None => (RunState::Interrupted, Some("Abundio stopped during this run".to_string())),
         };
         if let Err(e) = host.workspaces.end_repeating_run(run.id, state, reason.as_deref(), None, now_ms()) {
@@ -422,18 +423,6 @@ fn is_abundio(process_id: u32) -> bool {
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some_and(|p| p.name().to_string_lossy().to_lowercase().contains("abundio"))
-}
-
-/// How a Run that reported ends, and the reason a failed one shows.
-fn reported(report: Report, run: &Run) -> (RunState, Option<String>) {
-    match report {
-        Report::Failed => (RunState::Failed, run.final_text.as_deref().map(first_line)),
-        Report::Done | Report::Last => (RunState::Good, None),
-    }
-}
-
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().chars().take(200).collect()
 }
 
 impl Repeating {
@@ -663,12 +652,12 @@ impl Repeating {
             Step::Remind => {
                 let effects = crate::control_host::HostEffects { host, profile_id: &profile_of(host, task) };
                 let live = crate::control_host::HostLive { host };
-                if let Err(e) = crate::control_local::send_prompt(&live, &effects, pane, pty, REMINDER) {
+                if let Err(e) = crate::control_local::send_prompt(&live, &effects, pane, pty, &reminder(is_back_to_back(task))) {
                     log::warn!("[repeating] run {}: no reminder: {}", run.id, e.message);
                 }
             }
             Step::Reported => {
-                let (state, reason) = run.report.map_or((RunState::Good, None), |r| reported(r, run));
+                let (state, reason) = run.report.map_or((RunState::Good, None), |r| r.outcome(run.final_text.as_deref()));
                 self.finish(host, task, run, state, reason.as_deref());
             }
             Step::Fail(why) => self.finish(host, task, run, RunState::Failed, Some(why)),
@@ -698,8 +687,8 @@ impl Repeating {
         }
     }
 
-    /// The Run ends: its text kept, its Tab closed after a good one, and the
-    /// user's attention asked for after a failed one.
+    /// The Run ends: its text kept, its Tab closed after one that went well (good
+    /// or nothing to do), and the user's attention asked for after a failed one.
     fn finish(&self, host: &Host<'_>, task: &Task, run: &Run, state: RunState, reason: Option<&str>) {
         let text = run.pty_id.as_deref().and_then(|pty| screen_text(host, pty));
         let ended = match host.workspaces.end_repeating_run(run.id, state, reason, text.as_deref(), now_ms()) {
@@ -712,14 +701,14 @@ impl Repeating {
         };
         log::info!("[repeating] run {} ended: {state:?}", run.id);
         match state {
-            RunState::Good => self.leave(host, task, &ended),
+            RunState::Good | RunState::NothingToDo => self.leave(host, task, &ended),
             RunState::Failed => raise_flag(host, task, &ended),
             _ => {}
         }
         changed(host, task);
     }
 
-    /// A good Run needs nobody: the Tab it opened goes, unless the user typed
+    /// A Run that went well needs nobody: the Tab it opened goes, unless the user typed
     /// in it; an Agent that stays shows nothing new.
     fn leave(&self, host: &Host<'_>, task: &Task, run: &Run) {
         let (Some(pane_id), Some(pty)) = (run.pane_id.as_deref(), run.pty_id.as_deref()) else { return };
@@ -751,7 +740,7 @@ impl Repeating {
 
     // ── The Run report ──
 
-    /// `abundio task done` and `task failed`: about the Run of the caller's
+    /// `abundio task done`, `task wait` and `task failed`: about the Run of the caller's
     /// own terminal, and nothing else.
     pub fn report(&self, host: &Host<'_>, caller: &Caller, report: Report, text: &str) -> Result<Value, CtlError> {
         let none = || err("no_run", "your pane has no run of a repeating task, so there is nothing to report");
@@ -759,24 +748,38 @@ impl Repeating {
         let run = store.repeating_run_of(&caller.pty_id, &caller.pane_id)?.ok_or_else(none)?;
         let task = store.repeating_task(&run.task_id)?.ok_or_else(none)?;
         let reply = |run: &str| Ok(json!({ "task": task.input.name, "run": run }));
+        let wait = matches!(report, Report::Wait { .. });
+        if wait && matches!(run.state, RunState::Running | RunState::Failed) && !is_back_to_back(&task) {
+            return Err(err(
+                "not_back_to_back",
+                "only a back-to-back task can wait; this one has its own times for the next run. If there was nothing \
+                 to do, report that with: abundio task done \"<short summary>\"",
+            ));
+        }
+        let said = match report {
+            Report::Failed => "failed",
+            Report::Wait { .. } => "nothingToDo",
+            Report::Done | Report::Last => "good",
+        };
         match run.state {
             RunState::Running if store.repeating_run_reported(run.id, report, text)? => {
                 changed(host, &task);
-                reply(if report == Report::Failed { "failed" } else { "good" })
+                reply(said)
             }
             RunState::Failed if report != Report::Failed => {
-                if let Some(run) = store.correct_repeating_run(run.id, report == Report::Last, text)? {
+                if let Some(run) = store.correct_repeating_run(run.id, report, text)? {
                     if let Some(now) = run.pane_id.as_deref().and_then(|p| host.control.clear_flag(p, None)) {
                         crate::control_signals::changed(host, &profile_of(host, &task), &now);
                     }
                     self.lock().corrected.push((run, now_ms()));
                     changed(host, &task);
                 }
-                reply("good")
+                reply(said)
             }
             // Said again.
-            RunState::Good if report != Report::Failed => reply("good"),
-            RunState::Failed => reply("failed"),
+            RunState::Good if matches!(report, Report::Done | Report::Last) => reply(said),
+            RunState::NothingToDo if wait => reply(said),
+            RunState::Failed => reply(said),
             _ => Err(err("run_ended", "that run has ended already; there is nothing left to report")),
         }
     }
@@ -833,7 +836,7 @@ fn can_run(host: &Host<'_>, input: &TaskInput) -> Result<Option<Pane>, String> {
 /// Start the Agent; the terminal it runs in.
 fn launch(host: &Host<'_>, task: &Task, pane_id: &str, target: Option<&Pane>) -> Result<String, CtlError> {
     let input = &task.input;
-    let prompt = run_prompt(&input.prompt);
+    let prompt = run_prompt(&input.prompt, is_back_to_back(task));
     let (def, argv) = spawn::agent_argv(host, &input.agent_id, Some(&prompt), &[])?;
     spawn::ensure_hooks(host, &def.id);
     let profile = profile_of(host, task);
@@ -851,21 +854,48 @@ fn launch(host: &Host<'_>, task: &Task, pane_id: &str, target: Option<&Pane>) ->
     }
 }
 
+/// Only such a task's Runs may ask to wait: the others have times the user chose.
+fn is_back_to_back(task: &Task) -> bool {
+    matches!(task.input.schedule, Schedule::BackToBack { .. })
+}
+
+/// How long to wait, as told to the Agent. Advice only: 1 second is accepted.
+const WAIT_ADVICE: &str = "if the task says how long to wait, use that; otherwise 300 seconds or more, by how soon \
+     there may be new work";
+
 /// Said below every Run's task: only this ends a Run well (ADR-0104).
-fn run_prompt(prompt: &str) -> String {
+fn run_prompt(prompt: &str, back_to_back: bool) -> String {
+    let wait = if back_to_back {
+        format!(
+            "\n- abundio task wait <seconds> \"<reason>\" (there was nothing to do now, but there may be later: the \
+             next run starts after that time; {WAIT_ADVICE})"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{prompt}\n\n---\n\
          Abundio started this as one run of a repeating task; nobody may be watching. When you have finished, \
          report it by running exactly one of these commands in your shell, as the last thing you do:\n\
          - abundio task done \"<short summary>\" (this run is done)\n\
-         - abundio task done --last \"<short summary>\" (done, and nothing is left for later runs: the repeating task ends)\n\
+         - abundio task done --last \"<short summary>\" (done, and nothing is left for later runs: the repeating task ends)\
+         {wait}\n\
          - abundio task failed \"<reason>\" (you could not do it)"
     )
 }
 
-const REMINDER: &str = "You have not reported this run of the repeating task yet. If you have finished, run one of: \
-     abundio task done \"<short summary>\", abundio task done --last \"<short summary>\" (nothing is left for later runs), \
-     or abundio task failed \"<reason>\". If you have not, go on, and report at the end.";
+fn reminder(back_to_back: bool) -> String {
+    let wait = if back_to_back {
+        format!("abundio task wait <seconds> \"<reason>\" (nothing to do now, but there may be later; {WAIT_ADVICE}), ")
+    } else {
+        String::new()
+    };
+    format!(
+        "You have not reported this run of the repeating task yet. If you have finished, run one of: \
+         abundio task done \"<short summary>\", abundio task done --last \"<short summary>\" (nothing is left for later \
+         runs), {wait}or abundio task failed \"<reason>\". If you have not, go on, and report at the end."
+    )
+}
 
 fn screen_text(host: &Host<'_>, pty: &str) -> Option<String> {
     let lines = host.ptys.read_screen(pty, false, Some(SCREEN_LINES)).ok()?;
@@ -1052,7 +1082,6 @@ fn stop(host: &Host<'_>, task: &Task) -> Result<(), AbundioError> {
 mod tests {
     use super::*;
     use crate::host_api::tests::{host_of, world, World};
-    use crate::repeating_schedule::Schedule;
     use crate::repeating_store::tests::{input, PROFILE};
     use DotState::*;
 
@@ -1145,6 +1174,8 @@ mod tests {
             opened_tab: true,
             report: None,
             process_id: 1,
+            times: 1,
+            first_started_at: 0,
         };
         let change = |pty: &str, from, to| StateChange { pty_id: pty.into(), from, to };
         let mut w = Watch::default();
@@ -1372,6 +1403,104 @@ mod tests {
         assert_eq!(states(&w, &task.id)[0], (RunState::Good, String::new()));
         assert_eq!(say("t1", Report::Failed, "or not").unwrap_err().code, "run_ended");
         assert_eq!(runs(&host, &ws, &task.id).unwrap()[0].final_text.as_deref(), Some("it works now"));
+    }
+
+    #[test]
+    fn only_a_back_to_back_run_can_wait_and_the_last_report_counts() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let wait = Report::Wait { seconds: 600 };
+        let start = |schedule, pty: &str| {
+            let task = w.workspaces.create_repeating_task(&input(&ws, schedule), 0).unwrap();
+            let run = w.workspaces.claim_repeating_run(&task, None, pty, std::process::id(), 1).unwrap().unwrap();
+            w.workspaces.repeating_run_started(run.id, pty).unwrap();
+            task.id
+        };
+        let say = |pty: &str, r, text: &str| {
+            let caller = Caller {
+                pty_id: pty.into(),
+                pane_id: pty.into(),
+                workspace_id: ws.clone(),
+                window_label: "w1".into(),
+                label: None,
+            };
+            w.repeating.report(&host, &caller, r, text)
+        };
+        // Their terminals are gone, so a report is all there is to wait for.
+        let end_all = || {
+            let mut watch = Watch::default();
+            w.repeating.follow_runs(&host, &mut watch, 1000).unwrap();
+            w.repeating.follow_runs(&host, &mut watch, 5000).unwrap();
+        };
+        assert_eq!(say("none", wait, "x").unwrap_err().code, "no_run");
+        let again = || Schedule::BackToBack { pause_minutes: 0 };
+        let times = Schedule::Times { days: vec![1], time: "09:00".into(), time_zone: "UTC".into() };
+        let (hourly, weekly) = (start(HOURLY, "h"), start(times, "t"));
+        for pty in ["h", "t"] {
+            let no = say(pty, wait, "x").unwrap_err();
+            assert_eq!(no.code, "not_back_to_back");
+            assert!(no.message.contains("abundio task done"), "{}", no.message);
+        }
+        assert!(w.workspaces.repeating_runs(&hourly).unwrap()[0].report.is_none(), "not reported by that");
+        say("h", Report::Failed, "no").unwrap();
+        say("t", Report::Done, "yes").unwrap();
+
+        let (waits, done, failed) = (start(again(), "a"), start(again(), "b"), start(again(), "c"));
+        say("a", Report::Done, "x").unwrap();
+        assert_eq!(say("a", wait, "No open items").unwrap()["run"], "nothingToDo");
+        say("b", wait, "x").unwrap();
+        say("b", Report::Done, "found some").unwrap();
+        say("c", Report::Failed, "no network").unwrap();
+        end_all();
+        assert_eq!(states(&w, &weekly)[0].0, RunState::Good);
+        assert_eq!(say("h", wait, "x").unwrap_err().code, "not_back_to_back", "a failed one too");
+        assert_eq!(states(&w, &waits)[0], (RunState::NothingToDo, "No open items".to_string()));
+        assert_eq!(states(&w, &done)[0].0, RunState::Good);
+
+        // Said again it changes nothing, and nothing else can be said.
+        let before = w.workspaces.repeating_task(&waits).unwrap().unwrap();
+        assert_eq!(say("a", Report::Wait { seconds: 9000 }, "other").unwrap()["run"], "nothingToDo");
+        assert_eq!(w.workspaces.repeating_task(&waits).unwrap().unwrap(), before);
+        assert_eq!(states(&w, &waits)[0].1, "No open items");
+        assert_eq!(say("a", Report::Done, "x").unwrap_err().code, "run_ended");
+        assert_eq!(say("a", Report::Failed, "x").unwrap_err().code, "run_ended");
+        assert_eq!(say("b", wait, "x").unwrap_err().code, "run_ended", "a good one");
+
+        assert_eq!(states(&w, &failed)[0].0, RunState::Failed);
+        assert_eq!(say("c", wait, "nothing after all").unwrap()["run"], "nothingToDo");
+        assert_eq!(states(&w, &failed)[0], (RunState::NothingToDo, "nothing after all".to_string()));
+    }
+
+    #[test]
+    fn only_a_back_to_back_agent_is_told_it_can_wait() {
+        for text in [run_prompt("Do it", true), reminder(true)] {
+            assert!(text.contains("abundio task wait <seconds> \"<reason>\"") && text.contains("300 seconds or more"), "{text}");
+            assert!(text.contains("task done --last") && text.contains("task failed"), "{text}");
+        }
+        for text in [run_prompt("Do it", false), reminder(false)] {
+            assert!(!text.contains("task wait") && !text.contains("300"), "{text}");
+            assert!(text.contains("task done --last") && text.contains("task failed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wait_reported_before_abundio_stopped_is_settled_at_the_next_start() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let again = input(&ws, Schedule::BackToBack { pause_minutes: 0 });
+        let task = w.workspaces.create_repeating_task(&again, 0).unwrap();
+        let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
+        w.workspaces.repeating_run_reported(run.id, Report::Wait { seconds: 600 }, "No open items").unwrap();
+        let before = now_ms();
+        recover(&host, true);
+        assert_eq!(states(&w, &task.id), [(RunState::NothingToDo, "No open items".to_string())]);
+        let next = w.workspaces.repeating_task(&task.id).unwrap().unwrap().next_at.unwrap();
+        assert!((before + 600_000..=now_ms() + 600_000).contains(&next));
+        assert_eq!(w.workspaces.take_repeating_notices(PROFILE).unwrap(), []);
     }
 
     #[test]

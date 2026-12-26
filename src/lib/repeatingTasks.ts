@@ -11,6 +11,8 @@ export type RepeatSchedule =
 export type RunState =
 	| "running"
 	| "good"
+	/** Its Agent found no work and asked to wait. */
+	| "nothingToDo"
 	| "failed"
 	| "stopped"
 	| "interrupted"
@@ -25,7 +27,16 @@ export interface RepeatingRun {
 	reason: string | null;
 	finalText: string | null;
 	paneId: string | null;
+	/** How many Runs in a row with nothing to do this line stands for; 1 for
+	 *  any other. The rest of the line is about the newest. */
+	times: number;
+	/** When the first of them started. */
+	firstStartedAt: number;
 }
+
+/** Whether a Run in `state` ended well, so that it asks for nobody. */
+export const endedWell = (state: RunState) =>
+	state === "good" || state === "nothingToDo";
 
 /** What New task sends to make or change one. */
 export interface RepeatingTaskInput {
@@ -379,11 +390,18 @@ export function nextText(task: RepeatingTask, now: number): string {
 export const RUN_LABEL: Record<RunState, string> = {
 	running: "Running",
 	good: "Good",
+	nothingToDo: "Nothing to do",
 	failed: "Failed",
 	stopped: "Stopped",
 	interrupted: "Interrupted",
 	skipped: "Skipped",
 };
+
+/** "12 times since 03:10", for a line that stands for several Runs. */
+export function timesText(run: RepeatingRun, now: number): string {
+	if (run.times < 2) return "";
+	return `${run.times} times since ${momentText(run.firstStartedAt, now)}`;
+}
 
 /** "45 s", "12 min", "1 h 5 min": how long a Run took (or takes). */
 export function runLengthText(run: RepeatingRun, now: number): string {

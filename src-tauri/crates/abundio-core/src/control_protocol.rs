@@ -1122,8 +1122,28 @@ pub fn parse_task(command: &str, rest: &[String]) -> Result<Request, String> {
             expect_positionals(&a, 1, 1, "abundio task failed <reason>")?;
             Ok(Request::TaskReport { report: Report::Failed, text: multi_line("reason", a.positional[0])? })
         }
-        other => Err(format!("unknown command \"task {other}\"; use `abundio task done` or `abundio task failed`")),
+        "wait" => {
+            let a = split_args(rest, &[], &[])?;
+            expect_positionals(&a, 2, 2, "abundio task wait <seconds> <reason>")?;
+            Ok(Request::TaskReport {
+                report: Report::Wait { seconds: wait_seconds(a.positional[0])? },
+                text: multi_line("reason", a.positional[1])?,
+            })
+        }
+        other => Err(format!(
+            "unknown command \"task {other}\"; use `abundio task done`, `abundio task wait` or `abundio task failed`"
+        )),
     }
+}
+
+/// How long `task wait` asks to wait: whole seconds, up to four weeks.
+fn wait_seconds(text: &str) -> Result<u32, String> {
+    use crate::repeating_schedule::MAX_WAIT_SECONDS;
+    let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let seconds = text.parse::<u32>().ok().filter(|s| digits && (1..=MAX_WAIT_SECONDS).contains(s));
+    seconds.ok_or_else(|| {
+        format!("the wait must be a whole number of seconds from 1 to {MAX_WAIT_SECONDS} (4 weeks), not {text:?}")
+    })
 }
 
 pub fn parse_notify(rest: &[String]) -> Result<Request, String> {
@@ -1485,6 +1505,9 @@ Repeating tasks (only from the pane of a Run Abundio started, about that Run):
   abundio task done <summary>             this Run is done; its Tab closes after your Turn
   abundio task done --last <summary>      done, and nothing is left for a later Run: the
                                           Repeating task ends
+  abundio task wait <seconds> <reason>    there was nothing to do: the next Run starts after
+                                          that time (1 to 2419200 seconds), or after the
+                                          task's own pause if longer; back-to-back tasks only
   abundio task failed <reason>            this Run could not be done
 ";
     const NOTES: &str = "\
@@ -2517,9 +2540,19 @@ mod tests {
         assert_eq!(req(&["task", "done", "Nothing left", "--last"]), report(Report::Last, "Nothing left"));
         assert_eq!(req(&["task", "failed", "No network"]), report(Report::Failed, "No network"));
         assert!(!is_mutating(&report(Report::Done, "x")), "a retry says the same");
+        let wait = |seconds| report(Report::Wait { seconds }, "No open items");
+        assert_eq!(req(&["task", "wait", "600", "No open items"]), wait(600));
+        assert_eq!(req(&["task", "wait", "1", "No open items"]), wait(1));
+        assert_eq!(req(&["task", "wait", "2419200", "No open items"]), wait(2_419_200));
+        for bad in ["0", "-5", "+5", "1.5", "10m", "", "2419201", "99999999999999999999"] {
+            let e = usage_err(&["task", "wait", bad, "x"]);
+            assert!(e.contains("whole number of seconds from 1 to 2419200"), "{bad}: {e}");
+        }
+        assert!(usage_err(&["task", "wait", "600"]).contains("abundio task wait <seconds> <reason>"));
+        assert!(usage_err(&["task", "wait", "600", " "]).contains("empty"));
         assert!(usage_err(&["task", "done"]).contains("abundio task done"));
         assert!(usage_err(&["task", "failed", "  "]).contains("empty"));
-        assert!(usage_err(&["task", "stop"]).contains("unknown command"));
+        assert!(usage_err(&["task", "stop"]).contains("`abundio task wait`"));
         assert_eq!(req(&["notify", " Tests are green "]), Request::Notify { message: "Tests are green".into() });
         assert!(usage_err(&["notify", &"x".repeat(NOTIFY_MAX + 1)]).contains("at most"));
         assert!(usage_err(&["notify", "a\nb"]).contains("one line"));
@@ -2633,7 +2666,7 @@ mod tests {
         for s in ["abundio notify", "abundio progress", "worktree new", "worktree remove", "notes append", "pane watch"] {
             assert!(all.contains(s), "{s}");
         }
-        assert!(matches!(parse_args(&argv(&["help", "task"])), Ok(Parsed::Help(t)) if t.contains("task done --last")));
+        assert!(matches!(parse_args(&argv(&["help", "task"])), Ok(Parsed::Help(t)) if t.contains("task done --last") && t.contains("task wait <seconds>")));
         assert!(matches!(parse_args(&argv(&["help", "notify"])), Ok(Parsed::Help(t)) if t.contains("abundio progress")));
     }
 

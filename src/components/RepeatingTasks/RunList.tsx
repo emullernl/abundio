@@ -8,6 +8,7 @@ import {
 	RUN_LABEL,
 	refusalText,
 	runLengthText,
+	timesText,
 } from "../../lib/repeatingTasks";
 import { RUN_COLOR } from "./runColor";
 
@@ -50,6 +51,7 @@ export function RunList({ task, now }: { task: RepeatingTask; now: number }) {
 				const open = openRun === run.id;
 				const text = run.finalText?.trim();
 				const length = runLengthText(run, now);
+				const times = timesText(run, now);
 				return (
 					<li key={run.id} data-run-state={run.state}>
 						<button
@@ -77,7 +79,7 @@ export function RunList({ task, now }: { task: RepeatingTask; now: number }) {
 							<span
 								className="shrink-0"
 								style={{
-									width: 78,
+									width: 96,
 									fontWeight: 600,
 									color: RUN_COLOR[run.state],
 								}}
@@ -93,6 +95,7 @@ export function RunList({ task, now }: { task: RepeatingTask; now: number }) {
 							<span className="shrink-0" style={{ width: 70 }}>
 								{length}
 							</span>
+							{times && <span className="shrink-0">{times}</span>}
 							<span className="truncate" title={run.reason ?? undefined}>
 								{run.reason ?? (open ? "" : text)}
 							</span>

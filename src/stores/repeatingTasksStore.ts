@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { RepeatingTask } from "../lib/repeatingTasks";
+import { endedWell, type RepeatingTask } from "../lib/repeatingTasks";
 
 /** Whose tasks: this Window's own backend, or a joined Host's by its id. */
 export const OWN_TASKS = "";
@@ -12,7 +12,7 @@ interface RepeatingTasksState {
 	bySource: Record<string, RepeatingTask[]>;
 	/** Why a backend's could not be read; what was read before stays. */
 	errors: Record<string, string>;
-	/** Good Runs whose pane went on to something else: the user typed there, a
+	/** Runs that ended well whose pane went on to something else: the user typed there, a
 	 *  new Turn started, or they ended before this Window first read them. */
 	overRuns: ReadonlySet<number>;
 	take: (source: string, tasks: RepeatingTask[]) => void;
@@ -32,7 +32,7 @@ export const useRepeatingTasksStore = create<RepeatingTasksState>((set) => ({
 			const read = { bySource: { ...s.bySource, [source]: tasks }, errors };
 			if (s.bySource[source]) return read;
 			const over = tasks.flatMap(({ lastRun }) =>
-				lastRun?.state === "good" ? [lastRun.id] : [],
+				lastRun && endedWell(lastRun.state) ? [lastRun.id] : [],
 			);
 			return { ...read, overRuns: new Set([...s.overRuns, ...over]) };
 		}),
@@ -48,7 +48,7 @@ export const useRepeatingTasksStore = create<RepeatingTasksState>((set) => ({
 		set((s) => {
 			for (const tasks of Object.values(s.bySource)) {
 				for (const { lastRun } of tasks) {
-					if (lastRun?.paneId !== paneId || lastRun.state !== "good") continue;
+					if (lastRun?.paneId !== paneId || !endedWell(lastRun.state)) continue;
 					if (s.overRuns.has(lastRun.id)) continue;
 					return { overRuns: new Set([...s.overRuns, lastRun.id]) };
 				}
@@ -72,7 +72,7 @@ export function quietPanes(
 			if (!lastRun?.paneId) continue;
 			if (
 				lastRun.state === "running" ||
-				(lastRun.state === "good" && !s.overRuns.has(lastRun.id))
+				(endedWell(lastRun.state) && !s.overRuns.has(lastRun.id))
 			)
 				out.add(lastRun.paneId);
 		}
