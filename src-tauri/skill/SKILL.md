@@ -149,6 +149,12 @@ task, end by reporting it, from your own pane, once the work is over:
   in any other it answers `not_back_to_back`: use `done`.
 - `abundio task failed "<reason>"`: you could not do it.
 
+Ending a turn to wait for something in the background is fine: the run goes
+on. To wait for another agent use `abundio agent wait`, during which you are
+never reminded. If Abundio reminds you that you have not reported yet, always
+answer: report if you have finished; if you are still waiting, say so in one
+short line and go on. Report at the end in any case.
+
 Without a report the run counts as failed. In any other pane these answer
 `no_run`. During a run you, and the helpers you started, can only list and
 show repeating tasks, and `task update` or `task pause` the one you are a run

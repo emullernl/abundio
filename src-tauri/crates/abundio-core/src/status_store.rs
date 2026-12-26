@@ -78,12 +78,26 @@ pub struct StatusStore {
     /// The session file Copilot keeps in each PTY, as its last Subagent start
     /// named it (`copilot_log.rs`).
     subagent_logs: DashMap<String, std::path::PathBuf>,
+    /// What each PTY's Agent listed as **Background work** when its last Turn
+    /// ended. No part of the status: the pane is Ready while it runs.
+    background: DashMap<String, BackgroundWork>,
     /// Each pane's sessions and Turn starts, to read a Turn's tokens by.
     turns: std::sync::Arc<crate::turn_tokens::PaneTurns>,
     /// Held while the screen checks a pane's state and applies its change,
     /// and while a hook is applied (`hook_apply::apply`), so a hook that
     /// lands between the two (a `Stop`) is never overwritten by the screen.
     screen_gate: std::sync::Mutex<()>,
+}
+
+/// Whether an Agent still has **Background work** going after its Turn ended
+/// (a shell, a monitor, a workflow, a wake-up it scheduled), as it says itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundWork {
+    Runs,
+    Nothing,
+    /// It did not say, or what it said proves nothing.
+    #[default]
+    Unknown,
 }
 
 /// What the Host knows of the Agent in a PTY (ADR-0063, ABUNDIO-63). Only a
@@ -387,6 +401,7 @@ impl StatusStore {
     /// The PTY's Agent says its session is over: what it reports next may be
     /// the server's own stop.
     pub fn session_ending(&self, pty_id: &str) {
+        self.background.remove(pty_id);
         self.work_signal(pty_id, WorkEvent::Ended);
     }
 
@@ -432,6 +447,7 @@ impl StatusStore {
         self.touched.remove(pty_id);
         self.owners.remove(pty_id);
         self.subagent_logs.remove(pty_id);
+        self.background.remove(pty_id);
         self.pane_agents.remove(pty_id);
         self.resume_failed.remove(pty_id);
         self.work_signal(pty_id, WorkEvent::Ended);
@@ -631,6 +647,7 @@ impl StatusStore {
                 t.reset();
             }
             self.shell_started.remove(pty_id);
+            self.background.remove(pty_id);
         }
         match &event {
             StatusEvent::AgentDetected => self.agent_started(pty_id, None),
@@ -706,6 +723,14 @@ impl StatusStore {
         self.subagent_logs.insert(pty_id.to_string(), path);
     }
 
+    pub fn background_work(&self, pty_id: &str) -> BackgroundWork {
+        self.background.get(pty_id).map(|w| *w).unwrap_or_default()
+    }
+
+    pub fn set_background_work(&self, pty_id: &str, work: BackgroundWork) {
+        self.background.insert(pty_id.to_string(), work);
+    }
+
     pub fn title_status_seen(&self, pty_id: &str) -> bool {
         self.titles.get(pty_id).is_some_and(|t| t.track.seen)
     }
@@ -730,6 +755,8 @@ impl StatusStore {
         let mut now = self.pane_agents.entry(pty_id.to_string()).or_default();
         let Some(after) = next(&now).filter(|after| *after != *now) else { return };
         let before = std::mem::replace(&mut *now, after.clone());
+        // It exited, or another Agent or session is there now.
+        self.background.remove(pty_id);
         self.work_signal(pty_id, if after == PaneAgent::Exited { WorkEvent::Ended } else { WorkEvent::Changed });
         // Sent under the entry's lock, so changes arrive in the order made.
         if let Some(tx) = self.pane_agent_changes.get() {

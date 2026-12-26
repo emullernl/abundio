@@ -103,6 +103,13 @@ impl ControlState {
         self.edit(pane_id, workspace_id, |s| s.flag = Some(flag))
     }
 
+    /// The same, but only on a pane without one.
+    pub fn set_flag_if_none(&self, pane_id: &str, workspace_id: &str, flag: Flag) -> Option<PaneSignals> {
+        self.edit(pane_id, workspace_id, |s| {
+            s.flag.get_or_insert(flag);
+        })
+    }
+
     pub fn set_progress(&self, pane_id: &str, workspace_id: &str, text: Option<String>) -> Option<PaneSignals> {
         self.edit(pane_id, workspace_id, |s| s.progress = text)
     }

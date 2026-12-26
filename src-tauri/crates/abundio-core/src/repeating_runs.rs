@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bring_back::AnyHost;
+use crate::control_host::{HostEffects, OwnEffects};
 use crate::control_local::{CtlError, Effects, Pane};
 use crate::control_protocol::Caller;
 use crate::control_spawn::{self as spawn, connected, err, find_pane, tell};
@@ -25,7 +26,7 @@ use crate::host_api::Host;
 use crate::repeating_schedule::Schedule;
 use crate::repeating_store::{Report, Run, RunState, Task, TaskInput, TaskState};
 use crate::status_machine::{DotState, Mode};
-use crate::status_store::{StateChange, StatusStore};
+use crate::status_store::{BackgroundWork, StateChange, StatusStore};
 
 /// Told to every Client of the Profile, with nothing in it: read again.
 pub const CHANGED_EVENT: &str = "repeating-tasks-changed";
@@ -52,6 +53,9 @@ pub struct Timing {
     pub typing: i64,
     /// So quiet for so long, a Run without a report is reminded, then fails.
     pub quiet: i64,
+    /// So quiet for so long, a Run whose Agent waits for something is
+    /// reminded.
+    pub long: i64,
     /// After its report an Agent has this long to end its Turn.
     pub turn_end: i64,
     /// A terminal, or the Agent in it, is gone once it was away so long: a
@@ -71,6 +75,7 @@ impl Default for Timing {
             closed: 60_000,
             typing: 60_000,
             quiet: 120_000,
+            long: 1_800_000,
             turn_end: 30_000,
             gone: 3000,
             error: 5000,
@@ -92,6 +97,7 @@ impl Timing {
                 "closed" => t.closed = ms,
                 "typing" => t.typing = ms,
                 "quiet" => t.quiet = ms,
+                "long" => t.long = ms,
                 "turn_end" => t.turn_end = ms,
                 "gone" => t.gone = ms,
                 "error" => t.error = ms,
@@ -116,8 +122,17 @@ struct State {
     /// Run. The layout's `spawnedBy` cannot say: it goes when the owner's pane
     /// closes, and an existing Agent's pane had helpers before its Run.
     helpers: HashMap<String, i64>,
+    /// The Attention flags on the panes of Runs that go on for a reason no one
+    /// knows, by Run.
+    marks: HashMap<i64, Mark>,
     /// When other processes' Runs were last looked at.
     others_at: i64,
+}
+
+struct Mark {
+    pane_id: String,
+    flag_id: String,
+    profile_id: String,
 }
 
 /// The Repeating tasks of one backend.
@@ -203,6 +218,10 @@ struct Seen {
     /// An error of one call, with the Turn going on.
     mid_turn_error: bool,
     subagents: bool,
+    /// An `abundio` wait made in it is open.
+    open_wait: bool,
+    /// What its Agent said of its Background work as its Turn ended.
+    background: BackgroundWork,
     /// The last output or typing.
     active_at: Option<i64>,
     /// When the user last typed in it.
@@ -217,11 +236,28 @@ enum Step {
     /// It reported and its Turn is over.
     Reported,
     Remind,
+    /// It goes on, and only the user can see what for.
+    Mark,
     Fail(&'static str),
     TimeUp,
     Cancelled,
     /// Its terminal is gone.
     Gone,
+}
+
+/// The last reminder a Run got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Reminder {
+    #[default]
+    None,
+    Sent {
+        /// What was known of its Background work then.
+        under: BackgroundWork,
+        /// A Turn has started since.
+        answered: bool,
+    },
+    /// Due, but it could not be typed.
+    Held,
 }
 
 /// What the engine remembers of a Run while it goes.
@@ -237,7 +273,9 @@ struct Follow {
     /// When its Turn started; `None` until the next look after it did.
     turn_from: Option<i64>,
     quiet_from: Option<i64>,
-    reminded: bool,
+    reminder: Reminder,
+    /// The user was asked to look, as `Step::Mark` says.
+    marked: bool,
     reported_at: Option<i64>,
     gone_at: Option<i64>,
     error_at: Option<i64>,
@@ -257,8 +295,7 @@ impl Follow {
         use DotState::*;
         match to {
             Working | Waiting => {
-                self.worked = true;
-                self.cancelled = false;
+                self.at_work();
                 if !matches!(from, Working | Waiting) {
                     self.turn_from = None;
                 }
@@ -269,6 +306,17 @@ impl Follow {
             _ => {}
         }
         self.quiet_from = None;
+    }
+
+    /// A Turn goes on, which answers a reminder. One that was held back is due
+    /// anew after it.
+    fn at_work(&mut self) {
+        self.worked = true;
+        self.cancelled = false;
+        match &mut self.reminder {
+            Reminder::Sent { answered, .. } => *answered = true,
+            held => *held = Reminder::None,
+        }
     }
 
     fn step(&mut self, seen: Seen, limit: Option<i64>, now: i64, t: &Timing) -> Step {
@@ -303,37 +351,62 @@ impl Follow {
             }
         }
         if matches!(state, DotState::Working | DotState::Waiting) {
-            self.worked = true;
-            self.cancelled = false;
+            self.at_work();
         }
         if state == DotState::Error && !seen.mid_turn_error {
             let since = *self.error_at.get_or_insert(now);
             return if now - since >= t.error { Step::Fail("The agent stopped with an error") } else { Step::Wait };
         }
         self.error_at = None;
-        if matches!(state, DotState::Working | DotState::Waiting) || seen.subagents {
+        if matches!(state, DotState::Working | DotState::Waiting) || seen.subagents || seen.open_wait {
             self.quiet_from = None;
             return Step::Wait;
         }
         let since = (*self.quiet_from.get_or_insert(now)).max(seen.active_at.unwrap_or(0));
-        if now - since < t.quiet {
-            return Step::Wait;
-        }
+        let Some(step) = self.quiet_step(seen, now - since, turn_from, t) else { return Step::Wait };
         self.quiet_from = Some(now);
-        if self.cancelled {
-            Step::Cancelled
-        } else if self.reminded {
-            Step::Fail(NO_REPORT)
-        } else {
-            self.reminded = true;
-            // What the user typed since the Turn started may be a message not
-            // sent yet, which the reminder would send.
-            if self.worked && seen.typed_at.is_none_or(|at| at < turn_from) {
-                Step::Remind
-            } else {
-                Step::Wait
-            }
+        step
+    }
+
+    /// Its Agent has been quiet for `quiet`, without a report. `None`: not
+    /// for long enough yet.
+    fn quiet_step(&mut self, seen: Seen, quiet: i64, turn_from: i64, t: &Timing) -> Option<Step> {
+        use BackgroundWork::*;
+        if quiet < t.quiet {
+            return None;
         }
+        if self.cancelled {
+            return Some(Step::Cancelled);
+        }
+        // One that never worked is never typed into, and so never reminded.
+        let work = if self.worked { seen.background } else { Unknown };
+        match (work, self.reminder) {
+            (_, Reminder::Sent { answered: false, .. }) => return Some(Step::Fail(NO_REPORT)),
+            // It has nothing to wait for, whatever it answered.
+            (Nothing, Reminder::Sent { under: Nothing, .. }) => return Some(Step::Fail(NO_REPORT)),
+            (Nothing | Unknown, Reminder::Held) => return Some(Step::Fail(NO_REPORT)),
+            (Unknown, Reminder::Sent { under: Unknown, .. }) if !self.marked => {
+                self.marked = true;
+                return Some(Step::Mark);
+            }
+            _ => {}
+        }
+        if (work == Runs || (work == Unknown && self.marked)) && quiet < t.long {
+            return None;
+        }
+        // What the user typed since the Turn started may be a message not sent
+        // yet, which the reminder would send.
+        if self.worked && seen.typed_at.is_none_or(|at| at < turn_from) {
+            self.reminder = Reminder::Sent { under: work, answered: false };
+            return Some(Step::Remind);
+        }
+        self.hold_reminder();
+        Some(Step::Wait)
+    }
+
+    /// The reminder that was due did not reach the Agent.
+    fn hold_reminder(&mut self) {
+        self.reminder = Reminder::Held;
     }
 }
 
@@ -631,6 +704,7 @@ impl Repeating {
         }
         runs.retain(|r| r.process_id == own && r.pty_id.is_some());
         watch.follow(&runs);
+        self.unmark_ended(host, &runs);
         for run in runs {
             let Some(task) = host.workspaces.repeating_task(&run.task_id)? else { continue };
             let follow = watch.follows.entry(run.id).or_default();
@@ -648,6 +722,8 @@ impl Repeating {
             agent: view.as_ref().is_some_and(|v| v.mode == Mode::Agent),
             mid_turn_error: view.as_ref().is_some_and(|v| v.state == DotState::Error && v.pre_error_state.is_some()),
             subagents: view.as_ref().is_some_and(|v| !v.active_subagents.is_empty()),
+            open_wait: host.waits.is_waiting(pty),
+            background: host.status.background_work(pty),
             active_at: view.as_ref().and_then(|v| v.last_activity_at).max(self.typed_at(pty)),
             typed_at: self.typed_at(pty),
             reported: run.report.is_some(),
@@ -666,11 +742,14 @@ impl Repeating {
         }
         match step {
             Step::Wait => {}
+            Step::Mark => self.mark(host, task, run),
             Step::Remind => {
-                let effects = crate::control_host::HostEffects { host, profile_id: &profile_of(host, task) };
+                let profile = profile_of(host, task);
+                let effects = OwnEffects(HostEffects { host, profile_id: &profile });
                 let live = crate::control_host::HostLive { host };
                 if let Err(e) = crate::control_local::send_prompt(&live, &effects, pane, pty, &reminder(is_back_to_back(task))) {
                     log::warn!("[repeating] run {}: no reminder: {}", run.id, e.message);
+                    follow.hold_reminder();
                 }
             }
             Step::Reported => {
@@ -688,6 +767,41 @@ impl Repeating {
             Step::Gone => {
                 let (state, why) = gone(host, task, pane);
                 self.finish(host, task, run, state, Some(why));
+            }
+        }
+    }
+
+    /// The Run goes on and Abundio cannot tell why: ask the user to look, once
+    /// per Run. A flag that is there already does that too.
+    fn mark(&self, host: &Host<'_>, task: &Task, run: &Run) {
+        match host.workspaces.repeating_run_still_going(run.id) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => log::warn!("[repeating] run {}: {e}", run.id),
+        }
+        let flag = new_flag(task, "Still going, but it has not said why it waits".into());
+        let flag_id = flag.id.clone();
+        if let Some(pane) = flagged_pane(host, task, run) {
+            if let Some(now) = host.control.set_flag_if_none(pane, &task.input.workspace_id, flag) {
+                let profile_id = profile_of(host, task);
+                crate::control_signals::changed(host, &profile_id, &now);
+                self.lock().marks.insert(run.id, Mark { pane_id: pane.to_string(), flag_id, profile_id });
+            }
+        }
+        changed(host, task);
+    }
+
+    /// Take the marks away of Runs that no longer go on, however they ended. A
+    /// failed one has put its own flag there.
+    fn unmark_ended(&self, host: &Host<'_>, going_on: &[Run]) {
+        let ended: Vec<Mark> = {
+            let mut state = self.lock();
+            let ids: Vec<i64> = state.marks.keys().copied().filter(|id| going_on.iter().all(|r| r.id != *id)).collect();
+            ids.iter().filter_map(|id| state.marks.remove(id)).collect()
+        };
+        for mark in ended {
+            if let Some(now) = host.control.clear_flag(&mark.pane_id, Some(&mark.flag_id)) {
+                crate::control_signals::changed(host, &mark.profile_id, &now);
             }
         }
     }
@@ -735,7 +849,7 @@ impl Repeating {
         }
         let Some(pane) = find_pane(host, &task.input.workspace_id, pane_id) else { return };
         if !run.opened_tab || self.typed_at(pty).is_some() {
-            crate::control_host::HostEffects { host, profile_id: &profile }.input(pane_id, "");
+            HostEffects { host, profile_id: &profile }.input(pane_id, "");
         } else if let Err(e) = close_pane(host, &task.input.workspace_id, &profile, &pane) {
             log::warn!("[repeating] run {}: its pane stays: {}", run.id, e.message);
         }
@@ -910,7 +1024,8 @@ fn reminder(back_to_back: bool) -> String {
     format!(
         "You have not reported this run of the repeating task yet. If you have finished, run one of: \
          abundio task done \"<short summary>\", abundio task done --last \"<short summary>\" (nothing is left for later \
-         runs), {wait}or abundio task failed \"<reason>\". If you have not, go on, and report at the end."
+         runs), {wait}or abundio task failed \"<reason>\". If you have not, go on. If you are still waiting for \
+         something, say so in one short line and go on; report at the end."
     )
 }
 
@@ -949,18 +1064,22 @@ fn end_agent(host: &Host<'_>, task: &Task, pane_id: &str, pty: &str) {
 /// A failed Run counts as one that needs the user until they look at it. It
 /// needs no Agent running, so it is the kind the server raises itself.
 fn raise_flag(host: &Host<'_>, task: &Task, run: &Run) {
-    let ws = &task.input.workspace_id;
-    let Some(pane) = run.pane_id.as_deref().filter(|p| find_pane(host, ws, p).is_some()) else { return };
-    let flag = Flag {
-        id: uuid::Uuid::new_v4().to_string(),
-        message: format!("A run failed. {}", run.reason.as_deref().unwrap_or_default()).trim_end().to_string(),
-        at: now_ms(),
-        by: task.input.name.clone(),
-        restart: true,
-    };
-    if let Some(now) = host.control.set_flag(pane, ws, flag) {
+    let Some(pane) = flagged_pane(host, task, run) else { return };
+    let message = format!("A run failed. {}", run.reason.as_deref().unwrap_or_default()).trim_end().to_string();
+    if let Some(now) = host.control.set_flag(pane, &task.input.workspace_id, new_flag(task, message)) {
         crate::control_signals::changed(host, &profile_of(host, task), &now);
     }
+}
+
+/// The Run's pane, if it is still there to flag.
+fn flagged_pane<'r>(host: &Host<'_>, task: &Task, run: &'r Run) -> Option<&'r str> {
+    run.pane_id.as_deref().filter(|p| find_pane(host, &task.input.workspace_id, p).is_some())
+}
+
+/// A flag about a Run. As a restart's (`restart`) it stays when the Agent works
+/// again, and pops no notification: the task's notice does.
+fn new_flag(task: &Task, message: String) -> Flag {
+    Flag { id: uuid::Uuid::new_v4().to_string(), message, at: now_ms(), by: task.input.name.clone(), restart: true }
 }
 
 /// `text` as a sentence of its own.
@@ -1123,6 +1242,7 @@ mod tests {
         closed: 60_000,
         typing: 60_000,
         quiet: 120_000,
+        long: 1_800_000,
         turn_end: 30_000,
         gone: 3000,
         error: 5000,
@@ -1130,7 +1250,21 @@ mod tests {
     };
 
     fn seen(state: DotState) -> Seen {
-        Seen { state: Some(state), agent: true, mid_turn_error: false, subagents: false, active_at: None, typed_at: None, reported: false }
+        Seen {
+            state: Some(state),
+            agent: true,
+            mid_turn_error: false,
+            subagents: false,
+            open_wait: false,
+            background: BackgroundWork::Nothing,
+            active_at: None,
+            typed_at: None,
+            reported: false,
+        }
+    }
+
+    fn ready(background: BackgroundWork) -> Seen {
+        Seen { background, ..seen(Ready) }
     }
 
     /// Look every second from `from` to `to`; the first step that is not
@@ -1147,6 +1281,119 @@ mod tests {
         // The reminder makes it work again, and the quiet time starts anew.
         assert_eq!(until(&mut f, seen(Working), 722, 730), None);
         assert_eq!(until(&mut f, seen(Ready), 731, 900), Some((Step::Fail(NO_REPORT), 851)));
+    }
+
+    #[test]
+    fn an_open_wait_is_never_quiet() {
+        for background in [BackgroundWork::Runs, BackgroundWork::Nothing, BackgroundWork::Unknown] {
+            let mut f = Follow { worked: true, ..Default::default() };
+            let waits = Seen { open_wait: true, ..ready(background) };
+            assert_eq!(until(&mut f, waits, 0, 20_000), None);
+            f.cancelled = true;
+            assert_eq!(until(&mut f, waits, 20_001, 21_000), None);
+            assert_eq!(until(&mut f, ready(background), 21_001, 30_000), Some((Step::Cancelled, 21_121)));
+        }
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, Seen { open_wait: true, ..seen(Ready) }, 0, 9000), None);
+        assert_eq!(until(&mut f, seen(Ready), 9001, 9999), Some((Step::Remind, 9121)), "the clock starts anew");
+    }
+
+    #[test]
+    fn running_work_is_reminded_every_half_hour_until_a_reminder_gets_no_answer() {
+        let runs = ready(BackgroundWork::Runs);
+        let mut f = Follow { worked: true, ..Default::default() };
+        let mut from = 0;
+        for _ in 0..5 {
+            assert_eq!(until(&mut f, runs, from, from + 9000), Some((Step::Remind, from + 1800)));
+            assert_eq!(until(&mut f, seen(Working), from + 1801, from + 1810), None);
+            from += 1811;
+        }
+        assert_eq!(until(&mut f, runs, from, from + 9000), Some((Step::Remind, from + 1800)));
+        assert_eq!(until(&mut f, runs, from + 1801, from + 9000), Some((Step::Fail(NO_REPORT), from + 1920)));
+        // A Turn too short for any look to see is an answer as well.
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, runs, 0, 9000), Some((Step::Remind, 1800)));
+        f.changed(Idle, Working);
+        f.changed(Working, Ready);
+        assert_eq!(until(&mut f, runs, 1801, 9000), Some((Step::Remind, 3601)));
+    }
+
+    #[test]
+    fn once_nothing_runs_any_more_the_short_rule_starts_with_a_reminder_of_its_own() {
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 0, 9000), Some((Step::Remind, 1800)));
+        assert_eq!(until(&mut f, seen(Working), 1801, 1810), None);
+        assert_eq!(until(&mut f, seen(Ready), 1811, 9000), Some((Step::Remind, 1931)));
+        assert_eq!(until(&mut f, seen(Working), 1932, 1940), None);
+        assert_eq!(until(&mut f, seen(Ready), 1941, 9000), Some((Step::Fail(NO_REPORT), 2061)));
+    }
+
+    #[test]
+    fn an_agent_that_does_not_say_what_runs_is_trusted_once_it_answers() {
+        let unknown = ready(BackgroundWork::Unknown);
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, unknown, 0, 900), Some((Step::Remind, 120)));
+        let mut from = 121;
+        assert_eq!(until(&mut f, seen(Working), from, from + 9), None);
+        assert_eq!(until(&mut f, unknown, from + 10, 9000), Some((Step::Mark, from + 130)));
+        from += 131;
+        // The mark comes once; a reminder every half hour.
+        for _ in 0..3 {
+            let (step, at) = until(&mut f, unknown, from, from + 9000).unwrap();
+            assert_eq!(step, Step::Remind);
+            assert!((1799..=1800).contains(&(at - from)), "{at} after {from}");
+            assert_eq!(until(&mut f, seen(Working), at + 1, at + 10), None);
+            from = at + 11;
+        }
+        let (_, at) = until(&mut f, unknown, from, from + 9000).unwrap();
+        assert_eq!(until(&mut f, unknown, at + 1, at + 900), Some((Step::Fail(NO_REPORT), at + 120)));
+        // No answer at all.
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, unknown, 0, 900), Some((Step::Remind, 120)));
+        assert_eq!(until(&mut f, unknown, 121, 900), Some((Step::Fail(NO_REPORT), 240)));
+    }
+
+    #[test]
+    fn unsent_typing_holds_a_reminder_back_and_fails_no_run_whose_work_runs() {
+        let typed = |background| Seen { typed_at: Some(15_000), ..ready(background) };
+        let turn = || {
+            let mut f = Follow::default();
+            f.changed(Idle, Working);
+            assert_eq!(until(&mut f, seen(Working), 0, 10), None);
+            f.changed(Working, Ready);
+            f
+        };
+        let mut f = turn();
+        assert_eq!(until(&mut f, typed(BackgroundWork::Runs), 11, 20_000), None);
+        // Nor does one that could not be typed.
+        let mut f = turn();
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 11, 9000), Some((Step::Remind, 1811)));
+        f.hold_reminder();
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 1812, 9000), Some((Step::Remind, 3611)));
+        for background in [BackgroundWork::Nothing, BackgroundWork::Unknown] {
+            assert_eq!(until(&mut turn(), typed(background), 11, 900), Some((Step::Fail(NO_REPORT), 251)));
+        }
+        // Sent after all: the reminder is still to come.
+        let mut f = turn();
+        assert_eq!(until(&mut f, typed(BackgroundWork::Nothing), 11, 140), None);
+        f.changed(Ready, Working);
+        assert_eq!(until(&mut f, seen(Working), 141, 150), None);
+        assert_eq!(until(&mut f, typed(BackgroundWork::Nothing), 151, 900), Some((Step::Remind, 271)));
+    }
+
+    #[test]
+    fn the_time_limit_and_sleep_count_the_same_while_it_waits() {
+        let waits = Seen { open_wait: true, ..seen(Ready) };
+        for s in [waits, ready(BackgroundWork::Runs), ready(BackgroundWork::Unknown)] {
+            let mut f = Follow { worked: true, ..Default::default() };
+            let first = (0..=60).map(|sec| f.step(s, Some(60_000), sec * 1000, &T)).find(|s| *s != Step::Wait);
+            assert_eq!(first, Some(Step::TimeUp));
+        }
+        let mut f = Follow { worked: true, ..Default::default() };
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 0, 1700), None);
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 28_800, 40_000), Some((Step::Remind, 30_600)));
+        // Asleep right after a reminder: its two minutes start at waking.
+        assert_eq!(until(&mut f, ready(BackgroundWork::Runs), 60_000, 70_000), Some((Step::Fail(NO_REPORT), 60_120)));
     }
 
     #[test]
@@ -1436,6 +1683,86 @@ mod tests {
         assert_eq!(states(&w, &task.id)[0], (RunState::Good, String::new()));
         assert_eq!(say("t1", Report::Failed, "or not").unwrap_err().code, "run_ended");
         assert_eq!(runs(&host, &ws, &task.id).unwrap()[0].final_text.as_deref(), Some("it works now"));
+    }
+
+    /// The Run of a task in pane "p1", which its Workspace has.
+    fn run_in_a_pane(w: &World, ws: &str) -> (Task, Run) {
+        let layout = json!({ "type": "terminal", "id": "p1", "ptyId": "t1", "agentId": "claude" });
+        w.workspaces.create_tab_with(ws, "Tab", &layout.to_string()).unwrap();
+        let task = w.workspaces.create_repeating_task(&input(ws, HOURLY), None, 0).unwrap();
+        let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", std::process::id(), 1).unwrap().unwrap();
+        w.workspaces.repeating_run_started(run.id, "t1").unwrap();
+        (task, run)
+    }
+
+    fn flag_on(w: &World) -> Option<Flag> {
+        w.control.list(|_| true).into_iter().find(|s| s.pane_id == "p1").and_then(|s| s.flag)
+    }
+
+    #[test]
+    fn a_mark_goes_with_its_run_and_so_does_its_notice() {
+        for end in [RunState::Good, RunState::NothingToDo, RunState::Stopped] {
+            let w = world();
+            let dir = tempfile::tempdir().unwrap();
+            let ws = open_workspace(&w, dir.path());
+            let host = host_of(&w);
+            let (task, run) = run_in_a_pane(&w, &ws);
+            w.repeating.mark(&host, &task, &run);
+            let flag = flag_on(&w).unwrap();
+            assert_eq!((flag.message.as_str(), flag.restart), ("Still going, but it has not said why it waits", true));
+            w.repeating.unmark_ended(&host, std::slice::from_ref(&run));
+            assert!(flag_on(&w).is_some(), "it goes on");
+            w.workspaces.end_repeating_run(run.id, end, None, None, 2).unwrap();
+            w.repeating.unmark_ended(&host, &[]);
+            assert_eq!(flag_on(&w), None, "{end:?}");
+            assert_eq!(w.workspaces.take_repeating_notices(PROFILE).unwrap(), [], "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_run_replaces_its_mark_and_an_agents_own_flag_stays() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let (task, run) = run_in_a_pane(&w, &ws);
+        w.repeating.mark(&host, &task, &run);
+        let told = w.workspaces.take_repeating_notices(PROFILE).unwrap();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].text.ends_with(" is still going, but its agent has not said why it waits"), "{}", told[0].text);
+        w.repeating.finish(&host, &task, &run, RunState::Failed, Some(NO_REPORT));
+        w.repeating.unmark_ended(&host, &[]);
+        assert!(flag_on(&w).unwrap().message.starts_with("A run failed."));
+        assert!(w.workspaces.take_repeating_notices(PROFILE).unwrap()[0].text.contains("a run failed"));
+        // An ended Run is not marked.
+        w.control.clear_flag("p1", None);
+        w.repeating.mark(&host, &task, &run);
+        assert_eq!(flag_on(&w), None);
+
+        // The Agent asked for the user itself; what an earlier Run left to
+        // tell is not lost either.
+        let own = Flag { id: "own".into(), message: "Which one?".into(), at: 1, by: "Claude 1".into(), restart: false };
+        w.control.set_flag("p1", &ws, own.clone());
+        let next = w.workspaces.claim_repeating_run(&task, None, "p1", std::process::id(), 3).unwrap().unwrap();
+        w.workspaces.repeating_run_started(next.id, "t1").unwrap();
+        w.repeating.mark(&host, &task, &next);
+        w.workspaces.end_repeating_run(next.id, RunState::Good, None, None, 4).unwrap();
+        w.repeating.unmark_ended(&host, &[]);
+        assert_eq!(flag_on(&w), Some(own));
+    }
+
+    #[test]
+    fn a_notice_not_told_yet_is_not_replaced_by_a_mark() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let (task, run) = run_in_a_pane(&w, &ws);
+        w.repeating.finish(&host, &task, &run, RunState::Failed, Some(NO_REPORT));
+        let next = w.workspaces.claim_repeating_run(&task, None, "p1", std::process::id(), 3).unwrap().unwrap();
+        w.repeating.mark(&host, &task, &next);
+        w.workspaces.end_repeating_run(next.id, RunState::Good, None, None, 4).unwrap();
+        assert!(w.workspaces.take_repeating_notices(PROFILE).unwrap()[0].text.contains("a run failed"));
     }
 
     #[test]

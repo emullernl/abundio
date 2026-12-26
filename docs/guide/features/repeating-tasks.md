@@ -93,12 +93,31 @@ A run ends in one of these ways:
 
 - **Good**: the Agent reported that it is done. The Tab made for the run closes, unless you typed in it.
 - **Nothing to do**: the Agent found no work and asked to wait. Its Tab closes as after a good run.
-- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or did not report. An Agent that finishes without a report gets one reminder first, unless you typed something in its pane that may not be sent yet. The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good; if it reports **wait**, it becomes nothing to do. A task that has paused or ended by then stays so until you resume it.
+- **Failed**: the Agent said so, stopped with an error, took longer than the limit, or [went quiet without a report](#when-the-agent-waits-for-something). The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good; if it reports **wait**, it becomes nothing to do. A task that has paused or ended by then stays so until you resume it.
 - **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
 - **Interrupted**: Abundio stopped during the run.
 - **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
 
 After three failed runs in a row the task pauses itself. It also pauses when its Agent is switched off or the pane it uses is closed.
+
+### When the Agent waits for something
+
+An Agent may stop typing while its work goes on: a long build runs in the background, or another Agent works for it. When it goes quiet without a report, what Abundio does depends on what it can know:
+
+| Situation | What happens |
+| --- | --- |
+| It waits for another Agent or pane with `abundio agent wait`, `abundio agent prompt --wait` or `abundio pane watch` | The run goes on and the Agent is not reminded. This works for every Agent. |
+| Claude Code, Qwen Code or Grok Build says that something still runs in the background, or that it will wake itself up later | The Agent gets a reminder every 30 minutes. The run goes on as long as it answers, and fails when it does not answer within 2 minutes. |
+| Claude Code or Grok Build says that nothing is running | The Agent gets one reminder after 2 minutes. The run fails after 2 more quiet minutes, also when the Agent answered without reporting. |
+| Any other Agent, and Qwen Code when it lists nothing | The Agent gets a reminder after 2 minutes. If it does not answer within 2 minutes, the run fails. If it answers, the run goes on, with a reminder every 30 minutes. |
+
+In the last case Abundio cannot tell whether the Agent is waiting or is asking you something. So, once per run, it marks the pane with "Still going, but it has not said why it waits" and sends you a notification. Have a look: if the Agent asked a question, answer it. The mark goes away when you look at the pane, or when the run ends well.
+
+If you typed something in the pane that may not be sent yet, Abundio does not send a reminder, because that would send your text too. The run then fails after the same time, unless the Agent's background work is known to be running.
+
+:::note[A waiting run has no end of its own]
+A run whose Agent keeps answering can go on forever, and a back-to-back task waits for it. Fill in **Longest run** if you want a hard limit. It counts the time the Agent waits for its own work, but not the time it waits for your answer.
+:::
 
 ### When there is nothing to do
 
@@ -135,6 +154,7 @@ A run that goes well, or finds nothing to do, is silent: no notification, and no
 
 - an Agent asks you something during a run (the task then says **Waiting for you**)
 - a run fails
+- a run goes on, but Abundio [cannot tell what its Agent waits for](#when-the-agent-waits-for-something)
 - a task pauses itself
 - a task ends by itself
 
