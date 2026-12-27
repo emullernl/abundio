@@ -14,6 +14,7 @@ use crate::error::AbundioError;
 use crate::event_sink::{Events, EventsExt};
 use crate::events::{PtyActivity, PtyStatus};
 use crate::process_monitor;
+use crate::pty_command;
 use crate::pty_redraw::{Redraw, Sizer};
 use crate::recordings::{Recording, Recordings};
 use crate::shell_env;
@@ -625,13 +626,13 @@ impl PtyManager {
 
         let mut cmd = if let Some(command) = command {
             let parts: Vec<&str> = command.split_whitespace().collect();
-            let mut cmd = CommandBuilder::new(parts[0]);
+            let mut cmd = pty_command::new(parts[0]);
             for arg in &parts[1..] {
                 cmd.arg(arg);
             }
             cmd
         } else {
-            let mut cmd = CommandBuilder::new(&shell);
+            let mut cmd = pty_command::new(&shell);
             match shell_type {
                 ShellType::Zsh => {
                     cmd.args(["-l", "-i"]);
@@ -857,13 +858,13 @@ impl PtyManager {
             None => cmd,
         };
 
-        let child = match pair.slave.spawn_command(cmd) {
+        let child = match pty_command::spawn(&*pair.slave, cmd) {
             Ok(child) => child,
             Err(e) => {
                 if let Some(t) = &control_token {
                     self.control_tokens.revoke_token(t);
                 }
-                return Err(AbundioError::Pty(e.to_string()));
+                return Err(e);
             }
         };
 
@@ -1385,7 +1386,7 @@ fn into_docker_exec(cmd: CommandBuilder, target: &crate::container::ExecTarget, 
         .unwrap_or_else(|| target.path_map.container_root().to_string());
     let names: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
     let full = target.exec_argv(&cwd_inside, &names, &argv);
-    let mut out = CommandBuilder::from_argv(full.into_iter().map(std::ffi::OsString::from).collect());
+    let mut out = pty_command::from_argv(full.into_iter().map(std::ffi::OsString::from).collect());
     for (k, v) in &target.docker_env {
         out.env(k, v);
     }
@@ -2731,7 +2732,7 @@ mod tests {
             hook_port: 1,
             hook_token: "t".into(),
         };
-        let mut cmd = CommandBuilder::new("/bin/zsh");
+        let mut cmd = pty_command::new("/bin/zsh");
         cmd.env("PATH", "/evil");
         cmd.env("DOCKER_HOST", "tcp://elsewhere:2375");
         cmd.env("ABUNDIO_ENV__DOCKER_HOST", "tcp://elsewhere:2375");

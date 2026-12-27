@@ -80,6 +80,7 @@ pub mod host_settings;
 pub mod stderr_log;
 pub mod interrupted;
 pub mod joined_profiles;
+mod pty_command;
 pub mod pty_manager;
 pub mod pty_redraw;
 pub mod pty_sizes;

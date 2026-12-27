@@ -1963,6 +1963,8 @@ pub fn run() {
 mod background_spawn_scan;
 #[cfg(test)]
 mod command_table_scan;
+#[cfg(test)]
+mod terminal_command_scan;
 
 #[cfg(test)]
 mod window_state_file_tests {
