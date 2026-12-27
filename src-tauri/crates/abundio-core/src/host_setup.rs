@@ -164,6 +164,7 @@ write_unit() {
     printf 'ExecStart="%s" %s\n' "$srv" run
     # Without this, systemd stops the whole server, and so every terminal,
     # when the kernel kills one program under it for using too much memory.
+    # A systemd before 243 does not know it, and ignores it with a warning.
     printf 'OOMPolicy=continue\n'
     # This login's limits: systemd gives a user service its own default
     # soft ones, whatever the user's login has (ADR-0102).
