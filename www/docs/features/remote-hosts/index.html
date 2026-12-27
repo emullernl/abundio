@@ -72,6 +72,7 @@
 <li><strong>Linux</strong>: it becomes a user service of <code>systemd</code>. This works only if your user may keep services running while logged out. If the checklist says so, run this once on the Host: <code>sudo loginctl enable-linger &#x3C;user></code>.</li>
 <li><strong>macOS</strong>: it starts when you log in on the Mac.</li>
 </ul>
+<p>On Linux, when the server runs as a service and Linux stops one program for using too much memory, the server and your other terminals keep running. A server you set up with an earlier version of Abundio gets this at its next update or restart from <strong>Settings ▸ Hosts</strong>.</p>
 <div><p>Terminals on a Mac Host have the limits of an SSH login. For example, the Keychain may be locked, and some folders need <strong>Allow full disk access for remote users</strong> in System Settings ▸ General ▸ Sharing ▸ Remote Login. The checklist explains this.</p></div>
 <h3 id="after-you-change-your-login-on-the-host">After you change your login on the Host</h3>
 <p>Terminals and Agents on a Host have the login the server was started with. If your login on the Host changes later (you are added to a group such as <code>docker</code>, or you get another login shell, other limits or other variables in <code>/etc/environment</code>), a new SSH login has the change, but new terminals in Abundio do not.</p>
@@ -122,6 +123,7 @@
 <p>When an Agent closes a Workspace, it closes in every Abundio window, and its terminals stop. It cannot close or remove one while a connected window has unsaved text in it.</p>
 <h3 id="repeating-tasks-on-a-host">Repeating tasks on a Host</h3>
 <p>A <a href="/abundio/docs/features/repeating-tasks/">Repeating task</a> of a Workspace on the Host runs there. The server starts its runs also when no Abundio app is connected, and goes on with them after it restarts. A run that was going on when the server stopped is <strong>Interrupted</strong>. Its Agent is <a href="#after-the-server-restarts">brought back</a> like any other, but no longer counts as a run; the next run starts at its own time. Runs missed while the server was down are skipped.</p>
+<p>An Agent on the Host can <a href="/abundio/docs/features/repeating-tasks/#ask-an-agent-to-set-one-up">make one for you</a> too, also with no app connected. Its times then follow the time zone of the computer that connected last, not that of the Host.</p>
 <p>When you are back, the Tabs of the runs are there, the overview has the history, and Abundio tells you once about each task that failed, paused, ended or asked you something.</p>
 <h3 id="unsaved-text-of-a-workspace-that-closed">Unsaved text of a Workspace that closed</h3>
 <p>If a Workspace is closed or removed on another computer or by an Agent while you have unsaved text in one of its files here, that text is not lost. Abundio shows <strong>Unsaved text</strong> with each file, and for each one you choose:</p>
