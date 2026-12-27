@@ -130,7 +130,7 @@ fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
 
 /// Byte ranges of the items a `#[cfg(test)]` (or `cfg(all(test, …))`)
 /// attribute applies to, in code-only text.
-fn test_items(code: &str) -> Vec<Range<usize>> {
+pub(super) fn test_items(code: &str) -> Vec<Range<usize>> {
     let b = code.as_bytes();
     let mut ranges = Vec::new();
     for marker in ["#[cfg(test)]", "#[cfg(all(test"] {
@@ -310,8 +310,8 @@ pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn every_background_spawn_hides_its_console_window() {
+/// The production source of every crate: `(path from src-tauri, text)`.
+pub(super) fn all_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
@@ -321,12 +321,21 @@ fn every_background_spawn_hides_its_console_window() {
             rust_files(&src, &mut files);
         }
     }
+    files
+        .into_iter()
+        .map(|file| {
+            let rel = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            (rel, std::fs::read_to_string(&file).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn every_background_spawn_hides_its_console_window() {
     let mut seen = 0;
     let mut failures = Vec::new();
     let mut allowed_used = vec![0; ALLOWED.len()];
-    for file in files {
-        let rel = file.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = std::fs::read_to_string(&file).unwrap();
+    for (rel, text) in all_sources() {
         let mine: Vec<usize> = (0..ALLOWED.len()).filter(|&k| ALLOWED[k].0 == rel).collect();
         let pieces: Vec<&str> = mine.iter().map(|&k| ALLOWED[k].1).collect();
         let found = scan(&text, &pieces);
