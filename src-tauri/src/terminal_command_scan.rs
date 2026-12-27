@@ -12,6 +12,8 @@ const LOCKED: &[&str] = &[
     "CommandBuilder::from_argv(",
     "CommandBuilder::new_default_prog(",
     ".spawn_command(",
+    // Reads the account database too; nothing needs it today.
+    ".get_shell(",
 ];
 
 /// The production lines of `text` that hold one of `LOCKED`, numbered.
@@ -64,9 +66,10 @@ fn b() { portable_pty::CommandBuilder::new("x"); }
 fn c() { CommandBuilder::from_argv(v); }
 fn d() { CommandBuilder::new_default_prog(); }
 fn e() { pair.slave.spawn_command(cmd); }
+fn f() { cmd.get_shell(); }
 #[cfg(test)]
 mod tests { fn t() { CommandBuilder::new("test"); } }
 "#;
     let lines: Vec<usize> = calls(text).into_iter().map(|(line, _)| line).collect();
-    assert_eq!(lines, vec![4, 5, 6, 7]);
+    assert_eq!(lines, vec![4, 5, 6, 7, 8]);
 }

@@ -11,6 +11,8 @@
 //! `terminal_command_scan.rs` in the desktop crate checks that.
 //!
 //! The lock is held for each call only, never between building and starting.
+//! It keeps only `portable-pty`'s calls apart: any other code that reads the
+//! account database must use the `_r` functions, as `nix` and `dirs` do.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::{Mutex, MutexGuard};
