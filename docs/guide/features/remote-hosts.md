@@ -39,6 +39,8 @@ The server keeps running when you log out of the Host. To have it come back afte
 - **Linux**: it becomes a user service of `systemd`. This works only if your user may keep services running while logged out. If the checklist says so, run this once on the Host: `sudo loginctl enable-linger <user>`.
 - **macOS**: it starts when you log in on the Mac.
 
+On Linux, when the server runs as a service and Linux stops one program for using too much memory, the server and your other terminals keep running. A server you set up with an earlier version of Abundio gets this at its next update or restart from **Settings ▸ Hosts**.
+
 :::note
 Terminals on a Mac Host have the limits of an SSH login. For example, the Keychain may be locked, and some folders need **Allow full disk access for remote users** in System Settings ▸ General ▸ Sharing ▸ Remote Login. The checklist explains this.
 :::

@@ -162,6 +162,10 @@ write_unit() {
   {
     printf '[Unit]\nDescription=Abundio server\n\n[Service]\n'
     printf 'ExecStart="%s" %s\n' "$srv" run
+    # Without this, systemd stops the whole server, and so every terminal,
+    # when the kernel kills one program under it for using too much memory.
+    # A systemd before 243 does not know it, and ignores it with a warning.
+    printf 'OOMPolicy=continue\n'
     # This login's limits: systemd gives a user service its own default
     # soft ones, whatever the user's login has (ADR-0102).
     awk '/^Max (open files|processes) / {
@@ -1326,6 +1330,9 @@ echo "loginctl $*" >> "$HOME/log"
         // Its unit has this login's limits, for when the Host restarts.
         let unit = std::fs::read_to_string(units.join("abundio-server.service")).unwrap();
         assert!(unit.contains("ExecStart=") && unit.contains("WantedBy="), "{unit}");
+        // One program out of memory must not end the server (ABUNDIO-72).
+        let service = unit.split("[Service]\n").nth(1).and_then(|s| s.split("\n[").next()).unwrap();
+        assert!(service.lines().any(|l| l == "OOMPolicy=continue"), "{unit}");
         #[cfg(target_os = "linux")]
         assert!(unit.contains("LimitNOFILE="), "{unit}");
         // Nor when its manager has no name to wait for.
