@@ -25,11 +25,24 @@ An Agent that asks for permission waits until you answer, also at night. A run t
 
 Run the Workspace in a [Container](../features/containers.md) instead. The Container sees only the Workspace folder, not the rest of your files, your SSH keys or your logins. That makes it safer to let the Agent run commands without asking. Use the [firewall](../features/containers.md#firewall) to choose which sites it may reach.
 
+Use one container for the whole Profile: **Settings ▸ Containers ▸ Run all workspaces in one container**. See [One container for everything](../features/containers.md#one-container-for-everything). Agents then sign in once, and the worktrees a run makes join that same container. With a container per Workspace, each new worktree would get a fresh container where no Agent is signed in, and a helper started there would wait at a login prompt all night.
+
 Whatever else you allow, allow at least the command every run ends with, `abundio task`. In Claude Code, for example, add this to `.claude/settings.json` in the project:
 
 ```json
 { "permissions": { "allow": ["Bash(abundio task:*)"] } }
 ```
+
+### Before the first run
+
+The container has none of your logins, so set these up once, in a terminal inside it:
+
+- Sign in to the Agent. See [Sign in inside the container](../features/containers.md#sign-in-inside-the-container).
+- Run `gh auth login`, then `gh auth setup-git`, so `gh` and `git push` work. Your SSH keys are not in the container.
+- In **Allow list** firewall mode, tick **GitHub** under **Also allow**.
+- Make the labels the task uses in the repository: `ready`, `in-progress` and `needs-attention`. Adding a label that does not exist fails.
+
+Then start one run by hand, with `abundio task run "Build ready issues"` or **Run now** in the overview, and watch it get as far as the pull request before you leave it alone.
 
 ## Feed it work
 
@@ -61,8 +74,9 @@ Build one ready issue, then stop.
    abundio task wait 1800 "no ready issues" and stop.
 2. Swap its label "ready" for "in-progress", so no one else takes it.
 3. Make a branch named after the issue in its own git worktree
-   (abundio worktree new). Work there. You may start a helper Agent
-   in that worktree with the abundio command and wait for its answer.
+   (abundio worktree new), and start a helper Agent in it with the
+   abundio command. Prompt it with the steps below and wait for its
+   answer. Close the worktree's Workspace once the pull request is open.
 4. Build the whole issue, with tests.
 5. Run the repository's tests, linter and build. Fix what you broke.
 6. Review your own diff: first for bugs, then for security problems.
@@ -72,7 +86,10 @@ Build one ready issue, then stop.
 8. Open a pull request that links the issue.
 9. If you get stuck, or the issue is unclear: commit and push what you
    have, comment on the issue with the exact question, swap its label
-   for "needs-attention", and run abundio task failed "<the reason>".
+   for "needs-attention", and run abundio task done "parked #<number>:
+   <the question>". Use abundio task failed "<the reason>" only when
+   something is broken that will stop the next run too, such as gh not
+   being signed in or the tests not running at all.
 10. Otherwise run abundio task done "<what you built, with the
     pull request link>".
 
@@ -90,9 +107,9 @@ An Agent that builds alone cannot ask you anything. So settle the questions befo
 
 ### Stuck Agents park, they do not block
 
-When an Agent cannot go on, it should leave a clear question on the issue, mark it, and end the run. The next run takes the next issue. In the morning you answer the questions, put the label back to `ready`, and the factory picks the issue up again.
+When an Agent cannot go on, it should leave a clear question on the issue, mark it, and end the run as done: parking an issue is a normal result, not a failure. The next run takes the next issue. In the morning you answer the questions, put the label back to `ready`, and the factory picks the issue up again.
 
-After three failed runs in a row, Abundio pauses the task by itself, so a broken setup does not burn through your work.
+Keep `abundio task failed` for a broken setup. After three failed runs in a row, Abundio pauses the task by itself, so a broken setup does not burn through your work, while hard issues never stop the line.
 
 ### Agents check their own work
 
