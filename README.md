@@ -1,12 +1,28 @@
 # Abundio
 
-A GPU-accelerated terminal multiplexer desktop app built with [Tauri v2](https://v2.tauri.app). Abundio is a home base for project-centric, AI-assisted development — a place to run your shells, your editor, your git workflow, and your AI coding agents side by side, all scoped to the project you're working on.
+**Run your own software factory.** Hand Abundio your issues and repeating chores. Coding agents build them on your own server, in sealed-off worktrees, while you sleep. You wake up to pull requests.
+
+Abundio is a free and open source desktop app for macOS, Windows and Linux. It works with Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity and Lumo Code, or an agent you add yourself.
 
 ![Abundio screenshot](.github/assets/abundio-screenshot.png)
 
-*The name comes from the Latin _abundō_ ("to overflow, abound") — Abundio is built for an **abundance of productivity**, giving you room to run an abundance of terminals, agents, and parallel work without leaving your project.*
+## How the factory works
 
-Each **workspace** is bound to a project folder, with split panes and tabs of fast terminals, an editor, git and pull requests around them. Abundio has **first-class support for AI coding agents** (Claude Code, GitHub Copilot CLI, Gemini CLI, Codex, OpenCode, Qwen Code, Kimi Code, Grok Build, Mistral Vibe, Antigravity and Lumo Code): it finds the ones you have installed and shows, live, which are working, which are done and which are waiting for you.
+1. **Work goes in.** A [repeating task](https://emullernl.github.io/abundio/docs/features/repeating-tasks/) picks the next GitHub issue you labelled as ready, again and again. Or hand over a single issue yourself with [New task](https://emullernl.github.io/abundio/docs/features/new-task/).
+2. **Agents build it.** Each issue gets its own git worktree. Run the agents on a [remote host](https://emullernl.github.io/abundio/docs/features/remote-hosts/) and they keep working while your computer sleeps. Run them in a [container](https://emullernl.github.io/abundio/docs/features/containers/) and they can work without asking, while your other files, SSH keys and logins stay out of reach.
+3. **Pull requests come out.** Your task tells the agent to run the tests and review its own diff before it opens a pull request. An agent that gets stuck leaves its question on the issue, and the next run takes the next one.
+
+**[Set up your software factory](https://emullernl.github.io/abundio/docs/get-started/software-factory/)** walks you through it, with an example task to copy.
+
+## Also your daily workplace
+
+You can work alongside your agents in the same app:
+
+* **Workspaces** — each project folder gets its own fast, GPU-accelerated terminals in split panes and tabs, with a code editor, search and notes around them.
+* **Every agent in view** — see live which agents are working, which are done and which are waiting for you. The [Fleet Console](https://emullernl.github.io/abundio/docs/features/fleet-console/) shows them all as live terminals, and the [Orchestrator](https://emullernl.github.io/abundio/docs/features/orchestrator/) is one agent you can ask about all the others.
+* **Git and GitHub** — read diffs, manage [branches and worktrees](https://emullernl.github.io/abundio/docs/features/git-changes-and-worktrees/), and follow your [pull requests](https://emullernl.github.io/abundio/docs/features/pull-requests/).
+
+*The name comes from the Latin _abundō_ ("to overflow, abound"): Abundio gives you room for an abundance of terminals, agents and parallel work.*
 
 **📖 Read the [Abundio documentation](https://emullernl.github.io/abundio/docs/)** to get started and to look up any feature.
 
@@ -30,9 +46,9 @@ See [all releases](https://github.com/emullernl/abundio/releases) for previous v
 
 The user documentation lives in [`docs/guide/`](docs/guide/) and is published at **[emullernl.github.io/abundio/docs](https://emullernl.github.io/abundio/docs/)**, always for the latest release:
 
-* [Get started](https://emullernl.github.io/abundio/docs/get-started/install/) — install, your first Workspace, your first Agent
+* [Get started](https://emullernl.github.io/abundio/docs/get-started/install/) — install, your first Workspace, your first Agent, and [your software factory](https://emullernl.github.io/abundio/docs/get-started/software-factory/)
 * [Basics](https://emullernl.github.io/abundio/docs/basics/workspaces-and-profiles/) — Workspaces and Profiles, panes and tabs, Agents and status icons
-* Features — [Fleet Console](https://emullernl.github.io/abundio/docs/features/fleet-console/), [Orchestrator](https://emullernl.github.io/abundio/docs/features/orchestrator/), [New task](https://emullernl.github.io/abundio/docs/features/new-task/), [git and worktrees](https://emullernl.github.io/abundio/docs/features/git-changes-and-worktrees/), [remote hosts](https://emullernl.github.io/abundio/docs/features/remote-hosts/) and more
+* Features — [Fleet Console](https://emullernl.github.io/abundio/docs/features/fleet-console/), [Orchestrator](https://emullernl.github.io/abundio/docs/features/orchestrator/), [New task](https://emullernl.github.io/abundio/docs/features/new-task/), [repeating tasks](https://emullernl.github.io/abundio/docs/features/repeating-tasks/), [git and worktrees](https://emullernl.github.io/abundio/docs/features/git-changes-and-worktrees/), [remote hosts](https://emullernl.github.io/abundio/docs/features/remote-hosts/), [containers](https://emullernl.github.io/abundio/docs/features/containers/) and more
 * Reference — [keyboard shortcuts](https://emullernl.github.io/abundio/docs/reference/keyboard-shortcuts/), [supported agents](https://emullernl.github.io/abundio/docs/reference/supported-agents/), [settings](https://emullernl.github.io/abundio/docs/reference/settings/)
 
 In the app: **Help ▸ Abundio Documentation**, or *Open Abundio Documentation* in the command palette.
