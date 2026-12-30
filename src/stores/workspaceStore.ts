@@ -185,6 +185,19 @@ function userPickedActive(): boolean {
 /** Counts restores, so that only the last one ends `restoringOpened`. */
 let restores = 0;
 
+/** The Opened workspaces are about to come back (see `restoringOpened`). A
+ *  Profile switch calls this before it closes the old Profile's, so an older
+ *  load still finishing cannot end it. Returns what ends it. */
+export function beginOpenedRestore(): () => void {
+	const restore = ++restores;
+	useWorkspaceStore.setState({ restoringOpened: true });
+	return () => {
+		if (restore === restores) {
+			useWorkspaceStore.setState({ restoringOpened: false });
+		}
+	};
+}
+
 async function restoreOpenedWorkspaces(profileId: string): Promise<void> {
 	if (!useSettingsStore.getState().reopenWorkspacesOnOpen) return;
 	if (userPickedActive()) return;
@@ -1101,12 +1114,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// and would otherwise leave the StatusBar / focused pane referencing a
 		// workspace no longer in the store.
 		const newIds = new Set(cleaned.map((w) => w.id));
+		const endRestore = beginOpenedRestore();
 		set((state) => ({
 			// Joined profiles' Workspaces are loaded on their own (phase 10).
 			workspaces: [...cleaned, ...state.workspaces.filter((w) => w.joined)],
 			activeTabByWorkspace,
 			workspacesInitialized: true,
-			restoringOpened: true,
 			activeWorkspaceId:
 				state.activeWorkspaceId && newIds.has(state.activeWorkspaceId)
 					? state.activeWorkspaceId
@@ -1118,15 +1131,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Before the restore, so a Missing-folder Workspace is never picked
 		// as the Active one. A fresh set: the previous Profile's ids mean
 		// nothing here.
-		const restore = ++restores;
 		try {
 			const missing = await fetchMissingFolders(profileId);
 			if (missing) set({ missingFolderIds: missing });
 
 			await restoreOpenedWorkspaces(profileId);
 		} finally {
-			// A newer load's restore is still to end.
-			if (restore === restores) set({ restoringOpened: false });
+			endRestore();
 		}
 
 		// Pre-populate branch chips from the persisted lastBranch so chips appear

@@ -93,6 +93,7 @@ import {
 } from "../../lib/worktreeGrouping";
 import { useSettingsStore } from "../settingsStore";
 import {
+	beginOpenedRestore,
 	findMutatedTabLayout,
 	mergeRemoteWorkspaces,
 	restoreTabFocus,
@@ -1537,6 +1538,16 @@ describe("workspaceStore", () => {
 				seen.push(restoring());
 			}
 			expect(seen).toEqual([true, false, true, false]);
+		});
+
+		it("lets no older load end a newer restore", () => {
+			const restoring = () => useWorkspaceStore.getState().restoringOpened;
+			const endOld = beginOpenedRestore();
+			const endNew = beginOpenedRestore();
+			endOld();
+			expect(restoring()).toBe(true);
+			endNew();
+			expect(restoring()).toBe(false);
 		});
 
 		it("gives way when the Profile changed while the read was in flight", async () => {
