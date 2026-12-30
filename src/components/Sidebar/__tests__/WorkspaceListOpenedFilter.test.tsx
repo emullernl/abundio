@@ -385,6 +385,26 @@ describe("WorkspaceList — Opened filter", () => {
 			]);
 		});
 
+		it("saves the order as it is at the drop, with a hidden one added meanwhile", () => {
+			render();
+			mouse(row("name-a"), "mousedown", 10);
+			mouse(document, "mousemove", 60);
+			mouse(document, "mousemove", 100);
+			act(() =>
+				useWorkspaceStore.setState({
+					workspaces: ["a", "h1", "b", "h2", "h3"].map(solo),
+				}),
+			);
+			mouse(document, "mouseup", 100);
+			expect(reorderWorkspaces).toHaveBeenCalledExactlyOnceWith([
+				"h1",
+				"b",
+				"a",
+				"h2",
+				"h3",
+			]);
+		});
+
 		it("ends without a change when the dragged row goes", () => {
 			useWorkspaceStore.setState({ activeWorkspaceId: "b" });
 			render();

@@ -283,7 +283,8 @@ export function WorkspaceList({
 	// are kept). Scope is taken from `rows` (the complete grouping, with what the
 	// Opened filter hides), so the dialog always names all that is removed: if
 	// git facts haven't loaded yet the set isn't rendered as a set either, so
-	// there's no cascade *and* the dialog shows the plain single-workspace message — no false "and its N worktrees" promise.
+	// there's no cascade *and* the dialog shows the plain single-workspace
+	// message — no false "and its N worktrees" promise.
 	const pendingLinked: WorkspaceWithTabs[] = pendingDeleteId
 		? (rows.find(
 				(r): r is SetRow =>
@@ -424,12 +425,13 @@ export function WorkspaceList({
 	// while filtered): the slot counted the old ones. The dragged row itself
 	// gone ends the drag without a change.
 	const visibleKey = visibleRows.map(rowId).join("\n");
+	const draggedShown = visibleRows.some((r) => rowId(r) === draggedRowId);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: visibleKey is the trigger, a change of which rows are on screen
 	useEffect(() => {
+		if (draggedRowId === null) return;
 		setNearestSlot(null);
-		setDraggedRowId((id) =>
-			id !== null && !visibleKey.split("\n").includes(id) ? null : id,
-		);
-	}, [visibleKey]);
+		if (!draggedShown) setDraggedRowId(null);
+	}, [draggedRowId, draggedShown, visibleKey]);
 
 	// From the complete rows: its hidden members move along, so they count.
 	const draggedRow = draggedRowId
