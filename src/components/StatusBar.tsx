@@ -9,6 +9,7 @@ import { updates } from "../lib/ipc";
 import { containsPane, parseTabLayout } from "../lib/paneTree";
 import { shortenPath } from "../lib/shortenPath";
 import { NAME_CAP } from "../lib/statusBarLayout";
+import { isOrchestrator } from "../lib/workspaceKind";
 import { useProfileStore } from "../stores/profileStore";
 import { useUpdateStore } from "../stores/updateStore";
 import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
@@ -248,7 +249,10 @@ export function StatusBar() {
 	const gitInfo = useWorkspaceGitStore((s) =>
 		workspace ? (s.byWorkspaceId[workspace.id] ?? null) : null,
 	);
-	const branch = branchLabel(pickBranchSource(gitInfo));
+	// The Orchestrator folder is Abundio's own: no git, even inside a repository.
+	const branch = isOrchestrator(workspace)
+		? null
+		: branchLabel(pickBranchSource(gitInfo));
 
 	const appVersion = useAppVersion();
 

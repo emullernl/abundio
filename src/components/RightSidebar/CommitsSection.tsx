@@ -26,6 +26,7 @@ import {
 import { checkIncoming, pullWorkspace } from "../../lib/pull";
 import { resolveWorkspacePath } from "../../lib/resolveWorkspacePath";
 import type { CommitFile, HistoryCommit, UpstreamState } from "../../lib/types";
+import { isOrchestrator } from "../../lib/workspaceKind";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useGitChangesStore } from "../../stores/gitChangesStore";
 import { useHostOfWorkspace } from "../../stores/hostAgentsStore";
@@ -183,11 +184,16 @@ function CommitsBody() {
 	const cwd = useWorkspaceStore(
 		(s) => s.workspaces.find((w) => w.id === s.activeWorkspaceId)?.rootFolder,
 	);
-	const isGitRepo = useWorkspaceGitStore((s) =>
+	const knownGitRepo = useWorkspaceGitStore((s) =>
 		activeWorkspaceId
 			? s.byWorkspaceId[activeWorkspaceId]?.isGitRepo
 			: undefined,
 	);
+	// The Orchestrator folder never shows git, even inside a repository.
+	const inOrchestrator = useWorkspaceStore((s) =>
+		isOrchestrator(s.workspaces.find((w) => w.id === s.activeWorkspaceId)),
+	);
+	const isGitRepo = inOrchestrator ? false : knownGitRepo;
 	const commitHistory = useGitChangesStore((s) => s.commitHistory);
 	// From the same remote `onRemote` was judged against, so a fork checkout
 	// never links a commit to the repository that does not have it.

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaneNode, WorkspaceWithTabs } from "../types";
 
 const ensure = vi.fn();
@@ -22,8 +22,13 @@ vi.mock("../ipc", async (orig) => ({
 	},
 }));
 const restartPanePty = vi.fn();
+const startPtyUnlessShown = vi.fn();
+/** The mounted terminals, by pane. */
+let terminals: Record<string, { ptyId: string }> = {};
 vi.mock("../terminalManager", () => ({
-	getTerminal: () => undefined,
+	getTerminal: (id: string) => terminals[id],
+	shownGrid: () => null,
+	startPtyUnlessShown: (...a: unknown[]) => startPtyUnlessShown(...a),
 	restartPanePty: (...a: unknown[]) => restartPanePty(...a),
 }));
 const setPendingAgent = vi.fn();
@@ -41,7 +46,9 @@ const {
 	installOrchestratorSession,
 	leaveOrchestratorView,
 	pickOrchestratorAgent,
+	startOrchestratorFromList,
 } = await import("../orchestratorSession");
+const { switchToPane } = await import("../paneLocation");
 const { useOrchestratorStore } = await import("../../stores/orchestratorStore");
 const { useWorkspaceStore } = await import("../../stores/workspaceStore");
 const { useWindowUiStore } = await import("../../stores/windowUiStore");
@@ -87,6 +94,7 @@ const orch = ws("orch", "orchestrator", {
 describe("orchestratorSession", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		terminals = {};
 		ensure.mockResolvedValue(orch);
 		setAgent.mockResolvedValue(undefined);
 		useWorkspaceStore.setState({
@@ -103,6 +111,10 @@ describe("orchestratorSession", () => {
 			changingAgent: false,
 			lastSession: null,
 		});
+		// Forgets a start the test before left behind.
+		useWindowUiStore.setState({ orchestratorViewOpen: false });
+		installOrchestratorSession()();
+		agent.mockClear();
 		useWindowUiStore.setState({ orchestratorViewOpen: true });
 		useSettingsStore.setState({
 			agents: [
@@ -377,5 +389,242 @@ describe("orchestratorSession", () => {
 		} finally {
 			stop();
 		}
+	});
+
+	// ── From the Agents list, in the Workspace view (ADR-0106) ──
+
+	describe("in the Workspace view", () => {
+		const running = (session = "sid-1") =>
+			ws("orch", "orchestrator", {
+				type: "terminal",
+				id: "o1",
+				ptyId: "p-o1",
+				agentId: "claude",
+				agentHandle: "Orchestrator",
+				agentSessionId: session,
+			});
+		const agentEntry = { state: "idle", detectionMode: "agent" } as never;
+		const active = () => useWorkspaceStore.getState().activeWorkspaceId;
+		const viewOpen = () => useWindowUiStore.getState().orchestratorViewOpen;
+		const setLayout = (layout: PaneNode) =>
+			useWorkspaceStore.setState((s) => ({
+				workspaces: s.workspaces.map((w) =>
+					w.id === "orch"
+						? {
+								...w,
+								tabs: [{ ...w.tabs[0], layoutJson: JSON.stringify(layout) }],
+							}
+						: w,
+				),
+			}));
+		let stop: () => void = () => {};
+
+		/** The Orchestrator already runs in this Window. */
+		const withRunning = () => {
+			useWorkspaceStore.setState({ workspaces: [work, running()] });
+			ensure.mockResolvedValue(running());
+			terminals = { o1: { ptyId: "p-o1" } };
+			usePtyActivityStore.setState({
+				openedWorkspaceIds: new Set(["app", "orch"]),
+				panePtyMap: { o1: "p-o1" },
+				activities: { "p-o1": agentEntry },
+			});
+		};
+
+		beforeEach(() => {
+			agent.mockResolvedValue("claude");
+			useWindowUiStore.setState({
+				orchestratorViewOpen: false,
+				fleetConsoleOpen: false,
+				statisticsOverlayOpen: false,
+				repeatingTasksOpen: false,
+			});
+			usePtyActivityStore.setState({ panePtyMap: {}, activities: {} });
+			useWorkspaceStore.setState({
+				switchingWorkspaceId: null,
+				ptyStatuses: {},
+			});
+		});
+		const install = () => {
+			stop = installOrchestratorSession();
+		};
+		afterEach(() => {
+			stop();
+			stop = () => {};
+		});
+
+		it("starts it there without its view, once, however often it is clicked", async () => {
+			install();
+			const first = startOrchestratorFromList();
+			expect(useOrchestratorStore.getState().starting).toBe(true);
+			const second = startOrchestratorFromList();
+			await Promise.all([first, second]);
+			await startOrchestratorFromList();
+			expect(ensure).toHaveBeenCalledTimes(1);
+			expect(setPendingTask).toHaveBeenCalledTimes(1);
+			expect(viewOpen()).toBe(false);
+			expect(active()).toBe("orch");
+			expect(useWorkspaceStore.getState().focusedPaneId).toBe("o1");
+			expect(useOrchestratorStore.getState().returnWorkspaceId).toBe("app");
+			// Over once its Agent runs.
+			expect(useOrchestratorStore.getState().starting).toBe(true);
+			usePtyActivityStore.setState({
+				panePtyMap: { o1: "p-new" },
+				activities: { "p-new": agentEntry },
+			});
+			expect(useOrchestratorStore.getState().starting).toBe(false);
+		});
+
+		it("shares the start with the view when both are asked for at once", async () => {
+			install();
+			const click = startOrchestratorFromList();
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await click;
+			await enterOrchestratorView();
+			expect(setPendingTask).toHaveBeenCalledTimes(1);
+			expect(viewOpen()).toBe(true);
+		});
+
+		it("opens the view when no Agent was chosen", async () => {
+			agent.mockResolvedValue(null);
+			install();
+			await startOrchestratorFromList();
+			expect(viewOpen()).toBe(true);
+			await enterOrchestratorView();
+			expect(useOrchestratorStore.getState()).toMatchObject({
+				phase: "pick",
+				agentChosen: false,
+				starting: false,
+			});
+			expect(active()).toBe("app");
+		});
+
+		it("opens the view when the start fails", async () => {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			ensure.mockRejectedValue("Folder not found: /gone");
+			install();
+			await startOrchestratorFromList();
+			expect(viewOpen()).toBe(true);
+			await enterOrchestratorView();
+			expect(useOrchestratorStore.getState()).toMatchObject({
+				phase: "error",
+				missingFolder: "/gone",
+				starting: false,
+			});
+		});
+
+		it("does not pull the user back when they moved on, and starts it unseen", async () => {
+			const other = ws("two", "work", {
+				type: "terminal",
+				id: "w2",
+				ptyId: "",
+			});
+			useWorkspaceStore.setState({ workspaces: [work, other] });
+			install();
+			const click = startOrchestratorFromList();
+			useWorkspaceStore.getState().setActiveWorkspace("two");
+			await click;
+			expect(active()).toBe("two");
+			expect(viewOpen()).toBe(false);
+			expect(
+				usePtyActivityStore.getState().openedWorkspaceIds.has("orch"),
+			).toBe(true);
+			expect(startPtyUnlessShown).toHaveBeenCalledWith(
+				"o1",
+				expect.any(Function),
+			);
+		});
+
+		it("dims after an exit without asking, and a click resumes, the view never opened", async () => {
+			withRunning();
+			install();
+			useWorkspaceStore.getState().setActiveWorkspace("orch");
+			vi.useFakeTimers();
+			try {
+				setLayout({ type: "terminal", id: "o1", ptyId: "p-o1" });
+				usePtyActivityStore.setState({
+					activities: {
+						"p-o1": { state: "idle", detectionMode: "shell" } as never,
+					},
+				});
+				await vi.advanceTimersByTimeAsync(EXIT_PICKER_DELAY_MS + 10);
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(useOrchestratorStore.getState().exited).toBe(false);
+			expect(active()).toBe("orch");
+			await startOrchestratorFromList();
+			expect(restartPanePty).toHaveBeenCalledTimes(1);
+			expect(restartPanePty).toHaveBeenCalledWith(
+				"o1",
+				expect.objectContaining({
+					task: expect.objectContaining({
+						argv: ["claude", "--resume", "sid-1"],
+					}),
+				}),
+			);
+			expect(viewOpen()).toBe(false);
+		});
+
+		it("leaves no question pending when the view closes on an exited Orchestrator", async () => {
+			withRunning();
+			install();
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			useOrchestratorStore.setState({ exited: true });
+			useWindowUiStore.setState({ orchestratorViewOpen: false });
+			expect(useOrchestratorStore.getState().exited).toBe(false);
+		});
+
+		it("starts it in a plain shell that took its pane, never next to a running one", async () => {
+			withRunning();
+			install();
+			await startOrchestratorFromList();
+			expect(restartPanePty).not.toHaveBeenCalled();
+			usePtyActivityStore.setState({
+				activities: {
+					"p-o1": { state: "idle", detectionMode: "shell" } as never,
+				},
+			});
+			await startOrchestratorFromList();
+			expect(restartPanePty).toHaveBeenCalledTimes(1);
+		});
+
+		it("goes back to it when the view was opened from there, without a restart", async () => {
+			withRunning();
+			install();
+			useWorkspaceStore.getState().setActiveWorkspace("orch");
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			expect(useOrchestratorStore.getState().phase).toBe("ready");
+			useWindowUiStore.setState({ orchestratorViewOpen: false });
+			expect(active()).toBe("orch");
+			expect(restartPanePty).not.toHaveBeenCalled();
+			expect(setPendingTask).not.toHaveBeenCalled();
+			// The own Workspace was not forgotten: from there the view returns to it.
+			expect(useOrchestratorStore.getState().returnWorkspaceId).toBe("app");
+			useWorkspaceStore.getState().setActiveWorkspace("app");
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			expect(active()).toBe("orch");
+			useWindowUiStore.setState({ orchestratorViewOpen: false });
+			expect(active()).toBe("app");
+		});
+
+		it("Switch to ends on its pane, also from inside the view", async () => {
+			withRunning();
+			install();
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			switchToPane("o1");
+			expect(viewOpen()).toBe(false);
+			expect(active()).toBe("orch");
+			expect(useWorkspaceStore.getState().focusedPaneId).toBe("o1");
+			useWindowUiStore.setState({ fleetConsoleOpen: true });
+			useWorkspaceStore.getState().setActiveWorkspace("app");
+			switchToPane("o1");
+			expect(useWindowUiStore.getState().fleetConsoleOpen).toBe(false);
+			expect(active()).toBe("orch");
+		});
 	});
 });

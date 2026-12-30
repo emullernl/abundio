@@ -76,6 +76,7 @@ import {
 	fleetConsoleShowing,
 	focusedPeekPaneId,
 	navigateFleet,
+	orchestratorPanesReady,
 	orchestratorViewShowing,
 	paneLayoutOnly,
 	stepTileZoom,
@@ -567,14 +568,14 @@ export function App() {
 		!openedWorkspaceIds.has(activeWorkspaceId)
 			? workspaces.find((w) => w.id === activeWorkspaceId)
 			: undefined;
-	// The Orchestrator workspace's panes, under the Orchestrator view's top
-	// area: shown once it is ready, hidden while its Agent picker is up.
+	// The Orchestrator workspace's panes. In the Orchestrator view: under its
+	// top area, shown once it is ready, hidden while its Agent picker is up.
+	// In the Workspace view: like any Workspace's (ADR-0106).
+	const orchestratorViewOpen = useWindowUiStore((s) => s.orchestratorViewOpen);
 	const orchestratorViewShown = useWindowUiStore(
 		(s) => s.orchestratorViewOpen && !viewCovered(s),
 	);
-	const orchestratorReady = useOrchestratorStore(
-		(s) => s.phase === "ready" && !s.changingAgent && !s.exited,
-	);
+	const orchestratorReady = useOrchestratorStore(orchestratorPanesReady);
 	const orchestratorPanesShown = orchestratorViewShown && orchestratorReady;
 	const orchestratorPanesTop = useOrchestratorStore((s) => s.panesTop);
 	// Both other views hide the sidebars (ADR-0040, ADR-0057).
@@ -1561,11 +1562,12 @@ export function App() {
 						.map((workspace) => {
 							const isActive = workspace.id === activeWorkspaceId;
 							const activeTabId = activeTabByWorkspace[workspace.id];
-							// The Orchestrator workspace is drawn under the Orchestrator
-							// view's top area, above the view, and only while that view
-							// shows it (ADR-0057).
+							// While the Orchestrator view is open, the Orchestrator
+							// workspace is drawn under that view's top area, above the
+							// view, and only while the view shows it (ADR-0057).
 							const orchestrator = isOrchestrator(workspace);
-							const shown = orchestrator
+							const inOrchestratorView = orchestrator && orchestratorViewOpen;
+							const shown = inOrchestratorView
 								? isActive && orchestratorPanesShown
 								: isActive;
 							return (
@@ -1573,17 +1575,19 @@ export function App() {
 									key={workspace.id}
 									data-workspace-active={isActive ? "true" : "false"}
 									data-workspace-id={workspace.id}
-									data-workspace-orchestrator={orchestrator ? "" : undefined}
+									data-workspace-orchestrator={
+										inOrchestratorView ? "" : undefined
+									}
 									className="absolute flex flex-col"
 									style={{
 										top:
 											TITLEBAR_HEIGHT +
 											OVERVIEW_BAR_HEIGHT +
-											(orchestrator ? orchestratorPanesTop : 0),
+											(inOrchestratorView ? orchestratorPanesTop : 0),
 										left: 0,
 										right: 0,
 										bottom: 0,
-										...(orchestrator ? { zIndex: 26 } : {}),
+										...(inOrchestratorView ? { zIndex: 26 } : {}),
 										// Paint the ambient gradient on the whole region (tab bar +
 										// content) so a single top-anchored glow runs through both;
 										// the tab bar, tabs, and content area below are transparent

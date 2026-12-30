@@ -8,6 +8,7 @@ import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import {
+	agentPanesFrom,
 	agentsInListOrderNow,
 	groupByWorkspace,
 	inListOrder,
@@ -119,5 +120,62 @@ describe("agentsInListOrderNow (the Agent cycle's stops)", () => {
 
 		useSettingsStore.setState({ agentsListGrouped: false });
 		expect(agentsInListOrderNow().map((t) => t.paneId)).toEqual(["b1", "a1"]);
+	});
+
+	it("puts the running Orchestrator and its helpers first, and skips a stopped one", () => {
+		const orch = {
+			...ws("orch", [
+				["h2", "Agent Nine"],
+				["h1", "Agent One"],
+				["o", "Orchestrator"],
+			]),
+			kind: "orchestrator" as const,
+		};
+		const agent = { detectionMode: "agent" } as never;
+		useWorkspaceStore.setState({
+			workspaces: [ws("a", [["a1", "Agent Two"]]), orch],
+		});
+		const activities = {
+			"pty-a1": agent,
+			"pty-o": agent,
+			"pty-h1": agent,
+			"pty-h2": agent,
+		};
+		usePtyActivityStore.setState({
+			// The Orchestrator workspace need not be Opened in this Window.
+			openedWorkspaceIds: new Set(["a"]),
+			panePtyMap: {},
+			activities,
+		});
+		for (const grouped of [true, false]) {
+			useSettingsStore.setState({ agentsListGrouped: grouped });
+			expect(agentsInListOrderNow().map((t) => t.paneId)).toEqual([
+				"o",
+				"h1",
+				"h2",
+				"a1",
+			]);
+		}
+		usePtyActivityStore.setState({
+			activities: {
+				...activities,
+				"pty-o": { detectionMode: "shell" } as never,
+			},
+		});
+		expect(agentsInListOrderNow().map((t) => t.paneId)).toEqual([
+			"h1",
+			"h2",
+			"a1",
+		]);
+		// The Fleet Console's own list never has them.
+		expect(
+			agentPanesFrom({
+				workspaces: useWorkspaceStore.getState().workspaces,
+				worktreeFacts: {},
+				openedWorkspaceIds: new Set(["a", "orch"]),
+				activities,
+				panePtyMap: {},
+			}).map((t) => t.paneId),
+		).toEqual(["a1"]);
 	});
 });

@@ -16,7 +16,10 @@ import {
 	fleetTiles,
 } from "./fleetConsole";
 import { sortByHandle } from "./handleOrder";
+import { orchestratorPane } from "./orchestrator";
+import { collectTerminals, parseTabLayout } from "./paneTree";
 import type { WorkspaceWithTabs } from "./types";
+import { isOrchestrator } from "./workspaceKind";
 import { buildWorkspaceRows, flattenRowsToIds } from "./worktreeGrouping";
 
 export interface AgentPanesSource
@@ -51,6 +54,50 @@ export function inHandleOrder(
 	workspaces: readonly WorkspaceWithTabs[],
 ): FleetTile[] {
 	return sortByHandle(tiles, (t) => handleForPane(workspaces, t.paneId));
+}
+
+/** The **Agents list**'s first rows (ADR-0106). */
+export interface OrchestratorTiles {
+	/** The **Orchestrator**'s own pane while its Agent runs, else null: its
+	 *  row is then drawn dimmed. */
+	own: FleetTile | null;
+	/** Its running helpers, in **Handle order**. */
+	helpers: FleetTile[];
+}
+
+/**
+ * The Agents of the Window's own **Orchestrator workspace**, which
+ * `fleetTiles` leaves out. The same rule as the **Orchestrator badge**
+ * (`badgeAgents`): agent-mode panes, whether or not the Workspace is Opened
+ * here. A Joined profile's Orchestrator is never in the store.
+ */
+export function orchestratorTiles(
+	workspaces: readonly WorkspaceWithTabs[],
+	panePtyMap: Record<string, string>,
+	activities: FleetTilesInput["activities"],
+): OrchestratorTiles {
+	const ws = workspaces.find(isOrchestrator);
+	if (!ws) return { own: null, helpers: [] };
+	const ownPaneId = orchestratorPane(ws.tabs)?.paneId;
+	let own: FleetTile | null = null;
+	const helpers: FleetTile[] = [];
+	for (const tab of [...ws.tabs].sort((a, b) => a.position - b.position)) {
+		const layout = parseTabLayout(tab.layoutJson);
+		for (const t of layout ? collectTerminals(layout) : []) {
+			const ptyId = panePtyMap[t.id] || t.ptyId;
+			if (!ptyId || activities[ptyId]?.detectionMode !== "agent") continue;
+			const tile: FleetTile = {
+				paneId: t.id,
+				ptyId,
+				workspaceId: ws.id,
+				tabId: tab.id,
+				tabName: tab.name,
+			};
+			if (t.id === ownPaneId) own = tile;
+			else helpers.push(tile);
+		}
+	}
+	return { own, helpers: inHandleOrder(helpers, workspaces) };
 }
 
 /** One group of a grouped **Agents list**: a Workspace and its Agents. */
@@ -91,7 +138,8 @@ export function inListOrder(
 		: inHandleOrder(tiles, workspaces);
 }
 
-/** The Agents list's rows right now, outside React (the Agent cycle). */
+/** The Agents list's rows right now, outside React (the Agent cycle): the
+ *  running Orchestrator and its helpers first, never its dimmed row. */
 export function agentsInListOrderNow(): FleetTile[] {
 	const { workspaces } = useWorkspaceStore.getState();
 	const act = usePtyActivityStore.getState();
@@ -103,10 +151,20 @@ export function agentsInListOrderNow(): FleetTile[] {
 		panePtyMap: act.panePtyMap,
 		hostOrder: joinedHostOrder(),
 	});
-	return inListOrder(
+	const orchestrator = orchestratorTiles(
+		workspaces,
+		act.panePtyMap,
+		act.activities,
+	);
+	const rest = inListOrder(
 		// The Agent cycle never lands in a Removing worktree (ADR-0068).
 		tiles.filter((t) => !isRemovingWorkspace(t.workspaceId)),
 		workspaces,
 		useSettingsStore.getState().agentsListGrouped,
 	);
+	return [
+		...(orchestrator.own ? [orchestrator.own] : []),
+		...orchestrator.helpers,
+		...rest,
+	];
 }

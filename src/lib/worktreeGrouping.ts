@@ -4,7 +4,7 @@
 // workspaces share a set iff they report the same `worktreeGroupKey`.
 
 import type { WorkspaceWithTabs } from "./types";
-import { workWorkspaces } from "./workspaceKind";
+import { isOrchestrator, workWorkspaces } from "./workspaceKind";
 
 /** The grouping facts a workspace contributes, sourced from `workspaceGitStore`. */
 export interface WorktreeGroupFacts {
@@ -188,7 +188,9 @@ export function addWorktreeTargetId(
 	facts: Record<string, WorktreeGroupFacts | undefined>,
 	activeId: string | null,
 ): string | null {
-	if (!activeId) return null;
+	// Never the Orchestrator folder, should it be a repository.
+	const active = workspaces.find((w) => w.id === activeId);
+	if (!activeId || !active || isOrchestrator(active)) return null;
 	if (facts[activeId]?.isMainWorktree) return activeId;
 	return inheritSourceWorkspaceId(workspaces, facts, activeId);
 }

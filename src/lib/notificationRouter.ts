@@ -7,8 +7,14 @@ import {
 	fleetConsoleShowing,
 	isFleetTileOnScreen,
 	isShownAsFleetTile,
+	orchestratorPanesReady,
+	orchestratorViewShowing,
 } from "./fleetFocus";
-import { findPaneLocation, revealPane } from "./paneLocation";
+import {
+	findPaneLocation,
+	goToOrchestratorPane,
+	revealPane,
+} from "./paneLocation";
 import { isOrchestrator } from "./workspaceKind";
 
 interface PtyExtra {
@@ -48,6 +54,9 @@ export function isPaneVisible(paneId: string): boolean {
 	if (!loc) return false;
 	const ws = useWorkspaceStore.getState();
 	if (ws.activeWorkspaceId !== loc.workspaceId) return false;
+	// The Orchestrator view covers the Workspace view, and while it loads or
+	// asks which Agent to start it shows no pane at all.
+	if (orchestratorViewShowing() && !orchestratorPanesReady()) return false;
 	return ws.getActiveTab()?.id === loc.tabId;
 }
 
@@ -80,9 +89,9 @@ export function handleNotificationClick(
 		);
 		if (!workspace) return;
 
-		// The Orchestrator lives only in its own view (ADR-0057).
+		// The Orchestrator's own view, unless it is on screen already.
 		if (isOrchestrator(workspace)) {
-			useWindowUiStore.getState().setOrchestratorViewOpen(true);
+			goToOrchestratorPane(paneId ?? null, workspaceId, tabId);
 			return;
 		}
 		// In the console, an agent's notification lands on its tile, so the

@@ -4,9 +4,11 @@ import { usePaneSubagents } from "../../hooks/usePaneStatus";
 import {
 	type AgentMenuId,
 	agentMenuEntries,
+	type OrchestratorRole,
 	restartProblemText,
 } from "../../lib/agentMenu";
 import { writeClipboardText } from "../../lib/clipboard";
+import { restartOrchestrator } from "../../lib/orchestratorSession";
 import { switchToPane } from "../../lib/paneLocation";
 import { restartAgentPane } from "../../lib/paneRestart";
 import { usePaneUnreachable } from "../../lib/workspaceReach";
@@ -39,12 +41,15 @@ export function useAgentMenu({
 	handle,
 	label,
 	extra = [],
+	orchestrator,
 }: {
 	paneId: string;
 	handle: string | undefined;
 	/** How dialogs name the Agent: "Reviewer (api · Tab 1)". */
 	label: string;
 	extra?: ContextMenuItem[];
+	/** Set for the Agents list's rows of the Orchestrator workspace. */
+	orchestrator?: OrchestratorRole;
 }): { open: (x: number, y: number) => void; element: ReactNode } {
 	const flag = useAgentSignalsStore((s) => s.flags[paneId]);
 	const subagents = usePaneSubagents(paneId);
@@ -58,6 +63,8 @@ export function useAgentMenu({
 	const act: Record<AgentMenuId, () => void> = {
 		"switch-to": () => switchToPane(paneId),
 		"open-in-fleet": () => openInFleetConsole(paneId),
+		"open-orchestrator": () =>
+			useWindowUiStore.getState().setOrchestratorViewOpen(true),
 		rename: () => setNaming(true),
 		"copy-handle": () => {
 			if (handle) writeClipboardText(handle).catch(() => {});
@@ -72,6 +79,7 @@ export function useAgentMenu({
 		flagged: !!flag,
 		subagents: offerForget,
 		closeOff,
+		orchestrator,
 	}).map((e) =>
 		"separator" in e
 			? { separator: true }
@@ -105,6 +113,13 @@ export function useAgentMenu({
 					confirmVariant="danger"
 					onConfirm={() => {
 						setConfirmRestart(false);
+						// Never by a typed line: it has its own start (ADR-0057).
+						if (orchestrator === "self") {
+							restartOrchestrator().catch((e) =>
+								setRestartProblem(e instanceof Error ? e.message : String(e)),
+							);
+							return;
+						}
 						void restartAgentPane(paneId).then((result) => {
 							const problem = restartProblemText(result, label);
 							if (problem) setRestartProblem(problem);

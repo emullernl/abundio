@@ -6,6 +6,7 @@ import type { RestartAgentResult } from "./paneRestart";
 export type AgentMenuId =
 	| "switch-to"
 	| "open-in-fleet"
+	| "open-orchestrator"
 	| "rename"
 	| "copy-handle"
 	| "clear-flag"
@@ -16,6 +17,9 @@ export type AgentMenuId =
 export type AgentMenuEntry =
 	| { id: AgentMenuId; label: string; disabled?: boolean }
 	| { separator: true };
+
+/** What a pane of the Orchestrator workspace runs. */
+export type OrchestratorRole = "self" | "helper";
 
 /** Drops a Subagent count a lost stop left stuck; also in the pane menu. */
 export const FORGET_SUBAGENTS_LABEL = "Forget Running Subagents";
@@ -29,13 +33,23 @@ export function agentMenuEntries(opts: {
 	/** Why closing its pane is off (its backend is not connected,
 	 *  ADR-0097), or null/undefined when it works. */
 	closeOff?: string | null;
+	/** The **Orchestrator** itself, or a helper in its Workspace: neither is
+	 *  in the Fleet Console, and the Orchestrator keeps its name. */
+	orchestrator?: OrchestratorRole;
 }): AgentMenuEntry[] {
 	const entries: AgentMenuEntry[] = [
 		{ id: "switch-to", label: "Switch To" },
-		{ id: "open-in-fleet", label: "Open in Fleet Console" },
+		opts.orchestrator
+			? { id: "open-orchestrator", label: "Open Orchestrator View" }
+			: { id: "open-in-fleet", label: "Open in Fleet Console" },
 		{ separator: true },
-		{ id: "rename", label: opts.handle ? "Rename Agent…" : "Name Agent…" },
 	];
+	if (opts.orchestrator !== "self") {
+		entries.push({
+			id: "rename",
+			label: opts.handle ? "Rename Agent…" : "Name Agent…",
+		});
+	}
 	if (opts.handle) entries.push({ id: "copy-handle", label: "Copy Handle" });
 	if (opts.flagged) {
 		entries.push({ id: "clear-flag", label: "Clear Attention Flag" });

@@ -3,6 +3,7 @@ import {
 	agentPanesFrom,
 	groupByWorkspace,
 	inHandleOrder,
+	orchestratorTiles,
 } from "../lib/agentPanes";
 import type { FleetTile } from "../lib/fleetConsole";
 import { isRemoving } from "../lib/worktreeRemoval";
@@ -96,20 +97,55 @@ export function useAgentPanes({
 	]);
 }
 
-/** The **Agents list**'s rows: one group per Workspace when grouped, else a
- *  single group (`workspaceId: null`) of every Agent in **Handle order**. */
+/** One block of the **Agents list**. */
+export interface AgentsListGroup {
+	/** Its label's Workspace; null for no label. */
+	workspaceId: string | null;
+	tiles: FleetTile[];
+	/** Starts with the dimmed row of an Orchestrator that is not running. */
+	stoppedOrchestrator: boolean;
+}
+
+/** The **Agents list**'s rows: the **Orchestrator** and its helpers first,
+ *  then one group per Workspace when grouped, else every Agent in **Handle
+ *  order** in the same single group. The count is of running Agents. */
 export function useAgentsListGroups(): {
 	grouped: boolean;
-	groups: { workspaceId: string | null; tiles: FleetTile[] }[];
+	groups: AgentsListGroup[];
 	count: number;
 } {
 	const tiles = useAgentPanes({ includePending: false });
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
 	const grouped = useSettingsStore((s) => s.agentsListGrouped);
+	const panePtyMap = usePtyActivityStore((s) => s.panePtyMap);
+	const agentKey = usePtyActivityStore((s) => agentModeKey(s.activities));
 	return useMemo(() => {
-		const groups: { workspaceId: string | null; tiles: FleetTile[] }[] = grouped
-			? groupByWorkspace(tiles, workspaces)
-			: [{ workspaceId: null, tiles: inHandleOrder(tiles, workspaces) }];
-		return { grouped, groups, count: tiles.length };
-	}, [tiles, workspaces, grouped]);
+		void agentKey;
+		const { own, helpers } = orchestratorTiles(
+			workspaces,
+			panePtyMap,
+			usePtyActivityStore.getState().activities,
+		);
+		const first: AgentsListGroup = {
+			workspaceId: null,
+			tiles: own ? [own, ...helpers] : helpers,
+			stoppedOrchestrator: !own,
+		};
+		const count = first.tiles.length + tiles.length;
+		const groups: AgentsListGroup[] = grouped
+			? [
+					first,
+					...groupByWorkspace(tiles, workspaces).map((g) => ({
+						...g,
+						stoppedOrchestrator: false,
+					})),
+				]
+			: [
+					{
+						...first,
+						tiles: [...first.tiles, ...inHandleOrder(tiles, workspaces)],
+					},
+				];
+		return { grouped, groups, count };
+	}, [tiles, workspaces, grouped, panePtyMap, agentKey]);
 }

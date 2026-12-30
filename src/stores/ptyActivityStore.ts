@@ -602,6 +602,11 @@ function noteRemoved(ptyId: string): void {
 		if (oldest !== undefined) removedPtys.delete(oldest);
 	}
 }
+/** Whether this Window just attached to `ptyId` and has not heard from Rust
+ *  yet what runs in it. */
+export function isAttaching(ptyId: string): boolean {
+	return attaching.has(ptyId);
+}
 /** Whether this Window removed `ptyId` (exported for tests). */
 export function wasPtyRemoved(ptyId: string): boolean {
 	return removedPtys.has(ptyId);

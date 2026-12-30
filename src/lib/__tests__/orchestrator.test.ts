@@ -77,6 +77,12 @@ describe("orchestrator helpers", () => {
 			startPane([tab("t1", 0, { type: "file", id: "f", filePath: "/x" })]),
 		).toBeNull();
 	});
+	it("goes back to the pane it last ran in, and leaves busy ones alone", () => {
+		const tabs = [tab("t1", 0, term("a")), tab("t2", 1, term("b"))];
+		expect(startPane(tabs, { lastPaneId: "b" })?.paneId).toBe("b");
+		expect(startPane(tabs, { busy: (id) => id === "a" })?.paneId).toBe("b");
+		expect(startPane(tabs, { busy: () => true })).toBeNull();
+	});
 
 	it("stamps the Agent and the handle; a new Agent drops the old session", () => {
 		const before = term("a", {

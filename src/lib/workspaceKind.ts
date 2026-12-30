@@ -9,8 +9,8 @@ export function isOrchestrator(ws: HasKind | undefined | null): boolean {
 
 /**
  * The Workspaces the user works in: every one but the Orchestrator workspace,
- * which is shown only in the Orchestrator view. Every Workspace list, picker
- * and cycle goes through this.
+ * which is reached through the Orchestrator view and the Agents list
+ * (ADR-0106). Every Workspace list, picker and cycle goes through this.
  */
 export function workWorkspaces<T extends HasKind>(list: readonly T[]): T[] {
 	return list.filter((ws) => !isOrchestrator(ws));

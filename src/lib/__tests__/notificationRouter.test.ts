@@ -16,6 +16,7 @@ vi.mock("../ipc", () => ({
 	workspaces: { update: vi.fn(() => Promise.resolve()) },
 }));
 
+import { useOrchestratorStore } from "../../stores/orchestratorStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { publishFleetGrid } from "../fleetFocus";
@@ -271,5 +272,58 @@ describe("findPaneLocation", () => {
 		const { findPaneLocation } = await import("../notificationRouter");
 		const result = findPaneLocation("pane-b");
 		expect(result).toEqual({ workspaceId: "ws-2", tabId: "tab-2" });
+	});
+});
+
+// The Orchestrator can be on screen in two places (ADR-0106).
+describe("the Orchestrator's notifications", () => {
+	const click = () =>
+		handleNotificationClick({
+			type: "pty",
+			workspaceId: "ws-1",
+			tabId: "tab-1",
+			paneId: "pane-1",
+		});
+	beforeEach(() => {
+		useWorkspaceStore.setState((s) => ({
+			workspaces: s.workspaces.map((w) => ({
+				...w,
+				kind: "orchestrator" as const,
+			})),
+			focusedPaneId: null,
+		}));
+		useWindowUiStore.setState({
+			orchestratorViewOpen: false,
+			repeatingTasksOpen: false,
+		});
+		useOrchestratorStore.setState({
+			phase: "idle",
+			exited: false,
+			changingAgent: false,
+		});
+	});
+
+	it("stays and focuses the pane when it is on screen in the Workspace view", () => {
+		expect(isPaneVisible("pane-1")).toBe(true);
+		click();
+		expect(useWindowUiStore.getState().orchestratorViewOpen).toBe(false);
+		expect(useWorkspaceStore.getState().focusedPaneId).toBe("pane-1");
+	});
+
+	it("opens the Orchestrator view from anywhere else", () => {
+		useWindowUiStore.setState({ statisticsOverlayOpen: true });
+		click();
+		expect(useWindowUiStore.getState().orchestratorViewOpen).toBe(true);
+		useWindowUiStore.setState({ orchestratorViewOpen: false });
+		useWorkspaceStore.setState({ activeWorkspaceId: null });
+		click();
+		expect(useWindowUiStore.getState().orchestratorViewOpen).toBe(true);
+	});
+
+	it("is not on screen while its view shows a card instead of its panes", () => {
+		useWindowUiStore.setState({ orchestratorViewOpen: true });
+		expect(isPaneVisible("pane-1")).toBe(false);
+		useOrchestratorStore.setState({ phase: "ready" });
+		expect(isPaneVisible("pane-1")).toBe(true);
 	});
 });

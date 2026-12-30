@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { git, pr } from "../lib/ipc";
 import { windowRepositories } from "../lib/prHostScope";
+import { isOrchestrator } from "../lib/workspaceKind";
 import {
 	hasGitDataCachedFor,
 	useGitChangesStore,
@@ -215,6 +216,8 @@ export function useGitDataSync() {
 	const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
 	const activeCwd = activeWorkspace?.rootFolder ?? null;
 	const activeBaseBranch = activeWorkspace?.baseBranch ?? null;
+	// No git for the Orchestrator folder (ADR-0106): nothing to look up.
+	const activeHasGit = !!activeCwd && !isOrchestrator(activeWorkspace);
 
 	// Workspace-switch effect — hydrate git changes from cache, resolve the
 	// active repo slug for the client-side PR filter, and cold-start a git
@@ -222,7 +225,7 @@ export function useGitDataSync() {
 	useEffect(() => {
 		useGitChangesStore.getState().hydrateFromWorkspace(activeWorkspaceId);
 
-		if (!activeCwd) {
+		if (!activeCwd || !activeHasGit) {
 			// No active workspace folder → no repo to scope to. The PR panel
 			// falls back to the account-wide (-all) view.
 			usePrStore.getState().setActiveRepoSlug(null);
@@ -272,5 +275,5 @@ export function useGitDataSync() {
 			cancelled = true;
 			cancelAnimationFrame(rafId);
 		};
-	}, [activeWorkspaceId, activeCwd, activeBaseBranch]);
+	}, [activeWorkspaceId, activeCwd, activeBaseBranch, activeHasGit]);
 }

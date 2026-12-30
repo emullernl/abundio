@@ -95,7 +95,10 @@ export function CommandPalette({
 	const promptActionList = usePromptActionStore((s) => s.actions);
 	// Null: no Upstream (or not a repository); undefined: not known yet.
 	const activeUpstream = useIncomingStore((s) =>
-		activeWorkspaceId ? s.upstreamById[activeWorkspaceId] : undefined,
+		// Never for the Orchestrator folder, which is not in `workspaces`.
+		activeWorkspaceId && workspaces.some((w) => w.id === activeWorkspaceId)
+			? s.upstreamById[activeWorkspaceId]
+			: undefined,
 	);
 	const { splitPane, closePane } = useSplitPane();
 
