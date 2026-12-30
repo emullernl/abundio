@@ -56,7 +56,8 @@ const SHOTS = [
 				.slice(0, 3)
 				.map((e) => e.getBoundingClientRect());
 			const x = Math.min(...rows.map((r) => r.left)) - 8;
-			// From the Workspace name above the first row.
+			// Ordinary Agents: the Orchestrator does not run in the demo, and its
+			// dimmed row is no agent-row. From the Workspace name above the first.
 			const y = rows[0].top - 20;
 			return {
 				x,

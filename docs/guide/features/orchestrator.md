@@ -20,7 +20,18 @@ Press the shortcut again to go back to where you were. Each Window remembers whi
 
 The first time, you choose which Agent is your Orchestrator (for example Claude Code or Codex). Only Agents switched on in **Settings ▸ Agents** are offered. To pick another one later, click the **Change…** button at the top right of the view (it shows the current Agent's name); the current one is stopped.
 
-Opening the view is what starts the Orchestrator. If its Agent exits, the view asks which Agent to start again; the same Agent picks up its conversation where it left off.
+Opening the view starts the Orchestrator if it is not running. If its Agent exits, the view asks which Agent to start again; the same Agent picks up its conversation where it left off.
+
+## Use it next to your Workspaces
+
+You do not need the Orchestrator view to talk to the Orchestrator. It is always the first row of the [Agents list](../basics/agents-and-status-icons.md#the-agents-list) in the left sidebar, with the helpers it started below it.
+
+- **Click its row** to show its terminal like any other Agent's, with both sidebars in place. The right sidebar then shows the Orchestrator's own folder, with its [instructions](#your-own-instructions).
+- **When it is not running, the row is dimmed.** Click it to start the Orchestrator there; it continues its last conversation where it can. If you never chose an Agent for it, or it cannot start, the Orchestrator view opens instead.
+- **When its Agent exits**, you stay where you are, so you can read its last output. The row goes dimmed; click it to start the same Agent again.
+- **Right-click its row** and choose **Open Orchestrator View** to go to the chart. Closing the view brings you back to the Orchestrator's terminal, which keeps running all the while.
+
+Click one of your Workspaces to go back to it. Abundio always reopens on your own Workspace, never on the Orchestrator.
 
 On a [Host](remote-hosts.md#after-the-server-restarts), an Orchestrator that was running also comes back by itself after the Abundio server there restarted, without the view being open. If it was busy, it continues its work.
 
@@ -88,7 +99,7 @@ Open a file by:
 
 When the Orchestrator or one of its helpers is Working, Waiting, Ready or in Error, a small status icon appears on the Orchestrator button in the Overview bar, so you notice from any view. Opening the view while one of them is Waiting or Ready puts the keyboard focus in that pane, so you can answer at once.
 
-The Orchestrator's own Workspace never appears in the sidebar's Workspace list, the Agents list or the [Fleet Console](fleet-console.md).
+The Orchestrator and its helpers are listed in the Agents list, but their Workspace never appears in the sidebar's Workspace list, the [Navigator](navigator-and-command-palette.md) or the [Fleet Console](fleet-console.md).
 
 ## Agent control
 
