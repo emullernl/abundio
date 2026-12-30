@@ -26,4 +26,11 @@ describe("sectionSummary", () => {
 		expect(sectionSummary(0, undefined)).toBe("0 workspaces");
 		expect(sectionSummary(2, agent({ idle: 3 }))).toBe("2 workspaces");
 	});
+	it("says how many the Opened filter shows", () => {
+		expect(sectionSummary(12, agent({ waiting: 1 }), 3)).toBe(
+			"3 of 12 workspaces · 1 waiting",
+		);
+		expect(sectionSummary(5, undefined, 0)).toBe("0 of 5 workspaces");
+		expect(sectionSummary(1, undefined, 1)).toBe("1 of 1 workspace");
+	});
 });

@@ -52,6 +52,29 @@ describe("windowUiStore — folded sets", () => {
 	});
 });
 
+describe("windowUiStore — Opened filter", () => {
+	it("is off by default, also for a stored state from before it", async () => {
+		expect(useWindowUiStore.getInitialState().openedWorkspacesOnly).toBe(false);
+		localStorage.setItem(
+			"abundio-window-ui-main",
+			JSON.stringify({ state: { sidebarCollapsed: true }, version: 3 }),
+		);
+		await useWindowUiStore.persist.rehydrate();
+		expect(useWindowUiStore.getState().openedWorkspacesOnly).toBe(false);
+		useWindowUiStore.setState({ sidebarCollapsed: false });
+	});
+
+	it("survives a reload of this Window", async () => {
+		useWindowUiStore.getState().toggleOpenedWorkspacesOnly();
+		const stored = localStorage.getItem("abundio-window-ui-main") as string;
+		useWindowUiStore.setState({ openedWorkspacesOnly: false });
+		localStorage.setItem("abundio-window-ui-main", stored);
+		await useWindowUiStore.persist.rehydrate();
+		expect(useWindowUiStore.getState().openedWorkspacesOnly).toBe(true);
+		useWindowUiStore.setState({ openedWorkspacesOnly: false });
+	});
+});
+
 /** Fleet Console vs Statistics overlay — see ADR-0040. */
 describe("windowUiStore — Fleet Console", () => {
 	beforeEach(() => {

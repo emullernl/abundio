@@ -1,3 +1,4 @@
+import { ListFilter } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import {
 	agentsShareFromDrag,
@@ -91,6 +92,10 @@ export function Sidebar({
 	// layout). See windowUiStore + ADR-0007.
 	const sidebarCollapsed = useWindowUiStore((s) => s.sidebarCollapsed);
 	const toggleSidebar = useWindowUiStore((s) => s.toggleSidebar);
+	const openedOnly = useWindowUiStore((s) => s.openedWorkspacesOnly);
+	const toggleOpenedOnly = useWindowUiStore(
+		(s) => s.toggleOpenedWorkspacesOnly,
+	);
 	const [localWidth, setLocalWidth] = useState<number | null>(null);
 
 	const currentWidth = localWidth ?? sidebarWidth;
@@ -192,6 +197,22 @@ export function Sidebar({
 					</span>
 				</div>
 				<div className="flex items-center gap-1">
+					{/* One fixed icon, drawn in the accent colour while pressed, so
+					    the icon and its label never disagree. */}
+					<button
+						type="button"
+						onClick={toggleOpenedOnly}
+						aria-pressed={openedOnly}
+						aria-label="Show only opened workspaces"
+						title="Show only opened workspaces"
+						className={`w-7 h-7 rounded-md flex items-center justify-center hover:bg-[var(--bg-tertiary)] transition-colors ${
+							openedOnly
+								? "text-[var(--accent)]"
+								: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+						}`}
+					>
+						<ListFilter size={14} />
+					</button>
 					<button
 						type="button"
 						onClick={handleNewWorkspace}

@@ -1520,6 +1520,25 @@ describe("workspaceStore", () => {
 			expect(markWorkspaceOpened).not.toHaveBeenCalled();
 		});
 
+		it("says so until the Opened workspaces are back, also after a failed read", async () => {
+			const seen: boolean[] = [];
+			const restoring = () => useWorkspaceStore.getState().restoringOpened;
+			for (const answer of [
+				() => Promise.resolve({ opened: ["a"], active: "a" }),
+				() => Promise.reject(new Error("read failed")),
+			]) {
+				useWorkspaceStore.setState({ activeWorkspaceId: null });
+				vi.mocked(workspaces.list).mockResolvedValueOnce(three());
+				vi.mocked(workspaces.restoreSet).mockImplementationOnce(() => {
+					seen.push(restoring());
+					return answer();
+				});
+				await useWorkspaceStore.getState().loadWorkspaces();
+				seen.push(restoring());
+			}
+			expect(seen).toEqual([true, false, true, false]);
+		});
+
 		it("gives way when the Profile changed while the read was in flight", async () => {
 			const { useProfileStore } = await import("../profileStore");
 			const before = useProfileStore.getState().activeProfileId;

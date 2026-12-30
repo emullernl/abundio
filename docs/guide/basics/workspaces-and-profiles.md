@@ -24,6 +24,8 @@ Two words describe a Workspace's state in a Window:
 
 So you can have many Workspaces Opened, with agents working in all of them, and switch between them freely. Nothing stops when you switch away.
 
+When the list is long, click the filter button in the **Workspaces** header, **Show only opened workspaces**, to hide the ones that are not Opened. The Active workspace always stays in the list, and so does a repository's main folder, dimmed, while one of its worktrees is Opened. The line under the Profile's name then says how many you see, such as "3 of 12 workspaces". Click the button again to show them all. Each Window remembers its own choice.
+
 When a Workspace opens, every agent it remembers starts again in the same pane, in every Tab, including Tabs you have not looked at yet. A plain terminal in a Tab you have not looked at yet waits until you first show that Tab.
 
 ### Switching between Workspaces

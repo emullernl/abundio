@@ -253,6 +253,8 @@ export const useProfileStore = create<ProfileState>((set, get) => ({
 			usePtyActivityStore.getState().openedWorkspaceIds,
 		);
 		const wsStore = useWorkspaceStore.getState();
+		// They close here and the new Profile's open at the end of its load.
+		useWorkspaceStore.setState({ restoringOpened: true });
 		for (const wid of openedIds) {
 			// A Joined profile's Workspace is not closed: its Agents keep
 			// working on its Host, and the joins reload below only stop
@@ -267,7 +269,12 @@ export const useProfileStore = create<ProfileState>((set, get) => ({
 		clearKept();
 
 		set({ activeProfileId: id });
-		await useWorkspaceStore.getState().loadWorkspaces();
+		try {
+			await useWorkspaceStore.getState().loadWorkspaces();
+		} catch (err) {
+			useWorkspaceStore.setState({ restoringOpened: false });
+			throw err;
+		}
 		// And the new Profile's Joined profiles (phase 10).
 		void import("./joinedStore").then((m) =>
 			m.useJoinedStore.getState().loadJoined(),

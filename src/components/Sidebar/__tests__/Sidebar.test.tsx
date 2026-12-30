@@ -67,4 +67,19 @@ describe("Sidebar", () => {
 		render();
 		expect(has("agents-list")).toBe(false);
 	});
+
+	it("has a toggle button for the Opened filter in the Workspaces header", () => {
+		useWindowUiStore.setState({ openedWorkspacesOnly: false });
+		render();
+		const button = () =>
+			container.querySelector<HTMLButtonElement>(
+				'button[aria-label="Show only opened workspaces"]',
+			);
+		expect(button()?.getAttribute("aria-pressed")).toBe("false");
+		act(() => button()?.click());
+		expect(button()?.getAttribute("aria-pressed")).toBe("true");
+		expect(useWindowUiStore.getState().openedWorkspacesOnly).toBe(true);
+		act(() => button()?.click());
+		expect(useWindowUiStore.getState().openedWorkspacesOnly).toBe(false);
+	});
 });

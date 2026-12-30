@@ -1,5 +1,6 @@
 import { ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
+import { useOpenedFilter } from "../../hooks/useOpenedFilter";
 import { useHiddenRollup } from "../../hooks/useWorkspaceRollups";
 import { sectionSummary } from "../../lib/sectionSummary";
 import type { WorkspaceWithTabs } from "../../lib/types";
@@ -23,6 +24,8 @@ export function WorkspaceSectionHeader({
 	sectionKey: string;
 	icon: ReactNode;
 	label: string;
+	/** Every Workspace of the section, also those the Opened filter hides;
+	 *  never the Orchestrator workspace. */
 	workspaces: WorkspaceWithTabs[];
 	title?: string;
 	/** Beside the label: a connection dot, a menu. */
@@ -35,6 +38,7 @@ export function WorkspaceSectionHeader({
 	);
 	const toggle = useWindowUiStore((s) => s.toggleSectionFolded);
 	const rollup = useHiddenRollup(workspaces);
+	const shown = useOpenedFilter();
 	return (
 		<div className="group flex flex-col" style={{ padding: "4px 8px 2px 6px" }}>
 			<div className="flex items-center gap-1.5">
@@ -86,7 +90,14 @@ export function WorkspaceSectionHeader({
 					color: "var(--fg-secondary)",
 				}}
 			>
-				{status ?? sectionSummary(workspaces.length, rollup)}
+				{status ??
+					sectionSummary(
+						workspaces.length,
+						rollup,
+						shown
+							? workspaces.filter((w) => shown.has(w.id)).length
+							: undefined,
+					)}
 			</div>
 		</div>
 	);
