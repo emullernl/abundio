@@ -107,6 +107,10 @@ interface WindowUiState {
 	foldedSectionKeys: string[];
 	toggleSectionFolded: (key: string) => void;
 	setSetFolded: (groupKey: string, folded: boolean) => void;
+	/** The **Opened filter**: the Workspace list shows only the Opened
+	 *  workspaces (and the Active one). Per Window, persisted, off by default. */
+	openedWorkspacesOnly: boolean;
+	toggleOpenedWorkspacesOnly: () => void;
 
 	/** The Statistics overlay covers the workspace stack (terminals stay alive
 	 *  behind it via the portal registry) and shows agent Turn stats for this
@@ -286,6 +290,9 @@ export const useWindowUiStore = create<WindowUiState>()(
 							: s.foldedSetKeys.filter((k) => k !== groupKey),
 					};
 				}),
+			openedWorkspacesOnly: false,
+			toggleOpenedWorkspacesOnly: () =>
+				set((s) => ({ openedWorkspacesOnly: !s.openedWorkspacesOnly })),
 			statisticsOverlayOpen: false,
 			repeatingTasksOpen: false,
 			toggleStatisticsOverlay: () =>
@@ -518,6 +525,7 @@ export const useWindowUiStore = create<WindowUiState>()(
 				peekTerminalWidth: s.peekTerminalWidth,
 				foldedSetKeys: s.foldedSetKeys,
 				foldedSectionKeys: s.foldedSectionKeys,
+				openedWorkspacesOnly: s.openedWorkspacesOnly,
 				fleetGrid: s.fleetGrid,
 			}),
 		},

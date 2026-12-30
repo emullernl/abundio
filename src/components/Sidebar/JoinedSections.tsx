@@ -1,7 +1,9 @@
 import { Cloud, MoreHorizontal, Plus } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
+import { useOpenedFilter } from "../../hooks/useOpenedFilter";
 import { dividersBefore } from "../../lib/sectionDividers";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { workWorkspaces } from "../../lib/workspaceKind";
 import { type JoinedEntry, useJoinedStore } from "../../stores/joinedStore";
 import { useProfileStore } from "../../stores/profileStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
@@ -22,6 +24,14 @@ export function lastSeen(ms: number | null, now = Date.now()): string {
 	const h = Math.round(min / 60);
 	if (h < 24) return `last seen ${h} h ago`;
 	return `last seen ${new Date(ms).toLocaleDateString()}`;
+}
+
+/** A Joined profile's own Workspaces, without its Orchestrator workspace. */
+function workspacesOf(
+	workspaces: WorkspaceWithTabs[],
+	hostId: string,
+): WorkspaceWithTabs[] {
+	return workWorkspaces(workspaces).filter((w) => w.joined?.hostId === hostId);
 }
 
 /**
@@ -50,6 +60,7 @@ export function JoinedSections({
 	const remote = useProfileStore((s) => s.remote);
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
 	const folded = useWindowUiStore((s) => s.foldedSectionKeys);
+	const shownIds = useOpenedFilter();
 	const [joining, setJoining] = useState(false);
 	// Joining is a local Profile's: a remote Window shows its one Host.
 	if (remote) return null;
@@ -58,7 +69,9 @@ export function JoinedSections({
 		(e) =>
 			!collapsed ||
 			(!folded.includes(`host:${e.hostId}`) &&
-				workspaces.some((w) => w.joined?.hostId === e.hostId)),
+				workspacesOf(workspaces, e.hostId).some(
+					(w) => !shownIds || shownIds.has(w.id),
+				)),
 	);
 	const dividers = dividersBefore([ownShows, ...shows]).slice(1);
 	if (collapsed) {
@@ -139,7 +152,7 @@ function CollapsedJoined({
 	const link = useJoinedStore((s) => s.links[entry.hostId]);
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
 	const mine = useMemo(
-		() => workspaces.filter((w) => w.joined?.hostId === entry.hostId),
+		() => workspacesOf(workspaces, entry.hostId),
 		[workspaces, entry.hostId],
 	);
 	const offline = link?.state !== "online";
@@ -177,7 +190,7 @@ function JoinedSection({
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
 	const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 	const mine = useMemo(
-		() => workspaces.filter((w) => w.joined?.hostId === entry.hostId),
+		() => workspacesOf(workspaces, entry.hostId),
 		[workspaces, entry.hostId],
 	);
 	const sectionKey = `host:${entry.hostId}`;

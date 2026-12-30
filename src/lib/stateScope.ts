@@ -27,6 +27,7 @@ export const WORKSPACE_STATE_SCOPE = {
 	focusedPaneByTab: "view",
 	searchPaneId: "view",
 	workspacesInitialized: "view",
+	restoringOpened: "view",
 } as const satisfies Record<string, StateScope>;
 
 export const PTY_ACTIVITY_STATE_SCOPE = {

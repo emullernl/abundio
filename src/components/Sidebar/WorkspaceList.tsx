@@ -1,12 +1,14 @@
 import { Cloud, Monitor } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useConfirmCloseWorkspace } from "../../hooks/useConfirmCloseWorkspace";
+import { useOpenedFilter } from "../../hooks/useOpenedFilter";
 import {
 	type HiddenRollup,
 	useHiddenRollup as useRollupOf,
 } from "../../hooks/useWorkspaceRollups";
 import { useWorktreeProgress } from "../../hooks/useWorktreeProgress";
 import { worktrees } from "../../lib/ipc";
+import { filterOpenedRows, orderAfterDrop } from "../../lib/openedFilter";
 import { openNewTask } from "../../lib/openNewTask";
 import { buildRemoveWorkspaceMessage } from "../../lib/removeWorkspaceMessage";
 import type { WorkspaceWithTabs } from "../../lib/types";
@@ -14,7 +16,6 @@ import { workWorkspaces } from "../../lib/workspaceKind";
 import { workspaceUnreachable } from "../../lib/workspaceReach";
 import {
 	buildWorkspaceRows,
-	flattenRowsToIds,
 	rowId,
 	rowWorkspaces,
 	type SetRow,
@@ -168,6 +169,23 @@ export function WorkspaceList({
 		[ownWorkspaces, worktreeFacts],
 	);
 
+	// Only what is drawn follows the **Opened filter**. Roles, the context menu
+	// and what a removal takes along come from the complete rows.
+	const shownIds = useOpenedFilter();
+	const restoringOpened = useWorkspaceStore((s) => s.restoringOpened);
+	const toggleOpenedOnly = useWindowUiStore(
+		(s) => s.toggleOpenedWorkspacesOnly,
+	);
+	const visibleRows = useMemo(
+		() => (shownIds ? filterOpenedRows(rows, shownIds) : rows),
+		[rows, shownIds],
+	);
+	/** A Joined profile's rows to draw. */
+	const joinedRowsToDraw = (list: WorkspaceWithTabs[]) => {
+		const all = buildWorkspaceRows(list, worktreeFacts);
+		return shownIds ? filterOpenedRows(all, shownIds) : all;
+	};
+
 	// Joined profiles' rows, grouped per Host as their sections draw them.
 	const joinedRows = useMemo(() => {
 		const byHost = new Map<string, WorkspaceWithTabs[]>();
@@ -262,10 +280,11 @@ export function WorkspaceList({
 		: null;
 	// If the pending-remove workspace is a primary with a set, removing it
 	// cascades to its linked worktree workspaces (removed too — folders on disk
-	// are kept). Scope is taken from `rows` (the rendered grouping), so it always
-	// matches what the user sees: if git facts haven't loaded yet the set isn't
-	// rendered as a set either, so there's no cascade *and* the dialog shows the
-	// plain single-workspace message — no false "and its N worktrees" promise.
+	// are kept). Scope is taken from `rows` (the complete grouping, with what the
+	// Opened filter hides), so the dialog always names all that is removed: if
+	// git facts haven't loaded yet the set isn't rendered as a set either, so
+	// there's no cascade *and* the dialog shows the plain single-workspace
+	// message — no false "and its N worktrees" promise.
 	const pendingLinked: WorkspaceWithTabs[] = pendingDeleteId
 		? (rows.find(
 				(r): r is SetRow =>
@@ -354,21 +373,23 @@ export function WorkspaceList({
 	useEffect(() => {
 		if (collapsed) return;
 		if (draggedRowId === null) return;
-		const draggedIndex = rows.findIndex((r) => rowId(r) === draggedRowId);
+		const draggedIndex = visibleRows.findIndex(
+			(r) => rowId(r) === draggedRowId,
+		);
 
 		const onMouseMove = (e: MouseEvent) => {
 			setMousePos({ x: e.clientX, y: e.clientY });
 			let bestSlot: number | null = null;
 			let bestDist = Number.POSITIVE_INFINITY;
-			for (let i = 0; i <= rows.length; i++) {
+			for (let i = 0; i <= visibleRows.length; i++) {
 				if (i === draggedIndex || i === draggedIndex + 1) continue;
 				let slotY: number;
-				if (i < rows.length) {
+				if (i < visibleRows.length) {
 					const el = blockRefs.current.get(i);
 					if (!el) continue;
 					slotY = el.getBoundingClientRect().top;
 				} else {
-					const el = blockRefs.current.get(rows.length - 1);
+					const el = blockRefs.current.get(visibleRows.length - 1);
 					if (!el) continue;
 					slotY = el.getBoundingClientRect().bottom;
 				}
@@ -384,19 +405,8 @@ export function WorkspaceList({
 		const onMouseUp = () => {
 			setNearestSlot((slot) => {
 				if (slot !== null) {
-					const currentIdx = rows.findIndex((r) => rowId(r) === draggedRowId);
-					if (
-						currentIdx !== -1 &&
-						slot !== currentIdx &&
-						slot !== currentIdx + 1
-					) {
-						const reordered = [...rows];
-						const [moved] = reordered.splice(currentIdx, 1);
-						const insertAt = slot > currentIdx ? slot - 1 : slot;
-						reordered.splice(insertAt, 0, moved);
-						// Flatten blocks → workspace ids; each set stays contiguous.
-						reorderWorkspaces(flattenRowsToIds(reordered));
-					}
+					const order = orderAfterDrop(rows, visibleRows, draggedRowId, slot);
+					if (order) reorderWorkspaces(order);
 				}
 				return null;
 			});
@@ -409,8 +419,21 @@ export function WorkspaceList({
 			document.removeEventListener("mousemove", onMouseMove);
 			document.removeEventListener("mouseup", onMouseUp);
 		};
-	}, [collapsed, draggedRowId, rows, reorderWorkspaces]);
+	}, [collapsed, draggedRowId, rows, visibleRows, reorderWorkspaces]);
 
+	// The rows on screen changed under a drag (a Workspace opened or closed
+	// while filtered): the slot counted the old ones. The dragged row itself
+	// gone ends the drag without a change.
+	const visibleKey = visibleRows.map(rowId).join("\n");
+	const draggedShown = visibleRows.some((r) => rowId(r) === draggedRowId);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: visibleKey is the trigger, a change of which rows are on screen
+	useEffect(() => {
+		if (draggedRowId === null) return;
+		setNearestSlot(null);
+		if (!draggedShown) setDraggedRowId(null);
+	}, [draggedRowId, draggedShown, visibleKey]);
+
+	// From the complete rows: its hidden members move along, so they count.
 	const draggedRow = draggedRowId
 		? rows.find((r) => rowId(r) === draggedRowId)
 		: null;
@@ -459,7 +482,8 @@ export function WorkspaceList({
 			const setRow = [...rows, ...joinedRows].find(
 				(r): r is SetRow => r.kind === "set" && r.primary.id === workspaceId,
 			);
-			if (setRow) {
+			// Nothing to fold when the Opened filter hides every Linked worktree.
+			if (setRow?.linked.some((w) => !shownIds || shownIds.has(w.id))) {
 				const folded = foldedKeys.has(setRow.groupKey);
 				const blocked = !folded && holdsActiveLinked(setRow);
 				items.push({ separator: true });
@@ -527,6 +551,7 @@ export function WorkspaceList({
 			workspaces,
 			rows,
 			joinedRows,
+			shownIds,
 			foldedKeys,
 			holdsActiveLinked,
 			toggleSetFolded,
@@ -687,6 +712,27 @@ export function WorkspaceList({
 				</div>
 			)}
 
+			{ownWorkspaces.length > 0 &&
+				visibleRows.length === 0 &&
+				!restoringOpened &&
+				!collapsed &&
+				!ownFolded && (
+					<div
+						className="text-center text-xs"
+						style={{ color: "var(--fg-secondary)", padding: "16px 12px" }}
+					>
+						<div>No opened workspaces</div>
+						<button
+							type="button"
+							className="rounded hover:underline"
+							style={{ color: "var(--accent)", padding: "4px 6px" }}
+							onClick={toggleOpenedOnly}
+						>
+							Show all
+						</button>
+					</div>
+				)}
+
 			{collapsed
 				? // Collapsed strips in grouped display order; Linked worktrees keep
 					// the same indentation + rail as the expanded sidebar. Folding is
@@ -694,7 +740,7 @@ export function WorkspaceList({
 					// the hidden members' status surviving as a badge dot. A folded
 					// section shows no strips either.
 					!ownFolded &&
-					rows.map((row) =>
+					visibleRows.map((row) =>
 						row.kind === "set" ? (
 							<CollapsedSetBlock
 								key={rowId(row)}
@@ -707,7 +753,7 @@ export function WorkspaceList({
 						),
 					)
 				: !ownFolded &&
-					rows.map((row, i) => {
+					visibleRows.map((row, i) => {
 						const id = rowId(row);
 						return (
 							<div
@@ -738,15 +784,15 @@ export function WorkspaceList({
 						);
 					})}
 
-			{!collapsed && nearestSlot === rows.length && <DropIndicator />}
+			{!collapsed && nearestSlot === visibleRows.length && <DropIndicator />}
 
 			{collapsed && (
 				<JoinedSections
 					collapsed
-					ownShows={!ownFolded && rows.length > 0}
+					ownShows={!ownFolded && visibleRows.length > 0}
 					renderRows={() => null}
 					renderCollapsed={(list) =>
-						buildWorkspaceRows(list, worktreeFacts).map((row) =>
+						joinedRowsToDraw(list).map((row) =>
 							row.kind === "set" ? (
 								<CollapsedSetBlock
 									key={rowId(row)}
@@ -765,7 +811,7 @@ export function WorkspaceList({
 			{!collapsed && (
 				<JoinedSections
 					renderRows={(list) =>
-						buildWorkspaceRows(list, worktreeFacts).map((row) => (
+						joinedRowsToDraw(list).map((row) => (
 							<WorkspaceRowView
 								key={rowId(row)}
 								row={row}
@@ -963,7 +1009,7 @@ function WorkspaceRowView({
 				isDragging={false}
 				{...itemHandlers(row.primary, id)}
 				fold={
-					onToggleFold
+					onToggleFold && row.linked.length > 0
 						? {
 								folded,
 								toggle: onToggleFold,
@@ -974,7 +1020,7 @@ function WorkspaceRowView({
 				}
 				hidden={hidden}
 			/>
-			{folded ? null : (
+			{folded || row.linked.length === 0 ? null : (
 				/* Linked worktrees: indented on a vertical rail tying them to the
 				   repo above. Pixel polish via /frontend-design. */
 				<div

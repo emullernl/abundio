@@ -182,6 +182,22 @@ function userPickedActive(): boolean {
 	);
 }
 
+/** Counts restores, so that only the last one ends `restoringOpened`. */
+let restores = 0;
+
+/** The Opened workspaces are about to come back (see `restoringOpened`). A
+ *  Profile switch calls this before it closes the old Profile's, so an older
+ *  load still finishing cannot end it. Returns what ends it. */
+export function beginOpenedRestore(): () => void {
+	const restore = ++restores;
+	useWorkspaceStore.setState({ restoringOpened: true });
+	return () => {
+		if (restore === restores) {
+			useWorkspaceStore.setState({ restoringOpened: false });
+		}
+	};
+}
+
 async function restoreOpenedWorkspaces(profileId: string): Promise<void> {
 	if (!useSettingsStore.getState().reopenWorkspacesOnOpen) return;
 	if (userPickedActive()) return;
@@ -254,6 +270,10 @@ interface WorkspaceState {
 	ptyStatuses: Record<string, PtyStatusType>; // ptyId → status
 	searchPaneId: string | null; // pane currently showing search bar
 	workspacesInitialized: boolean; // true after initial loadWorkspaces() completes
+	/** The Profile's Opened workspaces are still to come back (Workspace
+	 *  restore, or the start of a Profile switch): "none is Opened" is no news
+	 *  yet. */
+	restoringOpened: boolean;
 
 	// Workspace actions
 	/** `agents`: the Agent list relaunch lines come from (by default this
@@ -1057,6 +1077,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 	ptyStatuses: {},
 	searchPaneId: null,
 	workspacesInitialized: false,
+	restoringOpened: false,
 
 	loadWorkspaces: async (opts) => {
 		const profileId = fallbackProfileId();
@@ -1093,6 +1114,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// and would otherwise leave the StatusBar / focused pane referencing a
 		// workspace no longer in the store.
 		const newIds = new Set(cleaned.map((w) => w.id));
+		const endRestore = beginOpenedRestore();
 		set((state) => ({
 			// Joined profiles' Workspaces are loaded on their own (phase 10).
 			workspaces: [...cleaned, ...state.workspaces.filter((w) => w.joined)],
@@ -1109,10 +1131,14 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 		// Before the restore, so a Missing-folder Workspace is never picked
 		// as the Active one. A fresh set: the previous Profile's ids mean
 		// nothing here.
-		const missing = await fetchMissingFolders(profileId);
-		if (missing) set({ missingFolderIds: missing });
+		try {
+			const missing = await fetchMissingFolders(profileId);
+			if (missing) set({ missingFolderIds: missing });
 
-		await restoreOpenedWorkspaces(profileId);
+			await restoreOpenedWorkspaces(profileId);
+		} finally {
+			endRestore();
+		}
 
 		// Pre-populate branch chips from the persisted lastBranch so chips appear
 		// immediately. The real branch name is fetched the first time each
