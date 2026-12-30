@@ -87,8 +87,9 @@ export function orchestratorSessionOf(
 /**
  * Where the Orchestrator starts: the pane that already carries its handle,
  * else the one it last ran in (`lastPaneId`: its exit took the handle away),
- * else the first terminal pane that is not `busy` (a helper runs there, or a
- * command) and that no helper is remembered in (it may not run yet). `null` when there is none: a new Tab is needed.
+ * else the first free terminal pane. Free is not `busy` (a helper or a
+ * command runs there) and without an Agent or handle (a helper is remembered
+ * there before it runs). `null` when there is none: a new Tab is needed.
  */
 export function startPane(
 	tabs: readonly Tab[],

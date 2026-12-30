@@ -120,6 +120,8 @@ export function useAgentsListGroups(): {
 	const panePtyMap = usePtyActivityStore((s) => s.panePtyMap);
 	const agentKey = usePtyActivityStore((s) => agentModeKey(s.activities));
 	return useMemo(() => {
+		// `orchestratorTiles` reads only `detectionMode` from the activities,
+		// which is exactly what `agentKey` follows.
 		void agentKey;
 		const { own, helpers } = orchestratorTiles(
 			workspaces,

@@ -118,6 +118,12 @@ let ownPaneId: string | null = null;
  *  again (a refused spawn, a shell that never came up). */
 export const LAUNCH_LIMIT_MS = 20_000;
 
+/** A click before this never starts it over: on a slow Host its Agent may
+ *  only be late. */
+export const SLOW_LAUNCH_MS = 120_000;
+/** The last start that did not reach agent mode yet. */
+let lateLaunch: { paneId: string; at: number } | null = null;
+
 function syncStarting(): void {
 	const starting = preparing !== null || launchedPane !== null;
 	if (store().starting !== starting) store().set({ starting });
@@ -126,9 +132,13 @@ function syncStarting(): void {
 function setLaunched(paneId: string | null): void {
 	if (launchTimer) clearTimeout(launchTimer);
 	launchTimer = paneId
-		? setTimeout(() => setLaunched(null), LAUNCH_LIMIT_MS)
+		? setTimeout(() => {
+				launchedPane = null;
+				syncStarting();
+			}, LAUNCH_LIMIT_MS)
 		: null;
 	launchedPane = paneId;
+	lateLaunch = paneId ? { paneId, at: Date.now() } : null;
 	syncStarting();
 }
 
@@ -145,8 +155,8 @@ function ptyExited(ptyId: string): boolean {
 
 /** The launched pane reached agent mode, or its shell ended. */
 function checkLaunched(): void {
-	if (!launchedPane) return;
-	const at = paneActivity(launchedPane);
+	if (!lateLaunch) return;
+	const at = paneActivity(lateLaunch.paneId);
 	if (!at) return;
 	if (at.entry?.detectionMode === "agent" || ptyExited(at.ptyId)) {
 		setLaunched(null);
@@ -182,6 +192,12 @@ function agentIsNotThere(paneId: string): boolean {
 	const at = paneActivity(paneId);
 	if (!at) return false;
 	if (ptyExited(at.ptyId)) return true;
+	if (
+		lateLaunch?.paneId === paneId &&
+		Date.now() - lateLaunch.at < SLOW_LAUNCH_MS
+	) {
+		return false;
+	}
 	// Just attached: which Agent it runs is not known yet.
 	return at.entry?.detectionMode === "shell" && !isAttaching(at.ptyId);
 }
@@ -800,7 +816,7 @@ function watchForExit(): () => void {
 			return;
 		}
 		// Exited before it reached agent mode, or its pane was closed.
-		if (launchedPane) setLaunched(null);
+		if (lateLaunch) setLaunched(null);
 		if (!agentLeftPane(tabs, paneId) || timer) return;
 		const { agentId, phase } = store();
 		if (!agentId || phase !== "ready") return;

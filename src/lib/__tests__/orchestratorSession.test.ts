@@ -50,6 +50,8 @@ vi.mock("../pendingAgentRegistry", async (orig) => ({
 
 const {
 	EXIT_PICKER_DELAY_MS,
+	LAUNCH_LIMIT_MS,
+	SLOW_LAUNCH_MS,
 	chooseOrchestratorFolder,
 	enterOrchestratorView,
 	installOrchestratorSession,
@@ -666,6 +668,34 @@ describe("orchestratorSession", () => {
 				expect.any(Function),
 			);
 			expect(useAgentSignalsStore.getState().progress.o1).toBeUndefined();
+		});
+
+		it("never cuts off a slow start, but starts one over that never came", async () => {
+			withRunning();
+			install();
+			vi.useFakeTimers();
+			try {
+				await restartOrchestrator();
+				expect(restartPanePty).toHaveBeenCalledTimes(1);
+				// Its new terminal is there, its Agent is not yet.
+				usePtyActivityStore.setState({
+					panePtyMap: { o1: "p-new" },
+					activities: {
+						"p-new": { state: "idle", detectionMode: "shell" } as never,
+					},
+				});
+				await vi.advanceTimersByTimeAsync(LAUNCH_LIMIT_MS + 1);
+				// The row can be clicked again, and goes there.
+				expect(useOrchestratorStore.getState().starting).toBe(false);
+				await startOrchestratorFromList();
+				expect(restartPanePty).toHaveBeenCalledTimes(1);
+				expect(active()).toBe("orch");
+				await vi.advanceTimersByTimeAsync(SLOW_LAUNCH_MS);
+				await startOrchestratorFromList();
+				expect(restartPanePty).toHaveBeenCalledTimes(2);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("clears what the old process said when it restarts in place", async () => {
