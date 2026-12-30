@@ -10,6 +10,7 @@ import { worktrees } from "../../lib/ipc";
 import { openNewTask } from "../../lib/openNewTask";
 import { buildRemoveWorkspaceMessage } from "../../lib/removeWorkspaceMessage";
 import type { WorkspaceWithTabs } from "../../lib/types";
+import { workWorkspaces } from "../../lib/workspaceKind";
 import { workspaceUnreachable } from "../../lib/workspaceReach";
 import {
 	buildWorkspaceRows,
@@ -158,7 +159,7 @@ export function WorkspaceList({
 	// This Window's own Profile's Workspaces; a Joined profile's are drawn
 	// in their own section below (phase 10, `JoinedSections`).
 	const ownWorkspaces = useMemo(
-		() => workspaces.filter((w) => !w.joined),
+		() => workWorkspaces(workspaces).filter((w) => !w.joined),
 		[workspaces],
 	);
 	// Derived grouping into render blocks (sets + standalones).

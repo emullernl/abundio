@@ -200,8 +200,9 @@ async function restoreOpenedWorkspaces(profileId: string): Promise<void> {
 	const opened = set.opened.filter((id) => known.has(id));
 	const active = pickActive({ opened, active: set.active });
 	if (active) {
-		// The Orchestrator view, restored at launch, may already hold the
-		// Active slot (ADR-0057): the restored one is where it hands back to.
+		// The Orchestrator, its view restored at launch or its row clicked, may
+		// already hold the Active slot (ADR-0057): the restored one is where
+		// its view hands back to.
 		if (orchestratorIsActive()) {
 			useOrchestratorStore.getState().set({ returnWorkspaceId: active });
 		} else {
@@ -595,7 +596,8 @@ export function prepareLoadedWorkspaces(
 		}),
 	}));
 	for (const ws of cleaned) {
-		// The Orchestrator starts when its view opens, through the spawn
+		// The Orchestrator starts when its view opens or its Agent row is
+		// clicked, through the spawn
 		// (lib/orchestratorLaunch.ts), never by a typed relaunch line.
 		if (isOrchestrator(ws)) continue;
 		for (const t of ws.tabs) {
@@ -1655,11 +1657,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 			!!id &&
 			get().missingFolderIds.has(id) &&
 			!usePtyActivityStore.getState().openedWorkspaceIds.has(id);
-		// The Orchestrator workspace is Active only while its view is on
-		// screen, so it is never the Workspace a Profile reopens on (ADR-0057).
+		// The Orchestrator workspace is never the Workspace a Profile reopens
+		// on (ADR-0057), whichever view shows it (ADR-0106).
 		const orchestrator = isOrchestrator(
 			id ? get().workspaces.find((w) => w.id === id) : null,
 		);
+		// The user's own Workspace to go back to from the Orchestrator view.
+		const before = get().activeWorkspaceId;
+		if (orchestrator && before !== id) {
+			useOrchestratorStore.getState().set({ returnWorkspaceId: before });
+		}
 		if (id && !missing) {
 			usePtyActivityStore.getState().markWorkspaceOpened(id);
 			// A Joined profile's Workspace is never the local Profile's

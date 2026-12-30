@@ -5,7 +5,9 @@ import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
 import { agentRowText } from "../../lib/agentRowTitle";
 import type { FleetTile } from "../../lib/fleetConsole";
 import { clashingJoinedPanesCached } from "../../lib/handleClash";
+import { isOrchestratorPane } from "../../lib/orchestrator";
 import { switchToPane } from "../../lib/paneLocation";
+import { isOrchestrator } from "../../lib/workspaceKind";
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
 import { useAgentsForWorkspace } from "../../stores/hostAgentsStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
@@ -77,7 +79,13 @@ export function AgentRow({
 	});
 
 	const label = `${handle ?? displayName} (${workspaceName} · ${tabName})`;
-	const menu = useAgentMenu({ paneId, handle, label });
+	const orchestrator = useWorkspaceStore((s) => {
+		if (!isOrchestrator(s.workspaces.find((w) => w.id === workspaceId))) {
+			return undefined;
+		}
+		return isOrchestratorPane(s.workspaces, paneId) ? "self" : "helper";
+	});
+	const menu = useAgentMenu({ paneId, handle, label, orchestrator });
 
 	return (
 		<>

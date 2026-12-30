@@ -52,11 +52,13 @@ const SHOTS = [
 		name: "subagents",
 		actions: [],
 		clip: () => {
-			const rows = [...document.querySelectorAll('[data-testid="agent-row"]')]
-				.slice(0, 3)
-				.map((e) => e.getBoundingClientRect());
+			const shown = [...document.querySelectorAll('[data-testid="agent-row"]')].slice(0, 3);
+			// The Orchestrator's row above them can push the last one off screen.
+			shown[2].scrollIntoView({ block: "end" });
+			const rows = shown.map((e) => e.getBoundingClientRect());
 			const x = Math.min(...rows.map((r) => r.left)) - 8;
-			// From the Workspace name above the first row.
+			// Ordinary Agents: the Orchestrator does not run in the demo, and its
+			// dimmed row is no agent-row. From the Workspace name above the first.
 			const y = rows[0].top - 20;
 			return {
 				x,

@@ -86,19 +86,30 @@ export function orchestratorSessionOf(
 
 /**
  * Where the Orchestrator starts: the pane that already carries its handle,
- * else the first terminal pane of the first Tab. `null` when the Workspace
- * has no terminal pane at all (every Tab closed).
+ * else the one it last ran in (`lastPaneId`: its exit took the handle away),
+ * else the first free terminal pane. Free is not `busy` (a helper or a
+ * command runs there) and without an Agent or handle (a helper is remembered
+ * there before it runs). `null` when there is none: a new Tab is needed.
  */
-export function startPane(tabs: readonly Tab[]): PaneRef | null {
+export function startPane(
+	tabs: readonly Tab[],
+	opts: {
+		lastPaneId?: string | null;
+		busy?: (paneId: string) => boolean;
+	} = {},
+): PaneRef | null {
 	const own = orchestratorPane(tabs);
 	if (own) return own;
-	const sorted = [...tabs].sort((a, b) => a.position - b.position);
-	for (const tab of sorted) {
+	const free: PaneRef[] = [];
+	for (const tab of [...tabs].sort((a, b) => a.position - b.position)) {
 		const layout = parseTabLayout(tab.layoutJson);
-		const paneId = layout ? collectTerminalIds(layout)[0] : undefined;
-		if (paneId) return { tabId: tab.id, paneId };
+		for (const paneId of layout ? collectTerminalIds(layout) : []) {
+			const node = layout ? terminalNode(layout, paneId) : null;
+			if (node?.agentId || node?.agentHandle || opts.busy?.(paneId)) continue;
+			free.push({ tabId: tab.id, paneId });
+		}
 	}
-	return null;
+	return free.find((p) => p.paneId === opts.lastPaneId) ?? free[0] ?? null;
 }
 
 /** Whether `paneId` in `layout` already runs (or is set to run) `agentId`. */

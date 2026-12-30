@@ -272,6 +272,11 @@ describe("addWorktreeTargetId", () => {
 		).toBeNull();
 	});
 
+	it("does nothing for the Orchestrator, even in a repository (ADR-0106)", () => {
+		const orch = { ...ws("main", 0), kind: "orchestrator" as const };
+		expect(addWorktreeTargetId([orch], facts, "main")).toBeNull();
+	});
+
 	it("does nothing with no Active workspace", () => {
 		expect(addWorktreeTargetId(list, facts, null)).toBeNull();
 	});

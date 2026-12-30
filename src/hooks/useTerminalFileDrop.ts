@@ -23,7 +23,7 @@ import {
 	targetLabel,
 } from "../lib/fileOpenDrop";
 import { droppedPathKinds, openDroppedFiles } from "../lib/fileOpenDropActions";
-import { focusPaneForInput } from "../lib/fleetFocus";
+import { focusPaneForInput, orchestratorViewShowing } from "../lib/fleetFocus";
 import { handoffTargetForPane } from "../lib/imageHandoff";
 import { clipboardImage, pty, shells } from "../lib/ipc";
 import { collectPaneIds, parseTabLayout } from "../lib/paneTree";
@@ -143,7 +143,10 @@ function probeAt(physX: number, physY: number): ProbeResult {
 		"[data-orchestrator-view], [data-workspace-orchestrator]",
 	);
 	const sidePanel = el.closest("[data-file-drop-open]");
-	if (orchestratorEl || (sidePanel && isOrchestrator(active))) {
+	if (
+		orchestratorEl ||
+		(sidePanel && isOrchestrator(active) && orchestratorViewShowing())
+	) {
 		const view = document.querySelector("[data-orchestrator-view]");
 		return {
 			...IGNORE,

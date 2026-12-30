@@ -107,14 +107,16 @@ Every agent gets a short name, its **Agent handle**, such as "Claude 1" or "Code
 
 The **Agents list** sits in the left sidebar, under your Workspaces. It has a row for every agent running in this Window's Opened workspaces. Each row shows the status icon, the agent's handle and, underneath, what the agent is doing (its own terminal title, or a progress line it set).
 
+The [Orchestrator](../features/orchestrator.md) is always the first row, with the helpers it started below it. While it is not running its row is dimmed and not counted; click it to start the Orchestrator.
+
 - **Click a row** to go to that agent: Abundio switches to its Workspace and Tab and focuses its pane.
-- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Forget Running Subagents** (only while the agent has [subagents](#subagents)), **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**.
+- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Forget Running Subagents** (only while the agent has [subagents](#subagents)), **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**. The Orchestrator and its helpers have **Open Orchestrator View** instead of **Open in Fleet Console**, and the Orchestrator itself cannot be renamed.
 - The button in the list's header switches between **grouped by Workspace** (the default) and one flat list sorted by handle.
 - Drag the line above the list to give it more or less room, or click its header to collapse it.
 
 ### Going from agent to agent
 
-Press **Ctrl+Cmd+→** / **Ctrl+Cmd+←** (macOS) or **Ctrl+Shift+End** / **Ctrl+Shift+Home** (Windows/Linux) to go to the next or previous agent, in the order of the Agents list. This works even when the list is collapsed. In the [Fleet Console](../features/fleet-console.md) and the [Orchestrator](../features/orchestrator.md) view the same keys move between agents without leaving that view.
+Press **Ctrl+Cmd+→** / **Ctrl+Cmd+←** (macOS) or **Ctrl+Shift+End** / **Ctrl+Shift+Home** (Windows/Linux) to go to the next or previous agent, in the order of the Agents list. This works even when the list is collapsed. An Orchestrator that is not running is skipped. In the [Fleet Console](../features/fleet-console.md) and the [Orchestrator](../features/orchestrator.md) view the same keys move between agents without leaving that view.
 
 ## When you restart Abundio
 

@@ -75,3 +75,35 @@ describe("restartProblemText", () => {
 		);
 	});
 });
+
+describe("agentMenuEntries for the Orchestrator workspace (ADR-0106)", () => {
+	const opts = { handle: "Orchestrator", flagged: false, subagents: false };
+
+	it("offers its view instead of the Fleet Console, and no rename for itself", () => {
+		expect(ids({ ...opts, orchestrator: "self" })).toEqual([
+			"switch-to",
+			"open-orchestrator",
+			"---",
+			"copy-handle",
+			"---",
+			"restart",
+			"close",
+		]);
+	});
+
+	it("lets a helper be renamed", () => {
+		const helper = ids({
+			...opts,
+			handle: "Claude 4",
+			orchestrator: "helper",
+		});
+		expect(helper).toContain("rename");
+		expect(helper).toContain("open-orchestrator");
+		expect(helper).not.toContain("open-in-fleet");
+	});
+
+	it("leaves an ordinary Agent's menu alone", () => {
+		expect(ids(opts)).toContain("open-in-fleet");
+		expect(ids(opts)).not.toContain("open-orchestrator");
+	});
+});

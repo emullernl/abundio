@@ -5,6 +5,7 @@ import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { HostChip } from "../HostChip";
 import { AgentRow } from "./AgentRow";
+import { StoppedOrchestratorRow } from "./StoppedOrchestratorRow";
 
 const HEADER_HEIGHT = 30;
 
@@ -14,7 +15,9 @@ const HEADER_HEIGHT = 30;
  * Left sidebar order, Agents in **Handle order** inside each) or one flat
  * list in Handle order, switched from the header for the whole app. Never the
  * Fleet Console's derived order: the list is for finding an Agent by its
- * handle. Sits below the Workspace list and collapses to its header.
+ * handle. The **Orchestrator** and its helpers come first in both, in a first
+ * card without a label when grouped; while the Orchestrator is not running its
+ * row stays, dimmed (ADR-0106). Sits below the Workspace list and collapses to its header.
  */
 export function AgentsList() {
 	const collapsed = useWindowUiStore((s) => s.agentsListCollapsed);
@@ -101,52 +104,44 @@ export function AgentsList() {
 					}`}
 					style={{ padding: "6px 8px" }}
 				>
-					{count === 0 ? (
+					{groups.map((group) => (
 						<div
-							style={{
-								fontSize: 11.5,
-								color: "var(--fg-secondary)",
-								padding: "4px 8px",
-							}}
+							key={group.workspaceId ?? "first"}
+							className={`flex flex-col ${grouped ? "" : "gap-0.5"}`}
+							role={grouped ? "group" : undefined}
+							data-testid={grouped ? "agents-group" : undefined}
+							// A grouped Workspace sits on a darker card, so its Agents read
+							// as one block. Black at partial opacity darkens whatever the
+							// sidebar is in every theme (--bg-primary is lighter than the
+							// sidebar in many themes), and a row's hover still shows on it;
+							// how much black follows the theme (`sunkenCardBg`).
+							style={
+								grouped
+									? {
+											background: "var(--sunken-card-bg, rgba(0, 0, 0, 0.25))",
+											borderRadius: 6,
+											padding: 2,
+										}
+									: undefined
+							}
 						>
-							No agents running
+							{group.workspaceId && (
+								<GroupLabel workspaceId={group.workspaceId} />
+							)}
+							{group.stoppedOrchestrator && (
+								<StoppedOrchestratorRow
+									variant={grouped ? "grouped" : "flat"}
+								/>
+							)}
+							{group.tiles.map((tile) => (
+								<AgentRow
+									key={tile.paneId}
+									tile={tile}
+									variant={grouped ? "grouped" : "flat"}
+								/>
+							))}
 						</div>
-					) : (
-						groups.map((group) => (
-							<div
-								key={group.workspaceId ?? "all"}
-								className={`flex flex-col ${grouped ? "" : "gap-0.5"}`}
-								role={grouped ? "group" : undefined}
-								data-testid={grouped ? "agents-group" : undefined}
-								// A grouped Workspace sits on a darker card, so its Agents read
-								// as one block. Black at partial opacity darkens whatever the
-								// sidebar is in every theme (--bg-primary is lighter than the
-								// sidebar in many themes), and a row's hover still shows on it;
-								// how much black follows the theme (`sunkenCardBg`).
-								style={
-									grouped
-										? {
-												background:
-													"var(--sunken-card-bg, rgba(0, 0, 0, 0.25))",
-												borderRadius: 6,
-												padding: 2,
-											}
-										: undefined
-								}
-							>
-								{group.workspaceId && (
-									<GroupLabel workspaceId={group.workspaceId} />
-								)}
-								{group.tiles.map((tile) => (
-									<AgentRow
-										key={tile.paneId}
-										tile={tile}
-										variant={grouped ? "grouped" : "flat"}
-									/>
-								))}
-							</div>
-						))
-					)}
+					))}
 				</div>
 			)}
 		</div>

@@ -20,6 +20,14 @@ export function orchestratorViewShowing(): boolean {
 	return s.orchestratorViewOpen && !viewCovered(s);
 }
 
+/** Whether the Orchestrator view shows its panes, not a card in their place
+ *  (loading, an error, the Agent picker). */
+export function orchestratorPanesReady(
+	s = useOrchestratorStore.getState(),
+): boolean {
+	return s.phase === "ready" && !s.changingAgent && !s.exited;
+}
+
 /** The peeked pane, when the Orchestrator view is on screen and its **Peek**
  *  has keyboard focus; null otherwise. */
 export function focusedPeekPaneId(): string | null {

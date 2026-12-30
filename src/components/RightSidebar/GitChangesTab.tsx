@@ -10,6 +10,7 @@ import {
 } from "../../lib/openFileWindow";
 import { resolveWorkspacePath } from "../../lib/resolveWorkspacePath";
 import type { GitChangedFile } from "../../lib/types";
+import { isOrchestrator } from "../../lib/workspaceKind";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useGitChangesStore } from "../../stores/gitChangesStore";
 import { useHostOfWorkspace } from "../../stores/hostAgentsStore";
@@ -85,11 +86,13 @@ export function GitChangesTab() {
 	const onHost = useHostOfWorkspace(activeWorkspaceId) !== null;
 	const cwd = activeWorkspace?.rootFolder ?? null;
 	const workspaceBaseBranch = activeWorkspace?.baseBranch ?? null;
-	const isGitRepo = useWorkspaceGitStore((s) =>
+	const knownGitRepo = useWorkspaceGitStore((s) =>
 		activeWorkspaceId
 			? s.byWorkspaceId[activeWorkspaceId]?.isGitRepo
 			: undefined,
 	);
+	// The Orchestrator folder never shows git, even inside a repository.
+	const isGitRepo = isOrchestrator(activeWorkspace) ? false : knownGitRepo;
 
 	// The **Row menu**'s target row is captured by value, but its *workspace* is
 	// not: this tab is not keyed by workspace, so an open menu would otherwise

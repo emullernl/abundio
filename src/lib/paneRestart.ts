@@ -387,7 +387,7 @@ export async function restartPaneWithAgent(
  * Deliberately spawns nothing now: reusing cold start is what stops this
  * becoming a second, divergent spawn implementation.
  */
-function restartUnmountedPane(
+export function restartUnmountedPane(
 	pane: Pick<LivePane, "paneId" | "ptyId" | "tabId">,
 	agentCommand?: string,
 ): void {

@@ -1,5 +1,9 @@
 import { RotateCw, X } from "lucide-react";
-import { findPaneLocation, switchToPane } from "../lib/paneLocation";
+import {
+	findPaneLocation,
+	goToOrchestratorPane,
+	switchToPane,
+} from "../lib/paneLocation";
 import {
 	notStartedText,
 	restartTitle,
@@ -12,7 +16,6 @@ import {
 	type RestartNotice,
 	useServerRestartStore,
 } from "../stores/serverRestartStore";
-import { useWindowUiStore } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 
 /**
@@ -37,11 +40,11 @@ export function ServerRestartNotice() {
 
 /** Go to a pane that needs the user. One closed meanwhile is nowhere. */
 function goTo(paneId: string): void {
-	if (!findPaneLocation(paneId)) return;
+	const at = findPaneLocation(paneId);
+	if (!at) return;
 	const workspace = useWorkspaceStore.getState().findWorkspaceForPane(paneId);
-	// The Orchestrator lives only in its own view (ADR-0057).
 	if (isOrchestrator(workspace))
-		useWindowUiStore.getState().setOrchestratorViewOpen(true);
+		goToOrchestratorPane(paneId, at.workspaceId, at.tabId);
 	else switchToPane(paneId);
 }
 

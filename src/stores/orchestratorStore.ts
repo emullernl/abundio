@@ -27,8 +27,18 @@ interface OrchestratorState {
 	 *  parent is gone too): the view offers to choose one or use the default
 	 *  (ADR-0059). */
 	missingFolder: string | null;
-	/** The Active workspace before the view took over, restored on leaving. */
+	/** The user's own Workspace that was Active before the Orchestrator
+	 *  workspace, in either view: where leaving the Orchestrator view goes. */
 	returnWorkspaceId: string | null;
+	/** Leaving the view stays on the Orchestrator workspace, now in the
+	 *  Workspace view: the view was opened from there, or **Switch to** is
+	 *  going to one of its panes (ADR-0106). */
+	returnToOrchestrator: boolean;
+	/** Its Agent is being started and has not reached agent mode yet: the
+	 *  Agents list's row says so, and another click does nothing. */
+	starting: boolean;
+	/** Whether this Profile has an Agent chosen for it; null = not read yet. */
+	agentChosen: boolean | null;
 	/** The picker opened over a running Orchestrator (Change agent…). */
 	changingAgent: boolean;
 	/** Where the Orchestrator workspace's panes start, in px from the top of
@@ -79,6 +89,9 @@ export const useOrchestratorStore = create<OrchestratorState>((set) => ({
 	error: null,
 	missingFolder: null,
 	returnWorkspaceId: null,
+	returnToOrchestrator: false,
+	starting: false,
+	agentChosen: null,
 	changingAgent: false,
 	panesTop: 0,
 	selectedPaneId: null,

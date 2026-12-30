@@ -11,7 +11,14 @@ vi.mock("../../../lib/paneLocation", () => ({
 	switchToPane: (id: string) => switchToPane(id),
 }));
 
+const startOrchestratorFromList = vi.fn();
+vi.mock("../../../lib/orchestratorSession", () => ({
+	startOrchestratorFromList: () => startOrchestratorFromList(),
+	restartOrchestrator: vi.fn(),
+}));
+
 import type { PaneNode, WorkspaceWithTabs } from "../../../lib/types";
+import { useOrchestratorStore } from "../../../stores/orchestratorStore";
 import {
 	type PtyActivityEntry,
 	usePtyActivityStore,
@@ -84,7 +91,17 @@ function rows(): HTMLElement[] {
 	return Array.from(container.querySelectorAll('[data-testid="agent-row"]'));
 }
 
+function stoppedRow(): HTMLElement | null {
+	return container.querySelector('[data-testid="orchestrator-row-stopped"]');
+}
+
+function count(): string | null | undefined {
+	return container.querySelector('[data-testid="agents-count"]')?.textContent;
+}
+
 beforeEach(() => {
+	startOrchestratorFromList.mockClear();
+	useOrchestratorStore.setState({ starting: false, agentChosen: null });
 	container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
@@ -122,6 +139,7 @@ beforeEach(() => {
 	useWindowUiStore.setState({
 		agentsListCollapsed: false,
 		pendingTiles: {},
+		orchestratorViewOpen: false,
 	});
 	useSettingsStore.setState({ agentsListGrouped: true });
 });
@@ -309,12 +327,111 @@ describe("AgentsList", () => {
 		expect(ui.focusedTileId).toBe("pa1");
 	});
 
-	it("keeps its header and says so when no Agent runs", () => {
+	it("keeps its header and the dimmed Orchestrator row when no Agent runs", () => {
 		usePtyActivityStore.setState({ activities: {} });
 		render();
 		expect(rows()).toHaveLength(0);
-		expect(container.textContent).toContain("No agents running");
+		expect(stoppedRow()?.textContent).toContain("Not running");
 		expect(container.textContent).toContain("Agents");
+		expect(count()).toBe("· 0");
+	});
+
+	describe("the Orchestrator (ADR-0106)", () => {
+		const orchestrator = (): WorkspaceWithTabs => ({
+			...ws(
+				"orch",
+				"Orchestrator",
+				[
+					["o1", "Main", named("po", "o", "Orchestrator")],
+					["o2", "Help", named("ph", "h", "Claude 7")],
+				],
+				9,
+			),
+			kind: "orchestrator",
+		});
+		const add = (running: string[]) => {
+			useWorkspaceStore.setState((s) => ({
+				workspaces: [...s.workspaces, orchestrator()],
+			}));
+			usePtyActivityStore.setState((s) => ({
+				activities: {
+					...s.activities,
+					...Object.fromEntries(running.map((id) => [id, entry("agent")])),
+				},
+			}));
+		};
+		const primary = () =>
+			rows().map(
+				(r) =>
+					r.querySelector('[data-testid="agent-row-primary"]')?.textContent,
+			);
+
+		it("is first with its helpers below, grouped and flat, and counted", () => {
+			add(["o", "h"]);
+			for (const grouped of [true, false]) {
+				useSettingsStore.setState({ agentsListGrouped: grouped });
+				render();
+				expect(primary().slice(0, 2)).toEqual(["Orchestrator", "Claude 7"]);
+				expect(stoppedRow()).toBeNull();
+				expect(count()).toBe("· 4");
+			}
+			useSettingsStore.setState({ agentsListGrouped: true });
+			render();
+			// Its card carries no label.
+			expect(groupLabels()).toEqual(["alpha", "beta"]);
+		});
+
+		it("switches to its own pane on a click, and draws that row selected", () => {
+			add(["o", "h"]);
+			useWorkspaceStore.setState({
+				activeWorkspaceId: "orch",
+				focusedPaneId: "po",
+			});
+			render();
+			expect(rows()[0].getAttribute("aria-current")).toBe("true");
+			act(() => rows()[0].click());
+			expect(switchToPane).toHaveBeenCalledWith("po");
+			expect(startOrchestratorFromList).not.toHaveBeenCalled();
+		});
+
+		it("is dimmed above its helpers while it does not run, uncounted, and starts on a click", () => {
+			add(["h"]);
+			render();
+			const first = container.querySelector('[data-testid="agents-group"]');
+			expect(first?.firstElementChild).toBe(stoppedRow());
+			expect(primary()[0]).toBe("Claude 7");
+			expect(count()).toBe("· 3");
+			act(() => stoppedRow()?.click());
+			expect(startOrchestratorFromList).toHaveBeenCalledTimes(1);
+		});
+
+		it("says when it is starting, and when no Agent was chosen", () => {
+			useOrchestratorStore.setState({ agentChosen: false });
+			render();
+			expect(stoppedRow()?.textContent).toContain(
+				"Choose an agent to start it",
+			);
+			act(() => useOrchestratorStore.setState({ starting: true }));
+			expect(stoppedRow()?.textContent).toContain("Starting…");
+		});
+
+		it("has its view in the menu, and no rename", () => {
+			add(["o"]);
+			render();
+			act(() => {
+				rows()[0].dispatchEvent(
+					new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+				);
+			});
+			const items = Array.from(document.body.querySelectorAll("button"));
+			const labels = items.map((b) => b.textContent);
+			expect(labels).not.toContain("Open in Fleet Console");
+			expect(labels).not.toContain("Rename Agent…");
+			act(() =>
+				items.find((b) => b.textContent === "Open Orchestrator View")?.click(),
+			);
+			expect(useWindowUiStore.getState().orchestratorViewOpen).toBe(true);
+		});
 	});
 
 	it("collapses to its header", () => {
