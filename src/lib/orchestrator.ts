@@ -88,7 +88,7 @@ export function orchestratorSessionOf(
  * Where the Orchestrator starts: the pane that already carries its handle,
  * else the one it last ran in (`lastPaneId`: its exit took the handle away),
  * else the first terminal pane that is not `busy` (a helper runs there, or a
- * command). `null` when there is none: a new Tab is needed.
+ * command) and that no helper is remembered in (it may not run yet). `null` when there is none: a new Tab is needed.
  */
 export function startPane(
 	tabs: readonly Tab[],
@@ -103,7 +103,9 @@ export function startPane(
 	for (const tab of [...tabs].sort((a, b) => a.position - b.position)) {
 		const layout = parseTabLayout(tab.layoutJson);
 		for (const paneId of layout ? collectTerminalIds(layout) : []) {
-			if (!opts.busy?.(paneId)) free.push({ tabId: tab.id, paneId });
+			const node = layout ? terminalNode(layout, paneId) : null;
+			if (node?.agentId || node?.agentHandle || opts.busy?.(paneId)) continue;
+			free.push({ tabId: tab.id, paneId });
 		}
 	}
 	return free.find((p) => p.paneId === opts.lastPaneId) ?? free[0] ?? null;

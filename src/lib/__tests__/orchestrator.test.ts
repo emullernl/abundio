@@ -83,6 +83,14 @@ describe("orchestrator helpers", () => {
 		expect(startPane(tabs, { busy: (id) => id === "a" })?.paneId).toBe("b");
 		expect(startPane(tabs, { busy: () => true })).toBeNull();
 	});
+	it("never takes the pane a helper is remembered in, running or not", () => {
+		const helper = term("a", { agentId: "claude", agentSessionId: "s" });
+		const named = term("b", { agentHandle: "Reviewer" });
+		expect(startPane([tab("t1", 0, split(helper, named))])).toBeNull();
+		expect(startPane([tab("t1", 0, split(helper, term("c")))])?.paneId).toBe(
+			"c",
+		);
+	});
 
 	it("stamps the Agent and the handle; a new Agent drops the old session", () => {
 		const before = term("a", {

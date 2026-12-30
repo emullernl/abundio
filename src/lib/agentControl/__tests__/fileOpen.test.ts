@@ -24,6 +24,7 @@ const { fileOpenPlace, fileOpenView, openFileFor } = await import(
 	"../fileOpen"
 );
 const { useWorkspaceStore } = await import("../../../stores/workspaceStore");
+const { useWindowUiStore } = await import("../../../stores/windowUiStore");
 const { useExplorerStore } = await import("../../../stores/explorerStore");
 
 const request = (over: Record<string, unknown> = {}) => ({
@@ -123,6 +124,29 @@ describe("file open", () => {
 			}),
 			{ focus: true },
 		);
+	});
+
+	it("shows it at once when the user talks to the Orchestrator in the Workspace view", async () => {
+		const ui = () => useWindowUiStore.getState().orchestratorViewOpen;
+		const open = (focus: boolean) =>
+			openFileFor(caller("o"), request({ focus }), "w", vi.fn());
+		useWindowUiStore.setState({
+			orchestratorViewOpen: false,
+			fleetConsoleOpen: false,
+		});
+		// In their own Workspace, or in the Fleet Console: they stay there.
+		await open(true);
+		expect(ui()).toBe(false);
+		useWorkspaceStore.setState({ activeWorkspaceId: "o" });
+		useWindowUiStore.setState({ fleetConsoleOpen: true });
+		await open(true);
+		expect(ui()).toBe(false);
+		useWindowUiStore.setState({ fleetConsoleOpen: false });
+		await open(false);
+		expect(ui()).toBe(false);
+		await open(true);
+		expect(ui()).toBe(true);
+		useWindowUiStore.setState({ orchestratorViewOpen: false });
 	});
 
 	it("gives a diff tab the Workspace-relative path", async () => {

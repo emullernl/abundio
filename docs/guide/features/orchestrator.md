@@ -88,6 +88,8 @@ Beside the Peek's terminal is a read-only file tree of that Agent's Workspace. S
 
 Files open as extra tabs in the top area, next to **Agents**. These tabs can hold files of any Workspace of the Profile side by side, and a Peek stays beside the selected one, so you can read a file and watch an Agent at the same time.
 
+When you talk to the Orchestrator in the Workspace view and ask it to show you a file, the Orchestrator view opens with that file.
+
 Open a file by:
 
 - **Cmd+P** (macOS) / **Ctrl+P** (Windows/Linux): in the Orchestrator view this searches the files of every Workspace.

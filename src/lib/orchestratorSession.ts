@@ -19,7 +19,11 @@ import {
 } from "../stores/hostAgentsStore";
 import { useOrchestratorStore } from "../stores/orchestratorStore";
 import { fallbackProfileId, useProfileStore } from "../stores/profileStore";
-import { isAttaching, usePtyActivityStore } from "../stores/ptyActivityStore";
+import {
+	isAttaching,
+	usePtyActivityStore,
+	wasPtyRemoved,
+} from "../stores/ptyActivityStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useWindowUiStore, viewCovered } from "../stores/windowUiStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
@@ -46,9 +50,17 @@ import { badgeAgents, orchestratorBadge } from "./orchestratorBadge";
 import { orchestratorStart } from "./orchestratorLaunch";
 import { loadOrchestratorTabs } from "./orchestratorTabs";
 import { revealPane } from "./paneLocation";
-import { findNode, parseTabLayout } from "./paneTree";
+import { clearPaneSignals, restartUnmountedPane } from "./paneRestart";
+import {
+	collectTerminals,
+	findNode,
+	parseTabLayout,
+	setAgentHandle,
+	setAgentId,
+} from "./paneTree";
 import { setPendingAgent, setPendingTask } from "./pendingAgentRegistry";
 import {
+	followHiddenPty,
 	getTerminal,
 	restartPanePty,
 	shownGrid,
@@ -174,6 +186,34 @@ function agentIsNotThere(paneId: string): boolean {
 	return at.entry?.detectionMode === "shell" && !isAttaching(at.ptyId);
 }
 
+/** Whether the user runs a command of their own in the pane: a plain shell
+ *  started there when a helper's row opened the Workspace. */
+function runsOwnCommand(paneId: string): boolean {
+	const at = paneActivity(paneId);
+	return (
+		launchedPane !== paneId &&
+		!!at?.entry?.shellCommandRunning &&
+		agentIsNotThere(paneId) &&
+		!ptyExited(at.ptyId)
+	);
+}
+
+/** The pane is the user's now: it is no longer the Orchestrator's. Its
+ *  session stays remembered (`lastSession`), so a start elsewhere resumes. */
+async function releasePane(pane: PaneRef): Promise<void> {
+	const tab = ownWorkspace()?.tabs.find((t) => t.id === pane.tabId);
+	const layout = tab ? parseTabLayout(tab.layoutJson) : null;
+	if (!tab || !layout) return;
+	await workspaces().updateLayout(
+		tab.id,
+		setAgentHandle(
+			setAgentId(layout, pane.paneId, undefined),
+			pane.paneId,
+			undefined,
+		),
+	);
+}
+
 /** `keep`: start it only if the pane does not run it yet. `fresh`: a new
  *  conversation (a new pick). `resume`: start it again, resuming. */
 type StartMode = "keep" | "fresh" | "resume";
@@ -189,6 +229,8 @@ async function startAgentIn(
 	agentId: string,
 	mode: StartMode,
 ): Promise<void> {
+	// A Profile switch meanwhile: this start is not the new Profile's.
+	const mine = session;
 	const settings = useSettingsStore.getState();
 	// Its Host's Agents: a remote Window's Orchestrator runs on its Host
 	// (ADR-0064).
@@ -196,7 +238,17 @@ async function startAgentIn(
 	if (!agents.some((a) => a.id === agentId)) {
 		throw new Error("That agent is not available any more.");
 	}
-	let target = pickStartPane(ws.tabs);
+	let { tabs } = ws;
+	if (mode === "keep") {
+		// Starting it there would kill what the user runs.
+		const own = orchestratorPane(tabs);
+		if (own && runsOwnCommand(own.paneId)) {
+			await releasePane(own);
+			if (mine !== session) return;
+			tabs = storedWorkspace(ws.id)?.tabs ?? tabs;
+		}
+	}
+	let target = pickStartPane(tabs);
 	if (!target) {
 		// Every Tab was closed: open a new one for the Agent.
 		// Not activated: while the user works elsewhere, that would move the
@@ -205,6 +257,7 @@ async function startAgentIn(
 			activate: false,
 			name: "Orchestrator",
 		});
+		if (mine !== session) return;
 		if (workspaces().activeWorkspaceId === ws.id) {
 			workspaces().setActiveTab(ws.id, tab.id);
 		} else {
@@ -227,13 +280,22 @@ async function startAgentIn(
 		before.agentId !== undefined &&
 		before.agentId !== agentId;
 	const stamped = stampOrchestrator(layout, target.paneId, agentId);
-	if (stamped !== layout) await workspaces().updateLayout(tab.id, stamped);
+	if (stamped !== layout) {
+		await workspaces().updateLayout(tab.id, stamped);
+		if (mine !== session) return;
+	}
 
 	const live = getTerminal(target.paneId)?.ptyId;
+	// It can also run with no terminal mounted here: on a Host, or in a
+	// Workspace not Opened in this Window.
+	const running =
+		live ||
+		paneActivity(target.paneId)?.ptyId ||
+		(before?.type === "terminal" ? before.ptyId : "");
 	// Already running this Agent: leave it, unless asked to start it again.
 	if (mode === "keep" && sameAgent) {
 		if (launchedPane === target.paneId) return;
-		if (live && !agentIsNotThere(target.paneId)) return;
+		if (running && !agentIsNotThere(target.paneId)) return;
 	}
 	// A newly picked or changed Agent starts a new conversation (there is
 	// none of its own to resume here); otherwise its last one is resumed.
@@ -247,6 +309,7 @@ async function startAgentIn(
 	// This computer's shell setting is this computer's; on a Host, its own.
 	const ownShell = hostOfWorkspace(ws.id) === null ? settings.shellPath : null;
 	const shell = ownShell || (await shells.default().catch(() => ""));
+	if (mine !== session) return;
 	const start = orchestratorStart({
 		agents,
 		agentId,
@@ -258,6 +321,8 @@ async function startAgentIn(
 	if (!start) return;
 	const cwd = storedWorkspace(ws.id)?.rootFolder ?? ws.rootFolder;
 	ownPaneId = target.paneId;
+	// What the old process said is not about the new one.
+	if (running) clearPaneSignals(target.paneId, running);
 	if (live) {
 		// The old PTY is dropped before this returns, so the pane is not taken
 		// for started because of it.
@@ -271,6 +336,13 @@ async function startAgentIn(
 		setLaunched(target.paneId);
 		await restarted;
 		return;
+	}
+	if (running) {
+		restartUnmountedPane({
+			paneId: target.paneId,
+			ptyId: running,
+			tabId: target.tabId,
+		});
 	}
 	if (start.kind === "spawn") {
 		setPendingTask(target.paneId, start.task);
@@ -390,16 +462,25 @@ function activate(ws: WorkspaceWithTabs): void {
 	if (!stays) workspaces().setActiveWorkspace(ws.id);
 	store().set({ phase: "ready" });
 	// After the caller has chosen which pane gets the focus.
-	if (stays) requestAnimationFrame(refocus);
+	if (stays) refocusSoon();
 }
 
 /** The Orchestrator workspace stayed Active while the view around it came or
  *  went, so nothing else gives its terminal the keyboard back. */
-function refocus(): void {
-	const { focusedPaneId } = workspaces();
-	if (focusedPaneId && getTerminal(focusedPaneId)) {
-		focusWhenPlaced(focusedPaneId, null);
-	}
+function refocusSoon(): void {
+	// A frame later: a Switch to chooses its pane only after the view closed.
+	requestAnimationFrame(() => {
+		const { focusedPaneId, activeWorkspaceId } = workspaces();
+		const ui = useWindowUiStore.getState();
+		// Never a terminal behind the Fleet Console or an overlay.
+		if (ui.fleetConsoleOpen || viewCovered(ui)) return;
+		// Nor over a file the Orchestrator just opened the view for.
+		if (ui.orchestratorViewOpen && store().fileTabFocused) return;
+		if (!activeWorkspaceId || activeWorkspaceId !== ownWorkspace()?.id) return;
+		if (focusedPaneId && getTerminal(focusedPaneId)) {
+			focusWhenPlaced(focusedPaneId, null);
+		}
+	});
 }
 
 /** On entering the view: the pane that wants the user most (the
@@ -416,19 +497,26 @@ function focusWhoWantsYou(ws: WorkspaceWithTabs): void {
 }
 
 let entering: Promise<void> | null = null;
+/** The Profile's file tabs were read: a file the Orchestrator opened before
+ *  the view was ever open is not all of them. */
+let tabsLoaded = false;
 
 /** The view came on screen (opened, or restored at launch). */
 export function enterOrchestratorView(): Promise<void> {
 	if (entering) return entering;
 	const run = (async () => {
 		const mine = session;
+		const selected = store().selectedTabId;
 		store().set({ phase: "loading", error: null, missingFolder: null });
 		try {
 			const started = await ensureStarted();
 			if (!started) return;
-			if (store().fileTabs.length === 0) {
+			if (!tabsLoaded || store().fileTabs.length === 0) {
 				await loadOrchestratorTabs(fallbackProfileId());
 				if (mine !== session) return;
+				tabsLoaded = true;
+				// Opened by the Orchestrator just before the view came up.
+				if (selected) store().set({ selectedTabId: selected });
 			}
 			// Leaving while we waited: stay out.
 			if (!orchestratorViewWanted()) {
@@ -477,7 +565,7 @@ export function leaveOrchestratorView(): void {
 	if (!own || active !== own.id) return;
 	const opened = usePtyActivityStore.getState().openedWorkspaceIds;
 	if (returnToOrchestrator && opened.has(own.id)) {
-		refocus();
+		refocusSoon();
 		return;
 	}
 	const back =
@@ -497,8 +585,10 @@ export async function pickOrchestratorAgent(agentId: string): Promise<void> {
 	const { workspaceId, agentId: before } = store();
 	const ws = workspaceId ? storedWorkspace(workspaceId) : undefined;
 	if (!ws) return;
+	const mine = session;
 	try {
 		await orchestratorApi.setAgent(profileId, agentId);
+		if (mine !== session) return;
 		store().set({
 			agentId,
 			agentChosen: true,
@@ -507,8 +597,10 @@ export async function pickOrchestratorAgent(agentId: string): Promise<void> {
 		});
 		if (before !== agentId) await startAgentIn(ws, agentId, "fresh");
 		else await startAgentIn(ws, agentId, "keep");
+		if (mine !== session) return;
 		activate(storedWorkspace(ws.id) ?? ws);
 	} catch (e) {
+		if (mine !== session) return;
 		store().set({
 			phase: "error",
 			error: e instanceof Error ? e.message : String(e),
@@ -526,10 +618,14 @@ async function chosenAgent(): Promise<string | null> {
  *  row. */
 export async function restartOrchestrator(): Promise<void> {
 	store().set({ exited: false });
-	const ws = ownWorkspace();
+	const mine = session;
 	const agentId = await chosenAgent();
-	if (!ws || !agentId) return;
-	await startAgentIn(storedWorkspace(ws.id) ?? ws, agentId, "resume");
+	const ws = ownWorkspace();
+	if (mine !== session || !ws || !agentId) return;
+	await startAgentIn(ws, agentId, "resume");
+	if (mine !== session || !launchedPane) return;
+	// No terminal of its own here yet: start it unseen.
+	if (!getTerminal(launchedPane)?.ptyId) startUnseen(ws);
 }
 
 /** Moves the Orchestrator to `path` (`null`: its default folder), from the
@@ -585,6 +681,7 @@ export function installOrchestratorSession(): () => void {
 	const mine = ++session;
 	preparing = null;
 	entering = null;
+	tabsLoaded = false;
 	ownPaneId = null;
 	setLaunched(null);
 	store().set({
@@ -650,6 +747,20 @@ export function installOrchestratorSession(): () => void {
 	};
 }
 
+/** What already runs in the Orchestrator workspace (on a Host it outlives the
+ *  app) is followed even while that Workspace is not Opened here, so its rows
+ *  and badge are right from the start. */
+function followRunning(tabs: readonly Tab[]): void {
+	const root = ownWorkspace()?.rootFolder ?? "";
+	for (const tab of tabs) {
+		const layout = parseTabLayout(tab.layoutJson);
+		for (const t of layout ? collectTerminals(layout) : []) {
+			if (!t.ptyId || wasPtyRemoved(t.ptyId) || ptyExited(t.ptyId)) continue;
+			followHiddenPty(t.id, t.ptyId, t.cwd ?? root);
+		}
+	}
+}
+
 /** How long the pane stays readable after the Agent exits, before the
  *  picker covers it. */
 export const EXIT_PICKER_DELAY_MS = 3000;
@@ -665,10 +776,15 @@ function watchForExit(): () => void {
 	let paneId: string | null = null;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	const tabsNow = () => ownWorkspace()?.tabs ?? null;
+	let followed: readonly Tab[] | null = null;
 	const check = () => {
 		checkLaunched();
 		const tabs = tabsNow();
 		if (!tabs) return;
+		if (tabs !== followed) {
+			followed = tabs;
+			followRunning(tabs);
+		}
 		const own = orchestratorPane(tabs);
 		if (own) {
 			paneId = own.paneId;

@@ -23,11 +23,20 @@ vi.mock("../ipc", async (orig) => ({
 }));
 const restartPanePty = vi.fn();
 const startPtyUnlessShown = vi.fn();
+const followHiddenPty = vi.fn();
+const killUnmountedPanePty = vi.fn();
+const focusWhenPlaced = vi.fn();
+vi.mock("../orchestratorActions", async (orig) => ({
+	...(await orig<typeof import("../orchestratorActions")>()),
+	focusWhenPlaced: (...a: unknown[]) => focusWhenPlaced(...a),
+}));
 /** The mounted terminals, by pane. */
 let terminals: Record<string, { ptyId: string }> = {};
 vi.mock("../terminalManager", () => ({
 	getTerminal: (id: string) => terminals[id],
 	shownGrid: () => null,
+	followHiddenPty: (...a: unknown[]) => followHiddenPty(...a),
+	killUnmountedPanePty: (...a: unknown[]) => killUnmountedPanePty(...a),
 	startPtyUnlessShown: (...a: unknown[]) => startPtyUnlessShown(...a),
 	restartPanePty: (...a: unknown[]) => restartPanePty(...a),
 }));
@@ -46,6 +55,7 @@ const {
 	installOrchestratorSession,
 	leaveOrchestratorView,
 	pickOrchestratorAgent,
+	restartOrchestrator,
 	startOrchestratorFromList,
 } = await import("../orchestratorSession");
 const { switchToPane } = await import("../paneLocation");
@@ -54,6 +64,7 @@ const { useWorkspaceStore } = await import("../../stores/workspaceStore");
 const { useWindowUiStore } = await import("../../stores/windowUiStore");
 const { usePtyActivityStore } = await import("../../stores/ptyActivityStore");
 const { useSettingsStore } = await import("../../stores/settingsStore");
+const { useAgentSignalsStore } = await import("../../stores/agentSignalsStore");
 
 function ws(id: string, kind: "work" | "orchestrator", layout: PaneNode) {
 	return {
@@ -588,6 +599,148 @@ describe("orchestratorSession", () => {
 			});
 			await startOrchestratorFromList();
 			expect(restartPanePty).toHaveBeenCalledTimes(1);
+		});
+
+		const frame = () =>
+			new Promise((done) => requestAnimationFrame(() => done(null)));
+		const nodes = () => {
+			const layout = JSON.parse(
+				useWorkspaceStore.getState().workspaces.find((w) => w.id === "orch")
+					?.tabs[0].layoutJson ?? "{}",
+			);
+			return layout.type === "split" ? [layout.first, layout.second] : [layout];
+		};
+		/** The Orchestrator's pane `o1` with a second terminal beside it. */
+		const beside = (second: Record<string, unknown>) =>
+			setLayout({
+				type: "split",
+				id: "s",
+				direction: "vertical",
+				ratio: 0.5,
+				first: JSON.parse(running().tabs[0].layoutJson),
+				second: { type: "terminal", id: "o2", ptyId: "", ...second } as never,
+			});
+
+		it("never kills a command the user runs in its pane: it starts in another", async () => {
+			withRunning();
+			beside({});
+			install();
+			usePtyActivityStore.setState({
+				activities: {
+					"p-o1": {
+						state: "working",
+						detectionMode: "shell",
+						shellCommandRunning: true,
+					} as never,
+				},
+			});
+			await startOrchestratorFromList();
+			expect(restartPanePty).not.toHaveBeenCalled();
+			// The conversation goes along.
+			expect(setPendingTask).toHaveBeenCalledWith(
+				"o2",
+				expect.objectContaining({ argv: ["claude", "--resume", "sid-1"] }),
+			);
+			const [first, second] = nodes();
+			expect(first.agentHandle).toBeUndefined();
+			expect(first.agentId).toBeUndefined();
+			expect(second.agentHandle).toBe("Orchestrator");
+		});
+
+		it("restarts one that runs with no terminal here, and forgets its flag", async () => {
+			withRunning();
+			terminals = {};
+			install();
+			useAgentSignalsStore.setState({
+				progress: { o1: { text: "old" } },
+			} as never);
+			await restartOrchestrator();
+			expect(killUnmountedPanePty).toHaveBeenCalledWith("o1", "p-o1");
+			expect(nodes()[0].ptyId).toBe("");
+			expect(setPendingTask).toHaveBeenCalledWith(
+				"o1",
+				expect.objectContaining({ argv: ["claude", "--resume", "sid-1"] }),
+			);
+			expect(startPtyUnlessShown).toHaveBeenCalledWith(
+				"o1",
+				expect.any(Function),
+			);
+			expect(useAgentSignalsStore.getState().progress.o1).toBeUndefined();
+		});
+
+		it("clears what the old process said when it restarts in place", async () => {
+			withRunning();
+			install();
+			useAgentSignalsStore.setState({
+				progress: { o1: { text: "old" } },
+			} as never);
+			await restartOrchestrator();
+			expect(restartPanePty).toHaveBeenCalledTimes(1);
+			expect(useAgentSignalsStore.getState().progress.o1).toBeUndefined();
+		});
+
+		it("follows one that already runs in a Workspace not Opened here", async () => {
+			const node = JSON.parse(running().tabs[0].layoutJson);
+			// An id no other test's restart removed.
+			const onHost = ws("orch", "orchestrator", { ...node, ptyId: "p-host" });
+			useWorkspaceStore.setState({ workspaces: [work, onHost] });
+			ensure.mockResolvedValue(onHost);
+			install();
+			expect(followHiddenPty).toHaveBeenCalledWith("o1", "p-host", "/orch");
+			// Going to it starts nothing.
+			await startOrchestratorFromList();
+			expect(setPendingTask).not.toHaveBeenCalled();
+			expect(killUnmountedPanePty).not.toHaveBeenCalled();
+			expect(active()).toBe("orch");
+		});
+
+		it("a start begun for another Profile leaves the new one's row alone", async () => {
+			install();
+			useWorkspaceStore.setState({
+				workspaces: [
+					work,
+					ws("orch", "orchestrator", {
+						type: "terminal",
+						id: "o1",
+						ptyId: "",
+						agentId: "claude",
+						agentHandle: "Orchestrator",
+					}),
+				],
+			});
+			const old = restartOrchestrator();
+			stop();
+			install();
+			await old;
+			expect(setPendingTask).not.toHaveBeenCalled();
+			expect(useOrchestratorStore.getState().starting).toBe(false);
+		});
+
+		it("gives the keyboard to the pane a Switch to chose, never behind the Fleet Console", async () => {
+			withRunning();
+			beside({ ptyId: "p-o2", agentId: "claude", agentHandle: "Helper" });
+			terminals.o2 = { ptyId: "p-o2" };
+			ensure.mockImplementation(async () =>
+				useWorkspaceStore.getState().workspaces.find((w) => w.id === "orch"),
+			);
+			install();
+			useWorkspaceStore.getState().setActiveWorkspace("orch");
+			useWorkspaceStore.getState().setFocusedPane("o1");
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			await frame();
+			focusWhenPlaced.mockClear();
+			switchToPane("o2");
+			await frame();
+			expect(focusWhenPlaced.mock.calls.map((c) => c[0])).toEqual(["o2"]);
+
+			useWindowUiStore.setState({ orchestratorViewOpen: true });
+			await enterOrchestratorView();
+			await frame();
+			focusWhenPlaced.mockClear();
+			useWindowUiStore.getState().toggleFleetConsole();
+			await frame();
+			expect(focusWhenPlaced).not.toHaveBeenCalled();
 		});
 
 		it("goes back to it when the view was opened from there, without a restart", async () => {

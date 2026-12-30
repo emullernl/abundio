@@ -5,7 +5,8 @@
  *
  * - `--window`: a **File window**.
  * - From the Orchestrator: an **Orchestrator tab**, without opening the
- *   file's Workspace.
+ *   file's Workspace. With `--focus`, while the user talks to it in the
+ *   Workspace view, the Orchestrator view opens to show it (ADR-0106).
  * - Otherwise: a new Tab of the file's Workspace (opened in the background
  *   first, if it is not Opened), or the one already showing it.
  *
@@ -14,6 +15,7 @@
 
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
+import { useWindowUiStore, viewCovered } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import {
 	type FileWindowTarget,
@@ -113,6 +115,15 @@ export async function openFileFor(
 			useOrchestratorStore
 				.getState()
 				.set({ fileTabFocused: true, peekFocused: false });
+			// Those tabs show only there. A user who is elsewhere stays there.
+			const ui = useWindowUiStore.getState();
+			if (
+				useWorkspaceStore.getState().activeWorkspaceId === callerWs?.id &&
+				!ui.fleetConsoleOpen &&
+				!viewCovered(ui)
+			) {
+				ui.setOrchestratorViewOpen(true);
+			}
 		}
 		// Only for a tab that is on screen: a pending line nobody consumes
 		// would wait for whichever File pane next opens this file, anywhere.
