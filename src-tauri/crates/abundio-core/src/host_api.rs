@@ -334,6 +334,14 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
             }
             Value::Null
         }
+        "tab_reorder" => {
+            let a = a!(c, raw, { workspace_id: String, ids: Vec<String> });
+            let order = host.workspaces.reorder_tabs(&a.workspace_id, &a.ids)?;
+            if let Some(profile_id) = host.workspaces.profile_of(&a.workspace_id)? {
+                tabs_changed(host, client, &a.workspace_id, &profile_id);
+            }
+            json(order)?
+        }
 
         // ── Workspaces ──
         "workspace_list" => json(host.workspaces.list(&a!(c, raw, { profile_id: String }).profile_id)?)?,
@@ -935,6 +943,10 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         "orchestrator_tab_select" => {
             let a = a!(c, raw, { profile_id: String, id: Option<String> });
             json(orch::orchestrator_tab_select(host.workspaces, a.profile_id, a.id)?)?
+        }
+        "orchestrator_tab_reorder" => {
+            let a = a!(c, raw, { profile_id: String, ids: Vec<String> });
+            json(orch::orchestrator_tab_reorder(host.workspaces, a.profile_id, a.ids)?)?
         }
         "orchestrator_tab_set_view" => {
             let a = a!(c, raw, { profile_id: String, id: String, view: crate::workspace_store::MarkdownView });
@@ -2428,6 +2440,29 @@ pub(crate) mod tests {
         let listed = call(&w, "w2", "workspace_list", serde_json::json!({ "profileId": PID })).unwrap();
         assert_eq!(listed.as_array().unwrap().len(), 0, "deleted above");
         assert_eq!(call(&w, "w1", "default_shell", Value::Null).unwrap().as_str().map(|s| !s.is_empty()), Some(true));
+    }
+
+    #[test]
+    fn reordering_tabs_answers_the_order_and_tells_only_the_other_windows() {
+        let w = world();
+        let ws = w.workspaces.create("W", "/w", PID).unwrap();
+        let ws_id = ws.workspace.id;
+        let a = ws.tabs[0].id.clone();
+        let b = w.workspaces.create_tab(&ws_id, "B").unwrap().id;
+        let args = serde_json::json!({ "workspaceId": ws_id, "ids": [b, "nope", a] });
+        assert_eq!(call(&w, "w1", "tab_reorder", args).unwrap(), serde_json::json!([b, a]));
+        assert_eq!(*w.sink.0.lock().unwrap(), vec![("w2".to_string(), "tabs-changed".to_string())]);
+        w.sink.0.lock().unwrap().clear();
+
+        let add = |path: &str| {
+            let tab = serde_json::json!({ "workspaceId": ws_id, "kind": "diff", "path": path });
+            let made = call(&w, "w1", "orchestrator_tab_add", serde_json::json!({ "profileId": PID, "tab": tab }));
+            made.unwrap()["id"].clone()
+        };
+        let (x, y) = (add("x"), add("y"));
+        let args = serde_json::json!({ "profileId": PID, "ids": [y, x] });
+        assert_eq!(call(&w, "w1", "orchestrator_tab_reorder", args).unwrap(), serde_json::json!([y, x]));
+        assert!(w.sink.0.lock().unwrap().is_empty(), "file tabs have no live message");
     }
 
     /// Settings ▸ Profiles for a Host (phase 10d-3): rename, and delete
