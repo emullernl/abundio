@@ -123,6 +123,10 @@ interface WindowUiState {
 	repeatingTasksOpen: boolean;
 	toggleRepeatingTasks: () => void;
 	setRepeatingTasksOpen: (open: boolean) => void;
+	/** The Workspaces its filter is narrowed to, by id; none: all. Emptied
+	 *  when the overview closes. Not persisted. */
+	repeatingTasksWorkspaceIds: string[];
+	setRepeatingTasksWorkspaceIds: (ids: string[]) => void;
 	/** The **Fleet Console** replaces everything between the Overview bar and
 	 *  the Status bar with a grid of this Window's agent-mode panes. Persisted,
 	 *  like every view: a Window reopens in the view it was left in (ADR-0057).
@@ -317,6 +321,9 @@ export const useWindowUiStore = create<WindowUiState>()(
 						? { repeatingTasksOpen: true, statisticsOverlayOpen: false }
 						: { repeatingTasksOpen: false },
 				),
+			repeatingTasksWorkspaceIds: [],
+			setRepeatingTasksWorkspaceIds: (repeatingTasksWorkspaceIds) =>
+				set({ repeatingTasksWorkspaceIds }),
 			fleetConsoleOpen: false,
 			toggleFleetConsole: () => {
 				const s = get();

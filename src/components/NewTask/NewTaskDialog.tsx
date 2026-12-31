@@ -38,8 +38,11 @@ import { restartPaneWithTask } from "../../lib/paneRestart";
 import { collectTerminalIds, parseTabLayout } from "../../lib/paneTree";
 import { isMac } from "../../lib/platform";
 import {
+	automaticName,
 	emptyRepeatForm,
+	nameFieldOf,
 	type RepeatForm,
+	readName,
 	readRepeatForm,
 	refusalText,
 	repeatFormOf,
@@ -168,6 +171,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 		edited ? repeatFormOf(edited) : emptyRepeatForm(),
 	);
 	const repeats = repeat.kind !== "none";
+	const [name, setName] = useState(() => (edited ? nameFieldOf(edited) : ""));
 
 	// ── Source ──
 	const [source, setSource] = useState<Source>("text");
@@ -344,6 +348,8 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	// Said only once there is a task to start, not over an empty form.
 	const repeatError =
 		repeats && !repeatRead.ok && (task || edited) ? repeatRead.error : null;
+	const nameRead = readName(name, input);
+	const nameError = repeats && !nameRead.ok ? nameRead.error : null;
 	const targetError =
 		usesTarget && !restartPane
 			? targetPanes.some((p) => !targetRefusal(p.agentId, agents))
@@ -353,7 +359,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 	const canSubmit =
 		!!ws &&
 		!!task &&
-		(!repeats || repeatRead.ok) &&
+		(!repeats || (repeatRead.ok && nameRead.ok)) &&
 		!!agent &&
 		!blocker &&
 		!starting &&
@@ -400,6 +406,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 				setError(read.error);
 				return;
 			}
+			if (!nameRead.ok) return;
 			setStarting(true);
 			try {
 				await saveRepeatingTask(
@@ -407,7 +414,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 					ws.id,
 					{
 						...read.value,
-						name: edited && edited.input === input ? edited.name : tabName,
+						name: nameRead.name,
 						input: input.trim(),
 						prompt,
 						agentId: agent.id,
@@ -427,8 +434,13 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 			const activity = usePtyActivityStore.getState();
 			if (!edited && !activity.openedWorkspaceIds.has(ws.id))
 				activity.markWorkspaceOpened(ws.id);
+			const ui = useWindowUiStore.getState();
+			// A new task must not seem lost behind the overview's filter.
+			const filter = ui.repeatingTasksWorkspaceIds;
+			if (!edited && filter.length > 0 && !filter.includes(ws.id))
+				ui.setRepeatingTasksWorkspaceIds([]);
 			close();
-			useWindowUiStore.getState().setRepeatingTasksOpen(true);
+			ui.setRepeatingTasksOpen(true);
 			return;
 		}
 		// What starts now is not to be hidden behind the overview.
@@ -785,6 +797,24 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 								</div>
 							)}
 
+							{repeats && (
+								<LabeledInput
+									label="Name (optional)"
+									value={name}
+									invalid={!!nameError}
+									placeholder={
+										input.trim()
+											? automaticName(input)
+											: "Made from the first words of the task"
+									}
+									prose
+									onChange={(v) => {
+										setName(v);
+										setError(null);
+									}}
+								/>
+							)}
+
 							{!repeats && (
 								<textarea
 									value={note}
@@ -1027,7 +1057,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 							marginTop: 10,
 						}}
 					>
-						{error || blocker || repeatError || targetError ? (
+						{error || blocker || nameError || repeatError || targetError ? (
 							<span
 								role="alert"
 								style={{
@@ -1036,7 +1066,7 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 									lineHeight: 1.4,
 								}}
 							>
-								{error ?? blocker ?? repeatError ?? targetError}
+								{error ?? blocker ?? nameError ?? repeatError ?? targetError}
 							</span>
 						) : (
 							<span
@@ -1281,12 +1311,15 @@ function LabeledInput({
 	value,
 	placeholder,
 	invalid,
+	prose,
 	onChange,
 }: {
 	label: string;
 	value: string;
 	placeholder: string;
 	invalid?: boolean;
+	/** Words, not code: in the UI font. */
+	prose?: boolean;
 	onChange: (v: string) => void;
 }) {
 	return (
@@ -1301,13 +1334,14 @@ function LabeledInput({
 				value={value}
 				placeholder={placeholder}
 				spellCheck={false}
+				aria-invalid={invalid || undefined}
 				onChange={(e) => onChange(e.target.value)}
 				className="rounded-md"
 				style={{
 					height: 32,
 					padding: "0 10px",
-					fontSize: 12,
-					fontFamily: "var(--font-mono)",
+					fontSize: prose ? 12.5 : 12,
+					fontFamily: prose ? "inherit" : "var(--font-mono)",
 					color: "var(--fg-primary)",
 					backgroundColor: "var(--bg-primary)",
 					border: `1px solid ${invalid ? "var(--error)" : "var(--border)"}`,

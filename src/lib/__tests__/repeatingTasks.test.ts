@@ -1,14 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+	automaticName,
+	DEFAULT_TASK_SORT,
 	emptyRepeatForm,
 	limitsText,
+	nameFieldOf,
 	nextText,
 	originText,
+	REPEATING_NAME_MAX,
 	type RepeatForm,
 	type RepeatingRun,
 	type RepeatingTask,
 	RUN_LABEL,
+	readName,
 	readRepeatForm,
+	readTaskSort,
 	refusalText,
 	repeatFormOf,
 	runLengthText,
@@ -70,6 +76,48 @@ const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
 	held: false,
 	lastRun: null,
 	...change,
+});
+
+describe("the name", () => {
+	const LONG = "Run the end-to-end tests and fix what fails";
+
+	it("follows the text while nobody gave one", () => {
+		const automatic = automaticName(LONG);
+		expect(automatic.length).toBeLessThan(LONG.length);
+		expect(nameFieldOf({ name: automatic, input: LONG })).toBe("");
+		expect(readName("", LONG)).toEqual({ ok: true, name: automatic });
+		expect(readName("  ", "Other")).toEqual({ ok: true, name: "Other" });
+	});
+
+	it("stays as typed, on one line", () => {
+		expect(nameFieldOf({ name: "Nightly", input: LONG })).toBe("Nightly");
+		expect(readName(" Nightly\t tests\u0007 ", "Other")).toEqual({
+			ok: true,
+			name: "Nightly tests",
+		});
+	});
+
+	it("is refused when too long, counted as Rust does", () => {
+		const longest = "🙂".repeat(REPEATING_NAME_MAX);
+		expect(readName(longest, LONG)).toEqual({ ok: true, name: longest });
+		expect(readName(`${longest}x`, LONG)).toEqual({
+			ok: false,
+			error: "The name is too long: use at most 200 characters.",
+		});
+	});
+});
+
+describe("readTaskSort", () => {
+	it("keeps a known sort and falls back to the default", () => {
+		const sort = { by: "status", reversed: true };
+		expect(readTaskSort(sort)).toEqual(sort);
+		expect(readTaskSort({ by: "name", reversed: "yes" })).toEqual({
+			by: "name",
+			reversed: false,
+		});
+		for (const wrong of [undefined, null, 3, "name", { by: "size" }])
+			expect(readTaskSort(wrong)).toEqual(DEFAULT_TASK_SORT);
+	});
 });
 
 describe("readRepeatForm", () => {

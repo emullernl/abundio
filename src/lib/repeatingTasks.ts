@@ -2,6 +2,9 @@
 // Repeat part, and how a schedule, a state and a Run read in the overview.
 // The Host decides when a Run starts; nothing here does.
 
+import { stripControlChars } from "./promptActions";
+import { taskTabName } from "./taskPrompt";
+
 export type RepeatSchedule =
 	| { kind: "interval"; minutes: number }
 	| { kind: "backToBack"; pauseMinutes: number }
@@ -82,6 +85,70 @@ export interface RepeatingNotice {
 	workspaceId: string;
 	paneId: string | null;
 	text: string;
+}
+
+// ── The name ──
+
+/** The longest name, in Unicode characters: `NAME_MAX` in Rust's
+ *  `repeating_store.rs`. */
+export const REPEATING_NAME_MAX = 200;
+
+/** The name a task gets from its text when nobody gives it one. */
+export const automaticName = (input: string): string =>
+	taskTabName({ kind: "text", input });
+
+/** What the Name field starts with when `task` is edited: empty for an
+ *  automatic name, so that it goes on following the text. Nothing records
+ *  where a name came from: one typed that equals the automatic one counts as
+ *  automatic, and an automatic one left behind when an Agent changed the text
+ *  counts as typed. */
+export function nameFieldOf(
+	task: Pick<RepeatingTaskInput, "name" | "input">,
+): string {
+	return task.name === automaticName(task.input) ? "" : task.name;
+}
+
+export type NameRead =
+	| { ok: true; name: string }
+	| { ok: false; error: string };
+
+/** The name to save: the one typed, else the automatic one of `input`. */
+export function readName(typed: string, input: string): NameRead {
+	const name = stripControlChars(typed.replace(/\s+/g, " ")).trim();
+	if ([...name].length > REPEATING_NAME_MAX)
+		return {
+			ok: false,
+			error: `The name is too long: use at most ${REPEATING_NAME_MAX} characters.`,
+		};
+	return { ok: true, name: name || automaticName(input) };
+}
+
+// ── The overview's order ──
+
+export const TASK_SORTS = [
+	"name",
+	"lastRun",
+	"nextRun",
+	"status",
+	"workspace",
+] as const;
+export type TaskSortBy = (typeof TASK_SORTS)[number];
+
+/** How the overview is sorted: a saved setting. */
+export interface TaskSort {
+	by: TaskSortBy;
+	/** Against the usual order of `by`. */
+	reversed: boolean;
+}
+
+export const DEFAULT_TASK_SORT: TaskSort = { by: "name", reversed: false };
+
+/** A stored sort; anything unknown is the default one. */
+export function readTaskSort(value: unknown): TaskSort {
+	const { by, reversed } = (value ?? {}) as Partial<TaskSort>;
+	return by && TASK_SORTS.includes(by)
+		? { by, reversed: reversed === true }
+		: DEFAULT_TASK_SORT;
 }
 
 // ── The form ──

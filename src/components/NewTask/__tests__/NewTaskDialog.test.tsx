@@ -210,6 +210,7 @@ describe("NewTaskDialog", () => {
 			fleetConsoleOpen: false,
 			focusedTileId: null,
 			repeatingTasksOpen: false,
+			repeatingTasksWorkspaceIds: [],
 		});
 		usePtyActivityStore.setState({ openedWorkspaceIds: new Set(["a", "b"]) });
 		runAgents({ a1: "claude", b1: "claude", b2: "copilot", b3: "kimi" });
@@ -219,6 +220,84 @@ describe("NewTaskDialog", () => {
 	afterEach(() => {
 		act(() => root.unmount());
 		box.remove();
+	});
+
+	const remount = () => {
+		act(() => root.unmount());
+		root = createRoot(box);
+	};
+	const nameField = () =>
+		[...document.querySelectorAll("label")]
+			.find((l) => l.textContent === "Name (optional)")
+			?.querySelector("input") ?? null;
+	const savedName = () => save.mock.calls[0][2].name;
+	const LONG = "Run the end-to-end tests and fix what fails";
+	const LONG_NAME = "Run the end-to-end tests and…";
+
+	it("asks a name only for a task that repeats, and makes one if left empty", async () => {
+		await open();
+		await type(taskText(), LONG);
+		expect(nameField()).toBeNull();
+		await click(button("On an interval"));
+		expect(nameField()?.placeholder).toBe(LONG_NAME);
+		await click(submit());
+		expect(savedName()).toBe(LONG_NAME);
+	});
+
+	it("saves a typed name, and refuses one that is too long", async () => {
+		await open();
+		await type(taskText(), LONG);
+		await click(button("On an interval"));
+		await type(nameField(), "x".repeat(201));
+		expect(text()).toContain("The name is too long");
+		expect(submit().disabled).toBe(true);
+		await type(nameField(), " Nightly tests ");
+		await click(submit());
+		expect(savedName()).toBe("Nightly tests");
+	});
+
+	it("keeps a typed name when the text changes, until it is emptied", async () => {
+		await edit(saved({ name: "Nightly" }));
+		expect(nameField()?.value).toBe("Nightly");
+		await type(taskText(), "Other text");
+		await click(submit());
+		expect(savedName()).toBe("Nightly");
+		save.mockClear();
+		remount();
+		await edit(saved({ name: "Nightly", input: LONG }));
+		await type(nameField(), "");
+		await click(submit());
+		expect(savedName()).toBe(LONG_NAME);
+	});
+
+	it("lets an automatic name follow the text", async () => {
+		await edit(saved());
+		expect(nameField()?.value).toBe("");
+		await type(taskText(), "Other text");
+		await click(submit());
+		expect(savedName()).toBe("Other text");
+	});
+
+	it("clears the overview's filter only when it hides a new task", async () => {
+		const ui = useWindowUiStore.getState;
+		const saveNew = async () => {
+			await open();
+			await type(taskText(), "Fix it");
+			await click(button("On an interval"));
+			await click(submit());
+		};
+		ui().setRepeatingTasksWorkspaceIds(["a", "b"]);
+		await saveNew();
+		expect(ui().repeatingTasksWorkspaceIds).toEqual(["a", "b"]);
+		remount();
+		ui().setRepeatingTasksWorkspaceIds(["b"]);
+		await saveNew();
+		expect(ui().repeatingTasksWorkspaceIds).toEqual([]);
+		remount();
+		ui().setRepeatingTasksWorkspaceIds(["a"]);
+		await edit(saved());
+		await click(submit());
+		expect(ui().repeatingTasksWorkspaceIds).toEqual(["a"]);
 	});
 
 	it("starts on the Active workspace and lists every one", async () => {

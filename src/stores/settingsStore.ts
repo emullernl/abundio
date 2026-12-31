@@ -29,6 +29,11 @@ import {
 } from "../lib/reduceTransparency";
 import { RECENT_FOLDERS_MAX, withRecentFolder } from "../lib/remoteFolders";
 import {
+	DEFAULT_TASK_SORT,
+	readTaskSort,
+	type TaskSort,
+} from "../lib/repeatingTasks";
+import {
 	DEFAULT_ISSUE_TEMPLATE,
 	DEFAULT_TASK_TEMPLATE,
 } from "../lib/taskPrompt";
@@ -134,6 +139,8 @@ interface SettingsState {
 	 *  one flat list in **Handle order**. Also sets the **Agent cycle**'s
 	 *  order in the Workspace view. */
 	agentsListGrouped: boolean;
+	/** How the overview of **Repeating tasks** is sorted. */
+	repeatingTasksSort: TaskSort;
 	/** Whether the Git changes tab shows its Sections in **Tree view** (rows
 	 *  nested under **Folder rows**) rather than **List view**. */
 	gitChangesTreeView: boolean;
@@ -249,6 +256,7 @@ interface SettingsState {
 	setSystemReduceTransparency: (reduce: boolean) => void;
 	setShowActionBar: (enabled: boolean) => void;
 	setAgentsListGrouped: (grouped: boolean) => void;
+	setRepeatingTasksSort: (sort: TaskSort) => void;
 	setGitChangesTreeView: (enabled: boolean) => void;
 	setAutoCheckUpdatesEnabled: (enabled: boolean) => void;
 	/** Resolves once Rust follows the choice, so a check can come right after. */
@@ -337,6 +345,7 @@ export const PERSISTED_KEYS = [
 	"reopenWorkspacesOnOpen",
 	"showActionBar",
 	"agentsListGrouped",
+	"repeatingTasksSort",
 	"gitChangesTreeView",
 	"focusSweep",
 	"reduceTransparency",
@@ -435,6 +444,7 @@ const PERSISTED_DEFAULTS: {
 	reopenWorkspacesOnOpen: boolean;
 	showActionBar: boolean;
 	agentsListGrouped: boolean;
+	repeatingTasksSort: TaskSort;
 	gitChangesTreeView: boolean;
 	focusSweep: boolean;
 	reduceTransparency: ReduceTransparencyChoice;
@@ -485,6 +495,7 @@ const PERSISTED_DEFAULTS: {
 		reopenWorkspacesOnOpen: true,
 		showActionBar: true,
 		agentsListGrouped: true,
+		repeatingTasksSort: DEFAULT_TASK_SORT,
 		gitChangesTreeView: true,
 		focusSweep: true,
 		reduceTransparency: "system" as ReduceTransparencyChoice,
@@ -655,6 +666,7 @@ const PERSISTED_DEFAULTS: {
 				typeof s.agentsListGrouped === "boolean"
 					? s.agentsListGrouped
 					: defaults.agentsListGrouped,
+			repeatingTasksSort: readTaskSort(s.repeatingTasksSort),
 			gitChangesTreeView:
 				typeof s.gitChangesTreeView === "boolean"
 					? s.gitChangesTreeView
@@ -877,6 +889,7 @@ export const useSettingsStore = create<SettingsState>()(
 			reopenWorkspacesOnOpen: PERSISTED_DEFAULTS.reopenWorkspacesOnOpen,
 			showActionBar: PERSISTED_DEFAULTS.showActionBar,
 			agentsListGrouped: PERSISTED_DEFAULTS.agentsListGrouped,
+			repeatingTasksSort: PERSISTED_DEFAULTS.repeatingTasksSort,
 			gitChangesTreeView: PERSISTED_DEFAULTS.gitChangesTreeView,
 			focusSweep: PERSISTED_DEFAULTS.focusSweep,
 			reduceTransparency: PERSISTED_DEFAULTS.reduceTransparency,
@@ -1103,6 +1116,8 @@ export const useSettingsStore = create<SettingsState>()(
 				set({ reopenWorkspacesOnOpen }),
 			setShowActionBar: (showActionBar) => set({ showActionBar }),
 			setAgentsListGrouped: (agentsListGrouped) => set({ agentsListGrouped }),
+			setRepeatingTasksSort: (repeatingTasksSort) =>
+				set({ repeatingTasksSort }),
 			setGitChangesTreeView: (gitChangesTreeView) =>
 				set({ gitChangesTreeView }),
 			setFocusSweep: (focusSweep) => set({ focusSweep }),
@@ -1359,6 +1374,9 @@ export const useSettingsStore = create<SettingsState>()(
 				keybindingOverrides: sanitizeOverrides(
 					persistedState?.keybindingOverrides ??
 						currentState.keybindingOverrides,
+				),
+				repeatingTasksSort: readTaskSort(
+					persistedState?.repeatingTasksSort ?? currentState.repeatingTasksSort,
 				),
 				reduceTransparency: isReduceTransparencyChoice(
 					persistedState?.reduceTransparency,

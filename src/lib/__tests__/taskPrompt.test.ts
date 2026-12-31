@@ -112,6 +112,15 @@ describe("taskTabName", () => {
 		expect(name.length).toBeLessThanOrEqual(30);
 	});
 
+	it("counts characters as Rust does, never cutting an emoji in half", () => {
+		const name = (input: string) => taskTabName({ kind: "text", input });
+		expect(name("🚀 Deploy the staging server and check it")).toBe(
+			"🚀 Deploy the staging server a…",
+		);
+		expect(name("🚀".repeat(30))).toBe("🚀".repeat(30));
+		expect(name("🚀".repeat(31))).toBe(`${"🚀".repeat(29)}…`);
+	});
+
 	it("falls back to Task for empty text", () => {
 		expect(taskTabName({ kind: "text", input: "  " })).toBe("Task");
 	});
