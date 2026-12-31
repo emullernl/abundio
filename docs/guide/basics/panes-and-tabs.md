@@ -15,8 +15,11 @@ The tab bar runs along the top of the Workspace.
 
 - **New tab**: click the **+** button in the tab bar, or press **Cmd+T** (macOS) / **Ctrl+T** (Windows/Linux). A picker asks whether the Tab starts a plain terminal or an agent.
 - **Rename a Tab**: double-click its name.
+- **Move a Tab**: drag it sideways to another place in the bar. A line shows where it will land. Let go away from the bar, or press **Escape**, to leave it where it was. When not all Tabs fit, hold the Tab near the left or right edge and the bar scrolls. You can also right-click a Tab and choose **Move Left** or **Move Right**.
 - **Next / previous Tab**: **Cmd+Shift+]** / **Cmd+Shift+[** (macOS) or **Ctrl+PageDown** / **Ctrl+PageUp** (Windows/Linux).
 - **Close a Tab**: click its close button, or press **Cmd+W** (macOS) / **Ctrl+W** (Windows/Linux). If an agent or a command is still running in it, Abundio asks first; if it holds a file with unsaved changes, it offers to save.
+
+The order is kept when you restart Abundio and is the same in every window showing that Workspace. New Tabs open at the end. While a [Host](../features/remote-hosts.md) is not connected, its Tabs cannot be moved.
 
 Each Tab shows a status icon for its agents, so you can see from the tab bar which Tab needs you. See [Agents and status icons](agents-and-status-icons.md).
 
