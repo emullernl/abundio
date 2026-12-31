@@ -590,11 +590,7 @@ function TabStrip({
 		off: !!moveOff,
 		onReorder: reorderOrchestratorTabs,
 	});
-	const reorderAndShow = useShowMovedTab(
-		stripRef,
-		"data-orchestrator-tab-id",
-		ids,
-	);
+	const reorderAndShow = useShowMovedTab(stripRef, "data-orchestrator-tab-id");
 	const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(
 		null,
 	);

@@ -336,9 +336,11 @@ fn run(host: &Host, client: &ClientId, command: &str, raw: Value) -> Result<Opti
         }
         "tab_reorder" => {
             let a = a!(c, raw, { workspace_id: String, ids: Vec<String> });
-            let order = host.workspaces.reorder_tabs(&a.workspace_id, &a.ids)?;
-            if let Some(profile_id) = host.workspaces.profile_of(&a.workspace_id)? {
-                tabs_changed(host, client, &a.workspace_id, &profile_id);
+            let (order, changed) = host.workspaces.reorder_tabs(&a.workspace_id, &a.ids)?;
+            if changed {
+                if let Some(profile_id) = host.workspaces.profile_of(&a.workspace_id)? {
+                    tabs_changed(host, client, &a.workspace_id, &profile_id);
+                }
             }
             json(order)?
         }
@@ -2450,9 +2452,11 @@ pub(crate) mod tests {
         let a = ws.tabs[0].id.clone();
         let b = w.workspaces.create_tab(&ws_id, "B").unwrap().id;
         let args = serde_json::json!({ "workspaceId": ws_id, "ids": [b, "nope", a] });
-        assert_eq!(call(&w, "w1", "tab_reorder", args).unwrap(), serde_json::json!([b, a]));
+        assert_eq!(call(&w, "w1", "tab_reorder", args.clone()).unwrap(), serde_json::json!([b, a]));
         assert_eq!(*w.sink.0.lock().unwrap(), vec![("w2".to_string(), "tabs-changed".to_string())]);
         w.sink.0.lock().unwrap().clear();
+        assert_eq!(call(&w, "w1", "tab_reorder", args).unwrap(), serde_json::json!([b, a]));
+        assert!(w.sink.0.lock().unwrap().is_empty(), "the same order again is no news");
 
         let add = |path: &str| {
             let tab = serde_json::json!({ "workspaceId": ws_id, "kind": "diff", "path": path });

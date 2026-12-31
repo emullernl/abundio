@@ -935,7 +935,7 @@ impl WorkspaceStore {
     pub fn reorder_orchestrator_tabs(&self, profile_id: &str, ids: &[String]) -> Result<Vec<String>, AbundioError> {
         let conn = self.conn.lock().unwrap();
         let order_by = "position ASC, created_at ASC";
-        Self::reorder_rows(&conn, "orchestrator_tabs", "profile_id", profile_id, order_by, ids)
+        Self::reorder_rows(&conn, "orchestrator_tabs", "profile_id", profile_id, order_by, ids).map(|(order, _)| order)
     }
 
     pub fn remove_orchestrator_tab(&self, profile_id: &str, id: &str) -> Result<(), AbundioError> {
@@ -1071,14 +1071,15 @@ impl WorkspaceStore {
     }
 
     /// Puts a Workspace's Tabs in the order of `ids` and returns the order
-    /// they ended up in (see `full_order`).
-    pub fn reorder_tabs(&self, workspace_id: &str, ids: &[String]) -> Result<Vec<String>, AbundioError> {
+    /// they ended up in (see `full_order`), and whether that changed it.
+    pub fn reorder_tabs(&self, workspace_id: &str, ids: &[String]) -> Result<(Vec<String>, bool), AbundioError> {
         let conn = self.conn.lock().unwrap();
         Self::reorder_rows(&conn, "tabs", "workspace_id", workspace_id, "position ASC", ids)
     }
 
     /// Writes the positions of the rows of `table` that belong to `owner`, all
-    /// or none. The names are ours, never a caller's.
+    /// or none; nothing when they are in that order already (then `false`). The
+    /// names are ours, never a caller's.
     fn reorder_rows(
         conn: &Connection,
         table: &str,
@@ -1086,13 +1087,16 @@ impl WorkspaceStore {
         owner: &str,
         order_by: &str,
         ids: &[String],
-    ) -> Result<Vec<String>, AbundioError> {
+    ) -> Result<(Vec<String>, bool), AbundioError> {
         let tx = conn.unchecked_transaction()?;
         let current = tx
             .prepare(&format!("SELECT id FROM {table} WHERE {owner_column} = ?1 ORDER BY {order_by}"))?
             .query_map([owner], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         let order = full_order(&current, ids);
+        if order == current {
+            return Ok((order, false));
+        }
         {
             let mut stmt = tx.prepare(&format!("UPDATE {table} SET position = ?1 WHERE id = ?2"))?;
             for (i, id) in order.iter().enumerate() {
@@ -1100,7 +1104,7 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        Ok(order)
+        Ok((order, true))
     }
 
     pub fn delete_tab(&self, id: &str) -> Result<(), AbundioError> {
@@ -2697,7 +2701,8 @@ mod tests {
         let b = store.create_tab(&ws_id, "B").unwrap().id;
         let c = store.create_tab(&ws_id, "C").unwrap().id;
         let wanted = vec![c.clone(), a.clone(), b.clone()];
-        assert_eq!(store.reorder_tabs(&ws_id, &wanted).unwrap(), wanted);
+        assert_eq!(store.reorder_tabs(&ws_id, &wanted).unwrap(), (wanted.clone(), true));
+        assert_eq!(store.reorder_tabs(&ws_id, &wanted).unwrap(), (wanted.clone(), false));
         assert_eq!(tab_ids(&store, &ws_id), wanted);
         let d = store.create_tab(&ws_id, "D").unwrap().id;
         assert_eq!(tab_ids(&store, &ws_id), [c, a, b, d]);
@@ -2718,12 +2723,12 @@ mod tests {
         let foreign = other.tabs[0].id.clone();
         let foreign_position = other.tabs[0].position;
         let list = [foreign.clone(), c.clone(), gone, c.clone()];
-        assert_eq!(store.reorder_tabs(&ws_id, &list).unwrap(), [c, a, b]);
+        assert_eq!(store.reorder_tabs(&ws_id, &list).unwrap().0, [c, a, b]);
         let positions: Vec<_> = store.list_tabs(&ws_id).unwrap().iter().map(|t| t.position).collect();
         assert_eq!(positions, [0, 1, 2]);
         let theirs = store.list_tabs(&other.workspace.id).unwrap();
         assert_eq!((theirs[0].id.clone(), theirs[0].position), (foreign, foreign_position));
-        assert!(store.reorder_tabs("nope", &list).unwrap().is_empty());
+        assert!(store.reorder_tabs("nope", &list).unwrap().0.is_empty());
     }
 
     #[test]

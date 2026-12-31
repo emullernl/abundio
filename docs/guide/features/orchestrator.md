@@ -97,7 +97,7 @@ Open a file by:
 - The Peek's file tree.
 - Asking the Orchestrator to show you a file.
 
-Drag a file tab sideways to put it in another place, or right-click it and choose **Move Left** or **Move Right**. The order is kept when you restart Abundio. **Agents** always stays first.
+Drag a file tab sideways to put it in another place, or right-click it and choose **Move Left** or **Move Right**. The order is kept when you restart Abundio. **Agents** always stays first. If the same Profile is open in another window, that window shows the new order after a reload. If you move a file tab there before that, its order is the one that is kept.
 
 ## The Orchestrator badge
 

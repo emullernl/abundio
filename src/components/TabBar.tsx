@@ -394,7 +394,7 @@ export function TabBar({
 		onReorder,
 	});
 	const closeKey = useShortcutLabel("close-tab");
-	const reorderAndShow = useShowMovedTab(stripRef, "data-tab-id", ids);
+	const reorderAndShow = useShowMovedTab(stripRef, "data-tab-id");
 
 	const [editingTabId, setEditingTabId] = useState<string | null>(null);
 	const [editValue, setEditValue] = useState("");

@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useLayoutEffect, useRef } from "react";
+import { type RefObject, useCallback, useLayoutEffect, useState } from "react";
 import { showTabInStrip, type TabIdAttribute } from "../lib/tabStripScroll";
 
 /**
@@ -8,18 +8,15 @@ import { showTabInStrip, type TabIdAttribute } from "../lib/tabStripScroll";
 export function useShowMovedTab(
 	stripRef: RefObject<HTMLElement | null>,
 	attribute: TabIdAttribute,
-	ids: string[],
 ): (id: string, reorder: () => void) => void {
-	const moved = useRef<string | null>(null);
-	const key = ids.join("\n");
-	// biome-ignore lint/correctness/useExhaustiveDependencies: key is the trigger, a change of the order
+	// A new object for every move. It is drawn together with the new order, and
+	// a move that changed nothing leaves nothing behind for a later change.
+	const [moved, setMoved] = useState<{ id: string } | null>(null);
 	useLayoutEffect(() => {
-		if (moved.current)
-			showTabInStrip(stripRef.current, attribute, moved.current);
-		moved.current = null;
-	}, [key]);
+		if (moved) showTabInStrip(stripRef.current, attribute, moved.id);
+	}, [moved, stripRef, attribute]);
 	return useCallback((id, reorder) => {
-		moved.current = id;
+		setMoved({ id });
 		reorder();
 	}, []);
 }
