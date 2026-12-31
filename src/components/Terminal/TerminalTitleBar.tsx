@@ -27,7 +27,6 @@ import {
 } from "../../lib/terminalManager";
 import { usePaneUnreachable } from "../../lib/workspaceReach";
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
-import { useControlBadgeStore } from "../../stores/controlBadgeStore";
 import { useAgentsForPane } from "../../stores/hostAgentsStore";
 import {
 	type DotStatus,
@@ -35,6 +34,7 @@ import {
 } from "../../stores/ptyActivityStore";
 import { AgentStatusIcon } from "../AgentStatusIcon";
 import { PaneContainerMark } from "../Container/ContainerMark";
+import { ControlBadge } from "../ControlBadge";
 import { Terminal } from "../Icons";
 
 /** What a slot needs to know when it is a **Fleet tile** — the pane borrowed
@@ -149,29 +149,6 @@ function HandleChip({ handle }: { handle: string }) {
 			}}
 		>
 			{handle}
-		</span>
-	);
-}
-
-/** The **Control badge**: another Agent is driving this pane right now. */
-function ControlBadge({ paneId }: { paneId: string }) {
-	const by = useControlBadgeStore((s) => s.badges[paneId]?.by);
-	if (!by) return null;
-	return (
-		<span
-			className="shrink-0 truncate select-none rounded"
-			title={`${by} is controlling this pane through Agent control`}
-			style={{
-				fontSize: 10,
-				lineHeight: "16px",
-				padding: "0 6px",
-				maxWidth: 140,
-				marginLeft: 6,
-				color: "var(--bg-primary)",
-				backgroundColor: "var(--accent)",
-			}}
-		>
-			{`← ${by}`}
 		</span>
 	);
 }

@@ -105,7 +105,7 @@ The Orchestrator and its helpers are listed in the Agents list, but their Worksp
 
 ## Agent control
 
-The Orchestrator works through the `abundio` command, which any Agent in an Abundio pane can use (this is called **Agent control**). With it an Agent can list and read other panes, prompt another Agent and wait for its answer, start helpers, read and add to [Notes](notes.md), and open a file for you. It only reaches the Workspaces of its own Profile. A small badge on a pane's title bar shows when another Agent is acting on it.
+The Orchestrator works through the `abundio` command, which any Agent in an Abundio pane can use (this is called **Agent control**). With it an Agent can list and read other panes, prompt another Agent and wait for its answer, start helpers, read and add to [Notes](notes.md), and open a file for you. It only reaches the Workspaces of its own Profile. A small badge such as `← Claude 2` on a pane's title bar, and on its row in the [Agents list](../basics/agents-and-status-icons.md#the-agents-list), shows when another Agent is acting on it and which one.
 
 You can turn this off in **Settings ▸ Agents** with **Let agents control panes**. The Orchestrator needs it to do its job.
 

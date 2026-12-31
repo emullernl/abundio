@@ -9,16 +9,19 @@ import { isOrchestratorPane } from "../../lib/orchestrator";
 import { switchToPane } from "../../lib/paneLocation";
 import { isOrchestrator } from "../../lib/workspaceKind";
 import { useAgentSignalsStore } from "../../stores/agentSignalsStore";
+import { useControlBadgeStore } from "../../stores/controlBadgeStore";
 import { useAgentsForWorkspace } from "../../stores/hostAgentsStore";
 import { usePtyActivityStore } from "../../stores/ptyActivityStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { AgentStatusIcon } from "../AgentStatusIcon";
+import { ControlBadge } from "../ControlBadge";
 import { HostChip, useJoinedHostName } from "../HostChip";
 import { useAgentMenu } from "./useAgentMenu";
 
 /**
  * One **Agent row** of the **Agents list**: status icon, Agent icon and the
- * Agent handle; then the Progress line, else the Agent's terminal title; and,
+ * Agent handle, with the **Control badge** at the line's end while another
+ * Agent drives the pane; then the Progress line, else the Agent's terminal title; and,
  * in a flat list only, the Workspace and Tab on a small third line (a grouped
  * list's label already names the Workspace). The tooltip says where it is. Clicking it is
  * **Switch to**; right-clicking opens the **Agent menu**. Each row selects only its own pane's slices, so a chatty
@@ -65,6 +68,9 @@ export function AgentRow({
 	const progress = useAgentSignalsStore((s) => s.progress[paneId]);
 	const flag = useAgentSignalsStore((s) => s.flags[paneId]);
 
+	// Who is driving this pane right now, for the tooltip.
+	const controlledBy = useControlBadgeStore((s) => s.badges[paneId]?.by);
+
 	const AgentIcon = (agentId && getAgentIconComponent(agentId)) || undefined;
 	const displayName = agentName || "Agent";
 	const text = agentRowText({
@@ -74,6 +80,7 @@ export function AgentRow({
 		progress,
 		flagMessage: flag?.message,
 		subagents: subagents.tooltip,
+		controlledBy,
 		workspaceName,
 		tabName,
 	});
@@ -152,7 +159,7 @@ export function AgentRow({
 						>
 							{text.primary}
 						</span>
-						<HostChip workspaceId={workspaceId} />
+						<HostChip workspaceId={workspaceId} canShrink />
 						{flag && (
 							<span
 								className="flex-shrink-0 flex items-center"
@@ -161,6 +168,7 @@ export function AgentRow({
 								<BellRing size={11} />
 							</span>
 						)}
+						<ControlBadge paneId={paneId} inRow />
 					</span>
 					<span
 						className="truncate"

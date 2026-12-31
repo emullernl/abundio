@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { agentRowText, agentRowTitle } from "../agentRowTitle";
+import {
+	agentRowText,
+	agentRowTitle,
+	controlledByText,
+} from "../agentRowTitle";
 
 describe("agentRowTitle", () => {
 	it("uses the Agent's own terminal title", () => {
@@ -56,6 +60,17 @@ describe("agentRowText", () => {
 			"3/5 tests",
 			"Wants your attention: Need a key",
 		]);
+	});
+	it("tooltip ends with who is driving the pane, only while driven", () => {
+		const line = "Claude 2 is controlling this pane through Agent control";
+		expect(controlledByText("Claude 2")).toBe(line);
+		const driven = agentRowText({
+			...base,
+			flagMessage: "Need a key",
+			controlledBy: "Claude 2",
+		});
+		expect(driven.tooltip.endsWith(`\n${line}`)).toBe(true);
+		expect(agentRowText(base).tooltip).not.toContain("controlling");
 	});
 	it("tooltip says how many subagents run", () => {
 		const t = agentRowText({

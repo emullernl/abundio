@@ -18,6 +18,10 @@ vi.mock("../../../lib/orchestratorSession", () => ({
 }));
 
 import type { PaneNode, WorkspaceWithTabs } from "../../../lib/types";
+import {
+	BADGE_MIN_VISIBLE_MS,
+	useControlBadgeStore,
+} from "../../../stores/controlBadgeStore";
 import { useOrchestratorStore } from "../../../stores/orchestratorStore";
 import {
 	type PtyActivityEntry,
@@ -142,6 +146,7 @@ beforeEach(() => {
 		orchestratorViewOpen: false,
 	});
 	useSettingsStore.setState({ agentsListGrouped: true });
+	useControlBadgeStore.setState({ badges: {} });
 });
 
 function groupLabels(): string[] {
@@ -336,6 +341,52 @@ describe("AgentsList", () => {
 		expect(count()).toBe("· 0");
 	});
 
+	describe("the Control badge", () => {
+		const badge = (row: Element) =>
+			row.querySelector('[data-testid="control-badge"]');
+		const begin = (paneId: string, by: string) => {
+			let end = () => {};
+			act(() => {
+				end = useControlBadgeStore.getState().begin(paneId, by);
+			});
+			return () => act(() => end());
+		};
+		afterEach(() => vi.useRealTimers());
+
+		it("is on the driven pane's row only, grouped and flat", () => {
+			begin("pa1", "Claude 2");
+			for (const grouped of [true, false]) {
+				useSettingsStore.setState({ agentsListGrouped: grouped });
+				render();
+				const driven = rows().filter((r) => badge(r));
+				expect(driven).toHaveLength(1);
+				expect(driven[0].title).toContain("Workspace alpha");
+				expect(badge(driven[0])?.textContent).toBe("← Claude 2");
+				// The row's tooltip names the caller; the badge has none of its own.
+				expect(driven[0].title).toMatch(/\nClaude 2 is controlling this pane/);
+				expect(badge(driven[0])?.hasAttribute("title")).toBe(false);
+			}
+		});
+
+		it("goes away once the call is over and was seen", () => {
+			vi.useFakeTimers();
+			render();
+			const end = begin("pa1", "Claude 2");
+			end();
+			expect(badge(rows()[0])).not.toBeNull();
+			act(() => vi.advanceTimersByTime(BADGE_MIN_VISIBLE_MS));
+			expect(badge(rows()[0])).toBeNull();
+			expect(rows()[0].title).not.toContain("controlling");
+		});
+
+		it("does the row's Switch to on a click", () => {
+			begin("pa1", "Claude 2");
+			render();
+			act(() => (badge(rows()[0]) as HTMLElement).click());
+			expect(switchToPane).toHaveBeenCalledExactlyOnceWith("pa1");
+		});
+	});
+
 	describe("the Orchestrator (ADR-0106)", () => {
 		const orchestrator = (): WorkspaceWithTabs => ({
 			...ws(
@@ -379,6 +430,17 @@ describe("AgentsList", () => {
 			render();
 			// Its card carries no label.
 			expect(groupLabels()).toEqual(["alpha", "beta"]);
+		});
+
+		it("shows the Control badge while another Agent drives it", () => {
+			add(["o"]);
+			act(() => {
+				useControlBadgeStore.getState().begin("po", "Claude 2");
+			});
+			render();
+			expect(
+				rows()[0].querySelector('[data-testid="control-badge"]')?.textContent,
+			).toBe("← Claude 2");
 		});
 
 		it("switches to its own pane on a click, and draws that row selected", () => {
