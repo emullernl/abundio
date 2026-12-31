@@ -4,11 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const addTab = vi.fn();
 const removeTab = vi.fn(() => Promise.resolve());
 const selectTab = vi.fn(() => Promise.resolve());
+const reorderTabs = vi.fn();
 vi.mock("../ipc", async (orig) => ({
 	...(await orig<typeof import("../ipc")>()),
 	orchestrator: {
 		addTab: (...a: unknown[]) => addTab(...a),
 		removeTab: (...a: unknown[]) => removeTab(...(a as [])),
+		reorderTabs: (...a: unknown[]) => reorderTabs(...a),
+		tabs: () => Promise.reject(new Error("offline")),
 		selectTab: (...a: unknown[]) => selectTab(...(a as [])),
 	},
 }));
@@ -16,6 +19,7 @@ vi.mock("../ipc", async (orig) => ({
 const {
 	closeOrchestratorTab,
 	openOrchestratorFile,
+	reorderOrchestratorTabs,
 	requestCloseOrchestratorTab,
 	tabLabel,
 	tabTitle,
@@ -92,6 +96,26 @@ describe("orchestratorTabs", () => {
 		expect(useOrchestratorStore.getState().fileTabs.map((t) => t.id)).toEqual([
 			"a",
 		]);
+	});
+
+	it("puts file tabs in another order, and back when it cannot be saved", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const ids = () => useOrchestratorStore.getState().fileTabs.map((t) => t.id);
+		useOrchestratorStore.setState({
+			fileTabs: [tab("a"), tab("b"), tab("c")],
+			selectedTabId: "b",
+		});
+		reorderTabs.mockResolvedValueOnce(["c", "a", "b"]);
+		reorderOrchestratorTabs(["c", "a", "b"]);
+		expect(ids()).toEqual(["c", "a", "b"]);
+		await vi.waitFor(() => expect(reorderTabs).toHaveBeenCalledOnce());
+		await Promise.resolve();
+		reorderTabs.mockRejectedValueOnce(new Error("no"));
+		reorderOrchestratorTabs(["b", "c", "a"]);
+		expect(ids()).toEqual(["b", "c", "a"]);
+		await vi.waitFor(() => expect(ids()).toEqual(["c", "a", "b"]));
+		expect(useOrchestratorStore.getState().selectedTabId).toBe("b");
+		warn.mockRestore();
 	});
 
 	it("searches every work Workspace not missing, or the ones asked", () => {

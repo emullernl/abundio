@@ -62,6 +62,8 @@ import { dropRemovedWorktrees } from "../lib/removedWorktrees";
 import { relaunchCommandForPane, terminalNodes } from "../lib/sessionResume";
 import { PROFILE_CONTAINER } from "../lib/sharedContainer";
 import { FIRST_TAB_NAME, nextTabName } from "../lib/tabName";
+import { inOrder } from "../lib/tabOrder";
+import { createTabOrderSaver } from "../lib/tabOrderSaver";
 import {
 	detachTerminal,
 	followReplacedPty,
@@ -82,6 +84,7 @@ import {
 	assertWorkspaceReachable,
 	tabUnreachable,
 	UnreachableError,
+	workspaceUnreachable,
 } from "../lib/workspaceReach";
 import {
 	closeOnHost,
@@ -417,6 +420,9 @@ interface WorkspaceState {
 		},
 	) => Promise<Tab>;
 	closeTab: (tabId: string) => Promise<void>;
+	/** Put a Workspace's Tabs in this order. The active Tab, the focused pane
+	 *  and the layouts stay as they are. */
+	reorderTabs: (workspaceId: string, tabIds: string[]) => void;
 	setActiveTab: (workspaceId: string, tabId: string) => void;
 	renameTab: (tabId: string, name: string) => Promise<void>;
 
@@ -706,7 +712,7 @@ export function mergeRemoteWorkspaces(
 	prepared = false,
 	/** This Window was away from their Host: the Tabs it keeps for which this
 	 *  holds take each pane's Agent, session and handle from `fresh`, which
-	 *  may have changed meanwhile. */
+	 *  may have changed meanwhile, and all of them its order. */
 	back: ((tabId: string) => boolean) | null = null,
 ): Pick<WorkspaceState, "workspaces" | "activeWorkspaceId"> & {
 	removedIds: string[];
@@ -717,7 +723,12 @@ export function mergeRemoteWorkspaces(
 		if (have) {
 			return {
 				...w,
-				tabs: back ? tabsWithAgentsOf(have.tabs, w, back) : have.tabs,
+				tabs: back
+					? tabsInOrder(
+							tabsWithAgentsOf(have.tabs, w, back),
+							w.tabs.map((t) => t.id),
+						)
+					: have.tabs,
 			};
 		}
 		if (prepared) return w;
@@ -1054,6 +1065,14 @@ export function mergeRemoteTabs(
 		}
 	}
 	return { workspaces, activeTabByWorkspace, focusedPaneId, removedTabIds };
+}
+
+/** The Tabs in this order. Some code goes by `position`, other code by the
+ *  list, so both change; a Tab that keeps its place keeps its identity. */
+function tabsInOrder(tabs: Tab[], ids: string[]): Tab[] {
+	return inOrder(tabs, ids).map((t, i) =>
+		t.position === i ? t : { ...t, position: i },
+	);
 }
 
 interface PersistedFileTab {
@@ -1982,6 +2001,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 				[workspace.id]: newActiveTabId,
 			},
 		}));
+	},
+
+	reorderTabs: (workspaceId, tabIds) => {
+		if (workspaceUnreachable(workspaceId)) return;
+		tabOrder.move(workspaceId, tabIds);
 	},
 
 	setActiveTab: (workspaceId, tabId) => {
@@ -2980,8 +3004,26 @@ onSharedFromRust<WorkspacesChanged & { fromHost?: string }>(
 	},
 );
 
+const tabOrder = createTabOrderSaver({
+	read: (workspaceId) =>
+		useWorkspaceStore
+			.getState()
+			.workspaces.find((w) => w.id === workspaceId)
+			?.tabs.map((t) => t.id) ?? null,
+	show: (workspaceId, ids) =>
+		useWorkspaceStore.setState((state) => ({
+			workspaces: state.workspaces.map((w) =>
+				w.id === workspaceId ? { ...w, tabs: tabsInOrder(w.tabs, ids) } : w,
+			),
+		})),
+	save: (workspaceId, ids) => tabsApi.reorder(workspaceId, ids),
+	load: async (workspaceId) =>
+		(await tabsApi.list(workspaceId)).map((t) => t.id),
+});
+
 // Another Window of this Profile created, closed, renamed or moved a Tab.
 onTabsFromRust((change) => {
+	tabOrder.changedElsewhere(change.workspaceId);
 	const merged = mergeRemoteTabs(useWorkspaceStore.getState(), change);
 	if (!merged) return;
 	const { removedTabIds, ...next } = merged;

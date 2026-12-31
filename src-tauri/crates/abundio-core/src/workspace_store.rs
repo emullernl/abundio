@@ -431,6 +431,19 @@ pub struct WorkspaceStore {
     pub conn: Mutex<Connection>,
 }
 
+/// The order `current` gets from a Window's list: its ids first, each once,
+/// without the ones that are not in `current`; then what the list misses (a
+/// Tab another Window just made), in its old order.
+fn full_order(current: &[String], ids: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(current.len());
+    for id in ids.iter().filter(|id| current.contains(id)).chain(current) {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
+}
+
 impl WorkspaceStore {
     pub fn new(conn: Connection) -> Self {
         Self {
@@ -917,6 +930,14 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Puts the Profile's file tabs in the order of `ids` and returns the
+    /// order they ended up in (see `full_order`).
+    pub fn reorder_orchestrator_tabs(&self, profile_id: &str, ids: &[String]) -> Result<Vec<String>, AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        let order_by = "position ASC, created_at ASC";
+        Self::reorder_rows(&conn, "orchestrator_tabs", "profile_id", profile_id, order_by, ids).map(|(order, _)| order)
+    }
+
     pub fn remove_orchestrator_tab(&self, profile_id: &str, id: &str) -> Result<(), AbundioError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1047,6 +1068,43 @@ impl WorkspaceStore {
         conn.execute(&sql, param_refs.as_slice())?;
 
         Ok(())
+    }
+
+    /// Puts a Workspace's Tabs in the order of `ids` and returns the order
+    /// they ended up in (see `full_order`), and whether that changed it.
+    pub fn reorder_tabs(&self, workspace_id: &str, ids: &[String]) -> Result<(Vec<String>, bool), AbundioError> {
+        let conn = self.conn.lock().unwrap();
+        Self::reorder_rows(&conn, "tabs", "workspace_id", workspace_id, "position ASC", ids)
+    }
+
+    /// Writes the positions of the rows of `table` that belong to `owner`, all
+    /// or none; nothing when they are in that order already (then `false`). The
+    /// names are ours, never a caller's.
+    fn reorder_rows(
+        conn: &Connection,
+        table: &str,
+        owner_column: &str,
+        owner: &str,
+        order_by: &str,
+        ids: &[String],
+    ) -> Result<(Vec<String>, bool), AbundioError> {
+        let tx = conn.unchecked_transaction()?;
+        let current = tx
+            .prepare(&format!("SELECT id FROM {table} WHERE {owner_column} = ?1 ORDER BY {order_by}"))?
+            .query_map([owner], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let order = full_order(&current, ids);
+        if order == current {
+            return Ok((order, false));
+        }
+        {
+            let mut stmt = tx.prepare(&format!("UPDATE {table} SET position = ?1 WHERE id = ?2"))?;
+            for (i, id) in order.iter().enumerate() {
+                stmt.execute(rusqlite::params![i as i64, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok((order, true))
     }
 
     pub fn delete_tab(&self, id: &str) -> Result<(), AbundioError> {
@@ -2628,6 +2686,49 @@ mod tests {
         assert_eq!(workspaces[0].workspace.name, "C");
         assert_eq!(workspaces[1].workspace.name, "A");
         assert_eq!(workspaces[2].workspace.name, "B");
+    }
+
+    fn tab_ids(store: &WorkspaceStore, workspace_id: &str) -> Vec<String> {
+        store.list_tabs(workspace_id).unwrap().into_iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn reorder_tabs_keeps_the_new_order_and_puts_a_new_tab_last() {
+        let store = test_store();
+        let ws = store.create("A", "/a", DEFAULT_PID).unwrap();
+        let ws_id = ws.workspace.id.clone();
+        let a = ws.tabs[0].id.clone();
+        let b = store.create_tab(&ws_id, "B").unwrap().id;
+        let c = store.create_tab(&ws_id, "C").unwrap().id;
+        let wanted = vec![c.clone(), a.clone(), b.clone()];
+        assert_eq!(store.reorder_tabs(&ws_id, &wanted).unwrap(), (wanted.clone(), true));
+        assert_eq!(store.reorder_tabs(&ws_id, &wanted).unwrap(), (wanted.clone(), false));
+        assert_eq!(tab_ids(&store, &ws_id), wanted);
+        let d = store.create_tab(&ws_id, "D").unwrap().id;
+        assert_eq!(tab_ids(&store, &ws_id), [c, a, b, d]);
+    }
+
+    #[test]
+    fn reorder_tabs_ignores_strangers_and_keeps_missing_tabs_at_the_end() {
+        let store = test_store();
+        let ws = store.create("A", "/a", DEFAULT_PID).unwrap();
+        let other = store.create("B", "/b", DEFAULT_PID).unwrap();
+        let ws_id = ws.workspace.id.clone();
+        let a = ws.tabs[0].id.clone();
+        let b = store.create_tab(&ws_id, "B").unwrap().id;
+        let gone = store.create_tab(&ws_id, "gone").unwrap().id;
+        let c = store.create_tab(&ws_id, "C").unwrap().id;
+        // A closed Tab leaves a gap in the positions.
+        store.delete_tab(&gone).unwrap();
+        let foreign = other.tabs[0].id.clone();
+        let foreign_position = other.tabs[0].position;
+        let list = [foreign.clone(), c.clone(), gone, c.clone()];
+        assert_eq!(store.reorder_tabs(&ws_id, &list).unwrap().0, [c, a, b]);
+        let positions: Vec<_> = store.list_tabs(&ws_id).unwrap().iter().map(|t| t.position).collect();
+        assert_eq!(positions, [0, 1, 2]);
+        let theirs = store.list_tabs(&other.workspace.id).unwrap();
+        assert_eq!((theirs[0].id.clone(), theirs[0].position), (foreign, foreign_position));
+        assert!(store.reorder_tabs("nope", &list).unwrap().0.is_empty());
     }
 
     #[test]

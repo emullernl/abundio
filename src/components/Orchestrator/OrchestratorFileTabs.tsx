@@ -19,6 +19,7 @@ import { useOrchestratorStore } from "../../stores/orchestratorStore";
 import { useWindowUiStore, viewCovered } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { FilePane } from "../FileViewer/FilePane";
+import { TabPanels } from "../TabPanels";
 
 /**
  * The files open in **Orchestrator tabs** (ADR-0058), each a File pane of
@@ -83,23 +84,17 @@ export function OrchestratorFileTabs({ topOffset }: { topOffset: number }) {
 				background: "var(--bg-primary)",
 			}}
 		>
-			{tabs.map((tab) => {
-				const ws = workspaces.find((w) => w.id === tab.workspaceId);
-				if (!ws) return null;
-				const paneId = tabPaneId(tab.id);
-				const isSelected = tab.id === selected;
-				return (
-					<div
-						key={tab.id}
-						className="absolute inset-0"
-						style={{ display: isSelected ? "block" : "none" }}
-					>
+			<TabPanels tabs={tabs} activeId={selected}>
+				{(tab) => {
+					const ws = workspaces.find((w) => w.id === tab.workspaceId);
+					if (!ws) return null;
+					return (
 						<TabBody
 							tab={tab}
-							paneId={paneId}
+							paneId={tabPaneId(tab.id)}
 							cwd={ws.rootFolder}
 							workspaceId={ws.id}
-							isFocused={shown && isSelected && focused}
+							isFocused={shown && tab.id === selected && focused}
 							onFocus={() =>
 								useOrchestratorStore
 									.getState()
@@ -107,9 +102,9 @@ export function OrchestratorFileTabs({ topOffset }: { topOffset: number }) {
 							}
 							onClose={() => requestCloseOrchestratorTab(tab.id)}
 						/>
-					</div>
-				);
-			})}
+					);
+				}}
+			</TabPanels>
 		</div>
 	);
 }

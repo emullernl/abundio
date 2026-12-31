@@ -775,6 +775,10 @@ export const orchestrator = {
 		}),
 	removeTab: (profileId: string, id: string) =>
 		invoke<void>("orchestrator_tab_remove", { profileId, id }),
+	/** Put the file tabs in this order. Answers the order they ended up in,
+	 *  with tabs this Window does not know yet at the end. */
+	reorderTabs: (profileId: string, ids: string[]) =>
+		invoke<string[]>("orchestrator_tab_reorder", { profileId, ids }),
 	selectTab: (profileId: string, id: string | null) =>
 		invoke<void>("orchestrator_tab_select", { profileId, id }),
 	setTabView: (profileId: string, id: string, view: MarkdownView) =>
@@ -1226,6 +1230,11 @@ export const tabs = {
 		invoke<void>("tab_update", { id, updates }),
 
 	delete: (id: string) => invoke<void>("tab_delete", { id }),
+
+	/** Put a Workspace's Tabs in this order. Answers the order they ended up
+	 *  in, with Tabs this Window does not know yet at the end. */
+	reorder: (workspaceId: string, ids: string[]) =>
+		invoke<string[]>("tab_reorder", { workspaceId, ids }),
 };
 
 /** A suspended multi-step git operation. Read-only: Abundio never continues

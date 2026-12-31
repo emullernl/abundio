@@ -25,6 +25,10 @@ vi.mock("../../lib/ipc", () => ({
 		create: vi.fn(),
 		delete: vi.fn(() => Promise.resolve()),
 		update: vi.fn(() => Promise.resolve()),
+		list: vi.fn(() => Promise.reject(new Error("offline"))),
+		reorder: vi.fn((_workspaceId: string, ids: string[]) =>
+			Promise.resolve(ids),
+		),
 	},
 	pty: {
 		deleteLog: vi.fn(() => Promise.resolve()),
@@ -294,6 +298,20 @@ describe("workspaceStore", () => {
 		});
 	});
 
+	it("mergeRemoteWorkspaces: back on a Host, takes over the order Tabs got meanwhile", () => {
+		const list = (...ids: string[]) =>
+			ids.map((id, position) => makeTab({ id, position }));
+		const mine = makeWorkspace({ id: "a", tabs: list("x", "y", "z") });
+		const fresh = makeWorkspace({ id: "a", tabs: list("z", "x", "y") });
+		const state = { workspaces: [mine], activeWorkspaceId: "a" };
+		const back = mergeRemoteWorkspaces(state, [fresh], true, () => false);
+		expect(back.workspaces[0].tabs.map((t) => [t.id, t.position])).toEqual([
+			["z", 0],
+			["x", 1],
+			["y", 2],
+		]);
+	});
+
 	describe("loadWorkspaces", () => {
 		it("sets workspacesInitialized to true after loading", async () => {
 			const { workspaces } = await import("../../lib/ipc");
@@ -534,6 +552,63 @@ describe("workspaceStore", () => {
 			expect(
 				useWorkspaceStore.getState().activeTabByWorkspace["workspace-1"],
 			).toBe("tab-2");
+		});
+	});
+
+	describe("reorderTabs", () => {
+		const three = () => {
+			const list = ["a", "b", "c"].map((id, position) =>
+				makeTab({ id, position }),
+			);
+			useWorkspaceStore.setState({
+				workspaces: [makeWorkspace({ id: "w", tabs: list })],
+				activeWorkspaceId: "w",
+				activeTabByWorkspace: { w: "b" },
+				focusedPaneId: "pane",
+			});
+			return list;
+		};
+		const shown = () =>
+			useWorkspaceStore
+				.getState()
+				.workspaces[0].tabs.map((t) => [t.id, t.position]);
+
+		it("changes list order and positions alike, and nothing else", async () => {
+			vi.mocked(tabs.update).mockClear();
+			const [a, , c] = three();
+			useWorkspaceStore.getState().reorderTabs("w", ["b", "a", "c"]);
+			expect(shown()).toEqual([
+				["b", 0],
+				["a", 1],
+				["c", 2],
+			]);
+			await vi.waitFor(() =>
+				expect(tabs.reorder).toHaveBeenLastCalledWith("w", ["b", "a", "c"]),
+			);
+			const state = useWorkspaceStore.getState();
+			// One that keeps its place is not drawn again; the layouts stay.
+			expect(state.workspaces[0].tabs[2]).toBe(c);
+			expect(state.workspaces[0].tabs[1].layoutJson).toBe(a.layoutJson);
+			expect(state.activeTabByWorkspace.w).toBe("b");
+			expect(state.focusedPaneId).toBe("pane");
+			expect(tabs.update).not.toHaveBeenCalled();
+		});
+
+		it("goes back to the old order when it could not be saved", async () => {
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			vi.mocked(tabs.reorder).mockRejectedValueOnce(new Error("offline"));
+			three();
+			useWorkspaceStore.getState().reorderTabs("w", ["c", "b", "a"]);
+			expect(shown()[0]).toEqual(["c", 0]);
+			await vi.waitFor(() =>
+				expect(shown()).toEqual([
+					["a", 0],
+					["b", 1],
+					["c", 2],
+				]),
+			);
+			expect(warn).toHaveBeenCalled();
+			warn.mockRestore();
 		});
 	});
 

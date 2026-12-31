@@ -493,6 +493,13 @@ pub fn orchestrator_tab_remove(
 ) -> Result<(), AbundioError> {
     store.remove_orchestrator_tab(&profile_id, &id)
 }
+pub fn orchestrator_tab_reorder(
+    store: &WorkspaceStore,
+    profile_id: String,
+    ids: Vec<String>,
+) -> Result<Vec<String>, AbundioError> {
+    store.reorder_orchestrator_tabs(&profile_id, &ids)
+}
 pub fn orchestrator_tab_set_view(
     store: &WorkspaceStore,
     profile_id: String,
@@ -814,6 +821,33 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    #[test]
+    fn file_tabs_keep_the_order_the_user_gave_them() {
+        let store = test_store();
+        let ws = store.create("w", "/w", PID).unwrap().workspace.id;
+        let add = |path: &str| {
+            let tab = NewOrchestratorTab {
+                workspace_id: ws.clone(),
+                kind: "file".into(),
+                path: path.into(),
+                commit_oid: None,
+                view: None,
+            };
+            store.add_orchestrator_tab(PID, tab).unwrap().id
+        };
+        let listed = || store.orchestrator_tabs(PID).unwrap().0.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        let (a, b, c) = (add("/w/a"), add("/w/b"), add("/w/c"));
+        // One it does not know is ignored, one missing follows at the end.
+        let order = store.reorder_orchestrator_tabs(PID, &[c.clone(), "nope".into(), a.clone()]).unwrap();
+        assert_eq!(order, [c.clone(), a.clone(), b.clone()]);
+        assert_eq!(listed(), order);
+        // Another Profile's list never moves these.
+        assert!(store.reorder_orchestrator_tabs("someone-else", &[a.clone()]).unwrap().is_empty());
+        assert_eq!(listed(), order);
+        let d = add("/w/d");
+        assert_eq!(listed(), [c, a, b, d]);
     }
 
     #[test]
