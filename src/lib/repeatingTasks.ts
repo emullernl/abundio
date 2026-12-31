@@ -98,7 +98,10 @@ export const automaticName = (input: string): string =>
 	taskTabName({ kind: "text", input });
 
 /** What the Name field starts with when `task` is edited: empty for an
- *  automatic name, so that it goes on following the text. */
+ *  automatic name, so that it goes on following the text. Nothing records
+ *  where a name came from: one typed that equals the automatic one counts as
+ *  automatic, and an automatic one left behind when an Agent changed the text
+ *  counts as typed. */
 export function nameFieldOf(
 	task: Pick<RepeatingTaskInput, "name" | "input">,
 ): string {

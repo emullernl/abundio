@@ -102,7 +102,8 @@ function Overview({ topOffset }: { topOffset: number }) {
 		[sections, workspaces],
 	);
 	// A picked Workspace whose last task went is no pick any more, also not
-	// once it has tasks again.
+	// once it has tasks again. This relies on a Host that is away keeping the
+	// tasks last read from it: only leaving it takes them out of the store.
 	const live = livePicks(sections, picked);
 	const gone = live.length !== picked.length;
 	useEffect(() => {

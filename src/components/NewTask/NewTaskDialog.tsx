@@ -436,7 +436,8 @@ export function NewTaskDialog({ request }: { request: NewTaskRequest }) {
 				activity.markWorkspaceOpened(ws.id);
 			const ui = useWindowUiStore.getState();
 			// A new task must not seem lost behind the overview's filter.
-			if (!edited && !ui.repeatingTasksWorkspaceIds.includes(ws.id))
+			const filter = ui.repeatingTasksWorkspaceIds;
+			if (!edited && filter.length > 0 && !filter.includes(ws.id))
 				ui.setRepeatingTasksWorkspaceIds([]);
 			close();
 			ui.setRepeatingTasksOpen(true);
