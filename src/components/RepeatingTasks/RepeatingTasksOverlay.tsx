@@ -3,30 +3,30 @@ import { useEffect, useMemo, useState } from "react";
 import { hasOverlay } from "../../hooks/useEscapeKey";
 import { useShortcutLabel } from "../../hooks/useShortcutLabel";
 import { openNewTask } from "../../lib/openNewTask";
-import type { RepeatingTask } from "../../lib/repeatingTasks";
 import { useJoinedStore } from "../../stores/joinedStore";
+import { useProfileStore } from "../../stores/profileStore";
 import {
 	OWN_TASKS,
 	useRepeatingTasksStore,
 } from "../../stores/repeatingTasksStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import { useWindowUiStore } from "../../stores/windowUiStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { secondaryButtonClass } from "../PromptActions/fieldStyles";
+import { NothingListed } from "./NothingListed";
 import { RepeatingTaskCard } from "./RepeatingTaskCard";
+import { TaskListControls } from "./TaskListControls";
+import {
+	filterSections,
+	livePicks,
+	sortTasks,
+	type TaskSection,
+	taskWorkspaceOptions,
+	workspaceName,
+} from "./taskList";
 
 /** How often the countdowns and running times are drawn again. */
 const TICK_MS = 10_000;
-
-/** The tasks of one backend, for its section. */
-interface TaskSection {
-	source: string;
-	hostId: string | null;
-	/** Null for this Window's own, with no heading beside it. */
-	title: string | null;
-	offline: boolean;
-	error: string | undefined;
-	tasks: RepeatingTask[];
-}
 
 /**
  * The overview of every **Repeating task** of the Profile (ADR-0103), those
@@ -46,6 +46,11 @@ function Overview({ topOffset }: { topOffset: number }) {
 	const joined = useJoinedStore((s) => s.entries);
 	const links = useJoinedStore((s) => s.links);
 	const workspaces = useWorkspaceStore((s) => s.workspaces);
+	const ownHost = useProfileStore((s) => s.remote?.hostName);
+	const picked = useWindowUiStore((s) => s.repeatingTasksWorkspaceIds);
+	const setPicked = useWindowUiStore((s) => s.setRepeatingTasksWorkspaceIds);
+	const sort = useSettingsStore((s) => s.repeatingTasksSort);
+	const setSort = useSettingsStore((s) => s.setRepeatingTasksSort);
 
 	const [now, setNow] = useState(() => Date.now());
 	useEffect(() => {
@@ -75,6 +80,7 @@ function Overview({ topOffset }: { topOffset: number }) {
 				source: OWN_TASKS,
 				hostId: null,
 				title: null,
+				machine: ownHost ?? "This computer",
 				offline: false,
 				error: errors[OWN_TASKS],
 				tasks: bySource[OWN_TASKS] ?? [],
@@ -83,16 +89,31 @@ function Overview({ topOffset }: { topOffset: number }) {
 				source: e.hostId,
 				hostId: e.hostId,
 				title: `${e.hostName} · ${e.remoteProfileName}`,
+				machine: e.hostName,
 				offline: links[e.hostId]?.state !== "online",
 				error: errors[e.hostId],
 				tasks: bySource[e.hostId] ?? [],
 			})),
 		],
-		[bySource, errors, joined, links],
+		[bySource, errors, joined, links, ownHost],
 	);
-	const shown = sections.filter((s) => s.tasks.length > 0 || s.error);
-	const nameOf = (id: string) =>
-		workspaces.find((w) => w.id === id)?.name ?? "Workspace";
+	const options = useMemo(
+		() => taskWorkspaceOptions(sections, workspaces),
+		[sections, workspaces],
+	);
+	// A picked Workspace whose last task went is no pick any more, also not
+	// once it has tasks again.
+	const live = livePicks(sections, picked);
+	const gone = live.length !== picked.length;
+	useEffect(() => {
+		if (gone) setPicked(livePicks(sections, picked));
+	}, [gone, sections, picked, setPicked]);
+	// However the overview closes, its filter goes with it.
+	useEffect(() => () => setPicked([]), [setPicked]);
+	const clearFilter = () => setPicked([]);
+
+	const nameOf = (id: string) => workspaceName(workspaces, id);
+	const shown = filterSections(sections, live);
 
 	return (
 		<div
@@ -111,6 +132,7 @@ function Overview({ topOffset }: { topOffset: number }) {
 			<header
 				style={{
 					display: "flex",
+					flexWrap: "wrap",
 					alignItems: "center",
 					gap: 10,
 					padding: "12px 18px",
@@ -124,6 +146,15 @@ function Overview({ topOffset }: { topOffset: number }) {
 				>
 					Repeating tasks
 				</h2>
+				{options.length > 0 && (
+					<TaskListControls
+						options={options}
+						picked={live}
+						onPick={setPicked}
+						sort={sort}
+						onSort={setSort}
+					/>
+				)}
 				<button
 					type="button"
 					onClick={() => openNewTask()}
@@ -134,6 +165,7 @@ function Overview({ topOffset }: { topOffset: number }) {
 						padding: "0 10px",
 						borderRadius: 6,
 						fontSize: 12,
+						whiteSpace: "nowrap",
 					}}
 				>
 					<Plus size={13} />
@@ -163,24 +195,7 @@ function Overview({ topOffset }: { topOffset: number }) {
 					}}
 				>
 					{shown.length === 0 && (
-						<div
-							style={{
-								display: "flex",
-								flexDirection: "column",
-								alignItems: "center",
-								justifyContent: "center",
-								textAlign: "center",
-								minHeight: 280,
-								gap: 8,
-								fontSize: 14,
-								color: "var(--fg-primary)",
-							}}
-						>
-							No repeating tasks yet.
-							<span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-								Describe a task in New task and choose how it repeats.
-							</span>
-						</div>
+						<NothingListed filtered={live.length > 0} onClear={clearFilter} />
 					)}
 					{shown.map((s) => (
 						<section
@@ -209,7 +224,7 @@ function Overview({ topOffset }: { topOffset: number }) {
 									Couldn’t read these tasks: {s.error}
 								</div>
 							)}
-							{s.tasks.map((t) => (
+							{sortTasks(s.tasks, sort, nameOf, now).map((t) => (
 								<RepeatingTaskCard
 									key={t.id}
 									task={t}

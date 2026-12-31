@@ -16,14 +16,15 @@ A **Repeating task** is a task that Abundio starts for you over and over: every 
    - **On an interval**: every so many minutes, hours or days, counted from one start to the next. At least 1 minute, at most 4 weeks. The first run starts right away.
    - **At set times**: on the weekdays you pick, at one time of day. The time is in the time zone of the computer you made the task on, also when it runs on a Host elsewhere.
    - **Back-to-back**: the next run starts when the last one ends, after a pause if you fill one in. The first run starts right away.
-3. Set limits if you want them:
+3. Give it a **Name** if you like, in the field under the text; it can have at most 200 characters. Left empty, the name is made from the first words of the task, and the field shows what it will be. The name is what you see in the overview, in notifications and on the Tab of each run.
+4. Set limits if you want them:
    - **Stop after (runs)**: the task ends after this many runs. Runs with [nothing to do](#when-there-is-nothing-to-do) do not count.
    - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
    - **Ends**: **Never**, or **On a date**. A date starts at one week from today, at the end of the day; change it as you like. Without a time the task ends at the end of that day.
-4. Under **Where**, choose where each run happens:
+5. Under **Where**, choose where each run happens:
    - **New tab**: each run gets a Tab of its own, in the background. Under **Agent**, pick which kind of Agent it starts.
    - **Existing agent**: pick one of the Agents running in the Workspace. Each run replaces the session in its pane with a fresh one of the same kind, and waits while that Agent is busy or you are typing there. If only one Agent can be used, it is already picked. An Agent that cannot be used is greyed out and says why.
-5. Click **Save and repeat**. The overview opens with your task in it, and a closed Workspace is opened.
+6. Click **Save and repeat**. The overview opens with your task in it, and a closed Workspace is opened.
 
 A run never takes your keyboard focus and never switches your view.
 
@@ -137,13 +138,24 @@ Open it with **Cmd+Shift+R** (macOS) / **Ctrl+Shift+R** (Windows/Linux), the but
 
 It lists every repeating task of the Profile's Workspaces, also those on [Hosts](remote-hosts.md) you have joined. For each task you see when the next run starts, how many runs there were and how the last one ended. Click **Runs** to see the last 50 runs, and click a run to read the Agent's own summary, or the end of its screen if it left none.
 
+### Filter and sort
+
+The controls at the top of the overview help when you have many tasks:
+
+- **All workspaces**: tick one or more Workspaces to see only their tasks, also those on Hosts. The menu lists only Workspaces that have repeating tasks. A git worktree is a Workspace of its own here. **Clear filter** shows everything again. The filter is also cleared when you close the overview, and when you save a new task that it would hide.
+- **Sort by**: **Name** (the default), **Last run**, **Next run**, **Status** or **Workspace**. By status, tasks that wait for you come first. The button beside it reverses the order. Tasks that have never run, or have no next run, stay at the end. Your choice is kept, also after a restart.
+
+The tasks of each Host stay in their own section, sorted in the same way.
+
+### What you can do with a task
+
 With the buttons on a task you can:
 
 - **Go to agent**: jump to the pane of the current or last run, while it exists.
 - **Run now**: start a run at once, also of a paused task.
 - **Stop run**: end the run that is going on. Its pane stays.
 - **Pause** and **Resume**: a run that is going on finishes first when you pause.
-- **Edit**: change anything about the task except its Workspace. The change counts from the next run.
+- **Edit**: change anything about the task except its Workspace. The change counts from the next run. A name you or an Agent chose stays when you change the text; empty the **Name** field to get one made from the text again. A Tab that is already open keeps its name.
 - **Delete**: remove the task and its past runs. A run that is going on continues as an ordinary Agent.
 
 A task that has reached its number of runs or its end date can be resumed only after you raise that limit.

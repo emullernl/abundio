@@ -17,7 +17,10 @@ vi.mock("../../../lib/ipc", async (orig) => ({
 import type { RepeatingRun, RepeatingTask } from "../../../lib/repeatingTasks";
 import { useJoinedStore } from "../../../stores/joinedStore";
 import { useRepeatingTasksStore } from "../../../stores/repeatingTasksStore";
+import { useSettingsStore } from "../../../stores/settingsStore";
 import { useWindowUiStore } from "../../../stores/windowUiStore";
+import { useWorkspaceStore } from "../../../stores/workspaceStore";
+import { NothingListed } from "../NothingListed";
 import { RepeatingTasksOverlay } from "../RepeatingTasksOverlay";
 
 const task = (change: Partial<RepeatingTask> = {}): RepeatingTask => ({
@@ -73,7 +76,12 @@ describe("RepeatingTasksOverlay", () => {
 		useWindowUiStore.setState({
 			repeatingTasksOpen: true,
 			newTaskRequest: null,
+			repeatingTasksWorkspaceIds: [],
 		});
+		useSettingsStore.setState({
+			repeatingTasksSort: { by: "name", reversed: false },
+		});
+		useWorkspaceStore.setState({ workspaces: [] });
 	});
 	afterEach(() => {
 		act(() => root.unmount());
@@ -219,6 +227,144 @@ describe("RepeatingTasksOverlay", () => {
 			workspaceId: "w1",
 			repeating: t,
 		});
+	});
+
+	const names = () =>
+		[...box.querySelectorAll("article")].map((a) =>
+			a.getAttribute("aria-label"),
+		);
+	const option = (label: string) =>
+		[...document.querySelectorAll('[role="option"]')].find((o) =>
+			o.textContent?.startsWith(label),
+		);
+	const picked = () => useWindowUiStore.getState().repeatingTasksWorkspaceIds;
+	/** Two own Workspaces, and one on the joined Host "Box". */
+	const takeSeveral = () => {
+		useWorkspaceStore.setState({
+			workspaces: ["One", "Two", "Three"].map((name, i) => ({
+				id: `w${i + 1}`,
+				name,
+				rootFolder: `/dev/${name}`,
+				tabs: [],
+			})) as never,
+		});
+		useJoinedStore.setState({
+			entries: [
+				{
+					hostId: "h1",
+					hostName: "Box",
+					remoteProfileId: "rp",
+					remoteProfileName: "Work",
+					lastSeenMs: null,
+				},
+			],
+			links: { h1: { state: "online" } } as never,
+		});
+		const { take } = useRepeatingTasksStore.getState();
+		take("", [
+			task({ id: "b", name: "Beta", nextAt: Date.now() + 60_000 }),
+			task({ id: "a", name: "Alpha", workspaceId: "w2" }),
+		]);
+		take("h1", [task({ id: "c", name: "Gamma", workspaceId: "w3" })]);
+	};
+
+	it("filters by Workspace over every section, and clears in one click", async () => {
+		takeSeveral();
+		await draw();
+		expect(names()).toEqual(["Alpha", "Beta", "Gamma"]);
+		expect(button("Clear filter")).toBeUndefined();
+		await click(button("All workspaces"));
+		await click(option("Three"));
+		expect(names()).toEqual(["Gamma"]);
+		expect(box.querySelectorAll("section")).toHaveLength(1);
+		await click(option("One"));
+		expect(names()).toEqual(["Beta", "Gamma"]);
+		await click(button("Clear filter"));
+		expect(names()).toEqual(["Alpha", "Beta", "Gamma"]);
+	});
+
+	it("keeps an unreadable section's error under a filter", async () => {
+		takeSeveral();
+		useRepeatingTasksStore.getState().fail("h1", "Timed out");
+		useWindowUiStore.setState({ repeatingTasksWorkspaceIds: ["w1"] });
+		await draw();
+		expect(names()).toEqual(["Beta"]);
+		expect(box.textContent).toContain("Timed out");
+	});
+
+	it("drops a picked Workspace for good once its last task is gone", async () => {
+		takeSeveral();
+		await draw();
+		await act(async () =>
+			useWindowUiStore.getState().setRepeatingTasksWorkspaceIds(["w3"]),
+		);
+		const { take } = useRepeatingTasksStore.getState();
+		await act(async () => take("h1", []));
+		expect(names()).toEqual(["Alpha", "Beta"]);
+		expect(picked()).toEqual([]);
+	});
+
+	it("forgets the filter however it closes", async () => {
+		takeSeveral();
+		const ui = useWindowUiStore.getState();
+		for (const leave of [
+			() => ui.setRepeatingTasksOpen(false),
+			() => ui.setStatisticsOverlayOpen(true),
+			() => ui.showWorkspaceView(),
+		]) {
+			await act(async () => ui.setRepeatingTasksOpen(true));
+			await draw();
+			await act(async () => ui.setRepeatingTasksWorkspaceIds(["w1"]));
+			expect(names()).toEqual(["Beta"]);
+			await act(async () => leave());
+			expect(picked()).toEqual([]);
+		}
+	});
+
+	it("offers no filter or sort without tasks, and tells none from no match", async () => {
+		await draw();
+		expect(box.querySelector('[aria-label="Filter and sort"]')).toBeNull();
+		const clear = vi.fn();
+		await act(async () =>
+			root.render(<NothingListed filtered onClear={clear} />),
+		);
+		expect(box.textContent).not.toContain("No repeating tasks yet.");
+		await click(button("Clear filter"));
+		expect(clear).toHaveBeenCalled();
+	});
+
+	it("sorts, reverses, and starts another sort in its usual order", async () => {
+		takeSeveral();
+		await draw();
+		await click(button("Sorted A to Z. Reverse the order"));
+		// Within each section: the Host's stays below.
+		expect(names()).toEqual(["Beta", "Alpha", "Gamma"]);
+		await click(button("Sort by: Name"));
+		await click(option("Next run"));
+		expect(useSettingsStore.getState().repeatingTasksSort).toEqual({
+			by: "nextRun",
+			reversed: false,
+		});
+		expect(names()).toEqual(["Beta", "Alpha", "Gamma"]);
+		expect(button("Sorted soonest first. Reverse the order")).toBeDefined();
+	});
+
+	it("keeps a card's opened Runs when it moves", async () => {
+		takeSeveral();
+		await draw();
+		const card = box.querySelector('[aria-label="Beta"]');
+		await click(button("Runs", card as Element));
+		await act(async () =>
+			useRepeatingTasksStore
+				.getState()
+				.take("", [
+					task({ id: "b", name: "Aardvark" }),
+					task({ id: "a", name: "Alpha", workspaceId: "w2" }),
+				]),
+		);
+		expect(names()).toEqual(["Aardvark", "Alpha", "Gamma"]);
+		expect(box.querySelector('[aria-label="Aardvark"]')).toBe(card);
+		expect(card?.textContent).toContain("No runs yet.");
 	});
 
 	it("shares the screen with Statistics one at a time", () => {
