@@ -12,6 +12,7 @@ import { commandEntry } from "../commands";
 import type { MarkdownView, OrchestratorFileTab } from "../ipc";
 import { RESYNC_MARK } from "../ptyResync";
 import type { RepeatingAction, RepeatingTaskInput } from "../repeatingTasks";
+import { inOrder } from "../tabOrder";
 import type { PromptActionRow } from "../types";
 import * as fixtures from "./fixtures";
 import { publish } from "./mockBus";
@@ -317,6 +318,15 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			if (i >= 0) demoOrchestratorTabs.splice(i, 1);
 			return undefined;
 		}
+		case "orchestrator_tab_reorder": {
+			const ids = args?.ids as string[];
+			demoOrchestratorTabs.splice(
+				0,
+				demoOrchestratorTabs.length,
+				...inOrder(demoOrchestratorTabs, ids),
+			);
+			return demoOrchestratorTabs.map((t) => t.id);
+		}
 		case "orchestrator_tab_set_view": {
 			const t = demoOrchestratorTabs.find((x) => x.id === args?.id);
 			if (t) t.view = args?.view as MarkdownView;
@@ -329,6 +339,9 @@ function dispatch(cmd: string, args: Record<string, unknown>): unknown {
 			const ws = fixtures.workspaces.find((w) => w.id === args.workspaceId);
 			return ws?.tabs ?? [];
 		}
+		// The store keeps the Tabs of a demo session; the order stands as sent.
+		case "tab_reorder":
+			return args.ids;
 		case "tab_create": {
 			// A fresh Tab with one fresh terminal pane. Returning an existing Tab
 			// here would duplicate its pane ids across two layouts.

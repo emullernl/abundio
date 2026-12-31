@@ -16,7 +16,10 @@ import {
 } from "./ipc";
 import { tabPaneId } from "./orchestratorTabId";
 import type { PdfPosition } from "./pdfView";
+import { inOrder } from "./tabOrder";
+import { createTabOrderSaver } from "./tabOrderSaver";
 import { workWorkspaces } from "./workspaceKind";
+import { workspaceUnreachable } from "./workspaceReach";
 
 export { tabPaneId };
 
@@ -129,6 +132,24 @@ export function setOrchestratorTabPdfPosition(
 		.catch((e) =>
 			console.warn("[orchestrator] could not keep a tab's PDF position", e),
 		);
+}
+
+/** By Profile: one it no longer shows has none of these tabs, so a late
+ *  answer changes nothing. */
+const tabOrder = createTabOrderSaver({
+	read: () => store().fileTabs.map((t) => t.id),
+	show: (_profileId, ids) =>
+		store().set({ fileTabs: inOrder(store().fileTabs, ids) }),
+	save: (profileId, ids) => orchestratorApi.reorderTabs(profileId, ids),
+	load: async (profileId) =>
+		(await orchestratorApi.tabs(profileId)).tabs.map((t) => t.id),
+});
+
+/** Puts the file tabs in this order. The graph is not one of them: it always
+ *  comes first. */
+export function reorderOrchestratorTabs(ids: string[]): void {
+	if (workspaceUnreachable(null)) return;
+	tabOrder.move(fallbackProfileId(), ids);
 }
 
 /** Whether a file tab holds unsaved edits. */

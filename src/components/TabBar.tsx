@@ -9,16 +9,19 @@ import {
 	useState,
 } from "react";
 import { useShortcutLabel, withShortcut } from "../hooks/useShortcutLabel";
+import { useShowMovedTab } from "../hooks/useShowMovedTab";
+import { useTabDrag } from "../hooks/useTabDrag";
 import { useTabRollups } from "../hooks/useWorkspaceRollups";
 import { useDragPaneStore } from "../lib/dragPaneStore";
 import { openNewTask } from "../lib/openNewTask";
 import { collectFilePaneIds, parseTabLayout } from "../lib/paneTree";
-import { scrollToShowTab } from "../lib/tabStripScroll";
+import { showTabInStrip } from "../lib/tabStripScroll";
 import type { Tab } from "../lib/types";
 import { useTabUnreachable } from "../lib/workspaceReach";
 import { useExplorerStore } from "../stores/explorerStore";
 import { Terminal } from "./Icons";
 import { StatusComposite } from "./StatusComposite";
+import { moveTabItems, TabMenu } from "./TabMenu";
 
 interface TabBarProps {
 	tabs: Tab[];
@@ -30,6 +33,8 @@ interface TabBarProps {
 	onClose: (tabId: string) => void;
 	onNew: () => void;
 	onRename: (tabId: string, name: string) => void;
+	/** Put the Tabs in this order. */
+	onReorder: (tabIds: string[]) => void;
 }
 
 function CloseIcon({ size = 14 }: { size?: number }) {
@@ -112,6 +117,8 @@ function TabItem({
 	icon,
 	statusDot,
 	closeOff,
+	isDragged,
+	onDragStart,
 }: {
 	tab: Tab;
 	isActive: boolean;
@@ -131,6 +138,10 @@ function TabItem({
 	/** Why closing is off right now (its backend is not connected,
 	 *  ADR-0097), or null. */
 	closeOff?: string | null;
+	/** Being dragged to another place in the bar. */
+	isDragged: boolean;
+	/** A press on the Tab, which may become a drag. */
+	onDragStart: (e: React.MouseEvent) => void;
 }) {
 	const [hovered, setHovered] = useState(false);
 	const dirty = useTabIsDirty(tab);
@@ -188,9 +199,12 @@ function TabItem({
 				maxWidth: 200,
 				minWidth: 0,
 				marginTop: "auto",
+				opacity: isDragged ? 0.4 : 1,
 			}}
 			onMouseDown={(e) => {
-				if (!isEditing) e.preventDefault();
+				if (isEditing) return;
+				e.preventDefault();
+				onDragStart(e);
 			}}
 			onClick={onActivate}
 			onDoubleClick={onDoubleClick}
@@ -272,6 +286,7 @@ function TabItem({
 				<button
 					type="button"
 					className="flex items-center justify-center flex-shrink-0 rounded-sm"
+					data-no-tab-drag
 					style={{ width: 20, height: 20, backgroundColor: "transparent" }}
 					aria-label="Close tab (unsaved changes)"
 					disabled={!!closeOff}
@@ -310,6 +325,7 @@ function CloseButton({
 	return (
 		<button
 			type="button"
+			data-no-tab-drag
 			disabled={!!off}
 			title={off ? `Close tab (${off})` : undefined}
 			aria-label={off ? `Close tab (${off})` : "Close tab"}
@@ -354,32 +370,31 @@ export function TabBar({
 	onClose,
 	onNew,
 	onRename,
+	onReorder,
 }: TabBarProps) {
+	const barRef = useRef<HTMLDivElement>(null);
 	const stripRef = useRef<HTMLDivElement>(null);
 	const tabCount = tabs.length;
-	// Every Tab here is one Workspace's: closing is off while its backend is
-	// not connected (ADR-0097).
+	// Every Tab here is one Workspace's: closing and moving are off while its
+	// backend is not connected (ADR-0097).
 	const closeOff = useTabUnreachable(tabs[0]?.id);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: tabCount re-runs it when a Tab is added or closed beside the active one
 	useLayoutEffect(() => {
-		const strip = stripRef.current;
-		if (!strip || !activeTabId || !workspaceActive) return;
-		const el = Array.from(
-			strip.querySelectorAll<HTMLElement>("[data-tab-id]"),
-		).find((t) => t.dataset.tabId === activeTabId);
-		if (!el) return;
-		const stripRect = strip.getBoundingClientRect();
-		const tabRect = el.getBoundingClientRect();
-		const left = tabRect.left - stripRect.left + strip.scrollLeft;
-		const next = scrollToShowTab({
-			scrollLeft: strip.scrollLeft,
-			viewWidth: strip.clientWidth,
-			contentWidth: strip.scrollWidth,
-			left,
-			right: left + tabRect.width,
-		});
-		if (next !== null) strip.scrollLeft = next;
+		if (!activeTabId || !workspaceActive) return;
+		showTabInStrip(stripRef.current, "data-tab-id", activeTabId);
 	}, [activeTabId, workspaceActive, tabCount]);
+
+	const ids = tabs.map((t) => t.id);
+	const { draggedId, onMouseDown } = useTabDrag({
+		ids,
+		attribute: "data-tab-id",
+		stripRef,
+		barRef,
+		off: !!closeOff,
+		onReorder,
+	});
+	const closeKey = useShortcutLabel("close-tab");
+	const reorderAndShow = useShowMovedTab(stripRef, "data-tab-id", ids);
 
 	const [editingTabId, setEditingTabId] = useState<string | null>(null);
 	const [editValue, setEditValue] = useState("");
@@ -389,7 +404,6 @@ export function TabBar({
 		x: number;
 		y: number;
 	} | null>(null);
-	const contextMenuRef = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
 		if (editingTabId && inputRef.current) {
@@ -397,40 +411,6 @@ export function TabBar({
 			inputRef.current.select();
 		}
 	}, [editingTabId]);
-
-	// Close context menu on click outside or escape
-	useEffect(() => {
-		if (!contextMenu) return;
-		const handleClick = (e: MouseEvent) => {
-			if (
-				contextMenuRef.current &&
-				!contextMenuRef.current.contains(e.target as Node)
-			) {
-				setContextMenu(null);
-			}
-		};
-		const handleKey = (e: KeyboardEvent) => {
-			if (e.key === "Escape") setContextMenu(null);
-		};
-		document.addEventListener("mousedown", handleClick, true);
-		document.addEventListener("keydown", handleKey, true);
-		return () => {
-			document.removeEventListener("mousedown", handleClick, true);
-			document.removeEventListener("keydown", handleKey, true);
-		};
-	}, [contextMenu]);
-
-	// Adjust context menu to stay in viewport
-	useEffect(() => {
-		if (!contextMenu || !contextMenuRef.current) return;
-		const rect = contextMenuRef.current.getBoundingClientRect();
-		if (rect.right > window.innerWidth) {
-			contextMenuRef.current.style.left = `${window.innerWidth - rect.width - 8}px`;
-		}
-		if (rect.bottom > window.innerHeight) {
-			contextMenuRef.current.style.top = `${window.innerHeight - rect.height - 8}px`;
-		}
-	}, [contextMenu]);
 
 	const startRename = useCallback((tab: Tab) => {
 		setEditingTabId(tab.id);
@@ -448,12 +428,19 @@ export function TabBar({
 		setEditingTabId(null);
 	}, []);
 
+	// It is drawn on <body>, so it would stay over the next Workspace.
+	useEffect(() => {
+		if (!workspaceActive) setContextMenu(null);
+	}, [workspaceActive]);
+	const menuTab = tabs.find((t) => t.id === contextMenu?.tabId);
+
 	const isNewTabDropTarget = useDragPaneStore(
 		(s) => s.isDragging && s.hoverTarget?.kind === "new-tab",
 	);
 
 	return (
 		<div
+			ref={barRef}
 			className="flex items-end flex-1 min-w-0"
 			data-tab-strip
 			style={{
@@ -487,6 +474,8 @@ export function TabBar({
 							onActivate={() => onActivate(tab.id)}
 							onClose={() => onClose(tab.id)}
 							closeOff={closeOff}
+							isDragged={tab.id === draggedId}
+							onDragStart={(e) => onMouseDown(e, tab.id)}
 							onDoubleClick={() => startRename(tab)}
 							onContextMenu={(e) => {
 								e.preventDefault();
@@ -510,44 +499,30 @@ export function TabBar({
 			<NewTaskButton />
 
 			{/* Context menu */}
-			{contextMenu && (
-				<div
-					ref={contextMenuRef}
-					className="fixed z-[300] rounded-xl shadow-2xl"
-					style={{
-						left: contextMenu.x,
-						top: contextMenu.y,
-						minWidth: 200,
-						padding: 5,
-						backgroundColor: "var(--bg-secondary)",
-						border: "1px solid var(--border)",
-					}}
-				>
-					<ContextMenuButton
-						label="Rename Tab"
-						onClick={() => {
-							const tab = tabs.find((t) => t.id === contextMenu.tabId);
-							if (tab) startRename(tab);
-							setContextMenu(null);
-						}}
-					/>
-					<div
-						style={{
-							height: 1,
-							backgroundColor: "var(--border)",
-							margin: "4px 8px",
-						}}
-					/>
-					<ContextMenuButton
-						label={closeOff ? `Close Tab (${closeOff})` : "Close Tab"}
-						shortcut="&#8984;W"
-						disabled={!!closeOff}
-						onClick={() => {
-							onClose(contextMenu.tabId);
-							setContextMenu(null);
-						}}
-					/>
-				</div>
+			{contextMenu && menuTab && workspaceActive && (
+				<TabMenu
+					x={contextMenu.x}
+					y={contextMenu.y}
+					onClose={() => setContextMenu(null)}
+					items={[
+						{ label: "Rename Tab", onClick: () => startRename(menuTab) },
+						"separator",
+						...moveTabItems({
+							ids,
+							id: menuTab.id,
+							off: closeOff,
+							onReorder: (order) =>
+								reorderAndShow(menuTab.id, () => onReorder(order)),
+						}),
+						"separator",
+						{
+							label: closeOff ? `Close Tab (${closeOff})` : "Close Tab",
+							shortcut: closeKey,
+							disabled: !!closeOff,
+							onClick: () => onClose(menuTab.id),
+						},
+					]}
+				/>
 			)}
 		</div>
 	);
@@ -618,57 +593,6 @@ function NewTaskButton() {
 		>
 			<ListPlus size={14} />
 			Task
-		</button>
-	);
-}
-
-function ContextMenuButton({
-	label,
-	shortcut,
-	onClick,
-	disabled,
-}: {
-	label: string;
-	shortcut?: string;
-	onClick: () => void;
-	disabled?: boolean;
-}) {
-	const [hover, setHovered] = useState(false);
-	const hovered = hover && !disabled;
-
-	return (
-		<button
-			type="button"
-			disabled={disabled}
-			className="w-full text-left flex items-center justify-between rounded-md"
-			style={{
-				opacity: disabled ? 0.4 : 1,
-				cursor: disabled ? "default" : undefined,
-				color: hovered ? "var(--bg-primary)" : "var(--fg-primary)",
-				backgroundColor: hovered ? "var(--accent)" : "transparent",
-				fontSize: 13,
-				padding: "7px 12px",
-				transition: "all 80ms ease-out",
-			}}
-			onMouseEnter={() => setHovered(true)}
-			onMouseLeave={() => setHovered(false)}
-			onClick={onClick}
-		>
-			<span>{label}</span>
-			{shortcut && (
-				<span
-					style={{
-						color: hovered
-							? "color-mix(in srgb, var(--bg-primary) 60%, transparent)"
-							: "var(--fg-secondary)",
-						fontSize: 12,
-						fontFamily: "var(--font-mono)",
-						transition: "color 80ms ease-out",
-					}}
-				>
-					{shortcut}
-				</span>
-			)}
 		</button>
 	);
 }

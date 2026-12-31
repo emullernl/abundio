@@ -32,6 +32,7 @@ import { SshPromptHost } from "./components/SshPromptDialog";
 import { StatisticsOverlay } from "./components/Statistics/StatisticsOverlay";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
+import { TabPanels } from "./components/TabPanels";
 import { SplitContainer } from "./components/Terminal/SplitContainer";
 import { TerminalPool } from "./components/Terminal/TerminalPool";
 import { Titlebar } from "./components/Titlebar";
@@ -438,6 +439,7 @@ export function App() {
 	const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
 	const createTab = useWorkspaceStore((s) => s.createTab);
 	const renameTab = useWorkspaceStore((s) => s.renameTab);
+	const reorderTabs = useWorkspaceStore((s) => s.reorderTabs);
 	const focusedPaneId = useWorkspaceStore((s) => s.focusedPaneId);
 	const {
 		splitPaneWithPicker,
@@ -1616,6 +1618,7 @@ export function App() {
 											onClose={(tabId) => requestCloseTerminalTab(tabId)}
 											onNew={() => requestNewTab(workspace.id)}
 											onRename={(tabId, name) => renameTab(tabId, name)}
+											onReorder={(ids) => reorderTabs(workspace.id, ids)}
 										/>
 										{!orchestrator && (
 											<OpenInDevEnvButton
@@ -1633,23 +1636,20 @@ export function App() {
 											background: "transparent",
 										}}
 									>
-										{workspace.tabs.map((tab) => {
-											if (!mountedTabIds.has(tab.id)) return null;
-											const isTabActive = tab.id === activeTabId;
-											return (
-												<div
-													key={tab.id}
-													className="absolute inset-0"
-													style={{ display: isTabActive ? "block" : "none" }}
-												>
-													<TabContent
-														layoutJson={tab.layoutJson}
-														cwd={workspace.rootFolder}
-														workspaceId={workspace.id}
-													/>
-												</div>
-											);
-										})}
+										<TabPanels
+											tabs={workspace.tabs.filter((t) =>
+												mountedTabIds.has(t.id),
+											)}
+											activeId={activeTabId}
+										>
+											{(tab) => (
+												<TabContent
+													layoutJson={tab.layoutJson}
+													cwd={workspace.rootFolder}
+													workspaceId={workspace.id}
+												/>
+											)}
+										</TabPanels>
 										{/* Over the panes, which wait refused underneath
 										    until the container runs (ABIO-16). */}
 										{!orchestrator &&

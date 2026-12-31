@@ -12,6 +12,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAgentHandle } from "../../hooks/useAgentHandle";
 import { useAgentPanes } from "../../hooks/useAgentPanes";
+import { useShowMovedTab } from "../../hooks/useShowMovedTab";
+import { useTabDrag } from "../../hooks/useTabDrag";
 import { FallbackAgentIcon, getAgentIconComponent } from "../../lib/agentIcons";
 import type { OrchestratorFileTab } from "../../lib/ipc";
 import { orchestratorPane, pickerAgents } from "../../lib/orchestrator";
@@ -36,13 +38,15 @@ import {
 import {
 	closeOrchestratorTab,
 	openOrchestratorFile,
+	reorderOrchestratorTabs,
 	requestCloseOrchestratorTab,
 	selectOrchestratorTab,
 	tabLabel,
 	tabPaneId,
 	tabTitle,
 } from "../../lib/orchestratorTabs";
-import { scrollToShowTab } from "../../lib/tabStripScroll";
+import { showTabInStrip } from "../../lib/tabStripScroll";
+import { useWorkspaceUnreachable } from "../../lib/workspaceReach";
 import { useExplorerStore } from "../../stores/explorerStore";
 import { useAgentsForWorkspace } from "../../stores/hostAgentsStore";
 import { useOrchestratorStore } from "../../stores/orchestratorStore";
@@ -57,6 +61,7 @@ import {
 	secondaryButtonClass,
 } from "../PromptActions/fieldStyles";
 import { SaveConfirmDialog } from "../SaveConfirmDialog";
+import { moveTabItems, TabMenu } from "../TabMenu";
 import { OrchestratorFileTabs } from "./OrchestratorFileTabs";
 import { OrchestratorGraph } from "./OrchestratorGraph";
 import { PeekExplorer, usePeekWorkspace } from "./PeekExplorer";
@@ -190,10 +195,16 @@ function FileTopTab({
 	tab,
 	active,
 	onClose,
+	isDragged,
+	onDragStart,
+	onContextMenu,
 }: {
 	tab: OrchestratorFileTab;
 	active: boolean;
 	onClose: () => void;
+	isDragged: boolean;
+	onDragStart: (e: React.MouseEvent) => void;
+	onContextMenu: (e: React.MouseEvent) => void;
 }) {
 	const dirty = useExplorerStore(
 		(s) => !!s.filePanes[tabPaneId(tab.id)]?.isDirty,
@@ -209,6 +220,13 @@ function FileTopTab({
 			onClose={onClose}
 			title={`${workspaceName} · ${tab.path}`}
 			ariaLabel={tabTitle(tab, workspaceName)}
+			isDragged={isDragged}
+			onMouseDown={(e) => {
+				// Keyboard focus stays in the terminal, as in the Tab bar.
+				e.preventDefault();
+				onDragStart(e);
+			}}
+			onContextMenu={onContextMenu}
 		>
 			<FileText size={13} style={{ flexShrink: 0 }} />
 			{/* The Workspace's name gives way first, so the file's name stays
@@ -254,6 +272,9 @@ function TopTab({
 	onClose,
 	title,
 	ariaLabel,
+	isDragged,
+	onMouseDown,
+	onContextMenu,
 	children,
 }: {
 	/** A file tab's id, so the strip can scroll it into view. */
@@ -263,11 +284,18 @@ function TopTab({
 	onClose?: () => void;
 	title: string;
 	ariaLabel?: string;
+	/** Being dragged to another place in the strip. */
+	isDragged?: boolean;
+	onMouseDown?: (e: React.MouseEvent) => void;
+	onContextMenu?: (e: React.MouseEvent) => void;
 	children: React.ReactNode;
 }) {
 	return (
+		// biome-ignore lint/a11y/noStaticElementInteractions: the buttons inside carry the actions; this only starts a drag or opens the menu
 		<div
 			data-orchestrator-tab-id={id}
+			onMouseDown={onMouseDown}
+			onContextMenu={onContextMenu}
 			className={`flex items-center shrink-0 ${
 				active
 					? "text-[var(--fg-primary)]"
@@ -279,6 +307,7 @@ function TopTab({
 				background: active
 					? "color-mix(in srgb, var(--accent) 14%, transparent)"
 					: undefined,
+				opacity: isDragged ? 0.4 : 1,
 			}}
 		>
 			<button
@@ -303,6 +332,7 @@ function TopTab({
 			{onClose && (
 				<button
 					type="button"
+					data-no-tab-drag
 					className="flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
 					style={{ width: 20, height: 20, marginRight: 2, borderRadius: 4 }}
 					title="Close"
@@ -544,26 +574,33 @@ function TabStrip({
 	const tabCount = fileTabs.length;
 	// biome-ignore lint/correctness/useExhaustiveDependencies: tabCount re-runs it when a tab is added or closed beside the selected one
 	useLayoutEffect(() => {
-		const strip = stripRef.current;
-		if (!strip || !selectedTabId) return;
-		const el = Array.from(
-			strip.querySelectorAll<HTMLElement>("[data-orchestrator-tab-id]"),
-		).find((t) => t.dataset.orchestratorTabId === selectedTabId);
-		if (!el) return;
-		const stripRect = strip.getBoundingClientRect();
-		const tabRect = el.getBoundingClientRect();
-		const left = tabRect.left - stripRect.left + strip.scrollLeft;
-		const next = scrollToShowTab({
-			scrollLeft: strip.scrollLeft,
-			viewWidth: strip.clientWidth,
-			contentWidth: strip.scrollWidth,
-			left,
-			right: left + tabRect.width,
-		});
-		if (next !== null) strip.scrollLeft = next;
+		if (!selectedTabId) return;
+		showTabInStrip(stripRef.current, "data-orchestrator-tab-id", selectedTabId);
 	}, [selectedTabId, tabCount]);
+
+	// Only moving is off while the Window's own Host is not connected.
+	const moveOff = useWorkspaceUnreachable(null);
+	const barRef = useRef<HTMLDivElement>(null);
+	const ids = fileTabs.map((t) => t.id);
+	const { draggedId, onMouseDown } = useTabDrag({
+		ids,
+		attribute: "data-orchestrator-tab-id",
+		stripRef,
+		barRef,
+		off: !!moveOff,
+		onReorder: reorderOrchestratorTabs,
+	});
+	const reorderAndShow = useShowMovedTab(
+		stripRef,
+		"data-orchestrator-tab-id",
+		ids,
+	);
+	const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(
+		null,
+	);
 	return (
 		<div
+			ref={barRef}
 			className="flex items-center shrink-0 select-none"
 			style={{
 				height: ORCHESTRATOR_TAB_STRIP,
@@ -600,9 +637,36 @@ function TabStrip({
 						tab={tab}
 						active={selectedTabId === tab.id}
 						onClose={() => requestCloseOrchestratorTab(tab.id)}
+						isDragged={tab.id === draggedId}
+						onDragStart={(e) => onMouseDown(e, tab.id)}
+						onContextMenu={(e) => {
+							e.preventDefault();
+							setMenu({ id: tab.id, x: e.clientX, y: e.clientY });
+						}}
 					/>
 				))}
 			</div>
+			{menu && ids.includes(menu.id) && (
+				<TabMenu
+					x={menu.x}
+					y={menu.y}
+					onClose={() => setMenu(null)}
+					items={[
+						...moveTabItems({
+							ids,
+							id: menu.id,
+							off: moveOff,
+							onReorder: (order) =>
+								reorderAndShow(menu.id, () => reorderOrchestratorTabs(order)),
+						}),
+						"separator",
+						{
+							label: "Close",
+							onClick: () => requestCloseOrchestratorTab(menu.id),
+						},
+					]}
+				/>
+			)}
 			{phase === "ready" && <OpenWorkspaceButton />}
 			<div className="flex-1" />
 			{phase === "ready" && agent && (
