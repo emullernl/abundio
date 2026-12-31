@@ -94,8 +94,14 @@ export function taskTabName(task: Task): string {
 			? `#${task.issue.number} ${task.issue.title}`
 			: task.input;
 	const oneLine = stripControlChars(raw.replace(/\s+/g, " ").trim());
-	if (oneLine.length <= TAB_NAME_MAX) return oneLine || "Task";
-	return `${oneLine.slice(0, TAB_NAME_MAX - 1).trimEnd()}…`;
+	// Counted in characters as Rust's `task_tab_name` does, so that an emoji is
+	// never cut in half and both give a task the same name.
+	const chars = [...oneLine];
+	if (chars.length <= TAB_NAME_MAX) return oneLine || "Task";
+	return `${chars
+		.slice(0, TAB_NAME_MAX - 1)
+		.join("")
+		.trimEnd()}…`;
 }
 
 const BRANCH_SLUG_MAX = 40;
