@@ -13,6 +13,12 @@ export function agentRowTitle({
 	return xtermTitle.trim() || agentName;
 }
 
+/** What a **Control badge** means, in words: its tooltip in a pane title bar,
+ *  and a line of the Agent row's. */
+export function controlledByText(by: string): string {
+	return `${by} is controlling this pane through Agent control`;
+}
+
 export interface AgentRowText {
 	/** First line: the **Agent handle**, or the Agent's name until it has one. */
 	primary: string;
@@ -33,6 +39,7 @@ export function agentRowText({
 	progress,
 	flagMessage,
 	subagents,
+	controlledBy,
 	workspaceName,
 	tabName,
 }: {
@@ -43,6 +50,8 @@ export function agentRowText({
 	flagMessage?: string;
 	/** The **Subagent count**'s tooltip line. */
 	subagents?: string;
+	/** The **Control badge**'s caller, while another Agent acts on the pane. */
+	controlledBy?: string;
 	workspaceName: string;
 	tabName: string;
 }): AgentRowText {
@@ -61,6 +70,7 @@ export function agentRowText({
 		progress || "",
 		subagents || "",
 		flagMessage ? `Wants your attention: ${flagMessage}` : "",
+		controlledBy ? controlledByText(controlledBy) : "",
 	]
 		.filter(Boolean)
 		.join("\n");

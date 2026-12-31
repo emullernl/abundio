@@ -50,6 +50,14 @@ describe("HostChip (phase 10)", () => {
 		act(() => root.render(<HostChip workspaceId="theirs" />));
 		expect(container.textContent).toBe("Build box");
 	});
+	it("keeps its width unless it may shrink", () => {
+		const chip = () => container.firstElementChild as HTMLElement;
+		act(() => root.render(<HostChip workspaceId="theirs" />));
+		expect(chip().style.flexShrink).toBe("0");
+		act(() => root.render(<HostChip workspaceId="theirs" canShrink />));
+		expect(Number(chip().style.flexShrink)).toBeGreaterThan(1);
+		expect(chip().title).toBe("On Build box");
+	});
 	it("draws nothing for the Window's own", () => {
 		act(() => root.render(<HostChip workspaceId="mine" />));
 		expect(container.innerHTML).toBe("");

@@ -27,14 +27,18 @@ export function HostBadge({
 	host,
 	title,
 	testId,
+	canShrink = false,
 }: {
 	host: string;
 	title: string;
 	testId?: string;
+	/** Give way, down to the cloud, where the line is short of room (an Agent
+	 *  row). After the Control badge, before the handle: see `ControlBadge`. */
+	canShrink?: boolean;
 }) {
 	return (
 		<span
-			className="inline-flex items-center flex-shrink-0 rounded"
+			className="inline-flex items-center rounded"
 			data-testid={testId}
 			title={title}
 			style={{
@@ -45,6 +49,9 @@ export function HostBadge({
 				color: "var(--fg-secondary)",
 				border: "1px solid var(--border)",
 				maxWidth: 110,
+				...(canShrink
+					? { flexShrink: 1e5, minWidth: 19, overflow: "hidden" }
+					: { flexShrink: 0 }),
 			}}
 		>
 			<Cloud size={9} style={{ flexShrink: 0 }} />
@@ -61,10 +68,20 @@ export function HostBadge({
  */
 export function HostChip({
 	workspaceId,
+	canShrink,
 }: {
 	workspaceId: string | null | undefined;
+	/** See `HostBadge`. */
+	canShrink?: boolean;
 }) {
 	const host = useJoinedHostName(workspaceId);
 	if (!host) return null;
-	return <HostBadge host={host} title={`On ${host}`} testId="host-chip" />;
+	return (
+		<HostBadge
+			host={host}
+			title={`On ${host}`}
+			testId="host-chip"
+			canShrink={canShrink}
+		/>
+	);
 }

@@ -107,6 +107,8 @@ Every agent gets a short name, its **Agent handle**, such as "Claude 1" or "Code
 
 The **Agents list** sits in the left sidebar, under your Workspaces. It has a row for every agent running in this Window's Opened workspaces. Each row shows the status icon, the agent's handle and, underneath, what the agent is doing (its own terminal title, or a progress line it set).
 
+While another agent is driving an agent, for example reading its pane or prompting it, the driven agent's row shows a small badge with the other one's name, such as `← Claude 2`. It is the same badge as in the pane's title bar, so you can see which agents are talking to each other without opening their terminals. If the name is cut off, point at the row to read it in full. See [Orchestrator](../features/orchestrator.md#agent-control).
+
 The [Orchestrator](../features/orchestrator.md) is always the first row, with the helpers it started below it. While it is not running its row is dimmed and not counted; click it to start the Orchestrator.
 
 - **Click a row** to go to that agent: Abundio switches to its Workspace and Tab and focuses its pane.
