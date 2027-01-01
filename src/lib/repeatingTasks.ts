@@ -5,9 +5,19 @@
 import { stripControlChars } from "./promptActions";
 import { taskTabName } from "./taskPrompt";
 
+/** **Working hours** (ADR-0107): Runs start by themselves only from `from` up
+ *  to `to` ("HH:MM") on `days` (0 = Sunday), by the clock in `timeZone`. A `to`
+ *  before `from` is on the next day. */
+export interface WorkingHours {
+	days: number[];
+	from: string;
+	to: string;
+	timeZone: string;
+}
+
 export type RepeatSchedule =
-	| { kind: "interval"; minutes: number }
-	| { kind: "backToBack"; pauseMinutes: number }
+	| { kind: "interval"; minutes: number; hours?: WorkingHours }
+	| { kind: "backToBack"; pauseMinutes: number; hours?: WorkingHours }
 	/** Weekdays 0 (Sunday) to 6, at `time` ("HH:MM") in `timeZone`. */
 	| { kind: "times"; days: number[]; time: string; timeZone: string };
 
@@ -166,7 +176,14 @@ export interface RepeatForm {
 	pause: string;
 	days: number[];
 	time: string;
+	/** Of the set time, or of the working hours. */
 	timeZone: string;
+	/** Whether an interval or back-to-back task has working hours; the three
+	 *  after it count only then. */
+	hoursOn: boolean;
+	hoursDays: number[];
+	hoursFrom: string;
+	hoursTo: string;
 	maxRuns: string;
 	/** Whether it has an end date; `endDate` and `endTime` count only then. */
 	ends: RepeatEnds;
@@ -189,6 +206,10 @@ export function emptyRepeatForm(timeZone = localTimeZone()): RepeatForm {
 		days: [1, 2, 3, 4, 5],
 		time: "09:00",
 		timeZone,
+		hoursOn: false,
+		hoursDays: [1, 2, 3, 4, 5],
+		hoursFrom: "09:00",
+		hoursTo: "18:00",
 		maxRuns: "",
 		ends: "never",
 		endDate: "",
@@ -229,6 +250,17 @@ export function withEnds(
 	};
 }
 
+/** `form` repeating in another way. A set time and working hours each start in
+ *  this computer's time zone, never in the other's. */
+export function withKind(
+	form: RepeatForm,
+	kind: RepeatKind,
+	here = localTimeZone(),
+): RepeatForm {
+	const same = (kind === "times") === (form.kind === "times");
+	return { ...form, kind, timeZone: same ? form.timeZone : here };
+}
+
 /** The form that shows `task`, to change it. */
 export function repeatFormOf(task: RepeatingTaskInput): RepeatForm {
 	const form = emptyRepeatForm();
@@ -248,6 +280,13 @@ export function repeatFormOf(task: RepeatingTaskInput): RepeatForm {
 		form.days = [...s.days];
 		form.time = s.time;
 		form.timeZone = s.timeZone;
+	}
+	if (s.kind !== "times" && s.hours) {
+		form.hoursOn = true;
+		form.hoursDays = [...s.hours.days];
+		form.hoursFrom = s.hours.from;
+		form.hoursTo = s.hours.to;
+		form.timeZone = s.hours.timeZone;
 	}
 	form.maxRuns = task.maxRuns === null ? "" : String(task.maxRuns);
 	form.timeLimit =
@@ -277,6 +316,26 @@ const wrong = (error: string): RepeatRead => ({ ok: false, error });
 function whole(text: string): number | null {
 	const t = text.trim();
 	return /^\d{1,9}$/.test(t) ? Number(t) : null;
+}
+
+const timeText = (t: { h: number; m: number }) => `${pad(t.h)}:${pad(t.m)}`;
+
+/** The working hours of the form, what is wrong with them, or `undefined`. */
+function readHours(form: RepeatForm): WorkingHours | string | undefined {
+	if (!form.hoursOn) return undefined;
+	if (form.hoursDays.length === 0)
+		return "Choose at least one weekday for the working hours.";
+	const from = readTime(form.hoursFrom);
+	const to = readTime(form.hoursTo);
+	if (!from || !to) return "Fill in the working hours as HH:MM.";
+	if (timeText(from) === timeText(to))
+		return "The working hours must end at another time than they start.";
+	return {
+		days: [...form.hoursDays].sort((a, b) => a - b),
+		from: timeText(from),
+		to: timeText(to),
+		timeZone: form.timeZone,
+	};
 }
 
 /** "9:5" is no time, "9:05" and "09:05" are. */
@@ -323,11 +382,16 @@ export function readRepeatForm(form: RepeatForm, now: number): RepeatRead {
 		schedule = {
 			kind: "times",
 			days: [...form.days].sort((a, b) => a - b),
-			time: `${pad(t.h)}:${pad(t.m)}`,
+			time: timeText(t),
 			timeZone: form.timeZone,
 		};
 	} else {
 		return wrong("Choose how it repeats.");
+	}
+	if (schedule.kind !== "times") {
+		const hours = readHours(form);
+		if (typeof hours === "string") return wrong(hours);
+		if (hours) schedule.hours = hours;
 	}
 
 	const maxRuns = form.maxRuns.trim() ? whole(form.maxRuns) : null;
@@ -380,7 +444,20 @@ function daysText(days: readonly number[]): string {
 		.join(", ");
 }
 
-/** "Every 2 hours", "Weekdays at 09:00". Names the time zone when it is not
+/** ", weekdays 09:00–18:00", or nothing. */
+function hoursText(hours: WorkingHours | undefined, here: string): string {
+	if (!hours) return "";
+	// "Mon, Wed" keeps its capitals.
+	const days = daysText(hours.days).replace(/^(Every|Week)/, (w) =>
+		w.toLowerCase(),
+	);
+	return `, ${days} ${hours.from}–${hours.to}${zoneText(hours.timeZone, here)}`;
+}
+
+const zoneText = (zone: string, here: string) =>
+	zone === here ? "" : ` (${zone})`;
+
+/** "Every 2 hours, weekdays 09:00–18:00", "Weekdays at 09:00". Names the time zone when it is not
  *  `here`. */
 export function scheduleText(
 	s: RepeatSchedule,
@@ -388,14 +465,15 @@ export function scheduleText(
 ): string {
 	if (s.kind === "interval") {
 		const every = minutesText(s.minutes);
-		return `Every ${every.startsWith("1 ") ? every.slice(2) : every}`;
+		return `Every ${every.startsWith("1 ") ? every.slice(2) : every}${hoursText(s.hours, here)}`;
 	}
-	if (s.kind === "backToBack")
-		return s.pauseMinutes
-			? `Back-to-back, ${minutesText(s.pauseMinutes)} apart`
-			: "Back-to-back";
-	const zone = s.timeZone === here ? "" : ` (${s.timeZone})`;
-	return `${daysText(s.days)} at ${s.time}${zone}`;
+	if (s.kind === "backToBack") {
+		const pause = s.pauseMinutes
+			? `, ${minutesText(s.pauseMinutes)} apart`
+			: "";
+		return `Back-to-back${pause}${hoursText(s.hours, here)}`;
+	}
+	return `${daysText(s.days)} at ${s.time}${zoneText(s.timeZone, here)}`;
 }
 
 /** "Mon 5 Jan, 09:00", or only the time for a moment on `now`'s day. */

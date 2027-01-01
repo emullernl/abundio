@@ -115,6 +115,9 @@ struct State {
     typed: HashMap<String, i64>,
     /// The tasks that are due and wait for their pane to be free.
     waiting: HashSet<String>,
+    /// The tasks whose working hours opened while their Workspace was closed
+    /// here: that due time, and when this was first seen.
+    opening: HashMap<String, (i64, i64)>,
     /// Failed Runs whose Agent said later that it was done, or had nothing to
     /// do: their panes close once the Turn ends, as after any good Run.
     corrected: Vec<(Run, i64)>,
@@ -566,7 +569,11 @@ impl Repeating {
     fn start_due(self: &Arc<Self>, host: &Host<'_>, now: i64) -> Result<(), AbundioError> {
         let mut tasks = host.workspaces.repeating_tasks(None)?;
         tasks.retain(|t| t.state == TaskState::Active);
-        self.lock().waiting.retain(|id| tasks.iter().any(|t| t.id == *id));
+        {
+            let mut state = self.lock();
+            state.waiting.retain(|id| tasks.iter().any(|t| t.id == *id));
+            state.opening.retain(|id, (due, _)| tasks.iter().any(|t| t.id == *id && t.next_at == Some(*due)));
+        }
         // Several that wait for one Agent start in the order they became due.
         tasks.sort_by_key(|t| t.next_at.unwrap_or(i64::MAX));
         for task in tasks {
@@ -599,11 +606,23 @@ impl Repeating {
         if store.running_repeating_runs()?.iter().any(|r| r.task_id == task.id) {
             return skip(BUSY);
         }
+        let schedule = &task.input.schedule;
+        let opens = schedule.may_start_late(due, now);
         if let Err(e) = place(host, task) {
-            return if e == CLOSED && now - due < self.timing.closed { Ok(()) } else { skip(&e) };
+            // Abundio may have started long after the opening, and its
+            // Workspaces open a moment later.
+            let since = if opens { self.lock().opening.entry(task.id.clone()).or_insert((due, now)).1 } else { due };
+            return if e == CLOSED && now - since < self.timing.closed { Ok(()) } else { skip(&e) };
         }
-        if now - due > self.timing.late && !self.lock().waiting.contains(&task.id) {
+        if now - due > self.timing.late && !opens && !self.lock().waiting.contains(&task.id) {
             return skip(LATE);
+        }
+        if schedule.allowed_from(now) != Some(now) {
+            // It waited for its Agent, or was a moment late, until they ended.
+            self.lock().waiting.remove(&task.id);
+            store.defer_repeating_run(&task.id, due, now)?;
+            changed(host, task);
+            return Ok(());
         }
         let target = match can_run(host, &task.input) {
             Ok(target) => target,
@@ -1257,6 +1276,7 @@ fn stop(host: &Host<'_>, task: &Task, by: Option<&str>) -> Result<(), AbundioErr
 mod tests {
     use super::*;
     use crate::host_api::tests::{host_of, world, World};
+    use crate::repeating_schedule::WorkingHours;
     use crate::repeating_store::tests::{input, PROFILE};
     use DotState::*;
 
@@ -1597,7 +1617,7 @@ mod tests {
         ws
     }
 
-    const HOURLY: Schedule = Schedule::Interval { minutes: 60 };
+    const HOURLY: Schedule = Schedule::Interval { minutes: 60, hours: None };
 
     fn states(w: &World, task: &str) -> Vec<(RunState, String)> {
         let runs = w.workspaces.repeating_runs(task).unwrap();
@@ -1629,6 +1649,163 @@ mod tests {
         w.repeating.start_due(&host, 10_800_000).unwrap();
         assert_eq!(states(&w, &task.id)[0], (RunState::Skipped, NO_FOLDER.to_string()));
         assert_eq!(w.workspaces.repeating_task(&task.id).unwrap().unwrap().runs_started, 0);
+    }
+
+    fn utc(text: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis()
+    }
+
+    /// Every `minutes`, on weekdays 09:00–18:00 UTC.
+    fn office(minutes: u32) -> Schedule {
+        let (from, to) = ("09:00".into(), "18:00".into());
+        let hours = WorkingHours { days: vec![1, 2, 3, 4, 5], from, to, time_zone: "UTC".into() };
+        Schedule::Interval { minutes, hours: Some(hours) }
+    }
+
+    fn next_of(w: &World, task: &str) -> i64 {
+        w.workspaces.repeating_task(task).unwrap().unwrap().next_at.unwrap()
+    }
+
+    fn end(w: &World, task: &str, now: i64) {
+        let run = w.workspaces.repeating_last_run(task).unwrap().unwrap();
+        w.workspaces.end_repeating_run(run.id, RunState::Good, None, None, now).unwrap().unwrap();
+    }
+
+    #[test]
+    fn outside_the_working_hours_nothing_starts_and_nothing_is_skipped() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        // A Friday.
+        let last = utc("2027-01-08T17:45:00Z");
+        let (evening, monday) = (utc("2027-01-08T18:30:00Z"), utc("2027-01-11T09:00:00Z"));
+        let task = w.workspaces.create_repeating_task(&input(&ws, office(30)), None, last).unwrap();
+        w.repeating.start_due(&host, last).unwrap();
+        assert_eq!(next_of(&w, &task.id), monday);
+        // The Run goes on past the end of the hours.
+        w.repeating.start_due(&host, evening).unwrap();
+        assert_eq!(states(&w, &task.id), [(RunState::Running, String::new())]);
+        end(&w, &task.id, evening);
+        let mut now = evening;
+        while now < monday {
+            w.repeating.start_due(&host, now).unwrap();
+            now += 600_000;
+        }
+        assert_eq!(states(&w, &task.id).len(), 1);
+        w.repeating.start_due(&host, monday).unwrap();
+        assert_eq!(states(&w, &task.id)[0].0, RunState::Running);
+        assert_eq!(next_of(&w, &task.id), monday + 30 * 60_000);
+    }
+
+    #[test]
+    fn the_first_run_of_the_working_hours_starts_on_waking_while_they_last() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let made = utc("2027-01-10T12:00:00Z");
+        let task = w.workspaces.create_repeating_task(&input(&ws, office(120)), None, made).unwrap();
+        assert_eq!(next_of(&w, &task.id), utc("2027-01-11T09:00:00Z"));
+        // Abundio has just started: the Window opens the Workspace a moment later.
+        w.holders.forget_workspace(&ws);
+        let woke = utc("2027-01-11T09:20:00Z");
+        w.repeating.start_due(&host, woke).unwrap();
+        assert_eq!(states(&w, &task.id), []);
+        w.holders.hold("w1", &ws);
+        w.repeating.start_due(&host, woke + 5000).unwrap();
+        assert_eq!(states(&w, &task.id), [(RunState::Running, String::new())]);
+        assert_eq!(next_of(&w, &task.id), woke + 5000 + 120 * 60_000, "its rhythm follows from that Run");
+        end(&w, &task.id, woke + 60_000);
+
+        // Asleep from before the end of the day: 17:20 is late, the opening is not.
+        let c = |at: i64| {
+            let c = w.workspaces.conn.lock().unwrap();
+            c.execute("UPDATE repeating_tasks SET next_at = ?1", [at]).unwrap();
+        };
+        c(utc("2027-01-11T17:20:00Z"));
+        let woke = utc("2027-01-12T09:20:00Z");
+        w.repeating.start_due(&host, woke).unwrap();
+        assert_eq!(states(&w, &task.id)[0], (RunState::Skipped, LATE.to_string()));
+        w.repeating.start_due(&host, woke + 1000).unwrap();
+        assert_eq!(states(&w, &task.id)[0].0, RunState::Running);
+        end(&w, &task.id, woke + 60_000);
+
+        // Woken after they ended: that day is over.
+        c(utc("2027-01-13T09:00:00Z"));
+        w.repeating.start_due(&host, utc("2027-01-13T18:10:00Z")).unwrap();
+        assert_eq!(states(&w, &task.id)[0], (RunState::Skipped, LATE.to_string()));
+        assert_eq!(next_of(&w, &task.id), utc("2027-01-14T09:00:00Z"));
+    }
+
+    #[test]
+    fn a_daily_task_runs_each_day_however_late_the_computer_wakes() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let made = utc("2027-01-10T12:00:00Z");
+        let task = w.workspaces.create_repeating_task(&input(&ws, office(1440)), None, made).unwrap();
+        for woke in ["2027-01-11T09:20:00Z", "2027-01-12T10:00:00Z", "2027-01-13T09:00:00Z"] {
+            w.repeating.start_due(&host, utc(woke)).unwrap();
+            assert_eq!(states(&w, &task.id)[0].0, RunState::Running, "{woke}");
+            end(&w, &task.id, utc(woke) + 60_000);
+        }
+        assert_eq!(next_of(&w, &task.id), utc("2027-01-14T09:00:00Z"));
+    }
+
+    #[test]
+    fn a_closed_workspace_skips_the_opening_after_the_usual_moment() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let open = utc("2027-01-11T09:00:00Z");
+        let task = w.workspaces.create_repeating_task(&input(&ws, office(120)), None, open).unwrap();
+        w.holders.forget_workspace(&ws);
+        w.repeating.start_due(&host, open + 1_000_000).unwrap();
+        w.repeating.start_due(&host, open + 1_059_999).unwrap();
+        assert_eq!(states(&w, &task.id), []);
+        w.repeating.start_due(&host, open + 1_060_000).unwrap();
+        assert_eq!(states(&w, &task.id), [(RunState::Skipped, CLOSED.to_string())]);
+        assert_eq!(next_of(&w, &task.id), open + 120 * 60_000);
+    }
+
+    #[test]
+    fn a_run_that_waits_for_its_agent_when_the_hours_end_waits_for_the_next_opening() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let due = utc("2027-01-11T17:59:30Z");
+        let layout = json!({ "type": "terminal", "id": "p1", "ptyId": "t1", "agentId": "claude" });
+        w.workspaces.create_tab_with(&ws, "Tab", &layout.to_string()).unwrap();
+        let on_pane = TaskInput { target_pane_id: Some("p1".into()), ..input(&ws, office(30)) };
+        let task = w.workspaces.create_repeating_task(&on_pane, None, due).unwrap();
+        w.repeating.lock().typed.insert("t1".into(), due);
+        w.repeating.start_due(&host, due).unwrap();
+        assert!(list(&host, PROFILE).unwrap()[0].held);
+        w.repeating.start_due(&host, due + 3_600_000).unwrap();
+        assert_eq!(states(&w, &task.id), []);
+        assert!(!list(&host, PROFILE).unwrap()[0].held);
+        assert_eq!(next_of(&w, &task.id), utc("2027-01-12T09:00:00Z"));
+    }
+
+    #[test]
+    fn run_now_goes_past_the_working_hours() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        // Closed now: they begin two days from today.
+        let day = chrono::Datelike::weekday(&chrono::Utc::now()).num_days_from_sunday() as u8;
+        let hours = WorkingHours { days: vec![(day + 2) % 7], from: "09:00".into(), to: "10:00".into(), time_zone: "UTC".into() };
+        let schedule = Schedule::Interval { minutes: 1, hours: Some(hours) };
+        let task = create(&host, &ws, input(&ws, schedule), None).unwrap();
+        assert!(task.next_at.unwrap() > now_ms() + 86_400_000);
+        act(&host, &ws, &task.id, Action::RunNow, None).unwrap();
+        assert_eq!(states(&w, &task.id), [(RunState::Running, String::new())]);
+        assert_eq!(next_of(&w, &task.id), task.next_at.unwrap());
     }
 
     #[test]
@@ -1848,7 +2025,7 @@ mod tests {
             w.repeating.follow_runs(&host, &mut watch, 5000).unwrap();
         };
         assert_eq!(say("none", wait, "x").unwrap_err().code, "no_run");
-        let again = || Schedule::BackToBack { pause_minutes: 0 };
+        let again = || Schedule::BackToBack { pause_minutes: 0, hours: None };
         let times = Schedule::Times { days: vec![1], time: "09:00".into(), time_zone: "UTC".into() };
         let (hourly, weekly) = (start(HOURLY, "h"), start(times, "t"));
         for pty in ["h", "t"] {
@@ -1904,7 +2081,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = open_workspace(&w, dir.path());
         let host = host_of(&w);
-        let again = input(&ws, Schedule::BackToBack { pause_minutes: 0 });
+        let again = input(&ws, Schedule::BackToBack { pause_minutes: 0, hours: None });
         let task = w.workspaces.create_repeating_task(&again, None, 0).unwrap();
         let run = w.workspaces.claim_repeating_run(&task, Some(0), "p1", 1, 1).unwrap().unwrap();
         w.workspaces.repeating_run_reported(run.id, Report::Wait { seconds: 600 }, "No open items").unwrap();

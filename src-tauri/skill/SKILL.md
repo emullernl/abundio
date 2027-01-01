@@ -176,6 +176,10 @@ conversation. How to report the end of a run is added to it.
 - Each run gets a new Tab and an agent of your own kind; `--kind <agent>`
   picks another. Use `--agent <name>` only when the user asks for an existing
   agent, and tell them that every run replaces that agent's conversation.
+- `--hours "weekdays 09:00-18:00"` gives a task with `--every` or
+  `--back-to-back` working hours: no run starts by itself outside them, and
+  one starts when they begin. The days are as for `--days`, every day without
+  them; `22:00-06:00` goes on past midnight.
 - `--max-runs 10`, `--ends 2027-01-31` and `--time-limit 1h` set limits.
   Without them it goes on until someone stops it, so suggest one.
 - Times are on the clock of the user's computer; `--time-zone
@@ -189,7 +193,9 @@ conversation. How to report the end of a run is added to it.
 `abundio task list` shows the tasks of your Workspace (`--all`: of the whole
 Profile), `abundio task show <task>` one with its last runs. `<task>` is its
 name or id. `abundio task update <task>` changes only what you give it, such as
-`--prompt "<new text>"` or `--every 4h`, from the next run on. `pause`,
+`--prompt "<new text>"` or `--every 4h`, from the next run on. A new `--every` or `--back-to-back`
+keeps the working hours, `--no-hours` takes them away, and `--at` drops them
+(the reply then has a `note`: tell the user). `pause`,
 `resume`, `run` (start one now), `stop` (end the run going on) and `delete`
 take the task and nothing else. See `abundio help task`.
 

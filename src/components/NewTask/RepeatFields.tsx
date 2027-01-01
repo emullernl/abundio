@@ -7,6 +7,7 @@ import {
 	type RepeatKind,
 	WEEKDAYS,
 	withEnds,
+	withKind,
 } from "../../lib/repeatingTasks";
 import { Select } from "../PromptActions/Select";
 
@@ -62,7 +63,7 @@ export function RepeatFields({
 				label="Repeat"
 				options={kinds}
 				value={form.kind}
-				onChange={(kind) => set({ kind })}
+				onChange={(kind) => onChange(withKind(form, kind))}
 			/>
 
 			{form.kind === "interval" && (
@@ -84,7 +85,8 @@ export function RepeatFields({
 						style={inputStyle}
 					/>
 					<Hint>
-						From one start to the next. The first run starts right away.
+						From one start to the next. The first run starts right away
+						{form.hoursOn && " in working hours"}.
 					</Hint>
 				</Line>
 			)}
@@ -103,56 +105,18 @@ export function RepeatFields({
 					minutes
 					<Hint>
 						After each run ends, then the next starts. The first starts right
-						away.
+						away{form.hoursOn && " in working hours"}.
 					</Hint>
 				</Line>
 			)}
 
 			{form.kind === "times" && (
 				<div className="flex flex-col" style={{ gap: 8 }}>
-					<fieldset
-						aria-label="Weekdays"
-						className="flex flex-wrap"
-						style={{ gap: 5, border: "none" }}
-					>
-						{WEEKDAYS.map(({ day, short, name }) => {
-							const on = form.days.includes(day);
-							return (
-								<button
-									key={day}
-									type="button"
-									aria-pressed={on}
-									aria-label={name}
-									onClick={() =>
-										set({
-											days: on
-												? form.days.filter((d) => d !== day)
-												: [...form.days, day],
-										})
-									}
-									className={
-										on
-											? "text-[var(--fg-primary)]"
-											: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
-									}
-									style={{
-										height: 28,
-										minWidth: 44,
-										padding: "0 8px",
-										borderRadius: 6,
-										fontSize: 12,
-										cursor: "pointer",
-										border: `1px solid ${on ? "var(--accent)" : "var(--border)"}`,
-										background: on
-											? "color-mix(in srgb, var(--accent) 14%, transparent)"
-											: undefined,
-									}}
-								>
-									{short}
-								</button>
-							);
-						})}
-					</fieldset>
+					<DayButtons
+						label="Weekdays"
+						days={form.days}
+						onChange={(days) => set({ days })}
+					/>
 					<Line>
 						at
 						<input
@@ -163,13 +127,13 @@ export function RepeatFields({
 							onChange={(e) => set({ time: e.target.value })}
 							style={{ ...inputStyle, width: 110 }}
 						/>
-						<Hint>
-							{form.timeZone === localTimeZone()
-								? "In this computer’s time zone, also when the task runs on a host elsewhere."
-								: `In the ${form.timeZone} time zone.`}
-						</Hint>
+						<Hint>{zoneHint(form.timeZone)}</Hint>
 					</Line>
 				</div>
+			)}
+
+			{(form.kind === "interval" || form.kind === "backToBack") && (
+				<HoursFields form={form} set={set} />
 			)}
 
 			{form.kind !== "none" && (
@@ -237,6 +201,123 @@ export function RepeatFields({
 				</>
 			)}
 		</div>
+	);
+}
+
+/** When an interval or back-to-back task may start Runs, if not always. */
+function HoursFields({
+	form,
+	set,
+}: {
+	form: RepeatForm;
+	set: (change: Partial<RepeatForm>) => void;
+}) {
+	return (
+		<div className="flex flex-col" style={{ gap: 8 }}>
+			<label
+				className="flex items-center self-start"
+				style={{ gap: 7, fontSize: 12.5, cursor: "pointer" }}
+			>
+				<input
+					type="checkbox"
+					checked={form.hoursOn}
+					onChange={(e) => set({ hoursOn: e.target.checked })}
+					style={{ accentColor: "var(--accent)" }}
+				/>
+				<span style={{ color: "var(--fg-primary)" }}>Working hours</span>
+				<Hint>Start runs only at certain times.</Hint>
+			</label>
+			{form.hoursOn && (
+				<>
+					<DayButtons
+						label="Working days"
+						days={form.hoursDays}
+						onChange={(hoursDays) => set({ hoursDays })}
+					/>
+					<Line>
+						From
+						<input
+							type="time"
+							aria-label="Working hours from"
+							placeholder="HH:MM"
+							value={form.hoursFrom}
+							onChange={(e) => set({ hoursFrom: e.target.value })}
+							style={{ ...inputStyle, width: 110 }}
+						/>
+						to
+						<input
+							type="time"
+							aria-label="Working hours to"
+							placeholder="HH:MM"
+							value={form.hoursTo}
+							onChange={(e) => set({ hoursTo: e.target.value })}
+							style={{ ...inputStyle, width: 110 }}
+						/>
+					</Line>
+					<Hint>
+						A run still going at the end may finish. An end before the start is
+						on the next day. {zoneHint(form.timeZone)}
+					</Hint>
+				</>
+			)}
+		</div>
+	);
+}
+
+const zoneHint = (zone: string) =>
+	zone === localTimeZone()
+		? "In this computer’s time zone, also when the task runs on a host elsewhere."
+		: `In the ${zone} time zone.`;
+
+function DayButtons({
+	label,
+	days,
+	onChange,
+}: {
+	label: string;
+	days: number[];
+	onChange: (days: number[]) => void;
+}) {
+	return (
+		<fieldset
+			aria-label={label}
+			className="flex flex-wrap"
+			style={{ gap: 5, border: "none" }}
+		>
+			{WEEKDAYS.map(({ day, short, name }) => {
+				const on = days.includes(day);
+				return (
+					<button
+						key={day}
+						type="button"
+						aria-pressed={on}
+						aria-label={name}
+						onClick={() =>
+							onChange(on ? days.filter((d) => d !== day) : [...days, day])
+						}
+						className={
+							on
+								? "text-[var(--fg-primary)]"
+								: "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-tertiary)]"
+						}
+						style={{
+							height: 28,
+							minWidth: 44,
+							padding: "0 8px",
+							borderRadius: 6,
+							fontSize: 12,
+							cursor: "pointer",
+							border: `1px solid ${on ? "var(--accent)" : "var(--border)"}`,
+							background: on
+								? "color-mix(in srgb, var(--accent) 14%, transparent)"
+								: undefined,
+						}}
+					>
+						{short}
+					</button>
+				);
+			})}
+		</fieldset>
 	);
 }
 

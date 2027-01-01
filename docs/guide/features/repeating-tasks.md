@@ -17,14 +17,15 @@ A **Repeating task** is a task that Abundio starts for you over and over: every 
    - **At set times**: on the weekdays you pick, at one time of day. The time is in the time zone of the computer you made the task on, also when it runs on a Host elsewhere.
    - **Back-to-back**: the next run starts when the last one ends, after a pause if you fill one in. The first run starts right away.
 3. Give it a **Name** if you like, in the field under the text; it can have at most 200 characters. Left empty, the name is made from the first words of the task, and the field shows what it will be. The name is what you see in the overview, in notifications and on the Tab of each run.
-4. Set limits if you want them:
+4. For a task on an interval or back-to-back, turn on **Working hours** if it should start only at certain times. See [Working hours](#working-hours).
+5. Set limits if you want them:
    - **Stop after (runs)**: the task ends after this many runs. Runs with [nothing to do](#when-there-is-nothing-to-do) do not count.
    - **Longest run (minutes)**: a run that takes longer is ended and counts as failed.
    - **Ends**: **Never**, or **On a date**. A date starts at one week from today, at the end of the day; change it as you like. Without a time the task ends at the end of that day.
-5. Under **Where**, choose where each run happens:
+6. Under **Where**, choose where each run happens:
    - **New tab**: each run gets a Tab of its own, in the background. Under **Agent**, pick which kind of Agent it starts.
    - **Existing agent**: pick one of the Agents running in the Workspace. Each run replaces the session in its pane with a fresh one of the same kind, and waits while that Agent is busy or you are typing there. If only one Agent can be used, it is already picked. An Agent that cannot be used is greyed out and says why.
-6. Click **Save and repeat**. The overview opens with your task in it, and a closed Workspace is opened.
+7. Click **Save and repeat**. The overview opens with your task in it, and a closed Workspace is opened.
 
 A run never takes your keyboard focus and never switches your view.
 
@@ -35,6 +36,19 @@ An Agent that asks for permission waits until you answer, also at night. Before 
 { "permissions": { "allow": ["Bash(abundio task:*)"] } }
 ```
 :::
+
+## Working hours
+
+A task on an interval or back-to-back runs day and night, unless you give it **Working hours**: the weekdays, and a **From** and a **to** time, such as weekdays from 09:00 to 18:00. Abundio then starts runs only within them. Without working hours nothing changes.
+
+- **When the hours begin**, a run starts right away, and the task goes on from there. Every 2 hours means 09:00, 11:00, 13:00 and so on.
+- **When the hours end**, a run that is still going may finish. Only new runs wait.
+- **Outside the hours** the task waits quietly. The overview shows the next run at the next opening, and nothing is listed as skipped.
+- **Past midnight**: when the end is earlier than the start, as in 22:00 to 06:00, the hours go on until the next morning. They belong to the day they start on, so Friday 22:00 to 06:00 ends on Saturday morning.
+- **If the computer was asleep or Abundio was closed** when the hours began, the first run starts as soon as it can, as long as the hours have not ended.
+- **Run now** always starts a run, also outside the hours.
+
+The times are in the time zone of the computer you made the task on, also when it runs on a Host elsewhere. A change of the hours counts at once: if it is now within the new hours and a run is due, it starts. A task at set times has no working hours.
 
 ## Ask an agent to set one up
 
@@ -65,7 +79,8 @@ These options go with `create` and `update`:
 | `--every 30m` | On an interval, in minutes (`m`), hours (`h`) or days (`d`). |
 | `--at 09:00 --days weekdays` | At a set time: `daily` (when you leave out `--days`), `weekdays`, `weekends`, or a list such as `mon,wed`. |
 | `--back-to-back --pause 10m` | Again as soon as the last run ended, or after the pause. |
-| `--time-zone Europe/Amsterdam` | The time zone of `--at` and `--ends`. Without it, that of your own computer. |
+| `--hours "weekdays 09:00-18:00"` | [Working hours](#working-hours), with `--every` or `--back-to-back`. The days are as for `--days`; without them, every day. |
+| `--time-zone Europe/Amsterdam` | The time zone of `--at`, `--hours` and `--ends`. Without it, that of your own computer. |
 | `--max-runs 10` | Ends after this many runs. |
 | `--ends 2027-01-31` | Ends on this date, at the end of the day; `"2027-01-31 18:00"` for a time. |
 | `--time-limit 1h` | The longest a run may take. |
@@ -73,7 +88,7 @@ These options go with `create` and `update`:
 | `--agent "Claude 2"` | Use this existing Agent. Each run replaces its conversation. |
 | `--name "Check the build"` | The name in the overview. |
 
-With `update` you can also take something away: `--no-max-runs`, `--no-end`, `--no-time-limit`, and `--new-tab` instead of an existing Agent.
+With `update` you can also take something away: `--no-hours`, `--no-max-runs`, `--no-end`, `--no-time-limit`, and `--new-tab` instead of an existing Agent.
 
 **During a run**, the Agent and the helpers it started can look at your tasks, but change or pause only the task they are working on. They cannot make new tasks, or start, stop, resume or delete any. This way a task that nobody is watching cannot multiply.
 
@@ -97,7 +112,7 @@ A run ends in one of these ways:
 - **Failed**: the Agent said so, stopped with an error, took longer than the limit, or [went quiet without a report](#when-the-agent-waits-for-something). The Tab stays open so you can look. If the Agent still reports **done** later, the run becomes good; if it reports **wait**, it becomes nothing to do. A task that has paused or ended by then stays so until you resume it.
 - **Stopped**: you stopped it, interrupted the Agent, or closed its pane.
 - **Interrupted**: Abundio stopped during the run.
-- **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later.
+- **Skipped**: the run could not start on time, because the previous one was still going, the Workspace was closed or its container was not ready, or Abundio was not running. A skipped run is never made up for later; only the first run of the [working hours](#working-hours) may start late.
 
 After three failed runs in a row the task pauses itself. It also pauses when its Agent is switched off or the pane it uses is closed.
 
@@ -124,7 +139,7 @@ A run whose Agent keeps answering can go on forever, and a back-to-back task wai
 
 In a **back-to-back** task the Agent can say that it found no work, and how long to wait before the next run: from 1 second to 4 weeks. This saves the tokens of starting an Agent again and again for nothing. You can say in the task how long it should wait, for example "if there are no open issues, wait half an hour"; otherwise the Agent is advised to wait 5 minutes or more.
 
-- The next run starts after that time, or after the task's own pause if that is longer. **Run now**, or **Pause** and then **Resume**, starts one without waiting.
+- The next run starts after that time, or after the task's own pause if that is longer. If that is outside the task's [working hours](#working-hours), it starts when they begin again. **Run now**, or **Pause** and then **Resume**, starts one without waiting.
 - Several such runs in a row are one line in the list of runs, with how many there were, since when, and the latest reason.
 - They do not count towards **Stop after (runs)**, and they start the count of failed runs in a row again.
 

@@ -17,7 +17,7 @@ vi.mock("../../../lib/ipc", async (orig) => ({
 
 import { BUILTIN_AGENTS } from "../../../lib/agents";
 import { openNewTask } from "../../../lib/openNewTask";
-import type { RepeatingTask } from "../../../lib/repeatingTasks";
+import { localTimeZone, type RepeatingTask } from "../../../lib/repeatingTasks";
 import type { WorkspaceWithTabs } from "../../../lib/types";
 import {
 	type PtyActivityEntry,
@@ -276,6 +276,45 @@ describe("NewTaskDialog", () => {
 		await type(taskText(), "Other text");
 		await click(submit());
 		expect(savedName()).toBe("Other text");
+	});
+
+	it("sets, shows and checks working hours, but not for set times", async () => {
+		const toggle = () =>
+			[...document.querySelectorAll("label")]
+				.find((l) => l.textContent?.startsWith("Working hours"))
+				?.querySelector("input") ?? null;
+		const to = () =>
+			document.querySelector<HTMLInputElement>(
+				'[aria-label="Working hours to"]',
+			);
+		const hours = {
+			days: [1, 2, 3, 4, 5],
+			from: "09:00",
+			to: "18:00",
+			timeZone: localTimeZone(),
+		};
+		await open();
+		await type(taskText(), "Fix it");
+		await click(button("At set times"));
+		expect(toggle()).toBeNull();
+		await click(button("Back-to-back"));
+		expect(toggle()?.checked).toBe(false);
+		expect(to()).toBeNull();
+		await click(toggle());
+		await click(submit());
+		const schedule = { kind: "backToBack", pauseMinutes: 0, hours } as const;
+		expect(save.mock.calls[0][2].schedule).toEqual(schedule);
+
+		save.mockClear();
+		remount();
+		await edit(saved({ schedule }));
+		expect(toggle()?.checked).toBe(true);
+		await type(to(), "09:00");
+		expect(text()).toContain("must end at another time");
+		expect(submit().disabled).toBe(true);
+		await click(toggle());
+		await click(submit());
+		expect(save.mock.calls[0][2].schedule).not.toHaveProperty("hours");
 	});
 
 	it("clears the overview's filter only when it hides a new task", async () => {

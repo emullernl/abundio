@@ -22,6 +22,7 @@ import {
 	taskMood,
 	timesText,
 	withEnds,
+	withKind,
 } from "../repeatingTasks";
 
 const NOW = new Date(2026, 11, 23, 12, 0).getTime();
@@ -151,6 +152,67 @@ describe("readRepeatForm", () => {
 		expect(errorOf({ kind: "times", time: "25:00" })).toMatch(/HH:MM/);
 	});
 
+	const office = {
+		days: [1, 2, 3, 4, 5],
+		from: "09:00",
+		to: "18:00",
+		timeZone: ZONE,
+	};
+
+	it("reads working hours, for an interval and back-to-back only", () => {
+		expect(readOf({ kind: "interval", hoursOn: true }).schedule).toEqual({
+			kind: "interval",
+			minutes: 60,
+			hours: office,
+		});
+		const night = { hoursDays: [5, 0], hoursFrom: "22:00", hoursTo: "6:00" };
+		expect(
+			readOf({ kind: "backToBack", hoursOn: true, ...night }).schedule,
+		).toEqual({
+			kind: "backToBack",
+			pauseMinutes: 0,
+			hours: { days: [0, 5], from: "22:00", to: "06:00", timeZone: ZONE },
+		});
+		// Off, or with a set time, they say nothing, right or wrong.
+		const off = { hoursDays: [], hoursFrom: "x" };
+		expect(readOf({ kind: "interval", ...off }).schedule).toEqual({
+			kind: "interval",
+			minutes: 60,
+		});
+		expect(
+			readOf({ kind: "times", hoursOn: true, ...off }).schedule,
+		).not.toHaveProperty("hours");
+	});
+
+	it("refuses working hours that can never be", () => {
+		const on = { kind: "interval", hoursOn: true } as const;
+		expect(errorOf({ ...on, hoursDays: [] })).toMatch(/weekday/);
+		expect(errorOf({ ...on, hoursFrom: "" })).toMatch(/HH:MM/);
+		expect(errorOf({ ...on, hoursTo: "24:00" })).toMatch(/HH:MM/);
+		expect(errorOf({ ...on, hoursFrom: "9:00", hoursTo: "09:00" })).toMatch(
+			/another time/,
+		);
+	});
+
+	it("shows saved working hours as they were typed, in their own zone", () => {
+		const hours = { ...office, days: [1, 3], timeZone: "Asia/Tokyo" };
+		for (const schedule of [
+			{ kind: "interval", minutes: 30, hours },
+			{ kind: "backToBack", pauseMinutes: 5, hours },
+		] as const) {
+			const again = readRepeatForm(repeatFormOf(task({ schedule })), NOW);
+			expect(again).toMatchObject({ ok: true, value: { schedule } });
+		}
+		expect(repeatFormOf(task()).hoursOn).toBe(false);
+	});
+
+	it("does not carry a time zone from working hours to a set time", () => {
+		const there = form({ kind: "interval", timeZone: "Asia/Tokyo" });
+		expect(withKind(there, "backToBack", ZONE).timeZone).toBe("Asia/Tokyo");
+		const times = withKind(there, "times", ZONE);
+		expect([times.kind, times.timeZone]).toEqual(["times", ZONE]);
+	});
+
 	it("reads the limits, and refuses an end in the past", () => {
 		const v = readOf({
 			kind: "backToBack",
@@ -260,6 +322,36 @@ describe("texts", () => {
 		expect(at([0, 1, 2, 3, 4, 5, 6])).toBe("Every day at 09:00");
 		expect(at([0, 3])).toBe("Wed, Sun at 09:00");
 		expect(at([0, 6], "Asia/Tokyo")).toBe("Weekends at 09:00 (Asia/Tokyo)");
+	});
+
+	it("says the working hours", () => {
+		const hours = (days: number[], timeZone = ZONE) => ({
+			days,
+			from: "09:00",
+			to: "18:00",
+			timeZone,
+		});
+		const every = (days: number[], zone = ZONE) =>
+			scheduleText(
+				{ kind: "interval", minutes: 30, hours: hours(days, zone) },
+				ZONE,
+			);
+		expect(every([1, 2, 3, 4, 5])).toBe(
+			"Every 30 minutes, weekdays 09:00–18:00",
+		);
+		expect(every([0, 1, 2, 3, 4, 5, 6])).toBe(
+			"Every 30 minutes, every day 09:00–18:00",
+		);
+		expect(every([1, 3])).toBe("Every 30 minutes, Mon, Wed 09:00–18:00");
+		expect(every([0, 6], "Asia/Tokyo")).toBe(
+			"Every 30 minutes, weekends 09:00–18:00 (Asia/Tokyo)",
+		);
+		expect(
+			scheduleText(
+				{ kind: "backToBack", pauseMinutes: 5, hours: hours([5]) },
+				ZONE,
+			),
+		).toBe("Back-to-back, 5 minutes apart, Fri 09:00–18:00");
 	});
 
 	it("says when the next run comes, or why none does", () => {

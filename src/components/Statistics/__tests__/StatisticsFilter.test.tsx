@@ -1,8 +1,22 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 
 const saved = vi.hoisted(() => ({ fire: () => {}, listening: false }));
+
+// The demo's Turns lie in the weeks before today, so early in January the
+// "Year" view has almost none. A fixed day, set before the demo data is made.
+vi.hoisted(() => {
+	vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 5, 17, 12) });
+});
 
 vi.mock("../../../lib/ipc", async (importOriginal) => {
 	const demo = await import("../../../lib/demo/telemetry");
@@ -113,6 +127,10 @@ afterEach(async () => {
 	await settle(() => root.unmount());
 	container.remove();
 	filter().clear();
+});
+
+afterAll(() => {
+	vi.useRealTimers();
 });
 
 describe("Statistics filter in the overlay", () => {
