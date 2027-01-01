@@ -247,6 +247,21 @@ impl Schedule {
         }
     }
 
+    /// The due time after the Run due at `due` starts at `now`. One that opens
+    /// the working hours late keeps its rhythm while they last, but the days
+    /// after it count from the opening: a daily task would else be due later
+    /// and later, and no longer be caught up on waking.
+    pub fn after_due_start(&self, due: i64, now: i64) -> Option<i64> {
+        if let Schedule::Interval { minutes, hours: Some(hours) } = self {
+            let step = i64::from(*minutes) * MINUTE;
+            let (_, close) = hours.window(now)?;
+            if self.may_start_late(due, now) && now + step >= close {
+                return self.allowed_from((due + step).max(close));
+            }
+        }
+        self.after_start(now)
+    }
+
     /// The due time a Run's end at `now` sets, if it sets one.
     pub fn after_end(&self, now: i64) -> Option<i64> {
         match self {
@@ -472,6 +487,12 @@ mod tests {
         assert_eq!(daily.after_start(open + 900), Some(open + 1440 * MINUTE));
         assert!(daily.may_start_late(daily.after_start(open + 900).unwrap(), at("2027-01-08T09:20:00+01:00")));
         assert_eq!(daily.after_start(open + 20 * MINUTE), Some(open + 1460 * MINUTE));
+        // Nor does waking late, for the days after it.
+        let woke = open + 20 * MINUTE;
+        assert_eq!(daily.after_due_start(open, woke), Some(open + 1440 * MINUTE));
+        assert_eq!(s.after_due_start(open, woke), Some(woke + 120 * MINUTE), "the same day it follows from that Run");
+        assert_eq!(s.after_due_start(open, open + 480 * MINUTE), Some(open + 1440 * MINUTE));
+        assert_eq!(daily.after_due_start(woke, woke), Some(woke + 1440 * MINUTE), "its own time of day");
         let pause = again(30, hours(WORKDAYS, "09:00", "18:00"));
         assert_eq!(pause.after_end(at("2027-01-08T17:45:00+01:00")), Some(at("2027-01-11T09:00:00+01:00")));
         assert_eq!(pause.after_end(at("2027-01-08T17:15:00+01:00")), Some(at("2027-01-08T17:45:00+01:00")));

@@ -22,6 +22,7 @@ import {
 	taskMood,
 	timesText,
 	withEnds,
+	withKind,
 } from "../repeatingTasks";
 
 const NOW = new Date(2026, 11, 23, 12, 0).getTime();
@@ -203,6 +204,13 @@ describe("readRepeatForm", () => {
 			expect(again).toMatchObject({ ok: true, value: { schedule } });
 		}
 		expect(repeatFormOf(task()).hoursOn).toBe(false);
+	});
+
+	it("does not carry a time zone from working hours to a set time", () => {
+		const there = form({ kind: "interval", timeZone: "Asia/Tokyo" });
+		expect(withKind(there, "backToBack", ZONE).timeZone).toBe("Asia/Tokyo");
+		const times = withKind(there, "times", ZONE);
+		expect([times.kind, times.timeZone]).toEqual(["times", ZONE]);
 	});
 
 	it("reads the limits, and refuses an end in the past", () => {

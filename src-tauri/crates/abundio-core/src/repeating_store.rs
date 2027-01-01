@@ -621,7 +621,8 @@ impl WorkspaceStore {
                 return Ok(None);
             }
             let schedule = &current.input.schedule;
-            let next = (current.state == TaskState::Active).then(|| schedule.after_start(now)).flatten();
+            let after = || due.map_or_else(|| schedule.after_start(now), |due| schedule.after_due_start(due, now));
+            let next = (current.state == TaskState::Active).then(after).flatten();
             // Run now outside the working hours takes no Run inside them away.
             let outside = due.is_none() && schedule.allowed_from(now) != Some(now);
             let next = next.map(|next| current.next_at.filter(|at| outside && *at > now).unwrap_or(next));

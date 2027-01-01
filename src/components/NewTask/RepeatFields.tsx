@@ -7,6 +7,7 @@ import {
 	type RepeatKind,
 	WEEKDAYS,
 	withEnds,
+	withKind,
 } from "../../lib/repeatingTasks";
 import { Select } from "../PromptActions/Select";
 
@@ -62,7 +63,7 @@ export function RepeatFields({
 				label="Repeat"
 				options={kinds}
 				value={form.kind}
-				onChange={(kind) => set({ kind })}
+				onChange={(kind) => onChange(withKind(form, kind))}
 			/>
 
 			{form.kind === "interval" && (

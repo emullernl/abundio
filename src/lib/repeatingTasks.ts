@@ -250,6 +250,17 @@ export function withEnds(
 	};
 }
 
+/** `form` repeating in another way. A set time and working hours each start in
+ *  this computer's time zone, never in the other's. */
+export function withKind(
+	form: RepeatForm,
+	kind: RepeatKind,
+	here = localTimeZone(),
+): RepeatForm {
+	const same = (kind === "times") === (form.kind === "times");
+	return { ...form, kind, timeZone: same ? form.timeZone : here };
+}
+
 /** The form that shows `task`, to change it. */
 export function repeatFormOf(task: RepeatingTaskInput): RepeatForm {
 	const form = emptyRepeatForm();

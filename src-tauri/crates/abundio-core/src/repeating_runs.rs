@@ -1739,6 +1739,22 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_task_runs_each_day_however_late_the_computer_wakes() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = open_workspace(&w, dir.path());
+        let host = host_of(&w);
+        let made = utc("2027-01-10T12:00:00Z");
+        let task = w.workspaces.create_repeating_task(&input(&ws, office(1440)), None, made).unwrap();
+        for woke in ["2027-01-11T09:20:00Z", "2027-01-12T10:00:00Z", "2027-01-13T09:00:00Z"] {
+            w.repeating.start_due(&host, utc(woke)).unwrap();
+            assert_eq!(states(&w, &task.id)[0].0, RunState::Running, "{woke}");
+            end(&w, &task.id, utc(woke) + 60_000);
+        }
+        assert_eq!(next_of(&w, &task.id), utc("2027-01-14T09:00:00Z"));
+    }
+
+    #[test]
     fn a_closed_workspace_skips_the_opening_after_the_usual_moment() {
         let w = world();
         let dir = tempfile::tempdir().unwrap();

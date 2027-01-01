@@ -23,7 +23,7 @@ A window belongs to the weekday it starts on, so "Fri 22:00–06:00" ends on Sat
 
 ## Consequences
 
-- An interval counts from the opening itself when its Run starts within a minute of it, so a daily task keeps being due at the opening. Run now outside the hours leaves the next due time as it was.
+- An interval counts from the opening itself when its Run starts within a minute of it, so a daily task keeps being due at the opening. When the computer woke later than that, the rest of that day follows from the Run, and the days after it count from the opening again. Run now outside the hours leaves the next due time as it was.
 - Every function that produces a due time must clamp it to the hours, including those that adjust one afterwards (an Agent's wait, a `max(now)` after an edit).
 - The engine's "too late" rule has one exception, checked by a pure schedule rule so it can be tested without waiting.
 - A computer that fell asleep before the hours ended wakes with an older due time than the opening. That one is skipped as late, and the schedule then gives the opening as the next due time, so the exception holds for it too.

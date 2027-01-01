@@ -1405,10 +1405,10 @@ fn working_hours(text: &str) -> Result<TaskHours, String> {
     let wrong = || {
         format!("--hours takes \"[days] HH:MM-HH:MM\", such as \"weekdays 09:00-18:00\" or \"22:00-06:00\", not {text:?}")
     };
-    let text = text.trim();
-    let (days, times) = text.rsplit_once(char::is_whitespace).unwrap_or(("daily", text));
-    // The dash its own text has is fine too.
-    let (from, to) = times.split_once(['-', '–']).ok_or_else(wrong)?;
+    // The dash its own text has is fine too, and so are spaces around it.
+    let (start, to) = text.trim().split_once(['-', '–']).ok_or_else(wrong)?;
+    let start = start.trim_end();
+    let (days, from) = start.rsplit_once(char::is_whitespace).unwrap_or(("daily", start));
     Ok(TaskHours {
         from: clock_time(from).ok_or_else(wrong)?,
         to: clock_time(to).ok_or_else(wrong)?,
@@ -2636,6 +2636,7 @@ mod tests {
         for (text, read) in [
             ("weekdays 09:00-18:00", hours(&[1, 2, 3, 4, 5], "09:00", "18:00")),
             (" mon, wed  9:00–18:30 ", hours(&[1, 3], "09:00", "18:30")),
+            ("weekends 09:00 - 18:00", hours(&[0, 6], "09:00", "18:00")),
             ("22:00-06:00", hours(&[0, 1, 2, 3, 4, 5, 6], "22:00", "06:00")),
         ] {
             assert_eq!(edit(&["task", "create", "x", "--back-to-back", "--hours", text]).hours, read, "{text}");
