@@ -80,25 +80,28 @@ Build one ready issue, then stop.
    parked.
 4. Build the whole issue, with tests.
 5. Run the repository's tests, linter and build. Fix what you broke.
-6. Review your own diff: first for bugs, then for security problems.
-   Fix what you find.
-7. If there is something to see in a browser, start the app locally
+6. Start a subagent that reviews your changes for bugs. Fix every real
+   finding it reports, then run the tests, linter and build again.
+7. Start another subagent that reviews your changes for security
+   problems. Fix every real finding it reports, then run the tests,
+   linter and build again.
+8. If there is something to see in a browser, start the app locally
    and test every flow the issue describes.
-8. Open a pull request that links the issue. Then get it reviewed three
-   times: a code review, a security review, and a second review by
-   another Agent (in CI, or a helper you start in a pane of its own).
-   Fix every real finding, and answer the others on the pull request.
-9. Wait for every check on the newest commit. Merge only when all of
-   them passed and every review comment is answered. Never bypass
-   branch protection or turn off a check to get a merge through. If
-   something stays red, park the issue as in the next step.
-10. If you get stuck, or the issue is unclear: commit and push what you
+9. Commit, push, and open a pull request that links the issue.
+10. Wait for the review of the pull request, by CI or by another Agent.
+    Fix every real finding, reply to each finding on the pull request
+    that it is fixed (or why you did not change it), and push.
+11. Wait until every CI check on the newest commit is green, then merge.
+    Never bypass branch protection or turn off a check to get a merge
+    through. If a check stays red after three tries, park the issue as
+    in the next step.
+12. If you get stuck, or the issue is unclear: commit and push what you
     have, comment on the issue with the exact question, swap its label
     for "needs-attention", and run abundio task done "parked #<number>:
     <the question>". Use abundio task failed "<the reason>" only when
     something is broken that will stop the next run too, such as gh not
     being signed in or the tests not running at all.
-11. Otherwise run abundio task done "<what you built, with the
+13. Otherwise run abundio task done "<what you built, with the
     link of the merged pull request>".
 
 Never ask me anything during the run. Decide small questions yourself
@@ -121,7 +124,7 @@ Keep `abundio task failed` for a broken setup. After three failed runs in a row,
 
 ### Agents check their own work
 
-Ask the Agent to run the tests and test in a browser before it opens a pull request, and to have the pull request reviewed three times before it merges: for bugs, for security, and once more by another Agent. One reviewer misses what another finds.
+Ask the Agent to run the tests, have its changes reviewed for bugs and for security, each by a subagent of its own, and test in a browser, all before it opens a pull request. Then the pull request gets one more review, by CI or another Agent, and the Agent answers every finding there. A reviewer that did not write the code finds what the writer missed. If your Agent has no subagents, it can start a helper Agent in another pane with the abundio command instead.
 
 ### One issue per line, many lines at once
 
@@ -151,4 +154,4 @@ A factory that runs day and night can use up the limits of your Agent's plan bef
 
 ### Make green mean something
 
-The Agent merges on its own, so your checks decide what lands. Keep the tests and CI of each repository worth trusting, protect the main branch, and require the checks that matter. If you would rather look first, leave out step 9 of the task: the Agent then stops at a reviewed pull request, and you merge.
+The Agent merges on its own, so your checks decide what lands. Keep the tests and CI of each repository worth trusting, protect the main branch, and require the checks that matter. If you would rather look first, leave out step 11 of the task: the Agent then stops at a reviewed pull request, and you merge.
