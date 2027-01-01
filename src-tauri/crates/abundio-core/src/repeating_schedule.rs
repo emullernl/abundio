@@ -234,7 +234,14 @@ impl Schedule {
     /// back-to-back task, whose next one is known when the Run ends.
     pub fn after_start(&self, now: i64) -> Option<i64> {
         match self {
-            Schedule::Interval { minutes, .. } => self.allowed_from(now + i64::from(*minutes) * MINUTE),
+            Schedule::Interval { minutes, hours } => {
+                // The Run that opens the working hours starts a moment after
+                // the opening. Counted from there, the next opening of a daily
+                // task would no longer be one, and slept through be lost.
+                let open = hours.as_ref().and_then(|h| h.window(now)).map(|(open, _)| open);
+                let from = open.filter(|open| (0..MINUTE).contains(&(now - open))).unwrap_or(now);
+                self.allowed_from(from + i64::from(*minutes) * MINUTE)
+            }
             Schedule::BackToBack { .. } => None,
             Schedule::Times { .. } => self.next_set_time(now),
         }
@@ -459,6 +466,12 @@ mod tests {
         }
         assert_eq!(starts[..5], ["09", "11", "13", "15", "17"].map(|h| format!("Fri 2027-01-08 {h}:00")));
         assert_eq!(starts[5], "Mon 2027-01-11 09:00");
+        // Starting a moment late moves nothing.
+        let open = at("2027-01-07T09:00:00+01:00");
+        let daily = every(1440, hours(WORKDAYS, "09:00", "18:00"));
+        assert_eq!(daily.after_start(open + 900), Some(open + 1440 * MINUTE));
+        assert!(daily.may_start_late(daily.after_start(open + 900).unwrap(), at("2027-01-08T09:20:00+01:00")));
+        assert_eq!(daily.after_start(open + 20 * MINUTE), Some(open + 1460 * MINUTE));
         let pause = again(30, hours(WORKDAYS, "09:00", "18:00"));
         assert_eq!(pause.after_end(at("2027-01-08T17:45:00+01:00")), Some(at("2027-01-11T09:00:00+01:00")));
         assert_eq!(pause.after_end(at("2027-01-08T17:15:00+01:00")), Some(at("2027-01-08T17:45:00+01:00")));

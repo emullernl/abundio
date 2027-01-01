@@ -394,6 +394,7 @@ fn zone_for(host: &Host<'_>, edit: &TaskEdit, now: Option<&Schedule>) -> Option<
         let set_times = matches!(now, Schedule::Times { .. });
         let gone = match &edit.schedule {
             Some(TaskSchedule::Every { .. } | TaskSchedule::BackToBack { .. }) if set_times => true,
+            Some(TaskSchedule::Times { .. }) if !set_times => true,
             _ => edit.hours == Some(None) && !set_times,
         };
         now.time_zone().filter(|_| !gone).map(str::to_string)
@@ -455,7 +456,8 @@ fn apply(host: &Host<'_>, ws: &str, edit: &TaskEdit, input: &mut TaskInput, zone
         (None, Schedule::Interval { hours: Some(hours), .. } | Schedule::BackToBack { hours: Some(hours), .. })
             if edit.hours != Some(None) =>
         {
-            if let Some(zone) = &edit.time_zone {
+            // With an end, it is the end's: that says nothing of the hours.
+            if let Some(zone) = edit.time_zone.as_ref().filter(|_| !matches!(edit.ends, Some(Some(_)))) {
                 hours.time_zone = zone.clone();
             }
         }
@@ -962,6 +964,8 @@ mod tests {
         assert_eq!((&u["schedule"], &u["timeZone"]), (&json!("every 2 hours, every day 22:00–06:00"), &json!("America/New_York")));
         let u = update(&["--time-zone", "Asia/Tokyo"]);
         assert_eq!((&u["hours"]["timeZone"], &u["hours"]["from"]), (&json!("Asia/Tokyo"), &json!("22:00")));
+        let u = update(&["--ends", "2099-01-31 08:00", "--time-zone", "UTC"]);
+        assert_eq!((&u["hours"]["timeZone"], &u["ends"]["text"]), (&json!("Asia/Tokyo"), &json!("Sat 2099-01-31 17:00")));
         let shown = p.ask(&me, &["task", "list"]).unwrap();
         assert_eq!(shown["tasks"][0]["hours"], u["hours"]);
         assert_eq!(p.code(&me, &["task", "update", id, "--hours", "09:00-09:00"]), "refused");
@@ -969,8 +973,9 @@ mod tests {
         let u = update(&["--no-hours"]);
         assert_eq!((&u["schedule"], &u["hours"]), (&json!("every 2 hours"), &Value::Null));
         assert_eq!(p.code(&me, &["task", "update", id, "--time-zone", "UTC"]), "refused");
-        update(&["--hours", "weekends 10:00-12:00"]);
+        update(&["--hours", "weekends 10:00-12:00", "--time-zone", "Pacific/Chatham"]);
         let r = ask(&["--at", "09:00"]);
+        assert_eq!(r["task"]["timeZone"], shown_zone(&host_of(&p.w)), "the user's, as for a new task");
         assert_eq!((&r["task"]["hours"], &r["note"]), (&Value::Null, &json!("working hours dropped: set times have none")));
         assert!(ask(&["--at", "10:00"]).get("note").is_none());
         assert_eq!(p.code(&me, &["task", "update", id, "--hours", "09:00-18:00"]), "usage");

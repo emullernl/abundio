@@ -620,7 +620,11 @@ impl WorkspaceStore {
             if !runs_where(c, "task_id = ?1 AND state = 'running'", [&task.id])?.is_empty() {
                 return Ok(None);
             }
-            let next = (current.state == TaskState::Active).then(|| current.input.schedule.after_start(now)).flatten();
+            let schedule = &current.input.schedule;
+            let next = (current.state == TaskState::Active).then(|| schedule.after_start(now)).flatten();
+            // Run now outside the working hours takes no Run inside them away.
+            let outside = due.is_none() && schedule.allowed_from(now) != Some(now);
+            let next = next.map(|next| current.next_at.filter(|at| outside && *at > now).unwrap_or(next));
             c.execute(
                 "UPDATE repeating_tasks SET next_at = ?2, runs_started = runs_started + 1 WHERE id = ?1",
                 params![task.id, next],
@@ -1350,6 +1354,9 @@ pub(crate) mod tests {
         assert_eq!(task_now(&s, &id).next_at, tuesday);
         run(&s, &id, RunState::Good, night);
         assert_eq!(task_now(&s, &id).next_at, tuesday);
+        run(&s, &id, RunState::Good, tuesday.unwrap() - 10 * MINUTE);
+        assert_eq!(task_now(&s, &id).next_at, tuesday, "they still begin with a Run");
+        run(&s, &id, RunState::Good, night);
         s.pause_repeating_task(&id, None).unwrap();
         s.resume_repeating_task(&id, night).unwrap();
         assert_eq!(task_now(&s, &id).next_at, tuesday);
