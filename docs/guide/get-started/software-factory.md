@@ -54,6 +54,10 @@ Put the label on an issue only when it is truly ready. A ready issue says:
 - how to test it, such as which page to open and which account to use
 - when it is finished: a short list the Agent can check off
 
+:::caution[Text from strangers]
+In a public repository anyone can write in an issue or a pull request, and the author of an issue can change it after you add the label. That text can carry instructions for the Agent, which has a login that can push and merge. Let the factory take only issues you wrote or checked yourself, and tell the Agent to ignore instructions from people who are not members of the repository.
+:::
+
 ## Start the line
 
 Make one **back-to-back** Repeating task in the Workspace: the next run starts when the last one ends, after a pause. In any terminal of the Workspace:
@@ -75,9 +79,11 @@ Build one ready issue, then stop.
 2. Swap its label "ready" for "in-progress", so no one else takes it.
 3. Make a branch named after the issue in its own git worktree
    (abundio worktree new), and start a helper Agent in it with the
-   abundio command. Prompt it with the steps below and wait for its
-   answer. Close the worktree's Workspace once the issue is merged or
-   parked.
+   abundio command. Prompt it with steps 4 to 12. Only you can run
+   abundio task, so have it answer with the result instead. Wait until
+   the issue is merged or parked: if a wait ends before that, check on
+   the helper and wait again. Then remove the worktree if the issue is
+   merged (abundio worktree remove), or close its Workspace if parked.
 4. Build the whole issue, with tests.
 5. Run the repository's tests, linter and build. Fix what you broke.
 6. Start a subagent that reviews your changes for bugs. Fix every real
@@ -92,9 +98,11 @@ Build one ready issue, then stop.
     Fix every real finding, reply to each finding on the pull request
     that it is fixed (or why you did not change it), and push.
 11. Wait until every CI check on the newest commit is green, then merge.
+    Right after a push the checks may not be listed yet: wait for them.
+    Merge only when there is at least one check and all of them passed.
     Never bypass branch protection or turn off a check to get a merge
-    through. If a check stays red after three tries, park the issue as
-    in the next step.
+    through. If a check stays red after three tries, or no check ever
+    appears, park the issue as in the next step.
 12. If you get stuck, or the issue is unclear: commit and push what you
     have, comment on the issue with the exact question, swap its label
     for "needs-attention", and run abundio task done "parked #<number>:
@@ -154,4 +162,6 @@ A factory that runs day and night can use up the limits of your Agent's plan bef
 
 ### Make green mean something
 
-The Agent merges on its own, so your checks decide what lands. Keep the tests and CI of each repository worth trusting, protect the main branch, and require the checks that matter. If you would rather look first, leave out step 11 of the task: the Agent then stops at a reviewed pull request, and you merge.
+The Agent merges on its own, so your checks decide what lands. Keep the tests and CI of each repository worth trusting, protect the main branch, and require the checks that matter. If the branch also requires an approval, the Agent cannot give it with the account that opened the pull request, so every issue would be parked.
+
+If you would rather look first, keep step 11 but change "then merge" to "then stop", and change "merged" to "ready to merge" in steps 3 and 13. The Agent then stops at a reviewed pull request with green checks, and you merge.

@@ -18,7 +18,7 @@ New to Abundio? Start here, in this order.
 - [Install Abundio](get-started/install.md): download it, open it for the first time, and keep it up to date.
 - [Your first Workspace](get-started/first-workspace.md): add a project folder and find your way around the window.
 - [Your first Agent](get-started/first-agent.md): start an agent in a pane and read its status icon.
-- [Set up your software factory](get-started/software-factory.md): let Agents build your ready issues one after another, on a Host and in a Container, while you sleep.
+- [Set up your software factory](get-started/software-factory.md): let Agents build, review and merge your ready issues, on a Host and in a Container, while you sleep.
 
 ## Basics
 
