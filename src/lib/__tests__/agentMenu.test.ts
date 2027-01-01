@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { agentMenuEntries, restartProblemText } from "../agentMenu";
+import {
+	agentMenuEntries,
+	restartProblemText,
+	stoppedOrchestratorMenuEntries,
+} from "../agentMenu";
 
 const ids = (opts: Parameters<typeof agentMenuEntries>[0]) =>
 	agentMenuEntries(opts).map((e) => ("separator" in e ? "---" : e.id));
@@ -105,5 +109,32 @@ describe("agentMenuEntries for the Orchestrator workspace (ADR-0106)", () => {
 	it("leaves an ordinary Agent's menu alone", () => {
 		expect(ids(opts)).toContain("open-in-fleet");
 		expect(ids(opts)).not.toContain("open-orchestrator");
+	});
+});
+
+describe("stoppedOrchestratorMenuEntries", () => {
+	const shown = (starting: boolean, noAgent: boolean) =>
+		stoppedOrchestratorMenuEntries({ starting, noAgent }).map((e) => [
+			e.label,
+			!!e.disabled,
+		]);
+
+	it("offers to start it and to open its view", () => {
+		expect(shown(false, false)).toEqual([
+			["Start Orchestrator", false],
+			["Open Orchestrator View", false],
+		]);
+	});
+
+	it("greys out the start while it is starting", () => {
+		expect(shown(true, false)).toEqual([
+			["Start Orchestrator", true],
+			["Open Orchestrator View", false],
+		]);
+	});
+
+	it("offers only the view while no Agent was chosen", () => {
+		expect(shown(false, true)).toEqual([["Open Orchestrator View", false]]);
+		expect(shown(true, true)).toEqual([["Open Orchestrator View", false]]);
 	});
 });

@@ -112,7 +112,7 @@ While another agent is driving an agent, for example reading its pane or prompti
 The [Orchestrator](../features/orchestrator.md) is always the first row, with the helpers it started below it. While it is not running its row is dimmed and not counted; click it to start the Orchestrator.
 
 - **Click a row** to go to that agent: Abundio switches to its Workspace and Tab and focuses its pane.
-- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Forget Running Subagents** (only while the agent has [subagents](#subagents)), **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**. The Orchestrator and its helpers have **Open Orchestrator View** instead of **Open in Fleet Console**, and the Orchestrator itself cannot be renamed.
+- **Right-click a row** for the agent's menu: **Switch to**, **Open in Fleet Console**, **Rename Agent…**, **Copy handle**, **Forget Running Subagents** (only while the agent has [subagents](#subagents)), **Restart agent** (stops the agent and starts it again in its last conversation, after asking) and **Close pane**. The Orchestrator and its helpers have **Open Orchestrator View** instead of **Open in Fleet Console**, and the Orchestrator itself cannot be renamed. While the Orchestrator is not running, its dimmed row has a short menu: **Start Orchestrator** and **Open Orchestrator View**.
 - The button in the list's header switches between **grouped by Workspace** (the default) and one flat list sorted by handle.
 - Drag the line above the list to give it more or less room, or click its header to collapse it.
 

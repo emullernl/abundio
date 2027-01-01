@@ -477,6 +477,107 @@ describe("AgentsList", () => {
 			expect(stoppedRow()?.textContent).toContain("Starting…");
 		});
 
+		describe("the menu of its dimmed row", () => {
+			const menuItems = () =>
+				Array.from(document.body.querySelectorAll("button")).filter(
+					(b) => !container.contains(b),
+				);
+			const item = (label: string) =>
+				menuItems().find((b) => b.textContent === label);
+			const openMenu = () => {
+				const event = new MouseEvent("contextmenu", {
+					bubbles: true,
+					cancelable: true,
+				});
+				act(() => {
+					stoppedRow()?.dispatchEvent(event);
+				});
+				return event;
+			};
+			const viewOpen = () => useWindowUiStore.getState().orchestratorViewOpen;
+
+			it("opens in the grouped and the flat list, and starts nothing by itself", () => {
+				for (const grouped of [true, false]) {
+					useSettingsStore.setState({ agentsListGrouped: grouped });
+					render();
+					expect(openMenu().defaultPrevented).toBe(true);
+					expect(menuItems().map((b) => b.textContent)).toEqual([
+						"Start Orchestrator",
+						"Open Orchestrator View",
+					]);
+					act(() => {
+						document.dispatchEvent(
+							new KeyboardEvent("keydown", { key: "Escape" }),
+						);
+					});
+					expect(menuItems()).toEqual([]);
+				}
+				openMenu();
+				act(() => {
+					document.body.dispatchEvent(
+						new MouseEvent("mousedown", { bubbles: true }),
+					);
+				});
+				expect(menuItems()).toEqual([]);
+				expect(startOrchestratorFromList).not.toHaveBeenCalled();
+				expect(viewOpen()).toBe(false);
+			});
+
+			it("starts it once", () => {
+				render();
+				openMenu();
+				act(() => item("Start Orchestrator")?.click());
+				expect(startOrchestratorFromList).toHaveBeenCalledTimes(1);
+				expect(viewOpen()).toBe(false);
+				expect(menuItems()).toEqual([]);
+			});
+
+			it("opens its view without the row's start", () => {
+				render();
+				openMenu();
+				act(() => item("Open Orchestrator View")?.click());
+				expect(viewOpen()).toBe(true);
+				expect(startOrchestratorFromList).not.toHaveBeenCalled();
+				expect(menuItems()).toEqual([]);
+			});
+
+			it("greys out the start when one begins while it is open", () => {
+				render();
+				openMenu();
+				expect(item("Start Orchestrator")?.disabled).toBe(false);
+				act(() => useOrchestratorStore.setState({ starting: true }));
+				expect(item("Start Orchestrator")?.disabled).toBe(true);
+				act(() => item("Open Orchestrator View")?.click());
+				expect(viewOpen()).toBe(true);
+			});
+
+			it("opens while it is starting", () => {
+				useOrchestratorStore.setState({ starting: true });
+				render();
+				openMenu();
+				expect(item("Start Orchestrator")?.disabled).toBe(true);
+				expect(item("Open Orchestrator View")?.disabled).toBe(false);
+			});
+
+			it("has only the view while no Agent was chosen", () => {
+				useOrchestratorStore.setState({ agentChosen: false });
+				render();
+				openMenu();
+				expect(menuItems().map((b) => b.textContent)).toEqual([
+					"Open Orchestrator View",
+				]);
+			});
+
+			it("goes away with the row once the Orchestrator runs", () => {
+				render();
+				openMenu();
+				expect(menuItems()).toHaveLength(2);
+				act(() => add(["o"]));
+				expect(stoppedRow()).toBeNull();
+				expect(menuItems()).toEqual([]);
+			});
+		});
+
 		it("has its view in the menu, and no rename", () => {
 			add(["o"]);
 			render();
