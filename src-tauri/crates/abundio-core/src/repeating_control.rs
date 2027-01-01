@@ -19,7 +19,7 @@ use crate::control_spawn::{self as spawn, err, find_pane};
 use crate::error::AbundioError;
 use crate::host_api::Host;
 use crate::repeating_runs::{self as runs, Action, Listed};
-use crate::repeating_schedule::{clock_text, machine_time_zone, moment_in, Schedule};
+use crate::repeating_schedule::{clock_text, machine_time_zone, moment_in, Schedule, WorkingHours};
 use crate::repeating_store::{Run, RunState, Task, TaskInput};
 use crate::status_machine::Mode;
 
@@ -279,7 +279,11 @@ pub fn run(
             let mut input = before.input.clone();
             apply(host, ws, edit, &mut input, zone.as_deref())?;
             runs::update(host, ws, task, input.clone(), by).map_err(refused)?;
-            changed(host, caller, task, &input, edit, zone.as_deref())
+            let mut v = changed(host, caller, task, &input, edit, zone.as_deref())?;
+            if before.input.schedule.hours().is_some() && matches!(input.schedule, Schedule::Times { .. }) {
+                v["note"] = json!("working hours dropped: set times have none");
+            }
+            Ok(v)
         }
         Request::TaskAct { task, action } => {
             let before = runs::listed(host, the_task(host, task)?).map_err(refused)?;
@@ -350,7 +354,7 @@ fn create(
         agent_id,
         target_pane_id: None,
         // Always replaced: the command line has one.
-        schedule: Schedule::BackToBack { pause_minutes: 0 },
+        schedule: Schedule::BackToBack { pause_minutes: 0, hours: None },
         max_runs: None,
         ends_at: None,
         time_limit_minutes: None,
@@ -383,18 +387,25 @@ fn kind_in(host: &Host<'_>, pane: &Pane) -> Option<String> {
 }
 
 /// The time zone `edit`'s clock times are in: the one given, else that of
-/// the set times it changes, else the user's.
+/// the set times or working hours it changes or keeps, else the user's.
 fn zone_for(host: &Host<'_>, edit: &TaskEdit, now: Option<&Schedule>) -> Option<String> {
-    let own = || match &edit.schedule {
-        None | Some(TaskSchedule::Times { .. }) => now.and_then(|s| s.time_zone()).map(str::to_string),
-        Some(_) => None,
+    let own = || {
+        let now = now?;
+        let set_times = matches!(now, Schedule::Times { .. });
+        let gone = match &edit.schedule {
+            Some(TaskSchedule::Every { .. } | TaskSchedule::BackToBack { .. }) if set_times => true,
+            _ => edit.hours == Some(None) && !set_times,
+        };
+        now.time_zone().filter(|_| !gone).map(str::to_string)
     };
     edit.time_zone.clone().or_else(own).or_else(|| user_zone(host))
 }
 
 /// Change `input` as `edit` says; what that does not mention stays.
 fn apply(host: &Host<'_>, ws: &str, edit: &TaskEdit, input: &mut TaskInput, zone: Option<&str>) -> Result<(), CtlError> {
-    let clock = matches!(edit.schedule, Some(TaskSchedule::Times { .. })) || matches!(edit.ends, Some(Some(_)));
+    let given_hours = matches!(edit.hours, Some(Some(_)));
+    let clock =
+        matches!(edit.schedule, Some(TaskSchedule::Times { .. })) || matches!(edit.ends, Some(Some(_))) || given_hours;
     if zone.is_none() && clock {
         return Err(err("usage", "the user's time zone is not known here: add --time-zone, such as --time-zone Europe/Amsterdam"));
     }
@@ -411,9 +422,11 @@ fn apply(host: &Host<'_>, ws: &str, edit: &TaskEdit, input: &mut TaskInput, zone
         input.name = name.clone();
     }
     match (&edit.schedule, &mut input.schedule) {
-        (Some(TaskSchedule::Every { minutes }), now) => *now = Schedule::Interval { minutes: *minutes },
+        (Some(TaskSchedule::Every { minutes }), now) => {
+            *now = Schedule::Interval { minutes: *minutes, hours: now.hours().cloned() }
+        }
         (Some(TaskSchedule::BackToBack { pause_minutes }), now) => {
-            *now = Schedule::BackToBack { pause_minutes: *pause_minutes }
+            *now = Schedule::BackToBack { pause_minutes: *pause_minutes, hours: now.hours().cloned() }
         }
         (Some(TaskSchedule::Times { time, days }), Schedule::Times { time: t, days: d, time_zone }) => {
             if let Some(time) = time {
@@ -439,10 +452,38 @@ fn apply(host: &Host<'_>, ws: &str, edit: &TaskEdit, input: &mut TaskInput, zone
                 *time_zone = zone.clone();
             }
         }
-        (None, _) if edit.time_zone.is_some() && !matches!(edit.ends, Some(Some(_))) => {
-            return Err(err("refused", "--time-zone is for --at and --ends, and this task has no set times"))
+        (None, Schedule::Interval { hours: Some(hours), .. } | Schedule::BackToBack { hours: Some(hours), .. })
+            if edit.hours != Some(None) =>
+        {
+            if let Some(zone) = &edit.time_zone {
+                hours.time_zone = zone.clone();
+            }
+        }
+        (None, _) if edit.time_zone.is_some() && !matches!(edit.ends, Some(Some(_))) && !given_hours => {
+            return Err(err(
+                "refused",
+                "--time-zone is for --at, --hours and --ends, and this task has no set times or working hours",
+            ))
         }
         (None, _) => {}
+    }
+    if let Some(given) = &edit.hours {
+        let given = given.as_ref().map(|h| WorkingHours {
+            days: h.days.clone(),
+            from: h.from.clone(),
+            to: h.to.clone(),
+            time_zone: zone.to_string(),
+        });
+        match &mut input.schedule {
+            Schedule::Interval { hours, .. } | Schedule::BackToBack { hours, .. } => *hours = given,
+            Schedule::Times { .. } if given.is_some() => {
+                return Err(err(
+                    "usage",
+                    "this task runs at set times, which have no working hours; give --every or --back-to-back with --hours",
+                ))
+            }
+            Schedule::Times { .. } => {}
+        }
     }
     if let Some(ends) = &edit.ends {
         input.ends_at = match ends {
@@ -524,7 +565,7 @@ fn moment(at: i64, zone: &str) -> Value {
     json!({ "at": at, "text": clock_text(at, zone) })
 }
 
-/// `zone` is what its times are read in when it has no set times of its own.
+/// `zone` is what its times are read in when it has no set times or working hours of its own.
 /// `whole`: with its text.
 fn task_json(host: &Host<'_>, task: Task, zone: &str, whole: bool) -> Result<Value, CtlError> {
     let Listed { task, waiting, held, last_run } = runs::listed(host, task).map_err(refused)?;
@@ -548,6 +589,7 @@ fn task_json(host: &Host<'_>, task: Task, zone: &str, whole: bool) -> Result<Val
         "state": task.state,
         "stateReason": task.state_reason,
         "schedule": input.schedule.text(),
+        "hours": input.schedule.hours(),
         "timeZone": zone,
         "nextRun": task.next_at.map(|at| moment(at, zone)),
         "ends": input.ends_at.map(|at| moment(at, zone)),
@@ -782,7 +824,7 @@ mod tests {
         // Another Profile's reads as none.
         p.w.workspaces.conn.lock().unwrap().execute("INSERT INTO profiles (id, name) VALUES ('p2', 'Else')", []).unwrap();
         let ws = p.w.workspaces.create("There", "/nowhere", "p2").unwrap().workspace.id;
-        let there = crate::repeating_store::tests::input(&ws, Schedule::Interval { minutes: 5 });
+        let there = crate::repeating_store::tests::input(&ws, Schedule::Interval { minutes: 5, hours: None });
         let there = p.w.workspaces.create_repeating_task(&there, None, 0).unwrap();
         assert_eq!(p.code(&me, &["task", "show", &there.id]), "not_found");
 
@@ -896,6 +938,43 @@ mod tests {
         assert_eq!(p.code(&me, &["task", "update", id, "--time-zone", "UTC"]), "refused");
         assert_eq!(p.code(&me, &["task", "update", id, "--ends", "2001-01-01"]), "refused");
         assert_eq!(update(&["--back-to-back", "--pause", "5m", "--no-end"])["ends"], Value::Null);
+    }
+
+    #[test]
+    fn working_hours_are_set_kept_and_taken_away() {
+        let p = place(&["App"]);
+        let me = p.caller(0, "a", false);
+        let t = p.make(&me, &create("x", &["--kind", "claude", "--hours", "weekdays 09:00-18:00", "--time-zone", "America/New_York"]));
+        assert_eq!(t["schedule"], "every 1 hour, weekdays 09:00–18:00");
+        let office = json!({ "days": [1, 2, 3, 4, 5], "from": "09:00", "to": "18:00", "timeZone": "America/New_York" });
+        assert_eq!((&t["hours"], &t["timeZone"]), (&office, &json!("America/New_York")));
+        let id = t["id"].as_str().unwrap();
+        let ask = |args: &[&str]| p.ask(&me, &[&["task", "update", id], args].concat()).unwrap();
+        let update = |args: &[&str]| ask(args)["task"].clone();
+        // Another rhythm keeps them, and their zone, which the end goes by.
+        let u = update(&["--back-to-back", "--ends", "2099-01-31 08:00"]);
+        assert_eq!((&u["schedule"], &u["hours"]), (&json!("back-to-back, weekdays 09:00–18:00"), &office));
+        assert_eq!(u["ends"]["text"], "Sat 2099-01-31 08:00");
+        let u = update(&["--every", "2h"]);
+        assert_eq!((&u["schedule"], &u["hours"]), (&json!("every 2 hours, weekdays 09:00–18:00"), &office));
+        // They change alone, and so does their zone.
+        let u = update(&["--hours", "22:00-06:00"]);
+        assert_eq!((&u["schedule"], &u["timeZone"]), (&json!("every 2 hours, every day 22:00–06:00"), &json!("America/New_York")));
+        let u = update(&["--time-zone", "Asia/Tokyo"]);
+        assert_eq!((&u["hours"]["timeZone"], &u["hours"]["from"]), (&json!("Asia/Tokyo"), &json!("22:00")));
+        let shown = p.ask(&me, &["task", "list"]).unwrap();
+        assert_eq!(shown["tasks"][0]["hours"], u["hours"]);
+        assert_eq!(p.code(&me, &["task", "update", id, "--hours", "09:00-09:00"]), "refused");
+
+        let u = update(&["--no-hours"]);
+        assert_eq!((&u["schedule"], &u["hours"]), (&json!("every 2 hours"), &Value::Null));
+        assert_eq!(p.code(&me, &["task", "update", id, "--time-zone", "UTC"]), "refused");
+        update(&["--hours", "weekends 10:00-12:00"]);
+        let r = ask(&["--at", "09:00"]);
+        assert_eq!((&r["task"]["hours"], &r["note"]), (&Value::Null, &json!("working hours dropped: set times have none")));
+        assert!(ask(&["--at", "10:00"]).get("note").is_none());
+        assert_eq!(p.code(&me, &["task", "update", id, "--hours", "09:00-18:00"]), "usage");
+        assert_eq!(update(&["--every", "1h", "--hours", "09:00-18:00"])["schedule"], "every 1 hour, every day 09:00–18:00");
     }
 
     #[test]

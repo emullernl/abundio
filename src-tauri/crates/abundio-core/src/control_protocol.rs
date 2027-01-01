@@ -519,6 +519,8 @@ pub struct TaskEdit {
     pub text: Option<String>,
     pub name: Option<String>,
     pub schedule: Option<TaskSchedule>,
+    /// **Working hours**; `Some(None)`: without them.
+    pub hours: Option<Option<TaskHours>>,
     pub runner: Option<TaskRunner>,
     /// `Some(None)`: without one, here and below.
     pub max_runs: Option<Option<u32>>,
@@ -535,6 +537,15 @@ pub enum TaskSchedule {
     Every { minutes: u32 },
     BackToBack { pause_minutes: u32 },
     Times { time: Option<String>, days: Option<Vec<u8>> },
+}
+
+/// Working hours as given: times as `HH:MM`, days as numbers (0: Sunday).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskHours {
+    pub days: Vec<u8>,
+    pub from: String,
+    pub to: String,
 }
 
 /// Where the Runs happen.
@@ -1270,7 +1281,7 @@ pub fn parse_task(command: &str, rest: &[String]) -> Result<Request, String> {
         }
         "update" => {
             let values: Vec<&'static str> = TASK_VALUES.iter().copied().chain(["--prompt"]).collect();
-            let switches = ["--back-to-back", "--new-tab", "--no-max-runs", "--no-end", "--no-time-limit"];
+            let switches = ["--back-to-back", "--new-tab", "--no-hours", "--no-max-runs", "--no-end", "--no-time-limit"];
             let a = task_args(rest, &values, &switches)?;
             expect_positionals(&a, 1, 1, "abundio task update <task> <what to change>; new text goes after --prompt")?;
             let mut edit = task_edit(&a)?;
@@ -1302,7 +1313,7 @@ pub fn parse_task(command: &str, rest: &[String]) -> Result<Request, String> {
 
 /// The options with a value of `task create` and `task update`.
 const TASK_VALUES: &[&str] = &[
-    "--name", "--kind", "--agent", "--every", "--at", "--days", "--pause", "--max-runs", "--ends", "--time-limit",
+    "--name", "--kind", "--agent", "--every", "--at", "--days", "--pause", "--hours", "--max-runs", "--ends", "--time-limit",
     "--time-zone",
 ];
 
@@ -1361,7 +1372,7 @@ fn duration_minutes(flag: &str, text: &str) -> Result<u32, String> {
 }
 
 /// `daily`, `weekdays`, `weekends` or a list of days, as numbers (0: Sunday).
-fn weekdays(text: &str) -> Result<Vec<u8>, String> {
+fn weekdays(flag: &str, text: &str) -> Result<Vec<u8>, String> {
     const NAMES: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
     let text = text.trim().to_lowercase();
     let mut days = match text.as_str() {
@@ -1374,7 +1385,7 @@ fn weekdays(text: &str) -> Result<Vec<u8>, String> {
                 let d = d.trim();
                 let day = NAMES.iter().position(|n| *n == d || n[..3] == *d);
                 day.map(|n| n as u8).ok_or_else(|| {
-                    format!("--days takes daily, weekdays, weekends or a list such as mon,wed; {d:?} is none of these")
+                    format!("{flag} takes daily, weekdays, weekends or a list such as mon,wed; {d:?} is none of these")
                 })
             })
             .collect::<Result<Vec<u8>, _>>()?,
@@ -1382,6 +1393,27 @@ fn weekdays(text: &str) -> Result<Vec<u8>, String> {
     days.sort_unstable();
     days.dedup();
     Ok(days)
+}
+
+/// A time of 24 hours as `HH:MM`, also when given as `9:00`.
+fn clock_time(text: &str) -> Option<String> {
+    chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M").ok().map(|t| t.format("%H:%M").to_string())
+}
+
+/// `--hours`: `[days] HH:MM-HH:MM`; without days, every day.
+fn working_hours(text: &str) -> Result<TaskHours, String> {
+    let wrong = || {
+        format!("--hours takes \"[days] HH:MM-HH:MM\", such as \"weekdays 09:00-18:00\" or \"22:00-06:00\", not {text:?}")
+    };
+    let text = text.trim();
+    let (days, times) = text.rsplit_once(char::is_whitespace).unwrap_or(("daily", text));
+    // The dash its own text has is fine too.
+    let (from, to) = times.split_once(['-', '–']).ok_or_else(wrong)?;
+    Ok(TaskHours {
+        from: clock_time(from).ok_or_else(wrong)?,
+        to: clock_time(to).ok_or_else(wrong)?,
+        days: weekdays("--hours", days)?,
+    })
 }
 
 /// `--ends` as `YYYY-MM-DD HH:MM`; a date alone is the end of that day.
@@ -1405,6 +1437,9 @@ fn task_edit(a: &Args) -> Result<TaskEdit, String> {
     one_of(&["--every", "--at", "--back-to-back"], "a task has one schedule, so give only one")?;
     one_of(&["--every", "--days"], "--days is for a task at set times (--at HH:MM)")?;
     one_of(&["--back-to-back", "--days"], "--days is for a task at set times (--at HH:MM)")?;
+    one_of(&["--hours", "--days"], "the days go in --hours, such as --hours \"mon,wed 09:00-18:00\"")?;
+    one_of(&["--hours", "--at"], "working hours are for --every and --back-to-back")?;
+    one_of(&["--hours", "--no-hours"], "give only one of them")?;
     one_of(&["--kind", "--agent", "--new-tab"], "give only one of them")?;
     one_of(&["--max-runs", "--no-max-runs"], "give only one of them")?;
     one_of(&["--ends", "--no-end"], "give only one of them")?;
@@ -1419,13 +1454,11 @@ fn task_edit(a: &Args) -> Result<TaskEdit, String> {
         Some(TaskSchedule::BackToBack { pause_minutes: pause.unwrap_or(0) })
     } else if has("--at") || has("--days") {
         let time = |t: &str| {
-            chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
-                .map(|t| t.format("%H:%M").to_string())
-                .map_err(|_| format!("--at takes a time of 24 hours, such as 09:00, not {t:?}"))
+            clock_time(t).ok_or_else(|| format!("--at takes a time of 24 hours, such as 09:00, not {t:?}"))
         };
         Some(TaskSchedule::Times {
             time: a.value("--at").map(time).transpose()?,
-            days: a.value("--days").map(weekdays).transpose()?,
+            days: a.value("--days").map(|d| weekdays("--days", d)).transpose()?,
         })
     } else {
         None
@@ -1442,6 +1475,7 @@ fn task_edit(a: &Args) -> Result<TaskEdit, String> {
         text: None,
         name: a.value("--name").map(|n| one_line("name", n, crate::repeating_store::NAME_MAX)).transpose()?,
         schedule,
+        hours: or_none(a.value("--hours").map(working_hours).transpose()?, has("--no-hours")),
         runner,
         max_runs: or_none(a.value("--max-runs").map(max_runs).transpose()?, has("--no-max-runs")),
         ends: or_none(a.value("--ends").map(end_text).transpose()?, has("--no-end")),
@@ -1457,10 +1491,11 @@ fn or_none<T>(given: Option<T>, without: bool) -> Option<Option<T>> {
     given.map(Some).or(without.then_some(None))
 }
 
-/// A task without set times uses a time zone only for its end.
+/// A task without set times uses a time zone only for its working hours and
+/// its end.
 fn time_zone_is_used(edit: &TaskEdit) -> Result<(), String> {
-    if edit.time_zone.is_some() && !matches!(edit.ends, Some(Some(_))) {
-        return Err("--time-zone is for --at and --ends; this has neither".into());
+    if edit.time_zone.is_some() && !matches!(edit.ends, Some(Some(_))) && !matches!(edit.hours, Some(Some(_))) {
+        return Err("--time-zone is for --at, --hours and --ends; this has none of them".into());
     }
     Ok(())
 }
@@ -1844,7 +1879,7 @@ name in the Workspace):
                                           conversation each run replaces
   abundio task update <task> [--prompt <text>] [--name <name>] [<schedule>]
                       [--kind <agent> | --agent <handle|pane> | --new-tab] [<limits>]
-                      [--no-max-runs] [--no-end] [--no-time-limit]
+                      [--no-hours] [--no-max-runs] [--no-end] [--no-time-limit]
                                           change only what you give; it counts from the
                                           next run. --kind also makes each run a new Tab
   abundio task pause|resume|run|stop|delete <task>
@@ -1854,12 +1889,17 @@ name in the Workspace):
     --at HH:MM [--days <days>]            daily (the default), weekdays, weekends, or a
                                           list such as mon,wed
     --back-to-back [--pause <n>m|h|d]     the next starts when the last one ended
+  the first and the last may have working hours, outside which no run starts by itself:
+    --hours \"[days] HH:MM-HH:MM\"         such as \"weekdays 09:00-18:00\"; days as for
+                                          --days, every day without them; 22:00-06:00
+                                          goes on past midnight
   <limits> are any of:
     --max-runs <n>  --time-limit <n>m|h|d (per run)
     --ends YYYY-MM-DD | \"YYYY-MM-DD HH:MM\" (a date alone: the end of that day)
-  --time-zone <name>, such as Europe/Amsterdam, is for --at and --ends; without it
-  they follow the clock of the user's computer. In an update, --at, --days and
-  --time-zone each keep the rest of the set times.
+  --time-zone <name>, such as Europe/Amsterdam, is for --at, --hours and --ends; without
+  it they follow the clock of the user's computer. In an update, --at, --days and
+  --time-zone each keep the rest of the set times; --every and --back-to-back keep the
+  working hours, and --at drops them.
   Only create opens a closed Workspace. During a run its Agent, and the helpers it
   started, can list and show tasks, and update or pause only the task of that run
   (in_run).
@@ -2580,6 +2620,7 @@ mod tests {
             text: Some("Check the build\nand fix it".into()),
             name: Some("Build".into()),
             schedule: Some(TaskSchedule::Every { minutes: 60 }),
+            hours: None,
             runner: Some(TaskRunner::Kind("codex".into())),
             max_runs: Some(Some(5)),
             ends: Some(Some("2027-01-31 23:59".into())),
@@ -2589,6 +2630,19 @@ mod tests {
         let none = edit(&["task", "update", "Build", "--new-tab", "--no-max-runs", "--no-end", "--no-time-limit"]);
         assert_eq!((none.max_runs, none.ends, none.time_limit_minutes), (Some(None), Some(None), Some(None)));
         assert_eq!(none.runner, Some(TaskRunner::NewTab));
+        let hours = |days: &[u8], from: &str, to: &str| {
+            Some(Some(TaskHours { days: days.to_vec(), from: from.into(), to: to.into() }))
+        };
+        for (text, read) in [
+            ("weekdays 09:00-18:00", hours(&[1, 2, 3, 4, 5], "09:00", "18:00")),
+            (" mon, wed  9:00–18:30 ", hours(&[1, 3], "09:00", "18:30")),
+            ("22:00-06:00", hours(&[0, 1, 2, 3, 4, 5, 6], "22:00", "06:00")),
+        ] {
+            assert_eq!(edit(&["task", "create", "x", "--back-to-back", "--hours", text]).hours, read, "{text}");
+            assert_eq!(edit(&["task", "update", "x", "--hours", text, "--time-zone", "UTC"]).hours, read, "{text}");
+        }
+        assert_eq!(edit(&["task", "update", "Build", "--no-hours"]).hours, Some(None));
+        edit(&["task", "create", "x", "--every", "1h", "--hours", "09:00-18:00", "--time-zone", "UTC"]);
         assert_eq!(edit(&["task", "update", "Build", "--days", "mon"]).schedule, Some(times(None, Some(&[1]))));
         assert_eq!(edit(&["task", "update", "Build", "--time-zone", "UTC"]).time_zone.as_deref(), Some("UTC"));
         assert_eq!(edit(&["task", "update", "Build", "--ends", "2027-01-31T08:00"]).ends, Some(Some("2027-01-31 08:00".into())));
@@ -2639,13 +2693,22 @@ mod tests {
             (&["create", "x", "--every", "1h", "--max-runs", "0"], "from 1"),
             (&["create", "x", "--every", "1h", "--ends", "31-01-2027"], "YYYY-MM-DD"),
             (&["create", "x", "--every", "1h", "--ends", "2027-02-30"], "YYYY-MM-DD"),
-            (&["create", "x", "--every", "1h", "--time-zone", "UTC"], "neither"),
+            (&["create", "x", "--every", "1h", "--time-zone", "UTC"], "none of them"),
+            (&["create", "x", "--hours", "09:00-18:00"], "--every <n>m|h|d"),
+            (&["create", "x", "--at", "09:00", "--hours", "09:00-18:00"], "for --every and --back-to-back"),
+            (&["create", "x", "--every", "1h", "--no-hours"], "unknown option --no-hours"),
+            (&["create", "x", "--every", "1h", "--hours", "09:00"], "weekdays 09:00-18:00"),
+            (&["create", "x", "--every", "1h", "--hours", "weekdays"], "weekdays 09:00-18:00"),
+            (&["create", "x", "--every", "1h", "--hours", "09:00-24:00"], "weekdays 09:00-18:00"),
+            (&["create", "x", "--every", "1h", "--hours", "someday 09:00-18:00"], "--hours takes daily"),
+            (&["update", "x", "--days", "mon", "--hours", "09:00-18:00"], "the days go in --hours"),
+            (&["update", "x", "--hours", "09:00-18:00", "--no-hours"], "only one"),
             (&["create", "x", "--every", "1h", "--new-tab"], "unknown option --new-tab"),
             (&["create", "x", "--every", "1h", "--name", "a\nb"], "one line"),
             (&["update", "x"], "what to change"),
             (&["update", "x", "new text"], "--prompt"),
             (&["update", "x", "--max-runs", "3", "--no-max-runs"], "only one"),
-            (&["update", "x", "--every", "1h", "--time-zone", "UTC"], "neither"),
+            (&["update", "x", "--every", "1h", "--time-zone", "UTC"], "none of them"),
             (&["show", "x", "--runs", "51"], "1 to 50"),
             (&["pause"], "usage: abundio task pause <task>"),
             (&["delete", " "], "abundio task list"),

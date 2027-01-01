@@ -321,10 +321,12 @@ fn prune(conn: &Connection, task_id: &str) -> rusqlite::Result<()> {
 /// that: the task's own pause, or the wait its Agent asked for if longer.
 fn next_after(schedule: &Schedule, end: i64, state: RunState, report: Option<Report>) -> Option<i64> {
     let paused = schedule.after_end(end)?;
-    Some(match report {
-        Some(Report::Wait { seconds }) if state == RunState::NothingToDo => paused.max(end + i64::from(seconds) * 1000),
-        _ => paused,
-    })
+    match report {
+        Some(Report::Wait { seconds }) if state == RunState::NothingToDo => {
+            schedule.allowed_from(paused.max(end + i64::from(seconds) * 1000))
+        }
+        _ => Some(paused),
+    }
 }
 
 /// Whether the user resumed the task after `run` ended: they asked for a Run
@@ -480,13 +482,14 @@ impl WorkspaceStore {
                 return Ok(());
             }
             let last = runs_where(c, "task_id = ?1 AND state != 'skipped' ORDER BY id DESC LIMIT 1", [id])?.pop();
+            let from_now = |at: i64| input.schedule.allowed_from(at.max(now));
             let next = match (last, &input.schedule) {
                 (_, Schedule::Times { .. }) | (None, _) => input.schedule.first(now),
-                (Some(run), Schedule::Interval { .. }) => input.schedule.after_start(run.started_at).map(|at| at.max(now)),
+                (Some(run), Schedule::Interval { .. }) => input.schedule.after_start(run.started_at).and_then(from_now),
                 (Some(run), Schedule::BackToBack { .. }) => {
                     let report = if resumed_since(c, &run)? { None } else { run.report };
                     let next = run.ended_at.and_then(|end| next_after(&input.schedule, end, run.state, report));
-                    next.map(|at| at.max(now))
+                    next.and_then(from_now)
                 }
             };
             c.execute("UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1", params![id, next])?;
@@ -654,6 +657,21 @@ impl WorkspaceStore {
             )?;
             prune(c, id)?;
             Ok(true)
+        })
+    }
+
+    /// The Run due at `due` did not start before the working hours ended: it
+    /// starts at the next opening instead, and is not listed as skipped.
+    pub fn defer_repeating_run(&self, id: &str, due: i64, now: i64) -> Result<(), AbundioError> {
+        self.repeating(|c| {
+            let Some(task) = get_task(c, id)?.filter(|t| t.state == TaskState::Active && t.next_at == Some(due)) else {
+                return Ok(());
+            };
+            c.execute(
+                "UPDATE repeating_tasks SET next_at = ?2 WHERE id = ?1",
+                params![id, task.input.schedule.allowed_from(now)],
+            )?;
+            Ok(())
         })
     }
 
@@ -880,6 +898,7 @@ fn gone() -> AbundioError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::repeating_schedule::WorkingHours;
 
     pub(crate) const PROFILE: &str = "00000000-0000-0000-0000-000000000001";
     const MINUTE: i64 = 60_000;
@@ -907,8 +926,8 @@ pub(crate) mod tests {
         (s, ws)
     }
 
-    const EVERY_10: Schedule = Schedule::Interval { minutes: 10 };
-    const AGAIN: Schedule = Schedule::BackToBack { pause_minutes: 2 };
+    const EVERY_10: Schedule = Schedule::Interval { minutes: 10, hours: None };
+    const AGAIN: Schedule = Schedule::BackToBack { pause_minutes: 2, hours: None };
 
     /// One Run from claim to end.
     fn run(s: &WorkspaceStore, id: &str, state: RunState, now: i64) -> Run {
@@ -1124,7 +1143,7 @@ pub(crate) mod tests {
         let failed = run(&s, &id, RunState::Failed, 35);
         s.correct_repeating_run(failed.id, wait, "x", 36 + 20 * MINUTE).unwrap().unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(36 + 30 * MINUTE));
-        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 1 }), None, 21 * MINUTE).unwrap();
+        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 1, hours: None }), None, 21 * MINUTE).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(36 + 30 * MINUTE));
         s.update_repeating_task(&id, &input(&ws, AGAIN), None, 21 * MINUTE).unwrap();
         // A newer Run has started, and has ended.
@@ -1138,7 +1157,7 @@ pub(crate) mod tests {
         s.resume_repeating_task(&id, 55).unwrap();
         s.correct_repeating_run(failed.id, wait, "x", 57).unwrap().unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(55));
-        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 0 }), None, 58).unwrap();
+        s.update_repeating_task(&id, &input(&ws, Schedule::BackToBack { pause_minutes: 0, hours: None }), None, 58).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(58));
         s.update_repeating_task(&id, &input(&ws, AGAIN), None, 58).unwrap();
         // Paused stays paused.
@@ -1153,7 +1172,7 @@ pub(crate) mod tests {
     fn an_edit_keeps_the_wait_and_run_now_and_resume_do_not() {
         let (s, ws) = store();
         let id = s.create_repeating_task(&input(&ws, AGAIN), None, 0).unwrap().id;
-        let pause = |pause_minutes| input(&ws, Schedule::BackToBack { pause_minutes });
+        let pause = |pause_minutes| input(&ws, Schedule::BackToBack { pause_minutes, hours: None });
         nothing(&s, &id, 600, "x", 1000);
         s.update_repeating_task(&id, &pause(5), None, 2000).unwrap();
         assert_eq!(task_now(&s, &id).next_at, Some(1001 + 600_000));
@@ -1282,7 +1301,7 @@ pub(crate) mod tests {
         let next = || s.repeating_task(&task.id).unwrap().unwrap().next_at;
         s.update_repeating_task(&task.id, &TaskInput { name: "Other".into(), ..input(&ws, EVERY_10) }, None, 200).unwrap();
         assert_eq!(next(), Some(100 + 10 * MINUTE), "the same schedule");
-        s.update_repeating_task(&task.id, &input(&ws, Schedule::Interval { minutes: 30 }), None, 200).unwrap();
+        s.update_repeating_task(&task.id, &input(&ws, Schedule::Interval { minutes: 30, hours: None }), None, 200).unwrap();
         assert_eq!(next(), Some(100 + 30 * MINUTE));
         s.update_repeating_task(&task.id, &input(&ws, AGAIN), None, 200).unwrap();
         assert_eq!(next(), None, "the Run going on sets it at its end");
@@ -1301,9 +1320,77 @@ pub(crate) mod tests {
             TaskInput { time_limit_minutes: Some(0), ..ok.clone() },
             TaskInput { input: " ".into(), ..ok.clone() },
             TaskInput { name: "two\nlines".into(), ..ok.clone() },
-            TaskInput { schedule: Schedule::Interval { minutes: 0 }, ..ok.clone() },
+            TaskInput { schedule: Schedule::Interval { minutes: 0, hours: None }, ..ok.clone() },
         ] {
             assert!(bad.check(10).is_err(), "{bad:?}");
         }
+    }
+
+    fn at(text: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis()
+    }
+
+    /// Weekdays from `from` to `to`, UTC.
+    fn hours(from: &str, to: &str) -> Option<WorkingHours> {
+        Some(WorkingHours { days: vec![1, 2, 3, 4, 5], from: from.into(), to: to.into(), time_zone: "UTC".into() })
+    }
+
+    #[test]
+    fn no_path_gives_a_due_time_outside_the_working_hours() {
+        let (s, ws) = store();
+        // A Monday.
+        let (noon, late, night) = (at("2027-01-11T12:00:00Z"), at("2027-01-11T17:50:00Z"), at("2027-01-11T20:00:00Z"));
+        let tuesday = Some(at("2027-01-12T09:00:00Z"));
+        let every = |hours| input(&ws, Schedule::Interval { minutes: 30, hours });
+        let again = |hours| input(&ws, Schedule::BackToBack { pause_minutes: 5, hours });
+        let office = || hours("09:00", "18:00");
+
+        // Made outside them, and Run now there.
+        let id = s.create_repeating_task(&every(office()), None, night).unwrap().id;
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        run(&s, &id, RunState::Good, night);
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        s.pause_repeating_task(&id, None).unwrap();
+        s.resume_repeating_task(&id, night).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        // Other hours, and none, count at once.
+        s.update_repeating_task(&id, &every(hours("09:00", "22:00")), None, night + 45 * MINUTE).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(night + 45 * MINUTE), "now is inside");
+        s.update_repeating_task(&id, &every(hours("21:30", "06:00")), None, night + 45 * MINUTE).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(at("2027-01-11T21:30:00Z")));
+        s.update_repeating_task(&id, &every(office()), None, night + 45 * MINUTE).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        s.update_repeating_task(&id, &every(None), None, night + 45 * MINUTE).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, Some(night + 45 * MINUTE));
+
+        // Back-to-back: a Run's end, its Agent's wait, an edit, a skip.
+        let id = s.create_repeating_task(&again(office()), None, noon).unwrap().id;
+        assert_eq!(task_now(&s, &id).next_at, Some(noon));
+        nothing(&s, &id, 7 * 3600, "x", noon);
+        assert_eq!(task_now(&s, &id).next_at, tuesday, "the wait ends at 19:00");
+        s.update_repeating_task(&id, &again(hours("09:00", "18:30")), None, night).unwrap();
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        run(&s, &id, RunState::Good, late);
+        assert_eq!(task_now(&s, &id).next_at, Some(late + 1 + 5 * MINUTE));
+        run(&s, &id, RunState::Good, late + 36 * MINUTE);
+        assert_eq!(task_now(&s, &id).next_at, tuesday);
+        let evening = at("2027-01-12T18:28:00Z");
+        assert!(s.skip_repeating_run(&id, tuesday.unwrap(), "why", evening).unwrap());
+        assert_eq!(task_now(&s, &id).next_at, Some(at("2027-01-13T09:00:00Z")));
+    }
+
+    #[test]
+    fn the_limits_still_end_a_task_with_working_hours() {
+        let (s, ws) = store();
+        let (noon, night) = (at("2027-01-11T12:00:00Z"), at("2027-01-11T20:00:00Z"));
+        let schedule = Schedule::Interval { minutes: 30, hours: hours("09:00", "18:00") };
+        let once = TaskInput { max_runs: Some(1), ..input(&ws, schedule.clone()) };
+        let id = s.create_repeating_task(&once, None, noon).unwrap().id;
+        run(&s, &id, RunState::Good, noon);
+        assert_eq!(task_now(&s, &id).state, TaskState::Ended);
+        let dated = TaskInput { ends_at: Some(night), ..input(&ws, schedule) };
+        let id = s.create_repeating_task(&dated, None, noon).unwrap().id;
+        assert!(!s.end_repeating_if_done(&id, night - 1).unwrap());
+        assert!(s.end_repeating_if_done(&id, night).unwrap(), "also outside them");
     }
 }
