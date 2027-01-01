@@ -27,7 +27,7 @@ Opening the view starts the Orchestrator if it is not running. If its Agent exit
 You do not need the Orchestrator view to talk to the Orchestrator. It is always the first row of the [Agents list](../basics/agents-and-status-icons.md#the-agents-list) in the left sidebar, with the helpers it started below it.
 
 - **Click its row** to show its terminal like any other Agent's, with both sidebars in place. The right sidebar then shows the Orchestrator's own folder, with its [instructions](#your-own-instructions).
-- **When it is not running, the row is dimmed.** Click it to start the Orchestrator there; it continues its last conversation where it can. If you never chose an Agent for it, or it cannot start, the Orchestrator view opens instead.
+- **When it is not running, the row is dimmed.** Click it to start the Orchestrator there; it continues its last conversation where it can. If you never chose an Agent for it, or it cannot start, the Orchestrator view opens instead. Right-click the row for **Start Orchestrator** (the same as a click) and **Open Orchestrator View**; if you never chose an Agent, only the second is there.
 - **When its Agent exits**, you stay where you are, so you can read its last output. The row goes dimmed; click it to start the same Agent again.
 - **Right-click its row** and choose **Open Orchestrator View** to go to the chart. Closing the view brings you back to the Orchestrator's terminal, which keeps running all the while.
 

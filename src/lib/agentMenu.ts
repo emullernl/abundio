@@ -1,5 +1,6 @@
 // The **Agent menu**: what right-clicking an **Agent row** offers. Pure; the
-// row maps each id to its action.
+// row maps each id to its action. Also the short menu of the **Orchestrator**'s
+// dimmed row, which has no pane.
 
 import type { RestartAgentResult } from "./paneRestart";
 
@@ -24,6 +25,8 @@ export type OrchestratorRole = "self" | "helper";
 /** Drops a Subagent count a lost stop left stuck; also in the pane menu. */
 export const FORGET_SUBAGENTS_LABEL = "Forget Running Subagents";
 
+const OPEN_ORCHESTRATOR_LABEL = "Open Orchestrator View";
+
 /** The menu's entries. Items that do not apply are left out, not greyed. */
 export function agentMenuEntries(opts: {
 	handle: string | undefined;
@@ -40,7 +43,7 @@ export function agentMenuEntries(opts: {
 	const entries: AgentMenuEntry[] = [
 		{ id: "switch-to", label: "Switch To" },
 		opts.orchestrator
-			? { id: "open-orchestrator", label: "Open Orchestrator View" }
+			? { id: "open-orchestrator", label: OPEN_ORCHESTRATOR_LABEL }
 			: { id: "open-in-fleet", label: "Open in Fleet Console" },
 		{ separator: true },
 	];
@@ -65,6 +68,34 @@ export function agentMenuEntries(opts: {
 			: { id: "close", label: "Close Pane" },
 	);
 	return entries;
+}
+
+export type StoppedOrchestratorMenuEntry = {
+	id: "start-orchestrator" | "open-orchestrator";
+	label: string;
+	disabled?: boolean;
+};
+
+/** The menu of the **Orchestrator**'s row while its Agent does not run. */
+export function stoppedOrchestratorMenuEntries(opts: {
+	starting: boolean;
+	/** The user never chose an Agent for it: starting it would only open the
+	 *  view to choose one, so that is the one entry. */
+	noAgent: boolean;
+}): StoppedOrchestratorMenuEntry[] {
+	const openView: StoppedOrchestratorMenuEntry = {
+		id: "open-orchestrator",
+		label: OPEN_ORCHESTRATOR_LABEL,
+	};
+	if (opts.noAgent) return [openView];
+	return [
+		{
+			id: "start-orchestrator",
+			label: "Start Orchestrator",
+			disabled: opts.starting,
+		},
+		openView,
+	];
 }
 
 /** What to tell the user when a confirmed Restart agent did not happen. */
