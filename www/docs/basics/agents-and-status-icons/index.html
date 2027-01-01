@@ -87,7 +87,7 @@
 <p><strong>Ready</strong> and <strong>Error</strong> are like unread messages. They turn <strong>Idle</strong> when you click into the pane or type in it.</p>
 <h4 id="subagents">Subagents</h4>
 <p>Some agents hand parts of their work to <strong>subagents</strong>. While they run, a small white number at the upper-right corner of the agent’s status icon (dark on a light theme) says how many there are (<strong>9+</strong> from ten). Hover over the icon for the exact count.</p>
-<p><img alt="The Agents list with a number beside the status icons of agents that run subagents" loading="lazy" decoding="async" width="401" height="294" src="/abundio/_astro/subagents.BOYhuaKj_eBwtd.webp"></p>
+<p><img alt="The Agents list with a number beside the status icons of agents that run subagents" loading="lazy" decoding="async" width="413" height="294" src="/abundio/_astro/subagents.DbHCM8Ww_cnqe3.webp"></p>
 <table>
 <thead>
 <tr>
@@ -174,14 +174,16 @@
 </ul>
 <h2 id="the-agents-list">The Agents list</h2>
 <p>The <strong>Agents list</strong> sits in the left sidebar, under your Workspaces. It has a row for every agent running in this Window’s Opened workspaces. Each row shows the status icon, the agent’s handle and, underneath, what the agent is doing (its own terminal title, or a progress line it set).</p>
+<p>While another agent is driving an agent, for example reading its pane or prompting it, the driven agent’s row shows a small badge with the other one’s name, such as <code>← Claude 2</code>. It is the same badge as in the pane’s title bar, so you can see which agents are talking to each other without opening their terminals. If the name is cut off, point at the row to read it in full. See <a href="/abundio/docs/features/orchestrator/#agent-control">Orchestrator</a>.</p>
+<p>The <a href="/abundio/docs/features/orchestrator/">Orchestrator</a> is always the first row, with the helpers it started below it. While it is not running its row is dimmed and not counted; click it to start the Orchestrator.</p>
 <ul>
 <li><strong>Click a row</strong> to go to that agent: Abundio switches to its Workspace and Tab and focuses its pane.</li>
-<li><strong>Right-click a row</strong> for the agent’s menu: <strong>Switch to</strong>, <strong>Open in Fleet Console</strong>, <strong>Rename Agent…</strong>, <strong>Copy handle</strong>, <strong>Forget Running Subagents</strong> (only while the agent has <a href="#subagents">subagents</a>), <strong>Restart agent</strong> (stops the agent and starts it again in its last conversation, after asking) and <strong>Close pane</strong>.</li>
+<li><strong>Right-click a row</strong> for the agent’s menu: <strong>Switch to</strong>, <strong>Open in Fleet Console</strong>, <strong>Rename Agent…</strong>, <strong>Copy handle</strong>, <strong>Forget Running Subagents</strong> (only while the agent has <a href="#subagents">subagents</a>), <strong>Restart agent</strong> (stops the agent and starts it again in its last conversation, after asking) and <strong>Close pane</strong>. The Orchestrator and its helpers have <strong>Open Orchestrator View</strong> instead of <strong>Open in Fleet Console</strong>, and the Orchestrator itself cannot be renamed. While the Orchestrator is not running, its dimmed row has a short menu: <strong>Start Orchestrator</strong> and <strong>Open Orchestrator View</strong>.</li>
 <li>The button in the list’s header switches between <strong>grouped by Workspace</strong> (the default) and one flat list sorted by handle.</li>
 <li>Drag the line above the list to give it more or less room, or click its header to collapse it.</li>
 </ul>
 <h3 id="going-from-agent-to-agent">Going from agent to agent</h3>
-<p>Press <strong>Ctrl+Cmd+→</strong> / <strong>Ctrl+Cmd+←</strong> (macOS) or <strong>Ctrl+Shift+End</strong> / <strong>Ctrl+Shift+Home</strong> (Windows/Linux) to go to the next or previous agent, in the order of the Agents list. This works even when the list is collapsed. In the <a href="/abundio/docs/features/fleet-console/">Fleet Console</a> and the <a href="/abundio/docs/features/orchestrator/">Orchestrator</a> view the same keys move between agents without leaving that view.</p>
+<p>Press <strong>Ctrl+Cmd+→</strong> / <strong>Ctrl+Cmd+←</strong> (macOS) or <strong>Ctrl+Shift+End</strong> / <strong>Ctrl+Shift+Home</strong> (Windows/Linux) to go to the next or previous agent, in the order of the Agents list. This works even when the list is collapsed. An Orchestrator that is not running is skipped. In the <a href="/abundio/docs/features/fleet-console/">Fleet Console</a> and the <a href="/abundio/docs/features/orchestrator/">Orchestrator</a> view the same keys move between agents without leaving that view.</p>
 <h2 id="when-you-restart-abundio">When you restart Abundio</h2>
 <p>When a Workspace opens again, for example when you start Abundio, each agent it had comes back in the same pane. If Abundio knows the agent’s last conversation in that pane, the agent <strong>resumes</strong> it instead of starting fresh. This also happens when a Workspace’s terminals restart because its <a href="/abundio/docs/features/environment-variables/">environment variables</a> changed.</p>
 <ul>
